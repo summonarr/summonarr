@@ -2,7 +2,7 @@
 
 Self-hosted media request aggregator. Browse TMDB (trending, popular, discover, upcoming), request movies and TV, vote on requests, and file issues. Admins approve requests and auto-fulfill via Radarr/Sonarr. Summonarr ingests Plex and Jellyfin libraries plus play history, so users see availability, active sessions, and watch activity in one place.
 
-> **Status:** v0.41.1 — stable and running in production. Found a problem? See [Feedback](#feedback).
+> **Status:** v0.41.2 — stable and running in production. Found a problem? See [Feedback](#feedback).
 
 ## Install
 
@@ -173,6 +173,27 @@ Please report security issues privately per [`SECURITY.md`](./SECURITY.md). In s
 Summonarr is self-hosted and the developer collects no data. The one server the developer runs is the push relay for iOS notifications, which can't be self-hosted and never sees media titles or usernames (see [APNs relay trust](./docker-container/README.md#apns-relay-trust-ios-push)). The iOS app itself talks only to the server you run and to TMDB's image CDN for artwork. See [`PRIVACY.md`](./PRIVACY.md) for the full policy (also used as the App Store privacy policy URL).
 
 ## Changelog
+
+### v0.41.2
+
+**Fixed**
+
+- A member newly shared on a Plex server is no longer signed out because of a stale cached member list; a cached miss is confirmed against a fresh read before any session is revoked.
+- A user whose role was lowered is now demoted on their next request instead of being signed out: a 403 or a redirect home still delivers the refreshed session cookie.
+- Plex auto-play: an event naming the next item no longer overwrites the previous item's playhead, so an auto-played episode is recorded as completed.
+- Library sync: a Plex listing shorter than the total the server reported, an incomplete legacy-agent id resolution, or a short Jellyfin episode walk now counts as a failed read and replaces nothing.
+- Removing a Plex, Jellyfin, Radarr or Sonarr instance revokes users' grants for it, and grant edits keep only registered instances.
+- An account purge also deletes the account's cached Plex tokens, and the session purge job sweeps expired verification tokens.
+- A kept Radarr/Sonarr API key is refused once the instance's address has been cleared.
+- In the admin request queue, an open confirm or reply box closes when the request it belongs to changes.
+- Security: the runtime image requires libssl3/libcrypto3 3.5.9-r1 or newer, clearing five medium- and low-severity OpenSSL advisories (CVE-2026-95691, CVE-2026-95692, CVE-2026-107496, CVE-2026-88822, CVE-2026-88823).
+- Security: minimatch 11.0.10 (GHSA-cf2h-pxjq-68xw) and cross-spawn 7.1.2 (GHSA-ghv9-86vm-4v8m). Both are development-only and not in the runtime image.
+
+**Changed**
+
+- Runtime image moved to Node 26.13.1 (Alpine 3.23).
+- Dependencies: jose 6.2.18; ESLint 10.15.0, Playwright 1.65.1 and type packages (dev).
+- CI actions: github/codeql-action 4.39.4, ossf/scorecard-action 2.6.0, zizmorcore/zizmor-action 0.9.2.
 
 ### v0.41.1
 

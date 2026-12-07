@@ -4688,7 +4688,7 @@ MIT License
 
 ------------------------------------------------------------------------------
 
-@types/node@26.6.6
+@types/node@26.6.11
 License: MIT
 
 MIT License
@@ -4742,7 +4742,7 @@ MIT License
 
 ------------------------------------------------------------------------------
 
-@types/react@19.3.0
+@types/react@19.3.3
 License: MIT
 
 MIT License
@@ -5853,7 +5853,7 @@ copyright notices for these dependencies are available in
 
 ------------------------------------------------------------------------------
 
-cross-spawn@7.0.6
+cross-spawn@7.1.2
 License: MIT
 
 The MIT License (MIT)
@@ -7375,7 +7375,7 @@ SOFTWARE.
 
 ------------------------------------------------------------------------------
 
-jose@6.2.17
+jose@6.2.18
 License: MIT
 
 The MIT License (MIT)
