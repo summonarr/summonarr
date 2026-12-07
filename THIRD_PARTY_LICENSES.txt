@@ -5853,7 +5853,7 @@ copyright notices for these dependencies are available in
 
 ------------------------------------------------------------------------------
 
-cross-spawn@7.0.6
+cross-spawn@7.1.2
 License: MIT
 
 The MIT License (MIT)
