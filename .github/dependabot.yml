@@ -13,14 +13,17 @@ updates:
       - "npm"
     # Delay PRs for very fresh releases so an attacker-published or
     # accidentally-broken version has time to be yanked upstream
-    # before it lands in a PR here. Patch updates wait the least
-    # (we want CVE fixes fast); majors wait longest. Default must be
-    # >= 7 to satisfy zizmor. (zizmor:dependabot-cooldown)
+    # before it lands in a PR here. Majors wait longest. Every value
+    # must be >= 7 to satisfy zizmor, which checks each semver key and
+    # not only the default. (zizmor:dependabot-cooldown)
+    #
+    # A cooldown delays VERSION updates only. Dependabot security
+    # updates ignore it, so a CVE fix still arrives at once.
     cooldown:
       default-days: 7
       semver-major-days: 14
-      semver-minor-days: 5
-      semver-patch-days: 2
+      semver-minor-days: 7
+      semver-patch-days: 7
     ignore:
       # TypeScript 7 is the native-compiler port with a different JS API:
       # ts.Extension & co. are gone and typescript/lib/typescript.js no longer
