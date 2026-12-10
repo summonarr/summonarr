@@ -1,3 +1,4 @@
+import { inListChunks } from "@/lib/in-list-chunks";
 import { NextRequest, NextResponse } from "next/server";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { prisma } from "@/lib/prisma";
@@ -204,18 +205,10 @@ type JellyfinRow = ReturnType<typeof jellyfinLibraryRow>;
 async function insertRecentJellyfinRows(instance: MediaInstanceKey, movieRows: JellyfinRow[], tvRows: JellyfinRow[]): Promise<void> {
   // The already-present check is scoped to `instance`: another server's row for
   // the same tmdbId must not stop this server's own row from being inserted.
-  const [existingMovies, existingTv] = await Promise.all([
-    prisma.jellyfinLibraryItem.findMany({
-      where: { mediaType: "MOVIE", serverInstance: instance, tmdbId: { in: movieRows.map((r) => r.tmdbId) } },
-      select: { tmdbId: true },
-    }),
-    prisma.jellyfinLibraryItem.findMany({
-      where: { mediaType: "TV", serverInstance: instance, tmdbId: { in: tvRows.map((r) => r.tmdbId) } },
-      select: { tmdbId: true },
-    }),
+  const [existingMovieSet, existingTvSet] = await Promise.all([
+    storedTmdbIds(instance, "MOVIE", movieRows),
+    storedTmdbIds(instance, "TV", tvRows),
   ]);
-  const existingMovieSet = new Set(existingMovies.map((r) => r.tmdbId));
-  const existingTvSet    = new Set(existingTv.map((r) => r.tmdbId));
   const newMovieRows = movieRows.filter((r) => !existingMovieSet.has(r.tmdbId));
   const newTvRows    = tvRows.filter((r)    => !existingTvSet.has(r.tmdbId));
   if (newMovieRows.length === 0 && newTvRows.length === 0) return;
@@ -231,20 +224,43 @@ async function insertRecentJellyfinRows(instance: MediaInstanceKey, movieRows: J
   await prisma.$transaction(async (tx) => {
     await lockLibraryInTx(tx, "jellyfin");
     if (incomingItemIds.size > 0) {
-      const holders = await tx.jellyfinLibraryItem.findMany({
-        where: { serverInstance: instance, jellyfinItemId: { in: [...incomingItemIds] } },
-        select: { tmdbId: true, mediaType: true, jellyfinItemId: true, jellyfinItemIds: true },
-      });
+      // A metadata refresh re-saves every item, so the window can be the whole
+      // library: each list goes in chunks, awaited in turn.
+      const holders: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; jellyfinItemId: string | null; jellyfinItemIds: string[] }> = [];
+      for (const ids of inListChunks(incomingItemIds)) {
+        const found = await tx.jellyfinLibraryItem.findMany({
+          where: { serverInstance: instance, jellyfinItemId: { in: ids } },
+          select: { tmdbId: true, mediaType: true, jellyfinItemId: true, jellyfinItemIds: true },
+        });
+        for (const r of found) holders.push(r);
+      }
       const stale = reidentifiedJellyfinRows(holders, incomingItemIds);
-      if (stale.length > 0) {
+      for (const rows of inListChunks(stale, STALE_ROW_CHUNK)) {
         await tx.jellyfinLibraryItem.deleteMany({
-          where: { serverInstance: instance, OR: stale.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })) },
+          where: { serverInstance: instance, OR: rows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })) },
         });
       }
     }
     if (newMovieRows.length > 0) await batchCreateMany(tx.jellyfinLibraryItem, newMovieRows);
     if (newTvRows.length    > 0) await batchCreateMany(tx.jellyfinLibraryItem, newTvRows);
   }, { timeout: BATCH_TX_TIMEOUT });
+}
+
+// Two bind parameters per stale row.
+const STALE_ROW_CHUNK = 5_000;
+
+// Which of `rows`' tmdbIds this server already stores for the type, read in
+// chunks, one after another (guardrail 23c).
+async function storedTmdbIds(instance: MediaInstanceKey, mediaType: "MOVIE" | "TV", rows: readonly JellyfinRow[]): Promise<Set<number>> {
+  const stored = new Set<number>();
+  for (const ids of inListChunks(rows.map((r) => r.tmdbId))) {
+    const found = await prisma.jellyfinLibraryItem.findMany({
+      where: { mediaType, serverInstance: instance, tmdbId: { in: ids } },
+      select: { tmdbId: true },
+    });
+    for (const r of found) stored.add(r.tmdbId);
+  }
+  return stored;
 }
 
 // The episode refresh: fetch, then write once the lock is still ours. Fetch

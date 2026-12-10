@@ -893,6 +893,18 @@ test("a page with no total_pages reads as at least the page served, never NaN; a
   assert.deepEqual(providers.map((p) => p.provider_name), ["Able", "Zed"]);
 });
 
+test("watch providers carry only their declared fields: TMDB's per-country priority map is neither cached nor returned", async () => {
+  const fat = { provider_id: 8, provider_name: "Flix", logo_path: "/f.png", display_priority: 1, display_priorities: { US: 1, GB: 2 } };
+  const lean = { provider_id: 8, provider_name: "Flix", logo_path: "/f.png" };
+  respond = () => jsonResponse({ results: [fat] });
+  assert.deepEqual(await getWatchProviders("tv", "GB"), [lean]);
+  assert.deepEqual(JSON.parse(cacheRows.get("watchproviders:tv:GB")!.data), [lean], "the stored row is the projection");
+
+  // A row cached before the projection is cut on the way out.
+  seedCache("watchproviders:tv:DE", [fat]);
+  assert.deepEqual(await getWatchProviders("tv", "DE"), [lean]);
+});
+
 test("movie details self-heal: a poisoned raw row (no mediaType) is a MISS and is overwritten normalized", async () => {
   // The pre-key-split getMovieReleaseInfo wrote the RAW snake_case TMDB body
   // under movie:<id>:details. Serving it would hand callers a shape with

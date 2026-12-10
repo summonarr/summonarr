@@ -261,6 +261,15 @@ shadowPrismaModel(prisma, "traktConnection", {
         return u && !u.deactivatedAt && !u.purgedAt && traktAccounts.has(userId);
       })
       .map(([userId, c]) => ({ userId, ...c, user: { ...users.get(userId)! } })),
+  // The pre-filing re-read: the user's connection while they are still active.
+  findFirst: async (args: { where: { userId: string; user?: { deactivatedAt?: null; purgedAt?: null } } }) => {
+    const c = traktConns.get(args.where.userId);
+    const u = users.get(args.where.userId);
+    // Only the filter the query sends is applied, so dropping it shows.
+    const f = args.where.user;
+    const active = !!u && !(f?.deactivatedAt === null && u.deactivatedAt) && !(f?.purgedAt === null && u.purgedAt);
+    return c && u && active ? { ...c, user: { ...u } } : null;
+  },
   updateMany: async (args: unknown) => { rec("traktConnection.updateMany", args); return { count: 1 }; },
 });
 
@@ -1370,3 +1379,33 @@ test("an abort ends a watchlist request in flight, not only the loop around it",
     globalThis.fetch = realFetch;
   }
 });
+
+// A sync run reads every user once at its start; a later user's turn can come
+// minutes after. What is filed must follow the user's state at filing time.
+for (const [what, change] of [
+  ["the auto-request permission was removed", (u: DbUser) => { u.permissions = Permission.REQUEST; }],
+  ["the account was deactivated", (u: DbUser) => { u.deactivatedAt = new Date(); }],
+  ["the user switched the Trakt auto-request off", (u: DbUser) => { traktConns.get(u.id)!.watchlistAutoRequest = false; }],
+] as const) {
+  test(`trakt: nothing is filed when ${what} after the run started`, async () => {
+    settings.set(FLAG, "true");
+    settings.set("feature.page.forYou", "false");
+    settings.set("traktClientId", "trakt-client");
+    settings.set("traktClientSecret", "trakt-secret");
+    const u = addUser();
+    traktAccounts.set(u.id, { id: `trakt-${u.id}`, access_token: "trakt-tok", refresh_token: "trakt-ref", expires_at: Math.floor(Date.now() / 1000) + 86_400 });
+    traktConns.set(u.id, { watchlistAutoRequest: true, historySeeds: false, historyActivityAt: null, historyImportedAt: null });
+    respond = (url) => {
+      if (url.hostname !== "api.trakt.tv") throw new Error(`unexpected fetch ${url}`);
+      // The change lands while this user's watchlist is being read.
+      change(u);
+      if (url.pathname === "/sync/watchlist/movies/added/desc") return json([{ type: "movie", movie: { title: "Tron", ids: { tmdb: 20526 } } }]);
+      if (url.pathname === "/sync/watchlist/shows/added/desc") return json([]);
+      throw new Error(`unexpected trakt path ${url.pathname}`);
+    };
+    const result = await inScope(() => traktUser.syncTraktUsers());
+    assert.equal(result.requested, 0);
+    assert.equal(opsOf("mediaRequest.create").length, 0);
+    assert.equal(result.errors, 0);
+  });
+}

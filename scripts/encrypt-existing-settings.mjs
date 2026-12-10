@@ -112,6 +112,19 @@ function loadPostgresPasswordFile() {
   process.env.POSTGRES_PASSWORD = value;
 }
 
+// >>> swap-column
+// Writes one column only while it still holds the value this run read. The app
+// is live while this script runs, so a token it rotated or a key an admin saved
+// in the meantime must win over our copy of the old value.
+async function swapColumn(client, table, keyCol, keyVal, col, next, prev) {
+  const r = await client.query(
+    `UPDATE "${table}" SET "${col}" = $1 WHERE "${keyCol}" = $2 AND "${col}" = $3`,
+    [next, keyVal, prev]
+  );
+  return r.rowCount === 1;
+}
+// <<< swap-column
+
 async function main() {
   const key = getKey();
 
@@ -186,9 +199,12 @@ async function main() {
         continue;
       }
       const ciphertext = encrypt(value, key);
-      await client.query('UPDATE "Setting" SET value = $1 WHERE key = $2', [ciphertext, skey]);
-      settingsRewrote++;
-      console.log(`[settings] re-encrypted: ${skey}`);
+      if (await swapColumn(client, "Setting", "key", skey, "value", ciphertext, value)) {
+        settingsRewrote++;
+        console.log(`[settings] re-encrypted: ${skey}`);
+      } else {
+        console.warn(`[settings] changed while this ran, left as is: ${skey}`);
+      }
     }
 
     // ── Account OAuth tokens ─────────────────────────────────────────────────
@@ -198,27 +214,21 @@ async function main() {
       'SELECT id, refresh_token, access_token, id_token FROM "Account"'
     );
     for (const a of acc.rows) {
-      const updates = [];
-      const params = [];
-      let i = 1;
       let needsRewrite = false;
+      let wrote = false;
       for (const col of ["refresh_token", "access_token", "id_token"]) {
         const v = a[col];
         if (v && !v.startsWith(ENC_PREFIX)) {
-          updates.push(`"${col}" = $${i++}`);
-          params.push(encrypt(v, key));
           needsRewrite = true;
+          if (await swapColumn(client, "Account", "id", a.id, col, encrypt(v, key), v)) wrote = true;
+          else console.warn(`[account] ${col} changed while this ran, left as is: id=${a.id}`);
         }
       }
       if (!needsRewrite) {
         accountsClean++;
         continue;
       }
-      params.push(a.id);
-      await client.query(
-        `UPDATE "Account" SET ${updates.join(", ")} WHERE id = $${i}`,
-        params
-      );
+      if (!wrote) continue;
       accountsRewrote++;
       console.log(`[account] re-encrypted: id=${a.id}`);
     }
@@ -234,27 +244,21 @@ async function main() {
       'SELECT id, p256dh, auth, "deviceToken" FROM "PushSubscription"'
     );
     for (const s of push.rows) {
-      const updates = [];
-      const params = [];
-      let i = 1;
       let needsRewrite = false;
+      let wrote = false;
       for (const col of ["p256dh", "auth", "deviceToken"]) {
         const v = s[col];
         if (v && !v.startsWith(ENC_PREFIX)) {
-          updates.push(`"${col}" = $${i++}`);
-          params.push(encrypt(v, key));
           needsRewrite = true;
+          if (await swapColumn(client, "PushSubscription", "id", s.id, col, encrypt(v, key), v)) wrote = true;
+          else console.warn(`[push] ${col} changed while this ran, left as is: id=${s.id}`);
         }
       }
       if (!needsRewrite) {
         pushClean++;
         continue;
       }
-      params.push(s.id);
-      await client.query(
-        `UPDATE "PushSubscription" SET ${updates.join(", ")} WHERE id = $${i}`,
-        params
-      );
+      if (!wrote) continue;
       pushRewrote++;
       console.log(`[push] re-encrypted: id=${s.id}`);
     }

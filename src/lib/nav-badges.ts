@@ -36,6 +36,22 @@ export function withActivityCount(
 }
 
 /**
+ * `next`, or `shown` itself when the two hold the same badges. The session
+ * frame arrives every ~5 s with (usually) the same count: handing React the
+ * object it already holds lets it skip re-rendering both nav trees.
+ */
+export function keepIfSameBadges(
+  shown: Readonly<Record<string, number>> | undefined,
+  next: Readonly<Record<string, number>> | undefined,
+): Readonly<Record<string, number>> | undefined {
+  if (shown === next || !shown || !next) return next;
+  const keys = Object.keys(next);
+  if (keys.length !== Object.keys(shown).length) return next;
+  for (const k of keys) if (shown[k] !== next[k]) return next;
+  return shown;
+}
+
+/**
  * A new arr-watch answer (the poll, or a `nav:badges` push) over what is
  * shown: it replaces every badge EXCEPT the Activity count, which that answer
  * never carries and the session stream owns.

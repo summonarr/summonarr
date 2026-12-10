@@ -19,7 +19,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
   return answer(url);
 }) as typeof fetch;
 
-const { decideArrConfirmation, searchPlexCandidates } = await import("../src/lib/fix-match-candidates.ts");
+const { decideArrConfirmation, searchPlexCandidates, MAX_PLEX_CANDIDATES } = await import("../src/lib/fix-match-candidates.ts");
 
 beforeEach(() => {
   asked.length = 0;
@@ -88,4 +88,31 @@ test("a Plex search with no usable answer is reported, so the picker never keeps
 
   answer = () => json({ MediaContainer: {} });
   assert.equal((await searchPlexCandidates(PLEX, "42", {}, target, null)).failed, false, "an answer with no results is an answer");
+});
+
+test("a server answering with thousands of results decides nothing: the candidate list is capped", async () => {
+  // Each of the five searches answers its own 5,000 distinct results, every
+  // one naming another TMDB id (each would cost a TMDB details read).
+  let search = 0;
+  answer = () => {
+    const n = search++;
+    return json({ MediaContainer: { SearchResult: Array.from({ length: 5_000 }, (_, i) => (
+      { guid: `plex://movie/${n}-${i}`, name: "x", Guid: [{ id: `tmdb://${n * 100_000 + i + 1}` }] }
+    )) } });
+  };
+  const { raw, failed } = await searchPlexCandidates(PLEX, "42", {}, { ...target, imdbId: "tt0000001" }, 999);
+  assert.equal(search, 5);
+  assert.equal(failed, false);
+  assert.equal(raw.length, MAX_PLEX_CANDIDATES);
+  assert.equal(new Set(raw.map((c) => c.tmdbId)).size, MAX_PLEX_CANDIDATES, "at most the cap of TMDB ids reach enrichment");
+  assert.equal(raw[0].guid, "plex://movie/0-0", "the first search's results come first, in order");
+});
+
+test("a prefix of unusable results does not hide the usable ones behind it, up to the scan bound", async () => {
+  answer = () => json({ MediaContainer: { SearchResult: [
+    ...Array.from({ length: 60 }, () => ({ name: "no guid" })),
+    { guid: "plex://movie/real", name: "Right Film" },
+  ] } });
+  const { raw } = await searchPlexCandidates(PLEX, "42", {}, target, null);
+  assert.deepEqual(raw.map((c) => c.guid), ["plex://movie/real"]);
 });

@@ -217,13 +217,16 @@ shadowPrismaModel(prisma, "cleanupProtection", {
 shadowPrismaModel(prisma, "tmdbMediaCore", { findMany: async () => [] });
 // TMDB's tmdb→tvdb cross-reference, as resolveTmdbToTvdb reads it from the cache.
 let tmdbToTvdb = new Map<number, number>();
+const crossRefRow = (key: string) => {
+  const m = /^tmdb-to-tvdb:(\d+)$/.exec(key);
+  const tvdbId = m ? tmdbToTvdb.get(Number(m[1])) : undefined;
+  return tvdbId === undefined ? null : { key, data: JSON.stringify({ tvdbId }), expiresAt: new Date(Date.now() + 86_400_000) };
+};
 shadowPrismaModel(prisma, "tmdbCache", {
-  findMany: async () => [],
-  findUnique: async (args: { where: { key: string } }) => {
-    const m = /^tmdb-to-tvdb:(\d+)$/.exec(args.where.key);
-    const tvdbId = m ? tmdbToTvdb.get(Number(m[1])) : undefined;
-    return tvdbId === undefined ? null : { key: args.where.key, data: JSON.stringify({ tvdbId }), expiresAt: new Date(Date.now() + 86_400_000) };
-  },
+  // The cross-reference is read in batches; every other batch read is a miss.
+  findMany: async (args?: { where?: { key?: { in?: string[] } } }) =>
+    (args?.where?.key?.in ?? []).map(crossRefRow).filter((r) => r !== null),
+  findUnique: async (args: { where: { key: string } }) => crossRefRow(args.where.key),
 });
 let blacklistUpserts: Array<Record<string, unknown>> = [];
 shadowPrismaModel(prisma, "blacklistItem", {

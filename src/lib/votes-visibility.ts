@@ -15,13 +15,12 @@ export async function hiddenVoteTitles(
 ): Promise<{ hidden: MediaTitleKey[]; votedTitles: number | null }> {
   const voted = { titles: null as number | null };
   const hidden = await titlesHiddenFromViewer(session, async () => {
-    const rows = await prisma.deletionVote.findMany({
-      where,
-      distinct: ["tmdbId", "mediaType"],
-      select: { tmdbId: true, mediaType: true },
-    });
-    voted.titles = rows.length;
-    return rows;
+    // groupBy, not findMany + distinct: Prisma applies `distinct` in memory, so
+    // that form fetched one row per VOTE (the whole table with no filter)
+    // where this returns one per title.
+    const groups = await prisma.deletionVote.groupBy({ by: ["tmdbId", "mediaType"], where });
+    voted.titles = groups.length;
+    return groups.map((g) => ({ tmdbId: g.tmdbId, mediaType: g.mediaType }));
   });
   return { hidden, votedTitles: voted.titles };
 }
@@ -53,6 +52,8 @@ export async function myVotesByCountScope(
   session: SummonarrSession | null,
   where: Prisma.DeletionVoteWhereInput,
 ): Promise<{ where: Prisma.DeletionVoteWhereInput; total: number }> {
+  // One row per title already: the caller's own votes are unique per title
+  // (@@unique([tmdbId, mediaType, userId])), so `distinct` dedupes nothing here.
   const voted = await prisma.deletionVote.findMany({
     where,
     distinct: ["tmdbId", "mediaType"],

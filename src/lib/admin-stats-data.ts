@@ -34,6 +34,17 @@ type Media = "MOVIE" | "TV";
 const num = (v: unknown): number => (v == null ? 0 : Number(v));
 const numOrNull = (v: unknown): number | null => (v == null ? null : Number(v));
 
+// The pool holds five connections and the page and the route already run three
+// loaders at a time (runCapped), so a loader issues its own statements one
+// after another: one connection each, three in all, two left for everyone else.
+async function inTurn<const T extends ReadonlyArray<() => PromiseLike<unknown>>>(
+  tasks: T,
+): Promise<{ -readonly [K in keyof T]: Awaited<ReturnType<T[K]>> }> {
+  const results: unknown[] = [];
+  for (const task of tasks) results.push(await task());
+  return results as { -readonly [K in keyof T]: Awaited<ReturnType<T[K]>> };
+}
+
 // Every raw query is built with Prisma.sql and handed to $queryRaw as ONE value,
 // never written as a tagged template with fragments interpolated: inside the
 // Next bundle the client's tagged-template path did not recognise a nested
@@ -77,11 +88,11 @@ export interface RequestOverview {
 
 export async function getRequestOverview(since: Date | null): Promise<RequestOverview> {
   const where = since ? { createdAt: { gte: since } } : {};
-  const [byStatus, byType, approved, mirrored] = await Promise.all([
-    prisma.mediaRequest.groupBy({ by: ["status"], where, _count: { _all: true } }),
-    prisma.mediaRequest.groupBy({ by: ["mediaType"], where, _count: { _all: true } }),
-    prisma.mediaRequest.count({ where: { ...where, approvedAt: { not: null } } }),
-    prisma.mediaRequest.count({ where: { ...where, status: "AVAILABLE", approvedAt: null } }),
+  const [byStatus, byType, approved, mirrored] = await inTurn([
+    () => prisma.mediaRequest.groupBy({ by: ["status"], where, _count: { _all: true } }),
+    () => prisma.mediaRequest.groupBy({ by: ["mediaType"], where, _count: { _all: true } }),
+    () => prisma.mediaRequest.count({ where: { ...where, approvedAt: { not: null } } }),
+    () => prisma.mediaRequest.count({ where: { ...where, status: "AVAILABLE", approvedAt: null } }),
   ]);
   const s: Record<Status, number> = { PENDING: 0, APPROVED: 0, DECLINED: 0, AVAILABLE: 0 };
   for (const r of byStatus) s[r.status as Status] = r._count._all;
@@ -344,9 +355,9 @@ export interface StuckRequests {
 // The two *arr-cache verdicts only apply while that integration is enabled —
 // a disabled one keeps stale cache rows that would read as anything.
 export async function getStuckRequests(limit = 10): Promise<StuckRequests> {
-  const [radarrOn, sonarrOn] = await Promise.all([
-    isFeatureEnabled("feature.integration.radarr"),
-    isFeatureEnabled("feature.integration.sonarr"),
+  const [radarrOn, sonarrOn] = await inTurn([
+    () => isFeatureEnabled("feature.integration.radarr"),
+    () => isFeatureEnabled("feature.integration.sonarr"),
   ]);
   const classified = Prisma.sql`
     WITH c AS (
@@ -465,14 +476,14 @@ export interface InstanceCount {
 }
 
 export async function getRequestsByInstance(since: Date | null): Promise<InstanceCount[]> {
-  const [rows, radarr, sonarr] = await Promise.all([
-    prisma.mediaRequest.groupBy({
+  const [rows, radarr, sonarr] = await inTurn([
+    () => prisma.mediaRequest.groupBy({
       by: ["arrInstance"],
       where: since ? { createdAt: { gte: since } } : {},
       _count: { _all: true },
     }),
-    getArrInstances("radarr"),
-    getArrInstances("sonarr"),
+    () => getArrInstances("radarr"),
+    () => getArrInstances("sonarr"),
   ]);
   // A slug on both services keeps the Radarr name, like the request queue.
   const names = new Map<string, string>();
@@ -502,18 +513,18 @@ export async function countActiveUsers(): Promise<number> {
 }
 
 export async function getUserStats(since: Date | null): Promise<UserStats> {
-  const [active, disabled, seen, requesters, months] = await Promise.all([
-    countActiveUsers(),
-    prisma.user.count({ where: { deactivatedAt: { not: null } } }),
-    queryRows<{ n: bigint }>(Prisma.sql`
+  const [active, disabled, seen, requesters, months] = await inTurn([
+    () => countActiveUsers(),
+    () => prisma.user.count({ where: { deactivatedAt: { not: null } } }),
+    () => queryRows<{ n: bigint }>(Prisma.sql`
       SELECT COUNT(DISTINCT s."userId")::bigint AS n
       FROM "AuthSession" s JOIN "User" u ON u.id = s."userId"
       WHERE s."lastSeenAt" >= NOW() - INTERVAL '30 days' AND u."deactivatedAt" IS NULL
     `),
-    queryRows<{ n: bigint }>(Prisma.sql`
+    () => queryRows<{ n: bigint }>(Prisma.sql`
       SELECT COUNT(DISTINCT r."requestedBy")::bigint AS n FROM "MediaRequest" r WHERE TRUE ${sinceClause(since)}
     `),
-    queryRows<{ month: string; count: bigint }>(Prisma.sql`
+    () => queryRows<{ month: string; count: bigint }>(Prisma.sql`
       WITH ${LAST_12_MONTHS_CTE}
       SELECT to_char(m.start, 'YYYY-MM') AS month, COUNT(u.id)::bigint AS count
       FROM months m
@@ -589,10 +600,10 @@ export interface LibraryStats {
 }
 
 export async function getLibraryStats(): Promise<LibraryStats> {
-  const [plexByInst, jfByInst, distinctRows, episodes, plexInst, jfInst] = await Promise.all([
-    prisma.plexLibraryItem.groupBy({ by: ["serverInstance", "mediaType"], _count: { _all: true } }),
-    prisma.jellyfinLibraryItem.groupBy({ by: ["serverInstance", "mediaType"], _count: { _all: true } }),
-    queryRows<{ service: string; mediaType: Media; n: bigint }>(Prisma.sql`
+  const [plexByInst, jfByInst, distinctRows, episodes, plexInst, jfInst] = await inTurn([
+    () => prisma.plexLibraryItem.groupBy({ by: ["serverInstance", "mediaType"], _count: { _all: true } }),
+    () => prisma.jellyfinLibraryItem.groupBy({ by: ["serverInstance", "mediaType"], _count: { _all: true } }),
+    () => queryRows<{ service: string; mediaType: Media; n: bigint }>(Prisma.sql`
       SELECT 'plex' AS service, "mediaType", COUNT(DISTINCT "tmdbId")::bigint AS n FROM "PlexLibraryItem" GROUP BY "mediaType"
       UNION ALL
       SELECT 'jellyfin', "mediaType", COUNT(DISTINCT "tmdbId")::bigint FROM "JellyfinLibraryItem" GROUP BY "mediaType"
@@ -603,9 +614,9 @@ export async function getLibraryStats(): Promise<LibraryStats> {
         SELECT "tmdbId", "mediaType" FROM "JellyfinLibraryItem"
       ) t GROUP BY "mediaType"
     `),
-    prisma.tVEpisodeCache.groupBy({ by: ["source"], _count: { _all: true } }),
-    getMediaInstances("plex"),
-    getMediaInstances("jellyfin"),
+    () => prisma.tVEpisodeCache.groupBy({ by: ["source"], _count: { _all: true } }),
+    () => getMediaInstances("plex"),
+    () => getMediaInstances("jellyfin"),
   ]);
 
   const out: LibraryStats = {
@@ -702,14 +713,14 @@ export interface IssueStats {
 
 export async function getIssueStats(since: Date | null): Promise<IssueStats> {
   const unresolved = { status: { in: ["OPEN", "IN_PROGRESS"] as Array<"OPEN" | "IN_PROGRESS"> } };
-  const [byStatus, byType, unclaimed, noReply, oldest, created, resolve] = await Promise.all([
-    prisma.issue.groupBy({ by: ["status"], _count: { _all: true } }),
-    prisma.issue.groupBy({ by: ["issueType"], where: unresolved, _count: { _all: true } }),
-    prisma.issue.count({ where: { ...unresolved, claimedBy: null } }),
-    prisma.issue.count({ where: { ...unresolved, messages: { none: { fromAdmin: true } } } }),
-    prisma.issue.findFirst({ where: unresolved, orderBy: { createdAt: "asc" }, select: { createdAt: true } }),
-    prisma.issue.count({ where: since ? { createdAt: { gte: since } } : {} }),
-    queryRows<{ n: bigint; med: number | null; p90: number | null }>(Prisma.sql`
+  const [byStatus, byType, unclaimed, noReply, oldest, created, resolve] = await inTurn([
+    () => prisma.issue.groupBy({ by: ["status"], _count: { _all: true } }),
+    () => prisma.issue.groupBy({ by: ["issueType"], where: unresolved, _count: { _all: true } }),
+    () => prisma.issue.count({ where: { ...unresolved, claimedBy: null } }),
+    () => prisma.issue.count({ where: { ...unresolved, messages: { none: { fromAdmin: true } } } }),
+    () => prisma.issue.findFirst({ where: unresolved, orderBy: { createdAt: "asc" }, select: { createdAt: true } }),
+    () => prisma.issue.count({ where: since ? { createdAt: { gte: since } } : {} }),
+    () => queryRows<{ n: bigint; med: number | null; p90: number | null }>(Prisma.sql`
       SELECT COUNT(*)::bigint AS n,
              percentile_cont(0.5) WITHIN GROUP (ORDER BY s) AS med,
              percentile_cont(0.9) WITHIN GROUP (ORDER BY s) AS p90
@@ -748,16 +759,16 @@ export interface VotedTitle {
 }
 
 export async function getTopDeletionVotes(limit = 5): Promise<{ threshold: number; titles: VotedTitle[]; total: number }> {
-  const [groups, thresholdRow, total] = await Promise.all([
-    prisma.deletionVote.groupBy({
+  const [groups, thresholdRow, total] = await inTurn([
+    () => prisma.deletionVote.groupBy({
       by: ["tmdbId", "mediaType"],
       _count: { id: true },
       _max: { title: true, createdAt: true },
       orderBy: [{ _count: { id: "desc" } }, { _max: { createdAt: "desc" } }, { tmdbId: "asc" }],
       take: limit,
     }),
-    prisma.setting.findUnique({ where: { key: DELETION_VOTE_THRESHOLD_KEY } }),
-    prisma.deletionVote.count(),
+    () => prisma.setting.findUnique({ where: { key: DELETION_VOTE_THRESHOLD_KEY } }),
+    () => prisma.deletionVote.count(),
   ]);
   return {
     threshold: parseDeletionVoteThreshold(thresholdRow?.value),

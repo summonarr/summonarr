@@ -817,6 +817,78 @@ test("two notifications for one session commit in arrival order, even when the e
   assert.ok(last.data.progressUpdatedAt instanceof Date, "guardrail 20: the moved playhead still refreshes the anchor");
 });
 
+const sessionReads = (prefix: string) => dbCalls.filter(
+  (c) => c.model === "activeSession" && c.op === "findUnique" && (c.args as { where: { id: string } }).where.id.startsWith(prefix),
+).length;
+
+test("a sessionKey that is not a short plain id never becomes a queued op or a DB read", async () => {
+  const { isPlexSessionKey } = await import("../src/lib/plex-events.ts");
+  assert.equal(isPlexSessionKey("42"), true);
+  assert.equal(isPlexSessionKey("g20-fwd"), true);
+  assert.equal(isPlexSessionKey("k".repeat(64)), true);
+  assert.equal(isPlexSessionKey("k".repeat(65)), false);
+  assert.equal(isPlexSessionKey("a b"), false);
+  assert.equal(isPlexSessionKey("a:b"), false, "never a second id separator");
+  assert.equal(isPlexSessionKey(""), false);
+  assert.equal(isPlexSessionKey(42), false);
+
+  const before = dbCalls.length;
+  pushFrame(playingFrame([
+    { sessionKey: "shape-" + "x".repeat(4_000), state: "stopped", viewOffset: 1 },
+    { sessionKey: "shape bad", state: "playing", viewOffset: 1 },
+    { sessionKey: "shape:bad", state: "paused", viewOffset: 1 },
+  ]));
+  armLiveRow("shape-sentinel", { state: "playing", progressMs: 1_000n });
+  pushFrame(playingFrame({ sessionKey: "shape-sentinel", state: "playing", viewOffset: 9_000 }));
+  await waitFor(() => updatesFor("plex:shape-sentinel").length === 1, "sentinel update");
+  const reads = dbCalls.slice(before).filter((c) => c.model === "activeSession" && c.op === "findUnique");
+  assert.deepEqual(reads.map((c) => (c.args as { where: { id: string } }).where.id), ["plex:shape-sentinel"]);
+});
+
+test("frames arriving faster than they are applied queue at most MAX_PENDING_SESSION_OPS ops, and the stream recovers", async () => {
+  const { MAX_PENDING_SESSION_OPS } = await import("../src/lib/plex-events.ts");
+  const frame = (tag: string) => playingFrame(
+    Array.from({ length: 256 }, (_, i) => ({ sessionKey: `${tag}-${i}`, state: "playing", viewOffset: 1_000 })),
+  );
+  const warnsBefore = warns.length;
+  // One chunk, three frames: every frame is handled before any queued op runs.
+  pushFrame(frame("flood-a") + frame("flood-b") + frame("flood-c"));
+  await waitFor(() => sessionReads("plex:flood-") >= MAX_PENDING_SESSION_OPS, "the admitted ops' reads");
+  await drain(40);
+
+  assert.equal(sessionReads("plex:flood-"), MAX_PENDING_SESSION_OPS, "the excess is dropped, not queued");
+  assert.equal(sessionReads("plex:flood-b-") + sessionReads("plex:flood-c-"), 0, "nothing past the cap ever reads the DB");
+  assert.equal(
+    warns.slice(warnsBefore).filter((w) => w.includes("faster than they can be applied")).length,
+    1,
+    "said once, not once per dropped notification",
+  );
+
+  // The queue drained: the next real event is applied as usual.
+  armLiveRow("flood-after", { state: "playing", progressMs: 1_000n });
+  pushFrame(playingFrame({ sessionKey: "flood-after", state: "paused", viewOffset: 2_000 }));
+  await waitFor(() => updatesFor("plex:flood-after").length === 1, "the update after the burst");
+});
+
+test("the finalized ledger is bounded: past its cap the oldest entry goes first", async () => {
+  const { MAX_FINALIZED_LEDGER_ENTRIES } = await import("../src/lib/plex-events.ts");
+  pruneRecentlyFinalized(Number.MAX_SAFE_INTEGER);
+  const t0 = Date.now();
+  try {
+    for (let i = 0; i < MAX_FINALIZED_LEDGER_ENTRIES + 10; i++) markPlexSessionFinalized(`plex:cap-${i}`, t0 + i);
+    for (let i = 0; i < 10; i++) assert.equal(isPlexSessionRecentlyFinalized(`plex:cap-${i}`), false, `cap-${i} was evicted`);
+    assert.equal(isPlexSessionRecentlyFinalized("plex:cap-10"), true, "the oldest survivor");
+    assert.equal(isPlexSessionRecentlyFinalized(`plex:cap-${MAX_FINALIZED_LEDGER_ENTRIES + 9}`), true, "the newest mark");
+    // Re-marking an entry makes it the newest, so it is not the next to go.
+    markPlexSessionFinalized("plex:cap-10", t0 + 1_000_000);
+    markPlexSessionFinalized("plex:cap-extra", t0 + 1_000_001);
+    assert.equal(isPlexSessionRecentlyFinalized("plex:cap-10"), true);
+    assert.equal(isPlexSessionRecentlyFinalized("plex:cap-11"), false);
+  } finally {
+    pruneRecentlyFinalized(Number.MAX_SAFE_INTEGER);
+  }
+});
+
 // ═══ Phase E — the stopped-event pipeline ═══════════════════════════════════
 
 test("a spurious stop while /status/sessions still lists the session is advisory: no finalize, no ledger, row kept", async () => {

@@ -97,9 +97,9 @@ export function groupedListSql(
 
   // chain_id = COALESCE("referenceId", id) groups a continued-watch chain
   // (the finalize logic in src/lib/play-history.ts sets PlayHistory.referenceId
-  // on resume so all segments of a chain share one value). Window functions
-  // aggregate over the chain partition; ROW_NUMBER picks the latest segment
-  // as the representative row whose fields the UI displays.
+  // on resume so all segments of a chain share one value). The aggregates
+  // cover the whole chain; its latest segment is the representative row whose
+  // fields the UI displays.
   //
   // sortBy mapping when grouped:
   //   startedAt    → latest segment's startedAt (most recent activity)
@@ -108,48 +108,62 @@ export function groupedListSql(
   // chain_id is appended as a stable secondary sort so OFFSET pagination can't
   // duplicate or skip chains when the primary column is non-unique — mirrors
   // the ungrouped path's `id` tiebreaker.
+  //
+  // Aggregate narrow, page, then widen: `chains` carries only each chain's id,
+  // its aggregates, its representative's id and the sort value; `page` keeps
+  // the LIMIT/OFFSET slice; only those rows are then read whole, by primary
+  // key. Windowing `h.*` instead carried every wide column of every row
+  // through a sort just to keep one page of them.
+  const latest = (expr: string) => `(array_agg(${expr} ORDER BY h."startedAt" DESC, h.id DESC))[1]`;
   const sortColumn = sortBy === "playDuration" ? "total_play_duration" : sortBy;
+  // The sort value, under the sort column's own name (the chain total already
+  // has one). startedAt needs no ordered aggregate: the latest segment's is
+  // the chain's maximum.
+  const sortValueSql =
+    sortBy === "playDuration"
+      ? ""
+      : `,
+        ${sortBy === "startedAt" ? `MAX(h."startedAt")` : latest(`h."${sortBy}"`)} AS "${sortBy}"`;
+  const pageOrder = `ORDER BY b."${sortColumn}" ${dir} NULLS LAST, b.chain_id ${dir}`;
   const dataSql = `
-    WITH ${withMatched}base AS (
-      SELECT h.*,
-        COALESCE(h."referenceId", h.id) AS chain_id,
-        ROW_NUMBER() OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-          ORDER BY h."startedAt" DESC
-        )::int AS rn,
-        COUNT(*) OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        )::int AS segment_count,
-        SUM(h."playDuration") OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        )::int AS total_play_duration,
-        SUM(COALESCE(h."pausedDuration", 0)) OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        )::int AS total_paused_duration,
-        MIN(h."startedAt") OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        ) AS first_started_at,
-        MAX(h."stoppedAt") OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        ) AS last_stopped_at,
-        bool_or(h."watched") OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        ) AS chain_watched,
-        bool_or(h."completed") OVER (
-          PARTITION BY COALESCE(h."referenceId", h.id)
-        ) AS chain_completed
+    WITH ${withMatched}chains AS (
+      SELECT COALESCE(h."referenceId", h.id) AS chain_id,
+        ${latest("h.id")} AS rep_id,
+        COUNT(*)::int AS segment_count,
+        SUM(h."playDuration")::int AS total_play_duration,
+        SUM(COALESCE(h."pausedDuration", 0))::int AS total_paused_duration,
+        MIN(h."startedAt") AS first_started_at,
+        MAX(h."stoppedAt") AS last_stopped_at,
+        bool_or(h."watched") AS chain_watched,
+        bool_or(h."completed") AS chain_completed${sortValueSql}
       FROM "PlayHistory" h
       WHERE ${chainRows}
+      GROUP BY COALESCE(h."referenceId", h.id)
+    ),
+    page AS (
+      SELECT b.*
+      FROM chains b
+      WHERE 1=1${chainWatchedSql}
+      ${pageOrder}
+      LIMIT $${nextBindIndex} OFFSET $${nextBindIndex + 1}
     )
-    SELECT b.*,
+    SELECT h.*,
+      b.chain_id,
+      1::int AS rn,
+      b.segment_count,
+      b.total_play_duration,
+      b.total_paused_duration,
+      b.first_started_at,
+      b.last_stopped_at,
+      b.chain_watched,
+      b.chain_completed,
       msu.username AS msu_username,
       msu.source AS msu_source,
       msu."thumbUrl" AS msu_thumb_url
-    FROM base b
-    LEFT JOIN "MediaServerUser" msu ON msu.id = b."mediaServerUserId"
-    WHERE b.rn = 1${chainWatchedSql}
-    ORDER BY b."${sortColumn}" ${dir} NULLS LAST, b.chain_id ${dir}
-    LIMIT $${nextBindIndex} OFFSET $${nextBindIndex + 1}
+    FROM page b
+    JOIN "PlayHistory" h ON h.id = b.rep_id
+    LEFT JOIN "MediaServerUser" msu ON msu.id = h."mediaServerUserId"
+    ${pageOrder}
   `;
 
   // The same chains the data query pages through: the chosen ones, narrowed by

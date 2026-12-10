@@ -377,6 +377,15 @@ function extractProviderIds(r: RawResult): { imdbId: string | null; tmdbId: stri
 }
 
 /**
+ * The most candidates one picker open keeps. Every candidate naming another
+ * TMDB id costs a TMDB details read, and the list is scored, cached and sent
+ * to the browser, so a server answering with thousands of results must not
+ * decide how much work one request does. Plex's own searches return a handful.
+ */
+export const MAX_PLEX_CANDIDATES = 50;
+const PLEX_CANDIDATE_SCAN_FACTOR = 4;
+
+/**
  * Plex's /matches for the item, five ways (IMDb guid, IMDb agent, TMDB agent,
  * title + year, the arr's id hint), deduped by guid in that order.
  * `firstImdbGuid` is the IMDb-guid search's first hit — the initial suggestion.
@@ -404,7 +413,15 @@ export async function searchPlexCandidates(
     }
     const results = json.MediaContainer?.SearchResult;
     if (!Array.isArray(results)) return [];
-    return results.flatMap((r) => plexResult(r) ?? []);
+    // A bounded prefix of whatever the server sent (it is capped only by
+    // bytes), and at most the cap of usable results from it.
+    const out: RawResult[] = [];
+    const scan = Math.min(results.length, MAX_PLEX_CANDIDATES * PLEX_CANDIDATE_SCAN_FACTOR);
+    for (let i = 0; i < scan && out.length < MAX_PLEX_CANDIDATES; i++) {
+      const r = plexResult(results[i]);
+      if (r) out.push(r);
+    }
+    return out;
   };
 
   const { correctTmdbId, imdbId, title, year } = target;
@@ -419,6 +436,7 @@ export async function searchPlexCandidates(
   const candidateMap = new Map<string, RawCandidate>();
   for (const results of [imdbGuidResults, imdbAgentResults, tmdbAgentResults, titleYearResults, arrHintResults]) {
     for (const r of results) {
+      if (candidateMap.size >= MAX_PLEX_CANDIDATES) break;
       if (candidateMap.has(r.guid)) continue;
       const ids = extractProviderIds(r);
       candidateMap.set(r.guid, {

@@ -2,6 +2,7 @@ import { prisma } from "./prisma";
 import { getClientIp } from "./rate-limit";
 import { sanitizeForLog, sanitizeText } from "./sanitize";
 import type { AuditAction } from "@/generated/prisma";
+import { AUDIT_TARGET_PII_KEYS } from "./audit-scrub";
 
 export type AuditParams = {
   // null for non-user actors (e.g. machine sessions) — the AuditLog.userId
@@ -47,7 +48,13 @@ export function auditDetailsJson(details: Record<string, unknown> | undefined): 
   if (!details) return null;
   const json = JSON.stringify(details);
   if (json.length <= MAX_AUDIT_DETAILS_LENGTH) return json;
-  const keys = Object.keys(details).slice(0, MAX_AUDIT_MARKER_KEYS).map((k) => k.slice(0, MAX_AUDIT_MARKER_KEY_LENGTH));
+  // Key names only; the values are gone. The retention scrub finds its rows by
+  // a quoted key name (audit-scrub.ts), and this list is what it would find
+  // here on every run with nothing to remove — its own rows never quote one.
+  const keys = Object.keys(details)
+    .filter((k) => !(AUDIT_TARGET_PII_KEYS as readonly string[]).includes(k))
+    .slice(0, MAX_AUDIT_MARKER_KEYS)
+    .map((k) => k.slice(0, MAX_AUDIT_MARKER_KEY_LENGTH));
   return JSON.stringify({ truncated: true, originalLength: json.length, keys });
 }
 

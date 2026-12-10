@@ -105,12 +105,17 @@ function createSavers(u: EditedFields, send: (body: Record<string, unknown>) => 
       revert: (sent, saved) =>
         set.setQuota((q) => (q[field] === formatQuota(sent) ? { ...q, [field]: formatQuota(saved) } : q)),
     });
+  // The PATCH replaces the whole mask, and this editor's copy can predate
+  // another admin's change. Each save names the mask it was built on (what the
+  // server last held, as far as this editor knows): the route refuses it when
+  // the stored mask has moved on, rather than put back a revoked permission.
+  const permissions: FieldSave<bigint> = createFieldSave({
+    initial: parsePermissions(u.permissions),
+    send: (mask) => send({ permissions: mask.toString(), expectedPermissions: permissions.saved.toString() }),
+    revert: (_sent, saved) => set.setPerms(saved),
+  });
   return {
-    permissions: createFieldSave({
-      initial: parsePermissions(u.permissions),
-      send: (mask) => send({ permissions: mask.toString() }),
-      revert: (_sent, saved) => set.setPerms(saved),
-    }),
+    permissions,
     instanceGrants: createFieldSave({
       initial: u.instanceGrants,
       send: (map) => send({ instanceGrants: map }),
@@ -175,6 +180,9 @@ export function usePermissionEdits(u: User) {
       setFailure((f) => (f?.field === field ? null : f));
       return true;
     }
+    // The user changed under this editor: closing re-reads the page, so a
+    // reopen starts from what the server holds now.
+    if (res.kind === "http" && res.status === 409) savedAny.current = true;
     const text = requestFailureText(res, t, { status: "adminManage.notif.failed", network: "adminManage.users.error.network" });
     if (text !== null) setFailure({ field, text });
     return false;

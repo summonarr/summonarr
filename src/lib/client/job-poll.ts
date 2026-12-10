@@ -50,6 +50,36 @@ export interface JobPollOptions {
 // One status read must end on its own: a half-open socket or a stalled proxy would
 // otherwise hang the loop before it reaches its poll or failure limits.
 export const POLL_REQUEST_TIMEOUT_MS = 30_000;
+// The request that STARTS a job is bounded too (it answers 202 at once): left
+// open on a stalled connection it never settled, and the button stayed busy
+// until a reload. A reverse proxy gives up on one request at about this point.
+export const START_REQUEST_TIMEOUT_MS = 60_000;
+
+/**
+ * Send a job's start request under a deadline and read its JSON body. Null
+ * when the deadline passed with no answer — the job may or may not have
+ * started. Any other failure rejects, as a bare fetch would.
+ */
+export async function startJobRequest(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  fallback: unknown,
+  timeoutMs: number = START_REQUEST_TIMEOUT_MS,
+): Promise<{ status: number; data: unknown } | null> {
+  const deadline = requestTimeoutSignal(timeoutMs);
+  try {
+    const res = await fetchFn(url, { ...init, signal: deadline });
+    const data: unknown = await res.json().catch(() => fallback);
+    // A body cut by the deadline is no answer either, never the fallback
+    // wearing the status line that did arrive.
+    if (deadline.aborted) return null;
+    return { status: res.status, data };
+  } catch (err) {
+    if (deadline.aborted) return null;
+    throw err;
+  }
+}
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 

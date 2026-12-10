@@ -116,6 +116,10 @@ export async function fetchUnifiedRatings(
   if (opts.admitCold) {
     const cached = await readCachedUnified(tmdbId, mediaType, mdbOpts);
     if (cached.cold && !opts.admitCold()) return cached.result;
+    // The rows just read already are the live answer when the ones it rests on
+    // are fresh: the getters below would re-read the same rows, start no
+    // refresh and arbitrate the same way.
+    if (cached.settled) return cached.result;
   }
   const mdb = await getMdblistRatingsForTmdb(tmdbId, mediaType, releaseDate, mdbOpts).catch(
     (): MdblistResult => ({ found: false, keyConfigured: true, transient: true }),
@@ -177,7 +181,7 @@ async function readCachedUnified(
   tmdbId: number,
   mediaType: "movie" | "tv",
   mdbOpts: MdblistCallOptions,
-): Promise<{ cold: boolean; result: UnifiedRatingsResult }> {
+): Promise<{ cold: boolean; settled: boolean; result: UnifiedRatingsResult }> {
   const [mdbRow, omdbRow] = await Promise.all([
     getCacheStale<MdblistRatings | { _notFound: true }>(mdblistCacheKey(mediaType, tmdbId)),
     getCacheStale<OmdbRatings | { _notFound: true }>(omdbCacheKey(mediaType, tmdbId)),
@@ -194,7 +198,15 @@ async function readCachedUnified(
   if (mdb && mdbUsable) result = { found: true, keyConfigured: true, data: omdb ? overlayOmdb(mdb, omdb) : mdb };
   else if (omdb) result = { found: true, keyConfigured: true, data: overlayOmdb(mdb ?? EMPTY_MDBLIST_RATINGS, omdb) };
   else result = { found: false, keyConfigured: true, transient: true };
-  return { cold, result };
+  // `settled`: the live path would read these rows and nothing else. A fresh
+  // scored MDBList row wins outright (its OMDb overlay is cache-only at any
+  // age). Otherwise both rows must be present and fresh, with OMDb's a hit. A
+  // stale row is left to the getters, which serve it and start its refresh; a
+  // not-found pair is left to them too, for the live path's own verdict.
+  const settled = mdbUsable
+    ? !mdbRow.isStale
+    : mdbRow.value !== null && !mdbRow.isStale && omdb !== null && !omdbRow.isStale;
+  return { cold, settled, result };
 }
 
 // Whether a title with no MDBList row would actually be sent to MDBList now:

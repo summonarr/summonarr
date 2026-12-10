@@ -76,7 +76,10 @@ async function provisionOidcUser(
 ): Promise<ProviderLookupResult> {
   const byAccount = await prisma.account.findUnique({
     where: { provider_providerAccountId: { provider: "oidc", providerAccountId: claims.sub } },
-    include: { user: true },
+    // Only what the returning sign-in uses. Selecting no token column also
+    // spares three decrypts of values that are about to be overwritten, and the
+    // user's password hash never leaves the database.
+    select: { id: true, issuer: true, user: { select: { id: true, email: true, name: true, role: true } } },
   });
   if (byAccount?.user) return signInReturningOidcAccount({ ...byAccount, user: byAccount.user }, claims);
 
@@ -155,7 +158,7 @@ async function newOidcAccountEmail(
   // including ADMIN. Email verification by the IdP is not sufficient because the
   // IdP itself is the untrusted party here. Refuse: an admin must rebind via an
   // explicit, logged-in "Link account" flow.
-  const byEmail = await prisma.user.findUnique({ where: { email: normalizedEmail } });
+  const byEmail = await prisma.user.findUnique({ where: { email: normalizedEmail }, select: { id: true } });
   if (byEmail) {
     console.warn(`[auth/oidc] Refused sign-in: the email (hash ${hashAuditEmail(normalizedEmail)}) matches user ${byEmail.id}, which has no oidc account binding. Manual rebind required.`);
     return PROVIDER_REBIND_REQUIRED;

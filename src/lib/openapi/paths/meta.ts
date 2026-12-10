@@ -90,7 +90,7 @@ export const metaPaths: OpenApiPaths = {
     get: {
       tags: ["Events"],
       summary: "Server-sent events stream for real-time UI updates",
-      description: "A heartbeat every 25 seconds; the session is re-validated against the database every minute (a revoked or demoted session stops receiving admin/issue/request frames), and the stream is closed after one hour, so clients reconnect. At most 5 concurrent streams per user and SSE_MAX_LISTENERS (default 500) in total. The inbox frames (`request:updated`, `request:comment`, `issue:updated`, `issuemessage:created`) carry a boolean `own` (additive): true when the event is about the viewer, so a client re-reads its inbox only for those — never the other user's id. `issuemessage:created` also carries `messageId` (additive), the new message's id, so a client already showing it skips the re-read.",
+      description: "A heartbeat every 25 seconds; the session is re-validated against the database every minute (a revoked or demoted session stops receiving admin/issue/request frames), and the stream is closed after one hour, so clients reconnect. At most 5 concurrent streams per user and SSE_MAX_LISTENERS (default 500) in total. The inbox frames (`request:updated`, `request:comment`, `issue:updated`, `issuemessage:created`) carry a boolean `own` (additive): true when the event is about the viewer, so a client re-reads its inbox only for those — never the other user's id. `issuemessage:created` also carries `messageId` (additive), the new message's id, so a client already showing it skips the re-read; `request:comment` carries `commentId` (additive), the new comment's id, for the same purpose.",
       responses: {
         "200": {
           description: "SSE stream",

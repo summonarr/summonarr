@@ -10,7 +10,8 @@
 // has no events.
 
 import { prisma } from "./prisma";
-import { mapLimit } from "./concurrency";
+import { coalesce, mapLimit } from "./concurrency";
+import { processSingleton } from "./process-singleton";
 import { getMovieReleaseInfo } from "./arr";
 import { getTVCalendarInfo, getTVSeasonEpisodes, tvCalendarKey } from "./tmdb";
 import { tmdbDetailsKey } from "./tmdb-cache";
@@ -242,6 +243,51 @@ export async function buildCalendarFeed(
   });
 }
 
+// How long a built document is reused. Calendar apps poll as often as every
+// five minutes, and the dates only change with the daily warm or a request
+// write; the response already tells clients to keep it for 15 minutes.
+export const CALENDAR_FEED_MEMO_TTL_MS = 5 * 60 * 1000;
+// Documents kept at once. Past it the oldest goes: a memo, never a store.
+const CALENDAR_FEED_MEMO_MAX = 64;
+
+const feedMemo = processSingleton(
+  "calendar-feed:memo",
+  () => new Map<string, { body: string; builtAt: number }>(),
+);
+
+/**
+ * buildCalendarFeed, reused for a few minutes per (scope, language). The
+ * all-requests document is the same for every manager in one language, and
+ * concurrent polls share one build. AUTHORIZATION IS NOT HERE: the route
+ * resolves the token and re-checks the scope's permission on every poll before
+ * it asks for a document.
+ */
+export async function cachedCalendarFeed(scope: CalendarScope, locale?: string | null): Promise<string> {
+  const key = `${scope.kind === "all" ? "all" : `user:${scope.userId}`}|${localeForUser({ locale })}`;
+  const hit = feedMemo.get(key);
+  if (hit && Date.now() - hit.builtAt < CALENDAR_FEED_MEMO_TTL_MS) return hit.body;
+  return coalesce(`calendar-feed:${key}`, async () => {
+    const body = await buildCalendarFeed(scope, undefined, locale);
+    const now = Date.now();
+    feedMemo.delete(key);
+    for (const [k, entry] of feedMemo) {
+      if (now - entry.builtAt >= CALENDAR_FEED_MEMO_TTL_MS) feedMemo.delete(k);
+    }
+    while (feedMemo.size >= CALENDAR_FEED_MEMO_MAX) {
+      const oldest = feedMemo.keys().next().value;
+      if (oldest === undefined) break;
+      feedMemo.delete(oldest);
+    }
+    feedMemo.set(key, { body, builtAt: now });
+    return body;
+  });
+}
+
+/** Test seam: forget every memoized document. */
+export function __resetCalendarFeedMemoForTests(): void {
+  feedMemo.clear();
+}
+
 export interface CalendarTokenOwner {
   id: string;
   role: string;
@@ -282,6 +328,12 @@ export async function resolveCalendarToken(token: string): Promise<CalendarToken
 export const MAX_CALENDAR_WARM_TITLES = 2000;
 /** Upstream (TMDB) calls per warm run, across both phases. */
 export const MAX_CALENDAR_WARM_FETCHES = 300;
+/**
+ * Calls the date phase leaves for season episode lists. Without it an install
+ * with a full budget's worth of stale dates every day never warmed a season.
+ * Whatever the seasons don't use goes back to the dates.
+ */
+export const CALENDAR_WARM_SEASON_RESERVE = 100;
 const WARM_CONCURRENCY = 3;
 
 export interface CalendarWarmResult {
@@ -348,25 +400,57 @@ export function settledCalendarTitle(t: CalendarTitle, blob: unknown, w: Calenda
 
 const releaseKeyFor = (t: CalendarTitle) => (t.mediaType === "movie" ? movieReleaseKey(t.tmdbId) : tvCalendarKey(t.tmdbId));
 
+// The expired (or unparseable) rows among `keys`, with when each expired.
+async function readExpiredBlobs(keys: readonly string[]): Promise<Map<string, { blob: unknown; expiredAt: number }>> {
+  const out = new Map<string, { blob: unknown; expiredAt: number }>();
+  for (let i = 0; i < keys.length; i += CACHE_READ_CHUNK) {
+    const rows = await prisma.tmdbCache.findMany({
+      where: { key: { in: keys.slice(i, i + CACHE_READ_CHUNK) } },
+      select: { key: true, data: true, expiresAt: true },
+    });
+    for (const row of rows) {
+      let blob: unknown;
+      try {
+        blob = JSON.parse(row.data);
+      } catch {
+        // malformed row — nothing to judge it by
+      }
+      out.set(row.key, { blob, expiredAt: row.expiresAt.getTime() });
+    }
+  }
+  return out;
+}
+
 // Phase 1 — per-title date blobs that are missing or expired and still matter.
+// Ordered so a budget smaller than the list rotates through every title: a
+// title with no row first (it has no event at all), then the longest expired.
+// In title order the same newest titles were re-fetched every run and the tail
+// was never reached.
 async function dateBlobTasks(titles: CalendarTitle[], w: CalendarWindow, now: Date): Promise<Array<() => Promise<unknown>>> {
   const fresh = await freshKeys(titles.map(releaseKeyFor), now);
-  const stale = await readCacheBlobs(titles.map(releaseKeyFor).filter((k) => !fresh.has(k)));
-  const tasks: Array<() => Promise<unknown>> = [];
+  const stale = await readExpiredBlobs(titles.map(releaseKeyFor).filter((k) => !fresh.has(k)));
+  const tasks: Array<{ expiredAt: number; run: () => Promise<unknown> }> = [];
   for (const t of titles) {
     const key = releaseKeyFor(t);
-    if (fresh.has(key) || settledCalendarTitle(t, stale.get(key), w)) continue;
+    const row = stale.get(key);
+    if (fresh.has(key) || settledCalendarTitle(t, row?.blob, w)) continue;
+    const expiredAt = row ? row.expiredAt : Number.NEGATIVE_INFINITY;
     if (t.mediaType === "movie") {
       // getMovieReleaseInfo swallows its own failures to null; a null with
       // credentials configured is a failed fetch, not a success.
-      tasks.push(async () => {
-        if ((await getMovieReleaseInfo(t.tmdbId)) === null) throw new Error("release info unavailable");
+      tasks.push({
+        expiredAt,
+        run: async () => {
+          if ((await getMovieReleaseInfo(t.tmdbId)) === null) throw new Error("release info unavailable");
+        },
       });
     } else {
-      tasks.push(() => getTVCalendarInfo(t.tmdbId));
+      tasks.push({ expiredAt, run: () => getTVCalendarInfo(t.tmdbId) });
     }
   }
-  return tasks;
+  // Stable: titles that tie (every missing one) keep their newest-first order.
+  tasks.sort((a, b) => (a.expiredAt === b.expiredAt ? 0 : a.expiredAt < b.expiredAt ? -1 : 1));
+  return tasks.map((t) => t.run);
 }
 
 // Phase 2 — episode lists for the seasons the feed will read.
@@ -403,8 +487,8 @@ export async function warmCalendarCache(
   result.titles = titles.length;
 
   let budget = MAX_CALENDAR_WARM_FETCHES;
-  const run = async (tasks: Array<() => Promise<unknown>>) => {
-    const take = tasks.slice(0, Math.max(0, budget));
+  const run = async (tasks: Array<() => Promise<unknown>>, cap = budget) => {
+    const take = tasks.slice(0, Math.max(0, Math.min(budget, cap)));
     budget -= take.length;
     await mapLimit(take, WARM_CONCURRENCY, async (task) => {
       if (opts.signal?.aborted) {
@@ -420,11 +504,17 @@ export async function warmCalendarCache(
     });
   };
 
-  await run(await dateBlobTasks(titles, w, now));
+  // Dates first, but never the seasons' share; what the seasons leave over
+  // goes to the dates that were held back.
+  const dateTasks = await dateBlobTasks(titles, w, now);
+  const dateFirstPass = Math.min(dateTasks.length, MAX_CALENDAR_WARM_FETCHES - CALENDAR_WARM_SEASON_RESERVE);
+  await run(dateTasks, dateFirstPass);
   if (opts.signal?.aborted) return { ...result, aborted: true };
 
   const tvIds = titles.filter((t) => t.mediaType === "tv").map((t) => t.tmdbId);
   if (tvIds.length > 0 && budget > 0) await run(await seasonTasks(tvIds, w, now));
+  if (opts.signal?.aborted) return { ...result, aborted: true };
+  if (budget > 0) await run(dateTasks.slice(dateFirstPass));
   if (result.failed > 0) {
     console.warn(`[calendar] warm: ${result.failed} of ${result.fetched + result.failed} release-date lookups failed`);
   }

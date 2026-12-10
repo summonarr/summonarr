@@ -375,7 +375,11 @@ function flushSqlChunk(
   state.current = "";
 }
 
-const SAFE_LITERAL_RE = /^(NULL|TRUE|FALSE|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|'(?:[^']|'')*')$/;
+// The UNQUOTED literals only. A quoted string is accepted by the scan that
+// finds its closing quote (readValueToken), never by a regex: `'(?:[^']|'')*'`
+// costs the engine one backtrack frame per character, so a single value of a
+// few MB overflowed the stack and made a valid backup unrestorable.
+const SAFE_BARE_LITERAL_RE = /^(NULL|TRUE|FALSE|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$/;
 
 // What may legitimately follow the single VALUES tuple. The exporter emits
 // exactly one `(...)` tuple optionally followed by `ON CONFLICT DO NOTHING`.
@@ -410,28 +414,30 @@ function isTupleSpace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
 }
 
-// One literal starting at `i`: a quoted string (with `''` escapes) runs to its
-// closing quote, anything else to the next `,`, whitespace or `)`.
-function readValueToken(clause: string, i: number): { token: string; next: number } {
+// One literal starting at `i`, and whether it is a safe one: a quoted string
+// (with `''` escapes) runs to its closing quote and is safe when it has one;
+// anything else runs to the next `,`, whitespace or `)` and must be a bare
+// literal.
+function readValueToken(clause: string, i: number): { safe: boolean; next: number } {
   if (clause[i] === "'") {
     let j = i + 1;
     while (j < clause.length) {
       if (clause[j] === "'") {
         if (clause[j + 1] === "'") j += 2;
-        else return { token: clause.slice(i, j + 1), next: j + 1 };
+        else return { safe: true, next: j + 1 };
       } else {
         j++;
       }
     }
-    return { token: clause.slice(i), next: clause.length };
+    return { safe: false, next: clause.length };
   }
   let j = i;
   while (j < clause.length && !/[,\s)]/.test(clause[j])) j++;
-  return { token: clause.slice(i, j), next: j };
+  return { safe: SAFE_BARE_LITERAL_RE.test(clause.slice(i, j)), next: j };
 }
 
-// Exactly one `( literal, literal, … )` tuple, then only an allowed tail.
-function validateValuesTokens(valuesClause: string): boolean {
+/** Exactly one `( literal, literal, … )` tuple, then only an allowed tail. Exported for its tests. */
+export function validateValuesTokens(valuesClause: string): boolean {
   let i = 0;
   while (valuesClause[i] === " ") i++;
   if (valuesClause[i] !== "(") return false;
@@ -442,8 +448,8 @@ function validateValuesTokens(valuesClause: string): boolean {
     if (i >= valuesClause.length) return false;
     if (valuesClause[i] === ")") return remainderAfterTupleIsSafe(valuesClause.slice(i + 1));
 
-    const { token, next } = readValueToken(valuesClause, i);
-    if (!SAFE_LITERAL_RE.test(token)) return false;
+    const { safe, next } = readValueToken(valuesClause, i);
+    if (!safe) return false;
     i = next;
 
     while (isTupleSpace(valuesClause[i])) i++;
@@ -704,7 +710,15 @@ async function parseDump(
   const onStatement = (stmt: string): void => {
     if (aborted()) return;
     parsed.totalStatements++;
-    const safe = isStatementSafe(stmt);
+    // A validator that throws refuses the statement like any other: thrown
+    // from here it skipped the drain below, and with it the check of the rest
+    // of the file.
+    let safe: ReturnType<typeof isStatementSafe>;
+    try {
+      safe = isStatementSafe(stmt);
+    } catch {
+      safe = { ok: false, reason: `Blocked statement that could not be validated: ${stmt.slice(0, 80)}...` };
+    }
     if (safe.ok) spool.add(stmt);
     else parsed.errors.push(safe.reason);
   };

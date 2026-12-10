@@ -153,6 +153,7 @@ shadowPrismaModel(prisma, "setting", {
   },
   findMany: async (args: { where?: { key?: { in?: string[] } } } = {}) => {
     const keys = args.where?.key?.in;
+    if (welcomeGate && keys?.includes("discordWelcomeChannelId")) await welcomeGate;
     const all = [...settings.entries()].map(([key, value]) => ({ key, value }));
     return keys ? all.filter((r) => keys.includes(r.key)) : all;
   },
@@ -536,6 +537,9 @@ beforeEach(async () => {
   settings.set("discordPublicKey", PUBLIC_KEY_HEX);
   settings.set("discordBotToken", "a-bot-token");
   settings.set("discordGuildId", GUILD_ID);
+  // The pick button spends the web request budget; the limiter is process-wide
+  // and one account clicks throughout this file, so lift it (0 = unlimited).
+  settings.set("rateLimitRequests", "0");
   signature.invalidatePublicKeyCache();
   invalidateFeatureFlagCache();
   requestRows = [];
@@ -2197,4 +2201,53 @@ test("a command or click whose payload names no user is answered with the generi
   assert.equal(opsOf("user.findUnique").length, 0);
   await run({ ...click("pick:1:2:0"), member: {} });
   assert.equal(lastEdit().content, "An unexpected error occurred.");
+});
+
+// ── cheap refusals on the public route ───────────────────────────────────────
+
+test("headers that can never verify are refused before the body is read or the key is looked up", async () => {
+  signature.invalidatePublicKeyCache();
+  for (const [sig, ts] of [["", "1"], ["zz".repeat(64), "1"], ["ab".repeat(63), "1"], ["ab".repeat(64), ""], ["ab".repeat(64), "12a"]] as const) {
+    let pulled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) { pulled = true; controller.enqueue(new TextEncoder().encode("{}")); controller.close(); },
+    }, { highWaterMark: 0 });
+    const req = new NextRequest("http://localhost:3000/api/interactions", {
+      method: "POST",
+      headers: { "x-signature-ed25519": sig, "x-signature-timestamp": ts },
+      body: stream,
+      duplex: "half",
+    } as unknown as ConstructorParameters<typeof NextRequest>[1]);
+    const res = await interactions.POST(req);
+    assert.equal(res.status, 401);
+    assert.equal(pulled, false, "the body is not read");
+  }
+  assert.equal(opsOf("setting.findUnique").length, 0, "no key lookup");
+});
+
+test("a slash command reads its three Discord settings in one query, not three", async () => {
+  linkMember();
+  await run(slash("status", []));
+  const single = opsOf("setting.findUnique").map((o) => o.args);
+  for (const key of ["discordWelcomeChannelId", "discordRequireLinkedAccount", "discordAutoApproveRoles"]) {
+    assert.ok(!single.includes(key), `${key} must not be its own query`);
+  }
+});
+
+test("pick: the result button spends the web request budget — a click past it files nothing", async () => {
+  settings.set("rateLimitRequests", "1");
+  const first = seedPick("USER");
+  await post(button(`pick:${first}:${PICKER}:0`, PICKER));
+  await waitFor(pickReplied, 400);
+  assert.equal(opsOf("mediaRequest.create").length, 1);
+
+  discordEdits.length = 0;
+  appUsers = [];
+  requestRows = [];
+  const second = seedPick("USER");
+  await post(button(`pick:${second}:${PICKER}:0`, PICKER));
+  await waitFor(() => discordEdits.length > 0, 400);
+  assert.match(String(lastEdit().content), /too quickly/i);
+  assert.deepEqual(lastEdit().components, []);
+  assert.equal(opsOf("mediaRequest.create").length, 1, "the second click filed nothing");
 });

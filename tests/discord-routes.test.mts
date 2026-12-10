@@ -784,6 +784,17 @@ test("generate-link is rate-limited per caller", async () => {
   assert.equal((await doGenerate(token)).status, 429);
 });
 
+test("generate-link spends its limit only on a mint: the step-up prompts of five codes cost nothing", async () => {
+  // The web client's first request never carries the password; a refused
+  // step-up must not use up the five codes per ten minutes.
+  const { token } = await mintSession({ passwordHash: await hashPassword("correct-horse-battery") });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await doGenerate(token)).status, 401, `prompt ${i + 1}`);
+    assert.equal((await doGenerate(token, { confirmPassword: "correct-horse-battery" })).status, 200, `mint ${i + 1}`);
+  }
+  assert.equal((await doGenerate(token)).status, 429, "the sixth is refused before the step-up");
+});
+
 test("re-minting replaces the previous token rather than accumulating", async () => {
   const { token, userId } = await mintSession();
   const first = await (await doGenerate(token)).json();

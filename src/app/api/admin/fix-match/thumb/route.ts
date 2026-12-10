@@ -4,6 +4,7 @@ import { hasPermission, Permission } from "@/lib/permissions";
 import { getPlexConfig } from "@/lib/plex-config";
 import { safeFetchAdminConfigured, safeFetchTrusted } from "@/lib/safe-fetch";
 import { DEFAULT_MEDIA_INSTANCE, isValidMediaInstanceSlug } from "@/lib/media-instances";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 // Hosts Plex's metadata agents return for candidate thumbnails. The external-URL
 // branch routes through safeFetchTrusted with this allowlist so the admin-controlled
@@ -25,6 +26,9 @@ const PLEX_AGENT_THUMB_HOSTS = [
 const PLEX_THUMB_PATH = /^\/library\/metadata\/\d+\/(?:thumb|art|banner|poster)(?:\/\d+)?$/;
 
 const MAX_THUMB_BYTES = 5 * 1024 * 1024;
+// Each call is an outbound fetch buffering up to MAX_THUMB_BYTES. Sized well
+// above a candidate picker's burst of posters, but a bound per caller.
+const THUMB_LIMIT_PER_MIN = 300;
 const ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"];
 
 export async function GET(request: NextRequest) {
@@ -46,6 +50,9 @@ export async function GET(request: NextRequest) {
   // routes' withIssueAdmin), so clearing the bit revokes thumbnail access too.
   if (!hasPermission(gate.user.permissions, Permission.MANAGE_ISSUES)) {
     return new NextResponse("Forbidden", { status: 403 });
+  }
+  if (!checkRateLimit(`fix-match-thumb:${gate.user.id}`, THUMB_LIMIT_PER_MIN, 60_000)) {
+    return new NextResponse("Too many requests", { status: 429, headers: { "Retry-After": "60" } });
   }
 
   const { searchParams } = new URL(request.url);

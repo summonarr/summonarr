@@ -66,7 +66,8 @@ function exportDetails(
 }
 
 // Pages the matching rows newest first and writes them; resolves to how many
-// were written. Every write waits until the reader has drained the last one.
+// were written, one write per page. Every write waits until the reader has
+// drained the last one.
 async function writeExport(
   write: (text: string) => Promise<void>,
   where: Prisma.AuditLogWhereInput,
@@ -89,14 +90,18 @@ async function writeExport(
       ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
     });
     if (logs.length === 0) break;
+    // One write per page, not per row: the bytes are the same, and the reader
+    // still paces the producer page by page.
+    let page = "";
     for (const log of logs) {
       if (format === "csv") {
-        await write(csvRow(log) + "\n");
+        page += csvRow(log) + "\n";
       } else {
-        await write((first ? "  " : ",\n  ") + JSON.stringify(log));
+        page += (first ? "  " : ",\n  ") + JSON.stringify(log);
         first = false;
       }
     }
+    await write(page);
     exported += logs.length;
     if (logs.length < CHUNK_SIZE) break;
     cursor = logs[logs.length - 1].id;

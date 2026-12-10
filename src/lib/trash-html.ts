@@ -34,8 +34,43 @@ const ENTITIES: Record<string, string> = {
 };
 const ENTITY = /&(?:lt|gt|quot|#39|apos|nbsp|amp);/g;
 
+// Longest description read. Real TRaSH descriptions are a few hundred
+// characters; the file fetch allows 2 MiB, and the anchor unwrap below is
+// quadratic on a run of unclosed `<a`, so the input is cut before any regex.
+export const MAX_TRASH_DESCRIPTION_CHARS = 8_000;
+
+// One pass of `/<[^>]+>/g` as an index scan: linear whatever the input (the
+// regex rescans to the end of the string from every unclosed `<`).
+function stripTagsOnce(text: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf("<", from);
+    if (open === -1) break;
+    const close = text.indexOf(">", open + 1);
+    // No `>` left: nothing after this point can be a tag.
+    if (close === -1) break;
+    if (close === open + 1) {
+      // `<>` is not a tag (the regex needs one character inside).
+      out += text.slice(from, open + 1);
+      from = open + 1;
+      continue;
+    }
+    out += text.slice(from, open);
+    from = close + 1;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+
 export function stripTrashHtml(html: string): string {
-  let text = html
+  let source = html;
+  if (source.length > MAX_TRASH_DESCRIPTION_CHARS) {
+    source = source.slice(0, MAX_TRASH_DESCRIPTION_CHARS);
+    // Don't leave the front half of a tag the cut went through.
+    const open = source.lastIndexOf("<");
+    if (open > source.lastIndexOf(">")) source = source.slice(0, open);
+  }
+  let text = source
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<a[^>]*>([\s\S]*?)<\/a>/gi, "$1");
 
@@ -44,7 +79,7 @@ export function stripTrashHtml(html: string): string {
   let prev: string;
   do {
     prev = text;
-    text = text.replace(/<[^>]+>/g, "");
+    text = stripTagsOnce(text);
   } while (text !== prev);
 
   return text

@@ -14,6 +14,7 @@
 import { ArrResponseError, arrErrorKind, arrErrorMessage, arrFetch, type ArrCfg } from "./arr";
 import { configuredArrCfg, type ArrService } from "./arr-admin";
 import { historyEventQuery, projectHistoryRecords, type ArrHistoryEvent } from "./arr-history";
+import { PROJECTION_SCAN_FACTOR } from "./arr-parse";
 import { foldQueueRecords, type QueueItem } from "./arr-queue";
 import { findTitle } from "./arr-title-data";
 import { getVisibleServerInstancesForUserId } from "./media-visibility";
@@ -38,6 +39,9 @@ const STATUS_BUDGET_MS = 45_000;
 // A title's queue is a handful of records (one per episode for a Sonarr pack);
 // this only bounds what a pathological queue can cost the fold.
 const MAX_QUEUE_RECORDS = 2_000;
+// One kind of history (failures, or imports) for one title since its approval
+// is a handful of records; a long-running daily show's is still far below this.
+export const MAX_STATUS_HISTORY_RECORDS = 2_000;
 
 export interface StatusTarget {
   service: ArrService;
@@ -104,8 +108,26 @@ async function readHistory(cfg: ArrCfg, target: StatusTarget, arrId: number, kin
     ? `/api/v3/history/movie?movieId=${arrId}&${historyEventQuery("radarr", kind)}`
     : `/api/v3/history/series?seriesId=${arrId}&${historyEventQuery("sonarr", kind)}`;
   const raw = await arrFetch<unknown>(cfg, path, opts);
-  const own = Array.isArray(raw) ? raw.filter(namesTitle(target.service, arrId)) : [];
+  const own = ownHistoryRecords(raw, target.service, arrId);
   return projectHistoryRecords(target.service, target.instance, own).filter((e) => e.kind === kind);
+}
+
+/**
+ * The records of a title's history answer that name the title: at most
+ * MAX_STATUS_HISTORY_RECORDS kept, and at most PROJECTION_SCAN_FACTOR times
+ * that read (guardrail 5i — the answer is unpaged and bounded only by size,
+ * and what is kept is projected and sorted on the event loop). Both arrs list
+ * a title's history newest first, so the prefix holds what happened since the
+ * request's approval. Exported for its bounds pin.
+ */
+export function ownHistoryRecords(raw: unknown, service: ArrService, arrId: number): unknown[] {
+  if (!Array.isArray(raw)) return [];
+  const names = namesTitle(service, arrId);
+  const own: unknown[] = [];
+  for (let i = 0, n = Math.min(raw.length, MAX_STATUS_HISTORY_RECORDS * PROJECTION_SCAN_FACTOR); i < n && own.length < MAX_STATUS_HISTORY_RECORDS; i++) {
+    if (names(raw[i])) own.push(raw[i]);
+  }
+  return own;
 }
 
 // Sonarr only, after findTitle found nothing: the series by the request's

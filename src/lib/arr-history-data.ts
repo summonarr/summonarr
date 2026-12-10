@@ -6,6 +6,7 @@
 import { ArrResponseError, arrFetch, arrFetchNoContent, type ArrCfg } from "./arr";
 import { commandIdsOf, configuredArrCfg, postArrCommand, type ArrService } from "./arr-admin";
 import {
+  MAX_PAGE_SIZE,
   historyEventQuery,
   pageOf,
   projectBlocklistRecords,
@@ -21,6 +22,14 @@ import { pagedReadEnded } from "./arr-parse";
 import { settleLimit } from "./concurrency";
 import { processSingleton } from "./process-singleton";
 
+// A page holds at most what was asked for (an honest arr never sends more),
+// and never more than MAX_PAGE_SIZE: arrFetch bounds an answer only by size,
+// and every record kept is projected — and, on the blocklist, may cost a title
+// lookup (guardrail 5i).
+function pageRecords(records: unknown, pageSize: number): unknown {
+  return Array.isArray(records) ? records.slice(0, Math.min(Math.max(pageSize, 0), MAX_PAGE_SIZE)) : records;
+}
+
 export async function loadHistoryPage(
   service: ArrService,
   instance: string,
@@ -34,7 +43,7 @@ export async function loadHistoryPage(
     cfg,
     `/api/v3/history?page=${paging.page}&pageSize=${paging.pageSize}&sortKey=date&sortDirection=descending&${include}${filter}`,
   );
-  return pageOf(raw, (records) => projectHistoryRecords(service, instance, records), paging);
+  return pageOf(raw, (records) => projectHistoryRecords(service, instance, pageRecords(records, paging.pageSize)), paging);
 }
 
 // ── blocklist ────────────────────────────────────────────────────────────────
@@ -99,7 +108,7 @@ export async function loadBlocklistPage(
   const cfg = await configuredArrCfg(service, instance);
   const include = service === "radarr" ? "&includeMovie=true" : "&includeSeries=true";
   const raw = await readBlocklist(cfg, paging.page, paging.pageSize, include);
-  const page = pageOf(raw, (records) => projectBlocklistRecords(service, instance, records), paging);
+  const page = pageOf(raw, (records) => projectBlocklistRecords(service, instance, pageRecords(records, paging.pageSize)), paging);
   const missing = [...new Set(page.records.filter((r) => r.mediaTitle === "" && r.arrMediaId !== null).map((r) => r.arrMediaId as number))];
   if (missing.length > 0) {
     const now = Date.now();

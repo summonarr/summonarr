@@ -37,6 +37,10 @@ type SourceOutcome = SyncResult | { error: string };
 // address. Twice that, so the limit never refuses the supported interval.
 const PLAY_HISTORY_POLL_LIMIT_PER_MINUTE = 120;
 
+// The poller ticks every few seconds; its run ledger is written at most this
+// often while the outcome is unchanged (a change is written at once).
+const PLAY_HISTORY_LEDGER_INTERVAL_MS = 60_000;
+
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export async function POST(request: NextRequest) {
@@ -48,7 +52,7 @@ export async function POST(request: NextRequest) {
   if (!checkRateLimit(`sync-ph:${getClientIpKey(request.headers)}`, PLAY_HISTORY_POLL_LIMIT_PER_MINUTE, 60_000)) {
     return NextResponse.json({ error: "Too many requests" }, { status: 429 });
   }
-  return withCronRunRecording("play-history-sync", () => syncPlayHistory());
+  return withCronRunRecording("play-history-sync", () => syncPlayHistory(), { minWriteIntervalMs: PLAY_HISTORY_LEDGER_INTERVAL_MS });
 }
 
 async function syncPlayHistory() {

@@ -17,6 +17,7 @@ import { isValidInstanceSlug } from "@/lib/arr-instances";
 import { arrNotConfiguredResponse } from "@/lib/arr-not-configured";
 import { auditContext, logAudit } from "@/lib/audit";
 import { readJsonCapped } from "@/lib/body-size";
+import { crossSiteRefusal } from "@/lib/cross-site";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
 import { maintenanceGuard } from "@/lib/maintenance";
@@ -126,6 +127,10 @@ function arrFailure(err: unknown, t: Translator, service: "radarr" | "sonarr", w
 
 export const GET = withPermission(Permission.MANAGE_REQUESTS)(async (req, { params }: RouteContext, session) => {
   const t = translatorForRequest(req);
+  // The search hits every indexer: never on a navigation from another site
+  // (an absent Sec-Fetch-Site, as a native client sends, passes).
+  const crossSite = crossSiteRefusal(req, t);
+  if (crossSite) return crossSite;
   const job = req.nextUrl.searchParams.get("job");
   if (job !== null) return releaseSearchJobResponse(session.user.id, job, t);
   const { id } = await params;

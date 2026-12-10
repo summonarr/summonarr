@@ -124,6 +124,19 @@ function loadPostgresPasswordFile() {
   process.env.POSTGRES_PASSWORD = value;
 }
 
+// >>> swap-column
+// Writes one column only while it still holds the value this run read. The app
+// is live while this script runs, so a token it rotated or a key an admin saved
+// in the meantime must win over our copy of the old value.
+async function swapColumn(client, table, keyCol, keyVal, col, next, prev) {
+  const r = await client.query(
+    `UPDATE "${table}" SET "${col}" = $1 WHERE "${keyCol}" = $2 AND "${col}" = $3`,
+    [next, keyVal, prev]
+  );
+  return r.rowCount === 1;
+}
+// <<< swap-column
+
 async function main() {
   const key = getKey();
 
@@ -183,9 +196,12 @@ async function main() {
         continue;
       }
       if (decrypted.startsWith(ENC_PREFIX)) {
-        await client.query('UPDATE "Setting" SET value = $1 WHERE key = $2', [decrypted, row.key]);
-        settingsFixed++;
-        console.log(`[settings] fixed double-encrypted: ${row.key}`);
+        if (await swapColumn(client, "Setting", "key", row.key, "value", decrypted, row.value)) {
+          settingsFixed++;
+          console.log(`[settings] fixed double-encrypted: ${row.key}`);
+        } else {
+          console.warn(`[settings] changed while this ran, left as is: ${row.key}`);
+        }
       } else {
         settingsSingle++;
       }
@@ -207,30 +223,24 @@ async function main() {
       'SELECT id, refresh_token, access_token, id_token FROM "Account"'
     );
     for (const a of acc.rows) {
-      const updates = [];
-      const params = [];
-      let i = 1;
       let touched = false;
+      let wrote = false;
       for (const col of ["refresh_token", "access_token", "id_token"]) {
         const v = a[col];
         if (typeof v !== "string" || !v.startsWith(ENC_PREFIX)) continue;
         const decrypted = tryDecrypt(v, key);
         if (decrypted === null) continue;
         if (decrypted.startsWith(ENC_PREFIX)) {
-          updates.push(`"${col}" = $${i++}`);
-          params.push(decrypted);
           touched = true;
+          if (await swapColumn(client, "Account", "id", a.id, col, decrypted, v)) wrote = true;
+          else console.warn(`[account] ${col} changed while this ran, left as is: id=${a.id}`);
         }
       }
       if (!touched) {
         accountsClean++;
         continue;
       }
-      params.push(a.id);
-      await client.query(
-        `UPDATE "Account" SET ${updates.join(", ")} WHERE id = $${i}`,
-        params
-      );
+      if (!wrote) continue;
       accountsFixed++;
       console.log(`[account] fixed double-encrypted: id=${a.id}`);
     }

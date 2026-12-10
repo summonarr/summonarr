@@ -251,9 +251,9 @@ test("the nav:badges frame parses, and the provider takes both live frames betwe
   assert.ok(live, "the provider does not subscribe to the live stream");
   assert.match(live, /if \(!enabled\) return;/);
   assert.match(live, /event\.type === "activity:sessions"[\s\S]*?withActivityCount\(shown, playing\)/);
-  assert.match(live, /event\.type === "nav:badges"[\s\S]*?parseNavBadges\(event\.badges\)[\s\S]*?if \(next !== null\) setBadges\(\(shown\) => withArrBadges\(shown, next\)\)/);
+  assert.match(live, /event\.type === "nav:badges"[\s\S]*?parseNavBadges\(event\.badges\)[\s\S]*?if \(next !== null\) setBadges\(\(shown\) => keepIfSameBadges\(shown, withArrBadges\(shown, next\)\)\)/);
   // The poll must not wipe the streams count either.
-  assert.match(provider, /if \(!cancelled && next !== null\) setBadges\(\(shown\) => withArrBadges\(shown, next\)\)/);
+  assert.match(provider, /if \(!cancelled && next !== null\) setBadges\(\(shown\) => keepIfSameBadges\(shown, withArrBadges\(shown, next\)\)\)/);
   // The monitor pushes after its write, and the layout renders the first count.
   const watch = stripComments(src("../src/lib/arr-watch-data.ts"));
   assert.match(watch, /await saveArrWatchState\(next, summary\);\s*emitSSE\(\{ type: "nav:badges", badges: arrWatchNavBadgesFor\(summary, nowMs\) \?\? \{\} \}\);/);

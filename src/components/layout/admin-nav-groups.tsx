@@ -13,7 +13,7 @@ import {
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson } from "@/lib/client/fetch-json";
 import { v } from "@/lib/validate";
-import { NAV_BADGE_MIN_REFETCH_MS, NAV_BADGE_POLL_MS, parseNavBadges, withActivityCount, withArrBadges } from "@/lib/nav-badges";
+import { keepIfSameBadges, NAV_BADGE_MIN_REFETCH_MS, NAV_BADGE_POLL_MS, parseNavBadges, withActivityCount, withArrBadges } from "@/lib/nav-badges";
 import { useLiveEvents } from "@/hooks/use-live-events";
 import { useT } from "@/components/i18n/i18n-provider";
 import { groupBadgeLabelKey } from "./admin-nav-rules";
@@ -111,7 +111,7 @@ export function NavBadgesProvider({
       // Best-effort: a failed read keeps the badge already shown.
       if (!res.ok) return;
       const next = parseNavBadges(res.data.navBadges);
-      if (!cancelled && next !== null) setBadges((shown) => withArrBadges(shown, next));
+      if (!cancelled && next !== null) setBadges((shown) => keepIfSameBadges(shown, withArrBadges(shown, next)));
     }
     const timer = setInterval(() => {
       if (document.visibilityState === "hidden") return;
@@ -133,10 +133,10 @@ export function NavBadgesProvider({
     if (!enabled) return;
     if (event.type === "activity:sessions") {
       const playing = event.sessions.length;
-      setBadges((shown) => withActivityCount(shown, playing));
+      setBadges((shown) => keepIfSameBadges(shown, withActivityCount(shown, playing)));
     } else if (event.type === "nav:badges") {
       const next = parseNavBadges(event.badges);
-      if (next !== null) setBadges((shown) => withArrBadges(shown, next));
+      if (next !== null) setBadges((shown) => keepIfSameBadges(shown, withArrBadges(shown, next)));
     }
   });
 

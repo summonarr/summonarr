@@ -130,7 +130,13 @@ export const adminUsersPaths: OpenApiPaths = {
           "application/json": {
             schema: {
               type: "object",
-              properties: USER_PATCH_PROPERTIES,
+              properties: {
+                ...USER_PATCH_PROPERTIES,
+                expectedPermissions: {
+                  type: "string",
+                  description: "Optional, only beside `permissions` (it does not count as a field): the decimal mask the change was built on. When the stored mask differs the edit is refused with 409 and nothing is written. Omitted: no check.",
+                },
+              },
             },
           },
         },
@@ -173,6 +179,7 @@ export const adminUsersPaths: OpenApiPaths = {
         "400": { description: "Invalid value, no recognized field, more than one field in the body, own-role change, or a last-admin / promote-first rule" },
         "403": { description: "Forbidden (ADMIN-bit rule, own limits, grant beyond the caller's own, or a target holding management permissions the caller lacks)" },
         "404": { description: "User not found" },
+        "409": { description: "`expectedPermissions` was sent and the stored mask has changed since: re-read the user and retry" },
         "413": tooLargeAnswer(32 * 1024),
         "429": { description: "Rate limited (Retry-After set)", headers: RETRY_AFTER_HEADER },
       },

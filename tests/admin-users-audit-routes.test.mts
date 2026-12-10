@@ -1009,6 +1009,34 @@ test("export: finalizes the audit row with the row count and completed status", 
   assert.equal(details.truncated, false);
 });
 
+test("export: a page of rows is ONE stream chunk, not one per row, and the bytes are the same lines", async () => {
+  // A chunk per row was up to 100,000 awaited writes for one download.
+  const t = await mintSession();
+  for (const q of ["", "?format=json"]) {
+    auditRows = Array.from({ length: 25 }, (_, i) => audit({ id: `a${String(i).padStart(2, "0")}` }));
+    const res = await exportAudit(t, q);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const chunks: string[] = [];
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(decoder.decode(value));
+    }
+    // Header, one page of rows, and (JSON) the closing bracket.
+    assert.ok(chunks.length <= 3, `${chunks.length} chunks for 26 rows (${q || "csv"})`);
+    const text = chunks.join("");
+    if (q === "") {
+      const lines = text.split("\n").filter(Boolean);
+      assert.equal(lines[0], "id,createdAt,userId,userName,action,target,details,ipAddress,userAgent,provider");
+      assert.equal(lines.length, 1 + 26, "every fixture row plus the export's own row");
+      assert.equal(lines.filter((l) => /^a\d\d,/.test(l)).length, 25);
+    } else {
+      assert.equal((JSON.parse(text) as unknown[]).length, 26);
+    }
+  }
+});
+
 test("export: an INVALID DATE is rejected up front — never mid-stream", async () => {
   // Inside the stream's start() an Invalid Date throws after headers are sent,
   // producing a half-written export AND skipping the audit row — exfil evasion.

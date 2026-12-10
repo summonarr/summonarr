@@ -5,6 +5,7 @@ import {
   canAutoApproveInstance,
   canRequestInstance,
   canViewMediaInstance,
+  KNOWN_MASK,
   type InstanceAccess,
   type InstanceGrants,
   type MediaInstanceAccess,
@@ -48,6 +49,20 @@ export const USER_PATCH_FIELDS = [
   "role",
 ] as const;
 export type UserPatchField = (typeof USER_PATCH_FIELDS)[number];
+
+// `expectedPermissions` rides beside `permissions` (it is not a field of its
+// own): the mask the editor's change was built on. The body replaces the whole
+// mask, so a change built on a copy from before another admin's edit would put
+// back what that edit removed. Absent (an older client, the native app) is
+// "no check", as before.
+export type ExpectedPermissions = "absent" | "invalid" | "match" | "stale";
+
+export function expectedPermissionsVerdict(stored: bigint, expected: unknown): ExpectedPermissions {
+  if (expected === undefined) return "absent";
+  if (typeof expected !== "string" || !/^\d{1,40}$/.test(expected)) return "invalid";
+  // Compared on the bits an editor can show: it never sees an unknown one.
+  return (BigInt(expected) & KNOWN_MASK) === (stored & KNOWN_MASK) ? "match" : "stale";
+}
 
 // The recognised fields a body names (JSON has no `undefined`, so a present key
 // is a sent one; `null` counts — it is how a field is cleared).

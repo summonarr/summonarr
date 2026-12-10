@@ -187,7 +187,9 @@ function ResultOption({
   onHover: () => void;
 }) {
   const t = useT();
-  const poster = posterUrl(media.posterPath ?? null, "w342");
+  // A 28px thumbnail: TMDB's smallest size covers it at 3x, and the optimizer
+  // never has to fetch and resize the 342px source per row.
+  const poster = posterUrl(media.posterPath ?? null, "w92");
   return (
     <button
       id={id}

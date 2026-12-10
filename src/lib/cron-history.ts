@@ -138,9 +138,38 @@ async function writeCronRun(target: string, entry: CronRunEntry): Promise<void> 
 // producer names instead of spelling the header out.
 export { CRON_DEGRADED_HEADER, CRON_SKIPPED_HEADER };
 
+// When a throttled target's ledger was last written, and with which outcome.
+// Process-wide (guardrail 27a); a restart only costs one extra write.
+const lastLedgerWrite = processSingleton(
+  "cron-history:last-ledger-write",
+  () => new Map<string, { atMs: number; ok: boolean }>(),
+);
+
+/**
+ * Whether a run of `target` is written to the ledger. Always, unless the
+ * caller set `minWriteIntervalMs`: then a run is left out while the last write
+ * is younger than that AND had the same outcome. A change of outcome (ok to
+ * failed, or back) is always written, so a failure is never hidden.
+ */
+export function cronLedgerWriteDue(target: string, ok: boolean, nowMs: number, minWriteIntervalMs: number | undefined): boolean {
+  if (!minWriteIntervalMs || minWriteIntervalMs <= 0) return true;
+  const last = lastLedgerWrite.get(target);
+  return !last || last.ok !== ok || nowMs - last.atMs >= minWriteIntervalMs;
+}
+
+/** Test seam: forget every throttled target's last write. */
+export function _resetCronLedgerThrottleForTests(): void {
+  lastLedgerWrite.clear();
+}
+
+// `minWriteIntervalMs` is for a job that runs every few seconds (the play
+// history poller): its ledger row would otherwise be read and rewritten on
+// every tick, and 20 entries would cover under two minutes. Scheduled jobs
+// leave it unset and record every run.
 export async function withCronRunRecording<T extends Response>(
   target: string,
   fn: () => Promise<T>,
+  opts: { minWriteIntervalMs?: number } = {},
 ): Promise<T> {
   const start = Date.now();
   let ok = true;
@@ -154,7 +183,11 @@ export async function withCronRunRecording<T extends Response>(
     ok = false;
     throw err;
   } finally {
-    if (!skipped) await recordCronRun(target, Date.now() - start, ok);
+    const end = Date.now();
+    if (!skipped && cronLedgerWriteDue(target, ok, end, opts.minWriteIntervalMs)) {
+      await recordCronRun(target, end - start, ok);
+      if (opts.minWriteIntervalMs) lastLedgerWrite.set(target, { atMs: end, ok });
+    }
   }
 }
 

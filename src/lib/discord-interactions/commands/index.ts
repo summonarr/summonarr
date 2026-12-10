@@ -1,7 +1,6 @@
-import { prisma } from "@/lib/prisma";
 import { discordUserOf, type CommandContext, type CommandInteraction } from "../types";
 import { editOriginal, interactionTranslator, interactionTranslatorSync } from "../reply";
-import { holdsAutoApproveRole, parseAutoApproveRoles } from "../request-gates";
+import { holdsAutoApproveRole, loadDiscordCommandSettings } from "../request-gates";
 import { handleIssueCommand } from "./issue";
 import { handleLinkCommand } from "./link";
 import { handleRecentCommand } from "./recent";
@@ -42,15 +41,12 @@ export async function handleCommand(interaction: CommandInteraction): Promise<vo
   const t = await interactionTranslator(interaction, discordUserId);
 
   // A failed read here propagates: the caller's timeout wrapper reports it to the user.
-  const [welcomeRow, requireLinkedRow, autoApproveRow] = await Promise.all([
-    prisma.setting.findUnique({ where: { key: "discordWelcomeChannelId" } }),
-    prisma.setting.findUnique({ where: { key: "discordRequireLinkedAccount" } }),
-    prisma.setting.findUnique({ where: { key: "discordAutoApproveRoles" } }),
-  ]);
-
-  const welcomeChannelId = welcomeRow?.value?.trim() || null;
-  const requireLinked = requireLinkedRow?.value === "true";
-  const isExemptByRole = holdsAutoApproveRole(parseAutoApproveRoles(autoApproveRow?.value), memberRoles);
+  // One query for the three keys: each command would otherwise take three of
+  // the pool's connections before any rate limit runs.
+  const settings = await loadDiscordCommandSettings();
+  const welcomeChannelId = settings.welcomeChannelId;
+  const requireLinked = settings.requireLinked;
+  const isExemptByRole = holdsAutoApproveRole(settings.autoApproveRoles, memberRoles);
 
   if (welcomeChannelId && channelId) {
     const inWelcome = channelId === welcomeChannelId;

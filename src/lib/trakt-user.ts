@@ -935,7 +935,20 @@ async function syncOneTraktUser(
   try {
     if (want.watchlist) {
       const watchlist = await fetchWatchlist(client, signal);
-      await fileAutoRequestTitles(row.user, watchlist, "trakt-watchlist", result, signal);
+      // The run read this user once at its start, and their turn (plus the
+      // list read above) can come minutes later: file only under what holds
+      // NOW — still active, still opted in, still allowed to auto-request —
+      // and under their current permissions, never the run-start copy.
+      const current = await prisma.traktConnection.findFirst({
+        where: { userId: row.userId, user: { deactivatedAt: null, purgedAt: null } },
+        select: {
+          watchlistAutoRequest: true,
+          user: { select: { id: true, role: true, permissions: true, name: true, email: true } },
+        },
+      });
+      if (current?.watchlistAutoRequest && hasAutoRequestBit(current.user)) {
+        await fileAutoRequestTitles(current.user, watchlist, "trakt-watchlist", result, signal);
+      }
     }
     if (want.history && !signal?.aborted && traktHistoryImportDue(row.historyImportedAt)) {
       await importHistoryIfChanged(client, row, account.id, result);

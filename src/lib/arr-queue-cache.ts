@@ -7,6 +7,7 @@ import { arrFetch, asRecord, singleFlight, type ArrCfg, type ArrRecord } from ".
 import { getCfg, type ArrVariant } from "./arr-config";
 import { lookupSeriesIdsCached } from "./arr-id-map";
 import { pagedReadEnded, posInt } from "./arr-parse";
+import { processSingleton } from "./process-singleton";
 import { check, v } from "./validate";
 
 const QUEUE_STATE_TTL_MS = 15 * 1000;
@@ -48,8 +49,18 @@ const QueuePage = v.object({ records: v.array(v.unknown()), totalRecords: v.opti
 // One cache per service and URL (`radarr::<url>` / `sonarr::<url>`), plus the
 // read in flight for each key: concurrent misses (the download checks, the
 // library scan, the sync backstop) share one paged walk.
-const queueCache = new Map<string, { state: QueueState; expiresAt: number }>();
-const queueInFlight = new Map<string, Promise<QueueState | null>>();
+// Process-wide: the webhook, sync and page chunks each get their own copy of
+// this module, and must share one walk and one stale fallback (guardrail 27a).
+const { cache: queueCache, inFlight: queueInFlight } = processSingleton("arr-queue-cache", () => ({
+  cache: new Map<string, { state: QueueState; expiresAt: number }>(),
+  inFlight: new Map<string, Promise<QueueState | null>>(),
+}));
+
+/** Test seam: forget every cached queue state. */
+export function _resetQueueCacheForTests(): void {
+  queueCache.clear();
+  queueInFlight.clear();
+}
 
 /** Fold one queue record into the state (pure; exported for the unit suite). */
 export function foldQueueRecord(service: QueueService, record: ArrRecord, state: QueueState): void {

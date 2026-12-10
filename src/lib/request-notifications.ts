@@ -3,7 +3,7 @@ import { settleLimit } from "./concurrency";
 import { prisma } from "./prisma";
 import { notifyUsersRequestsApproved, notifyUsersRequestsAvailable, notifyUsersRequestsDeclined } from "./discord-notify";
 import { notifyUsersRequestsApprovedPush, notifyUsersRequestsAvailablePush, notifyUsersRequestsDeclinedPush } from "./push";
-import { notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
+import { emailBatch, notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
 import { resolveUserNotificationEmail } from "./notification-email";
 import { claimAvailableNotificationWinners } from "./notify-available";
 import { buildNotificationData } from "./notification-data";
@@ -320,8 +320,10 @@ export async function notifyUsersRequestsAvailableEmail(
     return to ? [{ w, to, locale: u.locale ?? null, index }] : [];
   });
   const failed: number[] = [];
+  const batch = emailBatch(); // one config read and SMTP host lookup for the fan-out
   await settleLimit(recipients, EMAIL_SEND_CONCURRENCY, async ({ w, to, locale, index }) => {
     const retry = await notifyUserRequestAvailableEmail({
+      batch,
       toEmail: to,
       title: w.title,
       mediaType: w.mediaType,
@@ -582,10 +584,11 @@ const STATUS_SENDERS: Record<
       return to ? [{ t, to, locale: u.locale ?? null, index }] : [];
     });
     const failed: number[] = [];
+    const batch = emailBatch(); // one config read and SMTP host lookup for the fan-out
     await settleLimit(recipients, EMAIL_SEND_CONCURRENCY, async ({ t, to, locale, index }) => {
       const send = status === "APPROVED"
-        ? notifyUserRequestApprovedEmail({ toEmail: to, title: t.title, mediaType: t.mediaType, posterPath: t.posterPath, tmdbId: t.tmdbId ?? undefined, locale })
-        : notifyUserRequestDeclinedEmail({ toEmail: to, title: t.title, mediaType: t.mediaType, tmdbId: t.tmdbId ?? undefined, adminNote: t.adminNote ?? null, posterPath: t.posterPath, locale });
+        ? notifyUserRequestApprovedEmail({ batch, toEmail: to, title: t.title, mediaType: t.mediaType, posterPath: t.posterPath, tmdbId: t.tmdbId ?? undefined, locale })
+        : notifyUserRequestDeclinedEmail({ batch, toEmail: to, title: t.title, mediaType: t.mediaType, tmdbId: t.tmdbId ?? undefined, adminNote: t.adminNote ?? null, posterPath: t.posterPath, locale });
       const retry = await send.catch((err: unknown) => {
         console.error(`[${logScope}] email notify failed:`, err instanceof Error ? err.message : err);
         return true;

@@ -35,7 +35,8 @@ export const PATCH = withAdmin(async (
     app = await prisma.trashApplication.update({
       where: { id },
       data: { enabled: body.enabled },
-      include: { trashSpec: true },
+      // Only what the audit row names: the spec's stored payload stays unread.
+      select: { trashSpec: { select: { trashId: true, kind: true } } },
     });
   } catch (err) {
     if (isPrismaErrorCode(err, "P2025")) return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
@@ -70,7 +71,8 @@ export const DELETE = withAdmin(async (
   try {
     app = await prisma.trashApplication.delete({
       where: { id },
-      include: { trashSpec: true },
+      // Only what the audit row names: the spec's stored payload stays unread.
+      select: { trashSpec: { select: { trashId: true, kind: true } } },
     });
   } catch (err) {
     if (isPrismaErrorCode(err, "P2025")) return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });

@@ -1,7 +1,7 @@
 import { DISCORD_SYNTHETIC_EMAIL_SUFFIX } from "@/lib/user-source";
 import { prisma } from "@/lib/prisma";
 import { escMd } from "@/lib/discord-notify";
-import { editOriginal, truncateText } from "../reply";
+import { editOriginal, truncateText, withinDiscordReadBudget } from "../reply";
 import type { CommandContext } from "../types";
 
 function queueKey(mediaType: string, tmdbId: number, arrInstance: string): string {
@@ -47,6 +47,11 @@ export async function handleStatusCommand(ctx: CommandContext): Promise<void> {
   }
   if (requireLinked && !isExemptByRole && (!user || user.email.endsWith(DISCORD_SYNTHETIC_EMAIL_SUFFIX))) {
     await editOriginal(appId, token, { content: t("notify.bot.linkRequired") });
+    return;
+  }
+  // The read commands' shared per-user budget, as /recent spends it.
+  if (!withinDiscordReadBudget(discordUserId)) {
+    await editOriginal(appId, token, { content: t("notify.bot.tooFast") });
     return;
   }
   if (!user) {

@@ -61,7 +61,7 @@ export type LiveEvent =
   // that come with an inbox row — see inbox-live-events.ts).
   | { type: "request:updated"; requestId: string; status: string; own?: boolean }
   | { type: "request:deleted"; requestId: string }
-  | { type: "request:comment"; requestId: string; own?: boolean }
+  | { type: "request:comment"; requestId: string; commentId?: string; own?: boolean }
   | { type: "issue:new"; issueId: string }
   | { type: "issue:updated"; issueId: string; status: string; own?: boolean }
   | { type: "issue:deleted"; issueId: string }
@@ -83,7 +83,7 @@ const FRAME_SCHEMAS: { [K in ServerFrameType]: Schema<unknown> } = {
   "request:new": v.object({ type: v.literal("request:new"), requestId: v.string() }),
   "request:updated": v.object({ type: v.literal("request:updated"), requestId: v.string(), status: v.string(), own }),
   "request:deleted": v.object({ type: v.literal("request:deleted"), requestId: v.string() }),
-  "request:comment": v.object({ type: v.literal("request:comment"), requestId: v.string(), own }),
+  "request:comment": v.object({ type: v.literal("request:comment"), requestId: v.string(), commentId: v.optional(v.string()), own }),
   "issue:new": v.object({ type: v.literal("issue:new"), issueId: v.string() }),
   "issue:updated": v.object({ type: v.literal("issue:updated"), issueId: v.string(), status: v.string(), own }),
   "issue:deleted": v.object({ type: v.literal("issue:deleted"), issueId: v.string() }),

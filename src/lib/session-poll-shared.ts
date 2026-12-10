@@ -210,6 +210,37 @@ export function progressPercentOf(positionMs: number, durationMs: number): numbe
   return durationMs > 0 ? (positionMs / durationMs) * 100 : 0;
 }
 
+// What a continuing session's row already says about its title. The poller
+// re-resolved it on every 5s tick only to write the same values back.
+type StoredTitle = Pick<ActiveSession, "sourceItemId" | "sourceShowId" | "tmdbId" | "mediaType" | "posterPath">;
+
+/**
+ * The show's TMDB id already stored on the row of a continuing EPISODE session,
+ * or null when it has to be resolved: no row, another item or show under the
+ * key, or a row whose id is still unresolved (so an unknown title keeps
+ * healing). A corrected match is picked up at the next item, not mid-play.
+ */
+export function storedShowTmdbId(
+  existing: StoredTitle | undefined,
+  itemId: string | null | undefined,
+  showId: string | null | undefined,
+): number | null {
+  if (!existing || !itemId || !showId) return null;
+  if (existing.sourceItemId !== itemId || existing.sourceShowId !== showId) return null;
+  return existing.mediaType === "TV" && existing.tmdbId != null && existing.tmdbId > 0 ? existing.tmdbId : null;
+}
+
+/** True when the row already holds the poster of the title this tick resolved for the same item. */
+export function hasStoredPoster(
+  existing: StoredTitle | undefined,
+  itemId: string | null | undefined,
+  tmdbId: number | null,
+  mediaType: "MOVIE" | "TV" | null,
+): boolean {
+  return !!existing && !!existing.posterPath && !!itemId && existing.sourceItemId === itemId
+    && tmdbId != null && existing.tmdbId === tmdbId && existing.mediaType === mediaType;
+}
+
 /** The poster a tick looked up for a resolved title, else null. */
 export function posterOf(
   posters: ReadonlyMap<string, string | null>,

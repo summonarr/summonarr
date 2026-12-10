@@ -1944,6 +1944,127 @@ test("GUARDRAIL 34: past its TTL, a plex.tv outage keeps serving the owner's las
   }
 });
 
+// A raw Plex /status/sessions episode entry: no Guid, so its title comes from
+// the show (grandparent) lookup.
+function plexEpisodeSnap(sessionKey: string, viewOffset: number): Record<string, unknown> {
+  return {
+    sessionKey,
+    User: { id: `acct-${sessionKey}`, title: "alice", thumb: "" },
+    Player: { state: "playing", platform: "Roku", title: "Plex for Roku" },
+    type: "episode",
+    ratingKey: "ep-9",
+    grandparentRatingKey: "show-9",
+    grandparentTitle: "A Show",
+    title: "An Episode",
+    parentIndex: 1,
+    index: 2,
+    duration: 1_260_000,
+    viewOffset,
+  };
+}
+const showLookups = () => dbCalls.filter((c) => c.model === "plexLibraryItem" && c.op === "findMany").length;
+// The poller's own poster read is the (tmdbId, mediaType) OR; the now-playing
+// snapshot resolves its art through another read.
+const posterLookups = () => dbCalls.filter(
+  (c) => c.model === "tmdbMediaCore" && c.op === "findMany" && Array.isArray((c.args as { where?: { OR?: unknown } }).where?.OR),
+).length;
+
+test("a continuing episode whose row already holds the show's id and poster is not looked up again on the tick", async () => {
+  seed({
+    ...makeRow("ep-cont", {
+      state: "playing", progressMs: 300_000n, progressUpdatedAt: agoReal(5_000), lastSeenAt: agoReal(5_000),
+      sourceItemId: "ep-9", tmdbId: 1399, mediaType: "TV", posterPath: "/stored.jpg",
+    }),
+    sourceShowId: "show-9",
+  } as ActiveRow);
+  plexSnapshot = [plexEpisodeSnap("ep-cont", 305_000)];
+
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).plex, { started: 0, updated: 1, ended: 0 });
+  await settle();
+
+  assert.equal(showLookups(), 0, "the stored show id is reused: no library read per tick");
+  assert.equal(posterLookups(), 0, "the stored poster is reused: no TmdbMediaCore read per tick");
+  const upd = activeUpdatesFor("plex:ep-cont");
+  assert.equal(upd.length, 1);
+  assert.equal(upd[0].data.tmdbId, 1399, "the row keeps its title");
+  assert.equal(upd[0].data.mediaType, "TV");
+});
+
+test("a continuing episode whose row is still unresolved, or now plays another item, is looked up", async () => {
+  seed({
+    ...makeRow("ep-null", {
+      state: "playing", progressMs: 300_000n, progressUpdatedAt: agoReal(5_000), lastSeenAt: agoReal(5_000),
+      sourceItemId: "ep-9", tmdbId: null, mediaType: "TV",
+    }),
+    sourceShowId: "show-9",
+  } as ActiveRow);
+  plexSnapshot = [plexEpisodeSnap("ep-null", 305_000)];
+  await POST(phReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(showLookups(), 1, "an unresolved row keeps asking, so it heals once the library knows the show");
+  assert.equal(posterLookups(), 0, "nothing resolved, nothing to look a poster up for");
+
+  dbCalls.length = 0;
+  activeStore.clear();
+  seed({
+    ...makeRow("ep-next", {
+      state: "playing", progressMs: 300_000n, progressUpdatedAt: agoReal(5_000), lastSeenAt: agoReal(5_000),
+      sourceItemId: "ep-8", tmdbId: 1399, mediaType: "TV", posterPath: "/stored.jpg",
+    }),
+    sourceShowId: "show-9",
+  } as ActiveRow);
+  plexSnapshot = [plexEpisodeSnap("ep-next", 1_000)];
+  await POST(phReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(showLookups(), 1, "the next item under the key is resolved for its own row");
+});
+
+test("a continuing jellyfin episode reuses its row's show id and poster; an unresolved row is looked up", async () => {
+  const jfEpisodeSnap = (psid: string): Record<string, unknown> => {
+    const snap = jfSnap(psid, { itemId: "jf-ep-9", positionTicks: 3_050_000_000 });
+    snap.NowPlayingItem = {
+      Id: "jf-ep-9", Name: "An Episode", Type: "Episode", SeriesId: "jf-show-9", SeriesName: "A Show",
+      ParentIndexNumber: 1, IndexNumber: 2, RunTimeTicks: 12_600_000_000,
+    };
+    return snap;
+  };
+  const jfLibraryReads = () => dbCalls.filter((c) => c.model === "jellyfinLibraryItem").length;
+  const jfRow = (psid: string, over: Partial<ActiveRow>): ActiveRow => ({
+    ...makeRow(psid, {
+      id: `jellyfin:${psid}`, source: "jellyfin", sessionKey: psid,
+      state: "playing", progressMs: 300_000n, progressUpdatedAt: agoReal(5_000), lastSeenAt: agoReal(5_000),
+      sourceItemId: "jf-ep-9", mediaType: "TV", ...over,
+    }),
+    sourceShowId: "jf-show-9",
+  } as ActiveRow);
+
+  seed(jfRow("jf-ep-cont", { tmdbId: 1399, posterPath: "/stored.jpg" }));
+  jfSnapshot = [jfEpisodeSnap("jf-ep-cont")];
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).jellyfin, { started: 0, updated: 1, ended: 0 });
+  await settle();
+  assert.equal(jfLibraryReads(), 0, "the stored show id is reused: no library read per tick");
+  assert.equal(posterLookups(), 0, "the stored poster is reused: no TmdbMediaCore read per tick");
+  assert.equal(activeUpdatesFor("jellyfin:jf-ep-cont")[0]?.data.tmdbId, 1399, "the row keeps its title");
+
+  dbCalls.length = 0;
+  activeStore.clear();
+  seed(jfRow("jf-ep-null", { tmdbId: null }));
+  jfSnapshot = [jfEpisodeSnap("jf-ep-null")];
+  await POST(phReq({ headers: AS_CRON }));
+  await settle();
+  assert.ok(jfLibraryReads() >= 1, "an unresolved row keeps asking, so it heals once the library knows the show");
+});
+
+test("back-to-back ticks with the same outcome write the run ledger once, not once per tick", async () => {
+  const { _resetCronLedgerThrottleForTests } = await import("../src/lib/cron-history.ts");
+  _resetCronLedgerThrottleForTests();
+  for (let i = 0; i < 5; i++) assert.equal((await POST(phReq({ headers: AS_CRON }))).status, 200);
+  await settle();
+  assert.equal(settingUpserts.filter((u) => u.key === "cron:lastRun:play-history-sync").length, 1);
+});
+
 test("the route never console.errors across every path exercised in this file (guardrail 7)", () => {
   assert.deepEqual(errors, []);
 });

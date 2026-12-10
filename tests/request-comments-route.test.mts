@@ -249,10 +249,13 @@ test("the requester posts: fromAdmin=false, 201, an SSE frame keyed to the reque
   requestOwnedBy(owner.userId);
   const res = await post(owner.token, "req-1", { body: "  Any chance of 4K?  " });
   assert.equal(res.status, 201);
+  // The frame names the comment, so a thread already showing it skips its re-read.
+  const createdId = ((await res.clone().json()) as { id: string }).id;
+  assert.equal(typeof createdId, "string");
   await flush();
   const data = (opsOf("requestComment.create")[0].args as { data: Record<string, unknown> }).data;
   assert.deepEqual(data, { requestId: "req-1", authorId: owner.userId, body: "Any chance of 4K?", fromAdmin: false });
-  assert.deepEqual(sseEvents.filter((e) => e.type === "request:comment"), [{ type: "request:comment", requestId: "req-1", userId: owner.userId }]);
+  assert.deepEqual(sseEvents.filter((e) => e.type === "request:comment"), [{ type: "request:comment", requestId: "req-1", commentId: createdId, userId: owner.userId }]);
   assert.equal(opsOf("notification.create").length, 0, "the requester's own comment never writes their inbox");
 });
 

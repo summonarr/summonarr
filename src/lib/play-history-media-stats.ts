@@ -1,5 +1,7 @@
 // The per-title stats bundle behind the admin activity media page.
 import { prisma } from "./prisma";
+import { coalesce } from "./concurrency";
+import { activityGeneration } from "./play-history-cache";
 import { getStatsTimeZone } from "./stats-time-zone-data";
 import type { MediaType } from "@/generated/prisma";
 import { count, padDailySeries, round1, runCapped } from "./play-history-aggregate";
@@ -26,6 +28,10 @@ const MEDIA_RECENT_PLAY_SELECT = {
   videoCodec: true,
   videoDecision: true,
   audioDecision: true,
+  // The newest play also names the title; these three are not returned per play.
+  title: true,
+  mediaType: true,
+  year: true,
   mediaServerUser: { select: { username: true, source: true } },
 } as const;
 
@@ -33,8 +39,16 @@ const MEDIA_RECENT_PLAY_SELECT = {
 // recent plays, daily series, transcode/resolution breakdowns) for one tmdbId.
 // The daily series is bucketed in the statistics zone and padded like the
 // other bundles' (padDailySeries), so the chart gets one entry per day.
+// Concurrent loads of one title share ONE fan-out; nothing is kept once it
+// settles. The key carries the activity generation, so a load after a finalize
+// never joins a computation from before it (guardrail 19b).
 export async function getMediaPlayStats(tmdbId: number, mediaType?: MediaType) {
   const timeZone = await getStatsTimeZone();
+  const key = `play-history:media-stats:${activityGeneration()}:${timeZone}:${tmdbId}:${mediaType ?? ""}`;
+  return coalesce(key, () => computeMediaPlayStats(tmdbId, mediaType, timeZone));
+}
+
+async function computeMediaPlayStats(tmdbId: number, mediaType: MediaType | undefined, timeZone: string) {
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
 
   // TMDB namespaces movie and TV IDs separately, so the same numeric id can be
@@ -51,25 +65,21 @@ export async function getMediaPlayStats(tmdbId: number, mediaType?: MediaType) {
   const mtClause = `($2::text IS NULL OR "mediaType" = $2::"MediaType")`;
   const mtClauseP = `($2::text IS NULL OR p."mediaType" = $2::"MediaType")`;
   const where = mediaType ? { tmdbId, mediaType } : { tmdbId };
-  const whereWatched = mediaType ? { tmdbId, mediaType, watched: true } : { tmdbId, watched: true };
 
   // At most STATS_STATEMENT_CONCURRENCY in flight, like every aggregate fan-out (guardrail 31).
   const r = await runCapped({
-    totalPlays: () => prisma.playHistory.count({ where: whereWatched }),
-    uniqueViewers: () => prisma.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT COUNT(DISTINCT "mediaServerUserId")::bigint AS count FROM "PlayHistory" WHERE "tmdbId" = $1 AND ${mtClause} AND "watched" = true`,
-      tmdbId,
-      mt,
-    ),
-    avgCompletion: () => prisma.$queryRawUnsafe<{ avg_pct: number | null }[]>(
+    // The three figures over the title's whole row set in ONE pass.
+    summary: () => prisma.$queryRawUnsafe<{ plays: bigint; viewers: bigint; avg_pct: number | null }[]>(
       // playDuration is wall-clock playing seconds and is NOT capped at the
       // runtime (a looped/rewound sitting stores playDuration > duration), so
       // each row's completion is clamped at 100% before it enters the mean —
       // otherwise one looped session reads as 300% and drags the title's
-      // average past 100%.
-      `SELECT AVG(
-         CASE WHEN "duration" > 0 THEN LEAST("playDuration"::float / "duration", 1.0) * 100 ELSE NULL END
-       )::float8 AS avg_pct
+      // average past 100%. The mean covers every row; the counts, watched ones.
+      `SELECT COUNT(*) FILTER (WHERE "watched" = true)::bigint AS plays,
+              COUNT(DISTINCT "mediaServerUserId") FILTER (WHERE "watched" = true)::bigint AS viewers,
+              AVG(
+                CASE WHEN "duration" > 0 THEN LEAST("playDuration"::float / "duration", 1.0) * 100 ELSE NULL END
+              )::float8 AS avg_pct
        FROM "PlayHistory" WHERE "tmdbId" = $1 AND ${mtClause}`,
       tmdbId,
       mt,
@@ -89,11 +99,6 @@ export async function getMediaPlayStats(tmdbId: number, mediaType?: MediaType) {
       orderBy: { startedAt: "desc" },
       take: MEDIA_RECENT_PLAYS,
       select: MEDIA_RECENT_PLAY_SELECT,
-    }),
-    mediaInfo: () => prisma.playHistory.findFirst({
-      where,
-      orderBy: { startedAt: "desc" },
-      select: { title: true, mediaType: true, year: true },
     }),
     playsByDay: () => prisma.$queryRawUnsafe<{ day: string; count: bigint }[]>(
       `SELECT to_char(date_trunc('day', ${localStartedAt("$4")}), 'YYYY-MM-DD') AS day,
@@ -124,12 +129,15 @@ export async function getMediaPlayStats(tmdbId: number, mediaType?: MediaType) {
     ),
   });
 
-  const resolvedMedia = r.mediaInfo ?? (await libraryTitle(tmdbId, mediaType));
+  // The newest play names the title (recentPlays is newest first, same rows).
+  const newest = r.recentPlays[0];
+  const mediaInfo = newest ? { title: newest.title, mediaType: newest.mediaType, year: newest.year } : null;
+  const resolvedMedia = mediaInfo ?? (await libraryTitle(tmdbId, mediaType));
 
   return {
-    totalPlays: r.totalPlays,
-    uniqueViewers: count(r.uniqueViewers[0]?.count),
-    avgCompletion: Math.round(Number(r.avgCompletion[0]?.avg_pct ?? 0)),
+    totalPlays: count(r.summary[0]?.plays),
+    uniqueViewers: count(r.summary[0]?.viewers),
+    avgCompletion: Math.round(Number(r.summary[0]?.avg_pct ?? 0)),
     topViewers: r.topViewers.map((v) => ({
       id: v.id,
       username: v.username,
@@ -137,11 +145,11 @@ export async function getMediaPlayStats(tmdbId: number, mediaType?: MediaType) {
       count: count(v.count),
       hours: round1(Number(v.hours)),
     })),
-    recentPlays: r.recentPlays,
+    recentPlays: r.recentPlays.map(({ title: _title, mediaType: _mediaType, year: _year, ...play }) => play),
     // The title has no play row and was named from the library cache: a real
     // title nobody has finished a session of yet (the page shows it empty
     // instead of a 404 — a live session links here before its first row exists).
-    inLibrary: r.mediaInfo === null && resolvedMedia !== null,
+    inLibrary: mediaInfo === null && resolvedMedia !== null,
     title: resolvedMedia?.title ?? `TMDB ${tmdbId}`,
     mediaType: resolvedMedia?.mediaType ?? null,
     year: resolvedMedia?.year ?? null,

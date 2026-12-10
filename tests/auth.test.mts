@@ -213,6 +213,9 @@ function dbOp(name: string): void {
   dbCalls.push(name);
 }
 
+// Every account lookup by (provider, subject), as the sign-in paths issued it.
+const accountLookups: unknown[] = [];
+
 function applySelect(
   row: Record<string, unknown>,
   select?: Record<string, boolean>,
@@ -321,7 +324,19 @@ const models = {
       const row = w
         ? accounts.find((a) => a.provider === w.provider && a.providerAccountId === w.providerAccountId)
         : accounts.find((a) => a.id === args.where.id);
+      if (w) accountLookups.push(args);
       if (!row) return null;
+      // The returning-user lookup selects the account's own columns plus a
+      // nested selection of its user.
+      const nested = (args.select as { user?: { select?: Record<string, boolean> } } | undefined)?.user;
+      if (nested && typeof nested === "object") {
+        const flat = Object.fromEntries(Object.entries(args.select as Record<string, unknown>).filter(([k]) => k !== "user")) as Record<string, boolean>;
+        const u = users.find((x) => x.id === row.userId);
+        return {
+          ...applySelect(row as unknown as Record<string, unknown>, flat),
+          user: u ? applySelect(u as unknown as Record<string, unknown>, nested.select) : null,
+        };
+      }
       if (args.select) return applySelect(row as unknown as Record<string, unknown>, args.select);
       const out: Record<string, unknown> = { ...row };
       if (args.include?.user) {
@@ -1855,6 +1870,21 @@ test("oidc: an existing (issuer, sub) account returns THAT identity regardless o
   assert.equal(accounts[0].refresh_token, "rt-raw");
   assert.equal(accounts[0].id_token, "idt-raw");
   assert.equal(accounts[0].expires_at, 1_234_567_890);
+});
+
+test("oidc: the returning-user lookup asks for no token column and no password hash", async () => {
+  // A top-level account read decrypts every token column it returns; these are
+  // about to be overwritten, and the user's secrets are not needed to sign in.
+  seedUser({ id: "u-lean", email: "lean@example.com", role: "USER" });
+  seedOidcAccount({ userId: "u-lean", providerAccountId: "sub-lean" });
+  accountLookups.length = 0;
+  asUser(await findOrCreateOidcUser(oidcClaims({ sub: "sub-lean" })));
+  assert.deepEqual(accountLookups.map((a) => (a as { select?: unknown; include?: unknown })), [
+    {
+      where: { provider_providerAccountId: { provider: "oidc", providerAccountId: "sub-lean" } },
+      select: { id: true, issuer: true, user: { select: { id: true, email: true, name: true, role: true } } },
+    },
+  ]);
 });
 
 test("oidc: a returning (issuer, sub) user signs in even when the IdP now omits or does not verify the email; a NEW link still needs both", async () => {

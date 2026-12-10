@@ -6,6 +6,7 @@ import { answerOf, releaseSearchJobResponse, runningReleaseSearchJob, startRelea
 import { tooManyRequests } from "@/lib/http";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { readJsonCapped } from "@/lib/body-size";
+import { crossSiteRefusal } from "@/lib/cross-site";
 import { prisma } from "@/lib/prisma";
 import {
   ReleaseSeasonRequiredError,
@@ -77,6 +78,10 @@ function seriesScopeRefusal(
 // runs joins it (no second indexer sweep).
 export const GET = withIssueAdmin(async (req, { params }: RouteContext, session) => {
   const t = translatorForRequest(req);
+  // The search hits every indexer: never on a navigation from another site
+  // (an absent Sec-Fetch-Site, as the iOS app sends, passes).
+  const crossSite = crossSiteRefusal(req, t);
+  if (crossSite) return crossSite;
   const job = req.nextUrl.searchParams.get("job");
   if (job !== null) return releaseSearchJobResponse(session.user.id, job, t);
   const { id } = await params;

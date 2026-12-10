@@ -32,9 +32,9 @@ test("both streamed sections catch a rejection of their slow read and render not
 });
 
 test("the auto-request source counts run inside the main batch; `other` is derived after it", () => {
-  const batch = /overview, fulfillment,[\s\S]*?\] = await Promise\.all\(\[([\s\S]*?)\]\);/.exec(page);
+  const batch = /overview, fulfillment,[\s\S]*?\} = await runCapped\(\{([\s\S]*?)\}\);/.exec(page);
   assert.ok(batch, "the main batch");
-  assert.match(batch[1], /getAutoRequestSources\(since\),/);
+  assert.match(batch[1], /autoSources: \(\) => getAutoRequestSources\(since\),/);
   assert.match(page, /const sources = requestSources\(autoSources, overview\.total\);/);
   assert.doesNotMatch(page, /await getRequestSources\(/, "no sequential round trip after the batch");
 });

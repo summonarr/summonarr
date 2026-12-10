@@ -210,10 +210,13 @@ export interface JellyfinEpisodeId {
   itemId: string;
 }
 
+// `signal` REJECTS the walk at its next page (guardrail 41): a cut listing
+// never reads as the whole series.
 export async function getJellyfinEpisodeIds(
   baseUrl: string,
   apiKey: string,
   seriesId: string,
+  signal?: AbortSignal,
 ): Promise<JellyfinEpisodeId[]> {
   const out: JellyfinEpisodeId[] = [];
   await walkJellyfinSequential(
@@ -230,6 +233,8 @@ export async function getJellyfinEpisodeIds(
         out.push({ seasonNumber: ep.ParentIndexNumber as number, episodeNumber: ep.IndexNumber as number, episodeNumberEnd: end, itemId: ep.Id });
       }
     },
+    undefined,
+    signal,
   );
   return out;
 }

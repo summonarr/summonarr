@@ -44,6 +44,7 @@ import {
   type StorageStats,
   type StuckReason,
 } from "@/lib/admin-stats-data";
+import { runCapped } from "@/lib/play-history-aggregate";
 import { StatsRangeFilter } from "@/components/admin/stats/stats-range-filter";
 import {
   MEDIA_COLOR,
@@ -148,25 +149,28 @@ export default async function StatsPage({
   const [t, locale] = await Promise.all([getTranslator(), getLocale()]);
   const f = makeFormatters(t, locale, now);
 
-  const [
+  // Three loaders at a time, each issuing its statements in turn (inTurn in
+  // admin-stats-data.ts): the pool holds five connections, and one bare
+  // Promise.all here queued ~40 statements on it for every load and range switch.
+  const {
     overview, fulfillment, months, pending, mostWanted, stuck,
     instances, users, topRequesters, library, growth, issues, votes, autoSources,
-  ] = await Promise.all([
-    getRequestOverview(since),
-    getFulfillmentStats(since),
-    getRequestsByMonth(),
-    getPendingQueue(),
-    getMostWantedPending(),
-    getStuckRequests(),
-    getRequestsByInstance(since),
-    getUserStats(since),
-    getTopRequesters(since),
-    getLibraryStats(),
-    getLibraryGrowth(),
-    getIssueStats(since),
-    getTopDeletionVotes(),
-    getAutoRequestSources(since),
-  ]);
+  } = await runCapped({
+    overview: () => getRequestOverview(since),
+    fulfillment: () => getFulfillmentStats(since),
+    months: () => getRequestsByMonth(),
+    pending: () => getPendingQueue(),
+    mostWanted: () => getMostWantedPending(),
+    stuck: () => getStuckRequests(),
+    instances: () => getRequestsByInstance(since),
+    users: () => getUserStats(since),
+    topRequesters: () => getTopRequesters(since),
+    library: () => getLibraryStats(),
+    growth: () => getLibraryGrowth(),
+    issues: () => getIssueStats(since),
+    votes: () => getTopDeletionVotes(),
+    autoSources: () => getAutoRequestSources(since),
+  });
   // `other` is whatever the window's total leaves once the auto-requests are out.
   const sources = requestSources(autoSources, overview.total);
 

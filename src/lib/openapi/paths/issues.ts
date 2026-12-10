@@ -363,7 +363,7 @@ export const issuesPaths: OpenApiPaths = {
           SEARCH_JOB,
         ),
         "400": { description: "Invalid instance slug" },
-        "403": { description: "Forbidden — ADMIN or ISSUE_ADMIN only" },
+        "403": { description: "Forbidden — ADMIN or ISSUE_ADMIN only, or the request is a navigation from another site (Sec-Fetch-Site: cross-site)" },
         "404": { description: "Issue not found, the service's integration is switched off (feature.integration.radarr / sonarr), or (with `?job=`) the job is gone — expired, not the caller's, or a restart; search again" },
         "422": { description: "Instance not configured, TVDB resolution failed, or a TV issue whose scope is FULL, or SEASON/EPISODE without its season/episode number (Sonarr can only search a season or an episode)" },
         "429": { description: "More than 20 searches a minute by this admin (Retry-After set); joining a search already running costs none", headers: RETRY_AFTER_HEADER },

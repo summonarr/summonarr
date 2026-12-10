@@ -77,6 +77,18 @@ function normalizeEmail(email) {
   return email.normalize("NFKC").toLowerCase().trim();
 }
 
+// >>> reserved-email
+// The domains the app mints for accounts with no real address (Jellyfin users,
+// unlinked Discord users, purged tombstones) — RESERVED_EMAIL_DOMAINS in
+// src/lib/reserved-email.ts; this script is standalone. Other code reads
+// meaning into them, so no hand-made account may hold one.
+const RESERVED_EMAIL_DOMAINS = ["jellyfin.local", "discord.local", "deleted.invalid"];
+function isReservedEmailDomain(email) {
+  const at = email.lastIndexOf("@");
+  return at !== -1 && RESERVED_EMAIL_DOMAINS.includes(email.slice(at + 1));
+}
+// <<< reserved-email
+
 function usage(code = 0) {
   console.log(
     "Usage: node scripts/create-user.mjs <email> <password> [--name \"Full Name\"] [--role USER|ISSUE_ADMIN|ADMIN] [--admin]\n" +
@@ -197,6 +209,10 @@ async function main() {
   const at = email.split("@");
   if (at.length !== 2 || !at[0] || !at[1] || !at[1].includes(".")) {
     console.error(`Invalid email address: ${opts.email}`);
+    process.exit(1);
+  }
+  if (isReservedEmailDomain(email)) {
+    console.error(`That email domain is reserved for accounts Summonarr creates itself: ${opts.email}`);
     process.exit(1);
   }
 

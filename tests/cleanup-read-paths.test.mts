@@ -47,13 +47,22 @@ const { shadowPrismaModel } = await import("./_helpers.mts");
 
 let cache = new Map<string, string>();
 let cacheReads: string[] = [];
+let cacheBatchReads: string[][] = [];
 shadowPrismaModel(prisma, "tmdbCache", {
   findUnique: async (args: { where: { key: string } }) => {
     cacheReads.push(args.where.key);
     const data = cache.get(args.where.key);
     return data === undefined ? null : { key: args.where.key, data, expiresAt: new Date(Date.now() + 86_400_000) };
   },
-  findMany: async () => [],
+  // The cross-reference is read in batches (one findMany per chunk of keys).
+  findMany: async (args?: { where?: { key?: { in?: string[] } } }) => {
+    const keys = args?.where?.key?.in ?? [];
+    cacheBatchReads.push(keys);
+    return keys.flatMap((key) => {
+      const data = cache.get(key);
+      return data === undefined ? [] : [{ key, data, expiresAt: new Date(Date.now() + 86_400_000) }];
+    });
+  },
   upsert: async (args: { where: { key: string }; create: { data: string } }) => {
     cache.set(args.where.key, args.create.data);
     return {};
@@ -80,6 +89,7 @@ beforeEach(async () => {
   failingIds = new Set();
   cache = new Map();
   cacheReads = [];
+  cacheBatchReads = [];
 });
 
 test("item 1: the cleanup cache key is the one resolveTmdbToTvdb reads", async () => {
@@ -181,6 +191,7 @@ test("the v3 lookup stays bounded — no lookup when every tvdb-only instance al
   assert.deepEqual(instancesOf(targets), [""]);
   assert.deepEqual(externalIdFetches, []);
   assert.deepEqual(cacheReads, [], "no cross-reference read for a show every candidate instance already named");
+  assert.deepEqual(cacheBatchReads, [], "nor a batched one");
 
   // A lookup that does run adds only the instances that didn't name the show.
   const both = mixedIndex();
@@ -292,4 +303,28 @@ test("item 2: the page's Protect patches the report and schedules ONE coalesced 
   assert.match(src, /const \[protectReload\] = useState\(\(\) => createCoalescedReload\(\)\);/);
   assert.match(src, /const seq = \+\+loadSeq\.current;\n[^\n]*\n\s+protectReload\.cancel\(\);/, "any load answers for a pending reload");
   assert.match(src, /useEffect\(\(\) => \(\) => protectReload\.cancel\(\), \[protectReload\]\);/);
+});
+
+test("the cached cross-reference of many shows is read in batches of keys, never one row per show", async () => {
+  const ids = Array.from({ length: 2_500 }, (_, i) => 10_000 + i);
+  for (const id of ids) cache.set(tmdbToTvdbCacheKey(id), JSON.stringify({ tvdbId: id === 12_499 ? null : id * 10 }));
+  // A row of another shape is a miss, like an absent one (queued for the fill).
+  cache.set(tmdbToTvdbCacheKey(10_001), JSON.stringify({ unexpected: true }));
+  failingIds = new Set([10_001]);
+  const tvdbOf = await lookupTmdbToTvdb(ids, "cached");
+  assert.deepEqual(cacheBatchReads.map((keys) => keys.length), [1_000, 1_000, 500]);
+  assert.equal(tvdbOf.size, 2_499);
+  assert.deepEqual([tvdbOf.get(10_000), tvdbOf.get(12_499), tvdbOf.has(10_001)], [100_000, null, false]);
+  await crossRefFillIdle();
+  // The only point read is the background fill's own, for the one miss.
+  assert.deepEqual(cacheReads.filter((k) => k !== tmdbToTvdbCacheKey(10_001)), []);
+});
+
+test("a delete-path lookup reads the cache once for the shows TMDB answered null for, not once per show", async () => {
+  tvdbFor = new Map([[900, 9000]]);
+  failingIds = new Set([902]);
+  const tvdbOf = await lookupTmdbToTvdb([900, 901, 902], "fetch");
+  assert.deepEqual([...tvdbOf].sort(([a], [b]) => a - b), [[900, 9000], [901, null]]);
+  assert.equal(cacheBatchReads.length, 1);
+  assert.deepEqual([...cacheBatchReads[0]].sort(), [tmdbToTvdbCacheKey(901), tmdbToTvdbCacheKey(902)]);
 });

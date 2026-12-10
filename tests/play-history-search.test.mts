@@ -367,7 +367,7 @@ function withJoin(row: HistoryRow) {
 }
 
 function groupedShape(row: HistoryRow) {
-  // Every seeded row starts its own chain (no referenceId), so the window
+  // Every seeded row starts its own chain (no referenceId), so the chain
   // aggregates collapse to the row's own values.
   return {
     ...withJoin(row),
@@ -425,11 +425,12 @@ shadowPrismaClientMethod(prisma, "$queryRawUnsafe", async (sql: string, ...binds
 
   const rows = matchingRows(sql, binds);
 
+  // The grouped data query first: its per-chain aggregate counts segments too.
+  if (/\bpage AS \(/.test(sql)) {
+    return paginate(rows, sql, binds).map(groupedShape);
+  }
   if (sql.includes("COUNT(DISTINCT") || sql.includes("COUNT(*)::int")) {
     return [{ total: rows.length }];
-  }
-  if (/\bbase AS \(/.test(sql)) {
-    return paginate(rows, sql, binds).map(groupedShape);
   }
   if (sql.includes("SELECT h.*")) {
     return paginate(rows, sql, binds).map(withJoin);
@@ -858,25 +859,25 @@ test("grouped: the window aliases map through as totalPausedDuration / firstStar
 // segment as unwatched. The aggregate arithmetic itself is Postgres's (proven
 // against a real database when this changed); these pin the query's structure.
 function groupedDataSql(): string {
-  const q = rawCalls.find((c) => /\bbase AS \(/.test(c.sql) && c.sql.includes("ROW_NUMBER()"));
+  const q = rawCalls.find((c) => /\bchains AS \(/.test(c.sql) && /\bpage AS \(/.test(c.sql));
   assert.ok(q, "the grouped data query ran");
   return q!.sql.replace(/\s+/g, " ");
 }
 function groupedCountSql(): string {
-  const q = rawCalls.find((c) => c.sql.includes("COUNT(DISTINCT") || c.sql.includes("COUNT(*)::int"));
+  const q = rawCalls.find((c) => !/\bpage AS \(/.test(c.sql) && (c.sql.includes("COUNT(DISTINCT") || c.sql.includes("COUNT(*)::int")));
   assert.ok(q, "the grouped count query ran");
   return q!.sql.replace(/\s+/g, " ");
 }
 
-test("grouped: segment filters apply only where chains are CHOSEN, never inside the windowed CTE", async () => {
+test("grouped: segment filters apply only where chains are CHOSEN, never inside the aggregating CTE", async () => {
   rawCalls.length = 0;
   await fetchList({ source: "plex", startDate: "2026-01-01", search: "anything" });
   const sql = groupedDataSql();
-  const matched = sql.slice(sql.indexOf("matched AS ("), sql.indexOf("base AS ("));
-  const base = sql.slice(sql.indexOf("base AS ("), sql.indexOf("SELECT b.*"));
+  const matched = sql.slice(sql.indexOf("matched AS ("), sql.indexOf("chains AS ("));
+  const base = sql.slice(sql.indexOf("chains AS ("), sql.indexOf("page AS ("));
   assert.match(matched, /h\."source" = \$1/, "the chain choice carries the filters");
   assert.match(matched, /h\."startedAt" >= \$2/);
-  assert.doesNotMatch(base, /\$\d/, "the windows see every segment of a chosen chain, unfiltered");
+  assert.doesNotMatch(base, /\$\d/, "the aggregates see every segment of a chosen chain, unfiltered");
   assert.match(
     base,
     /WHERE \(h\.id IN \(SELECT chain_id FROM matched\) OR h\."referenceId" IN \(SELECT chain_id FROM matched\)\) AND COALESCE\(h\."referenceId", h\.id\) IN \(SELECT chain_id FROM matched\)/,
@@ -889,7 +890,7 @@ test("grouped: watched is decided per CHAIN — in the data and in the total", a
   await fetchList({ watched: "false", source: "plex" });
   const sql = groupedDataSql();
   assert.doesNotMatch(sql, /h\."watched" = (TRUE|FALSE)/, "no per-segment watched filter");
-  assert.match(sql, /WHERE b\.rn = 1 AND b\.chain_watched = FALSE/);
+  assert.match(sql, /FROM chains b WHERE 1=1 AND b\.chain_watched = FALSE/);
   const count = groupedCountSql();
   assert.match(count, /bool_or\(h\."watched"\) AS chain_watched/);
   assert.match(count, /GROUP BY COALESCE\(h\."referenceId", h\.id\)/);
@@ -897,7 +898,7 @@ test("grouped: watched is decided per CHAIN — in the data and in the total", a
 
   rawCalls.length = 0;
   await fetchList({ watched: "true" });
-  assert.match(groupedDataSql(), /WHERE b\.rn = 1 AND b\.chain_watched = TRUE/);
+  assert.match(groupedDataSql(), /FROM chains b WHERE 1=1 AND b\.chain_watched = TRUE/);
   assert.doesNotMatch(groupedDataSql(), /matched AS/, "no segment filter: every chain is chosen in full, no chain-selection pass");
 });
 

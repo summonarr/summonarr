@@ -49,9 +49,13 @@ const API_ROOT = join(process.cwd(), "src", "app", "api");
  * Route prefixes that are intentionally public or carry their own audited auth
  * mechanism that this grep does not model. Each entry needs a reason — adding
  * to this list is a security decision, not a convenience.
+ *
+ * `auth/` is deliberately NOT here: the proxy treats all of /api/auth/* as
+ * public, so a route there has only its own guard. The pre-auth routes are
+ * listed one by one in ROUTE_EXCEPTIONS; anything else under auth/ (and any
+ * NEW route there) goes through the per-handler check.
  */
 const ALLOWLIST: Array<{ prefix: string; reason: string }> = [
-  { prefix: "auth/", reason: "login/register/setup-status/plex-pin — public or first-run gated" },
   { prefix: "setup/", reason: "first-run import — gated on userCount===0 / advisory lock" },
   { prefix: "interactions", reason: "Discord Ed25519 signature verification" },
   { prefix: "health", reason: "public liveness probe" },
@@ -65,6 +69,25 @@ const ALLOWLIST: Array<{ prefix: string; reason: string }> = [
  * needs a reason — adding here is a security decision.
  */
 const ROUTE_EXCEPTIONS: Array<{ route: string; reason: string }> = [
+  // The pre-auth and self-authenticating /api/auth routes, exact paths only.
+  // /api/auth/plex/client-id (requireAuth) and /api/auth/plex/pin
+  // (STRICT_ADMIN_ROUTES) are audited like any other route.
+  { route: "/api/auth/register", reason: "pre-auth: first-run / open registration, gated in-handler" },
+  { route: "/api/auth/setup-status", reason: "pre-auth: coarse first-run flag for the login page" },
+  { route: "/api/auth/sign-in/credentials", reason: "pre-auth: the password is the credential" },
+  { route: "/api/auth/sign-in/mfa", reason: "pre-auth: the signed challenge token plus the second factor are the credential" },
+  { route: "/api/auth/sign-in/plex", reason: "pre-auth: the Plex PIN result is the credential" },
+  { route: "/api/auth/sign-in/jellyfin", reason: "pre-auth: the Jellyfin password is the credential" },
+  { route: "/api/auth/sign-in/jellyfin-quickconnect", reason: "pre-auth: the approved QuickConnect secret is the credential" },
+  { route: "/api/auth/sign-in/oidc", reason: "pre-auth: native OIDC exchange, the one-time code is the credential" },
+  { route: "/api/auth/oidc/start", reason: "pre-auth: starts the OIDC redirect flow" },
+  { route: "/api/auth/oidc/callback", reason: "pre-auth: the IdP's code + the signed flow cookie are the credential" },
+  { route: "/api/auth/plex/start", reason: "pre-auth: creates a sign-in Plex PIN" },
+  { route: "/api/auth/jellyfin/quickconnect", reason: "pre-auth: starts and polls a QuickConnect sign-in" },
+  { route: "/api/auth/jellyfin/servers", reason: "pre-auth: the login page's list of Jellyfin server names" },
+  { route: "/api/auth/machine-session", reason: "self-authenticating: CRON_SECRET compare + IP allowlist in-handler" },
+  { route: "/api/auth/sign-out", reason: "acts only on the session token it is sent (verifySessionJwt inline); no token, nothing revoked" },
+  { route: "/api/auth/me", reason: "reads the caller's own session through verifyAndRefreshSession inline (it must deliver the rotated cookie itself)" },
   // /api/events calls requireAuth inline, which proves authentication — all a
   // non-admin route needs — so it needs no entry. fix-match/thumb is an
   // /api/admin route, where requireAuth alone is NOT enough; it is listed in
@@ -142,6 +165,19 @@ const STRICT_ADMIN_PREFIXES: Array<{ prefix: string; reason: string }> = [
     prefix: "settings",
     reason:
       "instance configuration — Radarr/Sonarr/Plex/Jellyfin URLs and API keys, webhook secrets, auth policy; every route is withAdmin and the proxy 403s every non-ADMIN role on /api/settings and /api/settings/*",
+  },
+];
+
+/**
+ * Exact routes OUTSIDE /api/admin/ and the strict prefixes whose every handler
+ * must be `withAdmin`. Unlike STRICT_ADMIN_PREFIXES this claims nothing about
+ * the proxy: these sit on a path the proxy treats as public, so the wrapper is
+ * the only gate. Adding or removing an entry is a security decision.
+ */
+const STRICT_ADMIN_ROUTES: Array<{ route: string; reason: string }> = [
+  {
+    route: "/api/auth/plex/pin",
+    reason: "the admin Connect Plex PIN: PATCH stores the Plex owner token (guardrail 6f), and /api/auth/* is public at the proxy",
   },
 ];
 
@@ -518,11 +554,17 @@ export function reachesToken(
   return false;
 }
 
+// Every name Next serves as a route handler with the default pageExtensions
+// (tsconfig sets allowJs), so a route.js cannot ship unaudited.
+export function isRouteFile(name: string): boolean {
+  return /^route\.(ts|tsx|js|jsx)$/.test(name);
+}
+
 function walk(dir: string, out: string[]): void {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
     if (statSync(full).isDirectory()) walk(full, out);
-    else if (entry === "route.ts" || entry === "route.tsx") out.push(full);
+    else if (isRouteFile(entry)) out.push(full);
   }
 }
 
@@ -539,6 +581,16 @@ function routePath(file: string): string {
 // two boundaries can never drift apart.
 function matchesPrefix(rel: string, prefix: string): boolean {
   return rel === prefix || rel.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`);
+}
+
+/** True for an exact route hand-audited as needing no recognized guard. */
+export function isRouteException(route: string): boolean {
+  return ROUTE_EXCEPTIONS.some((e) => e.route === route);
+}
+
+/** True for an exact route whose every handler must be withAdmin. */
+export function isStrictAdminRoute(route: string): boolean {
+  return STRICT_ADMIN_ROUTES.some((e) => e.route === route);
 }
 
 export function isAllowlisted(rel: string): boolean {
@@ -564,7 +616,7 @@ function main(): void {
     const rel = route.replace(/^\/api\//, "");
 
     if (isAllowlisted(rel)) continue;
-    if (ROUTE_EXCEPTIONS.some((e) => e.route === route)) continue;
+    if (isRouteException(route)) continue;
 
     audited++;
     // Comments are removed before any guard matching: a token named in prose is
@@ -648,6 +700,14 @@ function main(): void {
             route,
             file,
             reason: `${handler.name}: /api/${strictAdmin.prefix} handler must be withAdmin — the proxy 403s every non-ADMIN role on this prefix, so a weaker wrapper (withAuth/withPermission/withIssueAdmin/requireAuth) would disagree with the backstop; see STRICT_ADMIN_PREFIXES`,
+          });
+        }
+      } else if (isStrictAdminRoute(route)) {
+        if (!reachesToken(handler, ["withAdmin"], byName)) {
+          failures.push({
+            route,
+            file,
+            reason: `${handler.name}: ${route} handler must be withAdmin — see STRICT_ADMIN_ROUTES`,
           });
         }
       } else if (!reachesToken(handler, ANY_AUTH_TOKENS, byName)) {

@@ -154,7 +154,7 @@ type SubRow = {
 let subRows: SubRow[] = [];
 let subSeq = 0;
 
-type SubWhere = { userId?: string | { in?: string[] }; platform?: string; endpoint?: string | { in?: string[]; startsWith?: string }; id?: string | { in?: string[] } };
+type SubWhere = { userId?: string | { in?: string[] }; platform?: string; endpoint?: string | { in?: string[]; startsWith?: string }; id?: string | { in?: string[] }; NOT?: SubWhere };
 function subMatches(row: SubRow, where: SubWhere | undefined): boolean {
   if (!where) return true;
   if (typeof where.userId === "string" && row.userId !== where.userId) return false;
@@ -167,8 +167,12 @@ function subMatches(row: SubRow, where: SubWhere | undefined): boolean {
   }
   if (typeof where.id === "string" && row.id !== where.id) return false;
   if (where.id && typeof where.id === "object" && where.id.in && !where.id.in.includes(row.id)) return false;
+  if (where.NOT && subMatches(row, where.NOT)) return false;
   return true;
 }
+
+// How many rows each pushSubscription.findMany handed back, in call order.
+const subFindManyCounts: number[] = [];
 
 const pushModel = {
   findUnique: async (args: { where: { endpoint: string } }) =>
@@ -176,6 +180,7 @@ const pushModel = {
   findMany: async (args: { where?: SubWhere; orderBy?: { createdAt: "asc" }; take?: number }) => {
     const rows = subRows.filter((r) => subMatches(r, args?.where));
     if (args?.orderBy?.createdAt === "asc") rows.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    subFindManyCounts.push(Math.min(rows.length, args?.take ?? rows.length));
     return rows.slice(0, args?.take ?? rows.length).map((r) => ({ ...r }));
   },
   count: async (args: { where?: SubWhere }) => subRows.filter((r) => subMatches(r, args?.where)).length,
@@ -1044,6 +1049,14 @@ test("boot migration: every legacy plaintext handle becomes the hash; a device t
   assert.ok(!subRows.some((r) => /^apns:(?:[0-9a-f]{2}){32,}$/.test(r.endpoint)), "no plaintext token handle is left");
   assert.deepEqual(await migrateLegacyApnsEndpoints(), { migrated: 0, removed: 0 }, "idempotent");
   assert.deepEqual(errors, []);
+});
+
+test("boot migration: with nothing legacy left it reads no hashed row", async () => {
+  for (let i = 0; i < 5; i++) seedIosSub(`u-${i}`, `${i}a`.repeat(32));
+  seedWebSub("u-w", "web-endpoint");
+  subFindManyCounts.length = 0;
+  assert.deepEqual(await migrateLegacyApnsEndpoints(), { migrated: 0, removed: 0 });
+  assert.deepEqual(subFindManyCounts, [0], "one read, and the hashed handles are filtered out by the query");
 });
 
 test("boot runs the migration, awaited (instrumentation.ts)", () => {

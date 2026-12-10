@@ -2,6 +2,8 @@
 // so a burst of jobs cannot all run at once. Limits are tunable via the
 // DELAYED_JOBS_MAX_* env vars; a missing or invalid value uses the default.
 
+import { processSingleton } from "./process-singleton";
+
 const num = (v: string | undefined, d: number) => {
   const n = v ? parseInt(v, 10) : NaN;
   return Number.isFinite(n) && n > 0 ? n : d;
@@ -13,21 +15,25 @@ const MAX_CONCURRENCY = num(process.env.DELAYED_JOBS_MAX_CONCURRENCY, 4);
 
 type Job = { name: string; fn: () => Promise<void> };
 
-let pendingTimers = 0;
-const runQueue: Job[] = [];
-let activeWorkers = 0;
+// One set of counters for the whole process (guardrail 27a): the caps bound the
+// server's follow-up work, not each chunk copy of this module.
+const state = processSingleton("delayed-jobs:state", () => ({
+  pendingTimers: 0,
+  runQueue: [] as Job[],
+  activeWorkers: 0,
+}));
 
 function pump(): void {
-  while (activeWorkers < MAX_CONCURRENCY && runQueue.length > 0) {
-    const job = runQueue.shift()!;
-    activeWorkers++;
+  while (state.activeWorkers < MAX_CONCURRENCY && state.runQueue.length > 0) {
+    const job = state.runQueue.shift()!;
+    state.activeWorkers++;
     Promise.resolve()
       .then(() => job.fn())
       .catch((err) => {
         console.error(`[delayed-jobs] job "${job.name}" failed:`, err);
       })
       .finally(() => {
-        activeWorkers--;
+        state.activeWorkers--;
         pump();
       });
   }
@@ -47,17 +53,17 @@ export function scheduleDelayed(
   fn: () => Promise<void>,
   opts: { name: string; onDrop?: () => void }
 ): boolean {
-  if (pendingTimers >= MAX_PENDING) {
+  if (state.pendingTimers >= MAX_PENDING) {
     console.warn(
       `[delayed-jobs] dropping "${opts.name}": pending cap reached (${MAX_PENDING})`
     );
     return false;
   }
-  pendingTimers++;
+  state.pendingTimers++;
   // .unref() so pending delayed jobs don't prevent process shutdown
   setTimeout(() => {
-    pendingTimers--;
-    if (runQueue.length >= MAX_QUEUE) {
+    state.pendingTimers--;
+    if (state.runQueue.length >= MAX_QUEUE) {
       // A job accepted earlier (caller already got `true`) is being dropped at
       // fire time under queue saturation. These follow-ups are best-effort and
       // self-heal on the next sync tick, but the loss is a real degradation, so
@@ -74,7 +80,7 @@ export function scheduleDelayed(
       }
       return;
     }
-    runQueue.push({ name: opts.name, fn });
+    state.runQueue.push({ name: opts.name, fn });
     pump();
   }, delayMs).unref();
   return true;

@@ -78,8 +78,11 @@ export function plexAdminHeaders(token: string): Record<string, string> {
 // file-info fallback has no id to filter by, so each open of a picker used to
 // download the whole table (up to the 50 MB arr cap); a bulk run of fixes now
 // reads it once. Display-only (a hint for the dialog): the POST never reads it.
-// A failed load is dropped at once, so the next caller retries.
-const ARR_LIST_TTL_MS = 60_000;
+// A failed load is dropped at once, so the next caller retries. An entry is
+// also dropped when its minute is up (a timer, plus a sweep on each call): a
+// parsed list is tens of MB, and an instance nobody reads again would
+// otherwise keep it until the process restarts.
+export const ARR_LIST_TTL_MS = 60_000;
 type ArrListEntry = { at: number; rows: Promise<unknown> };
 const arrLists = processSingleton("fix-match:arr-lists", () => new Map<string, ArrListEntry>());
 
@@ -90,19 +93,31 @@ export function cachedArrList(
   now: number = Date.now(),
 ): Promise<unknown> {
   const key = `${service}:${instance}`;
+  for (const [k, e] of arrLists) if (now - e.at >= ARR_LIST_TTL_MS) arrLists.delete(k);
   const hit = arrLists.get(key);
-  if (hit && now - hit.at < ARR_LIST_TTL_MS) return hit.rows;
+  if (hit) return hit.rows;
   const entry: ArrListEntry = { at: now, rows: Promise.resolve().then(load) };
   arrLists.set(key, entry);
-  entry.rows.catch(() => {
+  const drop = () => {
     if (arrLists.get(key) === entry) arrLists.delete(key);
-  });
+  };
+  entry.rows.catch(drop);
+  // unref: a pending drop never keeps the process (or a test run) alive. The
+  // age is checked again when it fires, so a timer that fires early drops nothing.
+  setTimeout(() => {
+    if (Date.now() - entry.at >= ARR_LIST_TTL_MS) drop();
+  }, ARR_LIST_TTL_MS).unref?.();
   return entry.rows;
 }
 
 /** Test seam: the list cache is process state. */
 export function _clearArrListCacheForTests(): void {
   arrLists.clear();
+}
+
+/** Test seam: how many lists are held right now. */
+export function _arrListCacheSizeForTests(): number {
+  return arrLists.size;
 }
 
 /** The one TMDB host fix-match reads (details and external ids). */

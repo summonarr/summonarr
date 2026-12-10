@@ -3,7 +3,7 @@ import { checkRateLimit, getClientIpKey } from "@/lib/rate-limit";
 import { isFeatureEnabled } from "@/lib/features";
 import { effectivePermissions, hasPermission, Permission } from "@/lib/permissions";
 import { tokenFromFeedSegment, hashCalendarToken, isWellFormedCalendarToken } from "@/lib/calendar-token";
-import { buildCalendarFeed, CALENDAR_FEATURE_KEY, resolveCalendarToken, type CalendarScope } from "@/lib/calendar-feed";
+import { cachedCalendarFeed, CALENDAR_FEATURE_KEY, resolveCalendarToken, type CalendarScope } from "@/lib/calendar-feed";
 
 // PUBLIC (listed in isPublicPath in proxy.ts + ROUTE_EXCEPTIONS in
 // audit-routes.mts): a calendar app subscribing to this URL sends no cookie and
@@ -70,8 +70,9 @@ export async function GET(
     return notFound();
   }
 
-  // Written in the feed owner's language (their stored User.locale).
-  const body = await buildCalendarFeed(scope, undefined, owner.locale);
+  // Written in the feed owner's language (their stored User.locale). Reused
+  // for a few minutes per scope and language; every check above still ran.
+  const body = await cachedCalendarFeed(scope, owner.locale);
   return new NextResponse(body, {
     status: 200,
     headers: {

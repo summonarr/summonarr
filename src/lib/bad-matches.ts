@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/prisma";
-import { TTL, getCache, setCache, tmdbDetailsKey } from "@/lib/tmdb-cache";
+import { TTL, getCacheEntry, setCache, tmdbDetailsKey } from "@/lib/tmdb-cache";
+import { processSingleton } from "@/lib/process-singleton";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { coalesce } from "@/lib/concurrency";
 import {
@@ -207,6 +208,36 @@ function toIndex(byPath: Map<string, number>, incomplete: boolean): ArrPathIndex
 
 type ArrService = "radarr" | "sonarr";
 
+// The index derived from the stored map, kept per cache key for as long as the
+// stored row is the one it was built from (same expiry). The row is library
+// sized; re-reading and re-parsing it for every single folder lookup (one
+// fix-match dialog open each) was the cost. A reuse costs one expiry-only read.
+type ArrIndexMemo = { expiresAt: number; index: ArrPathIndex };
+const arrIndexMemo = processSingleton("bad-matches:arr-path-index", () => new Map<string, ArrIndexMemo>());
+
+/** Test seam: the derived-index memo is process state. */
+export function _resetArrPathIndexMemoForTests(): void {
+  arrIndexMemo.clear();
+}
+
+// The stored map as an index, or null when nothing usable is cached. The
+// returned index is shared between callers: read it, never mutate it.
+async function storedArrPathIndex(cacheKey: string): Promise<ArrPathIndex | null> {
+  const memo = arrIndexMemo.get(cacheKey);
+  if (memo) {
+    const probe = await prisma.tmdbCache.findUnique({ where: { key: cacheKey }, select: { expiresAt: true } });
+    const expiresAt = probe?.expiresAt instanceof Date ? probe.expiresAt.getTime() : null;
+    if (expiresAt === memo.expiresAt && Date.now() <= expiresAt) return memo.index;
+    arrIndexMemo.delete(cacheKey);
+  }
+  const entry = await getCacheEntry<unknown>(cacheKey);
+  const cached = entry ? storedEntries(entry.value) : null;
+  if (!entry || !cached) return null;
+  const index = toIndex(new Map(cached.entries), cached.incomplete);
+  arrIndexMemo.set(cacheKey, { expiresAt: entry.expiresAt.getTime(), index });
+  return index;
+}
+
 // One instance's catalogue as (folder path, tmdbId) pairs. Throws when the
 // instance can't be read or answers with something that isn't a list.
 async function fetchInstancePaths(service: ArrService, slug: string): Promise<[string, number][]> {
@@ -275,11 +306,13 @@ async function loadArrPathIndexUncoalesced(mediaType: "MOVIE" | "TV", cacheKey: 
   const service: ArrService = mediaType === "MOVIE" ? "radarr" : "sonarr";
   const byPath = new Map<string, number>();
   try {
-    const cached = storedEntries(await getCache<unknown>(cacheKey));
-    if (cached) return toIndex(new Map(cached.entries), cached.incomplete);
+    const cached = await storedArrPathIndex(cacheKey);
+    if (cached) return cached;
 
     const { instances, incomplete } = await buildArrPathMap(service, byPath);
     if (instances === 0) return toIndex(byPath, false);
+    // The row is about to be rewritten: nothing derived from the old one stays.
+    arrIndexMemo.delete(cacheKey);
     if (!incomplete && byPath.size > 0) {
       await setCache(cacheKey, [...byPath.entries()], TTL.ARR_PATHS);
     } else {
@@ -301,8 +334,7 @@ async function loadArrPathIndexUncoalesced(mediaType: "MOVIE" | "TV", cacheKey: 
  * (fix-match's file-info).
  */
 export async function cachedArrNameIndex(mediaType: "MOVIE" | "TV"): Promise<Map<string, number> | null> {
-  const cached = storedEntries(await getCache<unknown>(arrPathsCacheKey(mediaType)));
-  return cached ? arrNameIndex(new Map(cached.entries)) : null;
+  return (await storedArrPathIndex(arrPathsCacheKey(mediaType)))?.byName ?? null;
 }
 
 /**

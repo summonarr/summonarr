@@ -50,7 +50,9 @@ const HASHED_LOOKUP_CHUNK = 1_000;
 
 export async function migrateLegacyApnsEndpoints(): Promise<{ migrated: number; removed: number }> {
   const candidates = await prisma.pushSubscription.findMany({
-    where: { platform: "ios", endpoint: { startsWith: "apns:" } },
+    // The hashed handle also starts with "apns:": leave it out, so once nothing
+    // legacy is left a boot reads no rows at all.
+    where: { platform: "ios", endpoint: { startsWith: "apns:" }, NOT: { endpoint: { startsWith: APNS_ENDPOINT_PREFIX } } },
     select: { id: true, endpoint: true },
   });
   const legacy = candidates.flatMap((row) => {

@@ -142,11 +142,11 @@ _pre_upgrade_dump() {
   # A dump cut off by a stop or a crash leaves its .partial behind, and the
   # retention below only counts finished dumps — so clear those here.
   rm -f "$_dir"/summonarr-pre-upgrade-*.dump.partial 2>/dev/null || true
-  _keep="${SUMMONARR_PRE_UPGRADE_DUMP_KEEP:-3}"
-  case "$_keep" in ''|*[!0-9]*) _keep=3 ;; esac
+  # _cron_int, not a digits-only check: "08" is an invalid octal constant in
+  # the retention arithmetic below, which then silently removes nothing.
+  _keep=$(_cron_int "${SUMMONARR_PRE_UPGRADE_DUMP_KEEP:-3}" 3)
   [ "$_keep" -lt 1 ] && _keep=1
-  _tmo="${SUMMONARR_PRE_UPGRADE_DUMP_TIMEOUT:-900}"
-  case "$_tmo" in ''|*[!0-9]*) _tmo=900 ;; esac
+  _tmo=$(_cron_int "${SUMMONARR_PRE_UPGRADE_DUMP_TIMEOUT:-900}" 900)
   [ "$_tmo" -lt 1 ] && _tmo=900
 
   _has_user=$(PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=10 psql -h postgres -U summonarr -d summonarr -tAqc "SELECT to_regclass('\"User\"') IS NOT NULL" 2>/dev/null) || _has_user=""

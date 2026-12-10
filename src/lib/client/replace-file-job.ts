@@ -13,7 +13,7 @@
 // as the job's own failure. A 404 (the job expired or a restart dropped it) is
 // the route's own answer and is returned like any other — its `error` says to
 // reload, not to retry.
-import { jobIdOf, pollJob, type JobPollOptions } from "./job-poll";
+import { jobIdOf, pollJob, startJobRequest, type JobPollOptions } from "./job-poll";
 
 export interface ReplaceJobAnswer {
   /** The HTTP status of the replace's answer; 0 when no answer came (network or proxy 5xx polls, or out of polls). */
@@ -29,6 +29,8 @@ export interface ReplaceJobOptions {
   intervalMs?: number;
   maxPolls?: number;
   failLimit?: number;
+  /** How long the start request may go unanswered (job-poll.ts's default); a test passes a short one. */
+  startTimeoutMs?: number;
   /** Why a status-0 answer came (pollJob's onGiveUp): an unreachable server, or a job still running. */
   onGiveUp?: JobPollOptions["onGiveUp"];
 }
@@ -46,7 +48,8 @@ export function jobPollUrl(url: string, job: string): string {
 /**
  * POST the replace as a background job and wait for its answer. Resolves with
  * the answer (status 0 = none came), or null when `isAlive` turned false.
- * A network failure on the POST itself rejects, as a bare fetch would.
+ * A network failure on the POST itself rejects, as a bare fetch would; a POST
+ * that gets no answer within its deadline is status 0.
  */
 export async function runReplaceFileJob(
   fetchFn: typeof fetch,
@@ -54,12 +57,14 @@ export async function runReplaceFileJob(
   body: Record<string, unknown>,
   opts: ReplaceJobOptions = {},
 ): Promise<ReplaceJobAnswer | null> {
-  const res = await fetchFn(url, {
+  const res = await startJobRequest(fetchFn, url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...body, async: true }),
-  });
-  const data: unknown = await res.json().catch(() => ({}));
+  }, {}, opts.startTimeoutMs);
+  // The start never answered: "no answer, it may still be running", as for polls.
+  if (res === null) return { status: 0, data: null };
+  const data = res.data;
   const job = res.status === 202 ? jobIdOf(data) : null;
   if (job === null) return { status: res.status, data };
 

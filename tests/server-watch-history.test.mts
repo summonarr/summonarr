@@ -255,6 +255,8 @@ let plexHistory: unknown[] = [];
 let plexTvUp = true;
 let jfPlayed = new Map<string, unknown[]>();
 let jfFavorites = new Map<string, unknown[]>();
+// userId (or "*" for everyone) → the HTTP status the Jellyfin server answers.
+let jfStatus = new Map<string, number>();
 function serve(url: URL): Response {
   if (url.hostname === "plex.tv") {
     return plexTvUp ? json({ id: Number(OWNER_PLEX_TV_ID), email: "owner@example.com", username: "owner" }) : new Response("down", { status: 503 });
@@ -267,6 +269,8 @@ function serve(url: URL): Response {
   }
   if (url.origin === JF && url.pathname === "/Items") {
     const user = url.searchParams.get("userId")!;
+    const refused = jfStatus.get(user) ?? jfStatus.get("*");
+    if (refused !== undefined) return new Response("refused", { status: refused });
     const items = url.searchParams.get("Filters") === "IsFavorite" ? jfFavorites.get(user) ?? [] : jfPlayed.get(user) ?? [];
     const start = Number(url.searchParams.get("StartIndex") ?? 0);
     return json({ Items: start === 0 ? items : [], TotalRecordCount: items.length });
@@ -295,6 +299,7 @@ beforeEach(() => {
   plexHistory = [];
   jfPlayed = new Map();
   jfFavorites = new Map();
+  jfStatus = new Map();
   plexLib = [
     { tmdbId: 100, mediaType: "MOVIE", serverInstance: "", plexRatingKey: "100", plexRatingKeys: [], title: "Movie 100" },
     // A show whose second copy's key (500) lives only in the array column (37c).
@@ -567,6 +572,36 @@ test("jellyfin: a full read counts PlayCount, the next read counts one per item 
     !calls.some((c) => c.params.get("userId") === "jf-other" && c.params.get("Filters") === "IsFavorite"),
     "an identity linked to no account costs no favorites read",
   );
+});
+
+const jfIdentity = (n: number) => ({ id: `msu-jf-${n}`, source: "jellyfin" as const, serverInstance: "", sourceUserId: `jf-user-${n}`, isServerAdmin: false, userId: `u${n}`, active: true });
+const jfUsersAsked = () => [...new Set(calls.filter((c) => c.params.get("userId")?.startsWith("jf-user-")).map((c) => c.params.get("userId")))];
+
+test("jellyfin: a refused API key is the server's failure: one request, one deduplicated warning, no per-identity error", async () => {
+  configureJellyfin();
+  identities = [jfIdentity(1), jfIdentity(2), jfIdentity(3)];
+  jfStatus.set("*", 401);
+  const result = await importServerWatchHistory();
+  assert.equal(result.failedServers, 1);
+  assert.equal(result.failedIdentities, 0);
+  assert.deepEqual(jfUsersAsked(), ["jf-user-1"], "the other identities are not asked the same doomed question");
+  assert.equal(errors.filter((e) => e.includes("Jellyfin history read failed")).length, 0);
+  assert.equal(warns.filter((w) => w.includes("could not read jellyfin server")).length, 1);
+  // The same refusal next run says nothing more (guardrail 7b).
+  await importServerWatchHistory();
+  assert.equal(warns.filter((w) => w.includes("could not read jellyfin server")).length, 1);
+});
+
+test("jellyfin: a 404 for one user stays that identity's failure and the next identities are still read", async () => {
+  configureJellyfin();
+  identities = [jfIdentity(1), jfIdentity(2), jfIdentity(3)];
+  jfStatus.set("jf-user-1", 404);
+  jfStatus.set("jf-user-2", 404);
+  jfPlayed.set("jf-user-3", [jfItem({ type: "Movie", id: "jf-movie-700", played: ago(2), count: 1 })]);
+  const result = await importServerWatchHistory();
+  assert.equal(result.failedServers, 0);
+  assert.equal(result.failedIdentities, 2);
+  assert.deepEqual(rowsOf("msu-jf-3"), [[700, "MOVIE", 1, false]]);
 });
 
 test("jellyfin: an identity with nothing new since its read point and no favorites read opens no transaction", async () => {

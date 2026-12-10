@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
@@ -40,7 +40,7 @@ function useBlacklist(initial: BlacklistRow[], total: number) {
   // Client-side narrowing of the blocked list (the page ships up to 1,000 rows).
   const [filter, setFilter] = useState("");
 
-  const blocked = new Set(items.map((i) => rowKey(i.tmdbId, i.mediaType)));
+  const blocked = useMemo(() => new Set(items.map((i) => rowKey(i.tmdbId, i.mediaType))), [items]);
   // Blocked per the loaded rows OR the search's own flag, which covers titles past
   // the 1000 the page ships (a stale "Block" there rewrote the stored reason).
   const isBlocked = (r: SearchResult, k: string) => blocked.has(k) || r.blacklisted;
@@ -285,6 +285,14 @@ function SearchResultRow({ r, bl }: { r: SearchResult; bl: Blacklist }) {
 function BlockedList({ bl }: { bl: Blacklist }) {
   const t = useT();
   const { items, visible, blockedTotal, filter, setFilter } = bl;
+  // One stable handler for every row, reaching the newest `remove`: the rows
+  // are memoized, so typing in the search or reason box (state of the same
+  // hook) re-renders none of the up to 1,000 of them.
+  const removeRef = useRef(bl.remove);
+  useEffect(() => {
+    removeRef.current = bl.remove;
+  });
+  const onRemove = useCallback((row: BlacklistKey) => void removeRef.current(row), []);
   return (
     <div className="flex flex-col gap-2">
       <h2 style={{ fontSize: 14, fontWeight: 600, color: "var(--ds-fg)", margin: 0 }}>
@@ -311,38 +319,7 @@ function BlockedList({ bl }: { bl: Blacklist }) {
             <div className="flex flex-col" style={{ gap: 4 }}>
               {visible.map((row) => {
                 const k = rowKey(row.tmdbId, row.mediaType);
-                return (
-                  <div
-                    key={k}
-                    className="flex items-center justify-between gap-3"
-                    style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid var(--ds-border)", background: "var(--ds-bg-1)" }}
-                  >
-                    <div className="flex flex-col min-w-0" style={{ gap: 2 }}>
-                      <span style={{ fontSize: 13, color: "var(--ds-fg)" }}>
-                        {row.title ?? `TMDB #${row.tmdbId}`}
-                        <span style={{ color: "var(--ds-fg-subtle)", marginLeft: 8 }}>{row.mediaType === "MOVIE" ? t("adminQueue.blacklist.movie") : t("adminQueue.blacklist.tv")}</span>
-                      </span>
-                      {/* Blocked-on date in the viewer's locale/timezone (hydration-gated
-                          inside LocalDateText — guardrail 16) plus the stored reason. */}
-                      <span className="ds-mono" style={{ fontSize: 11, color: "var(--ds-fg-subtle)" }}>
-                        <LocalDateText iso={row.createdAt} />
-                        {row.reason ? ` · ${row.reason}` : null}
-                      </span>
-                    </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => void bl.remove(row)}
-                      disabled={bl.busy(k)}
-                      title={t("adminQueue.blacklist.removeTitle")}
-                      aria-label={t("adminQueue.blacklist.unblockAria", { title: row.title ?? row.tmdbId })}
-                      className="shrink-0"
-                    >
-                      {bl.busy(k) ? <Loader2 className="animate-spin" /> : <X />}
-                      {t("adminQueue.blacklist.unblock")}
-                    </Button>
-                  </div>
-                );
+                return <BlockedRow key={k} row={row} busy={bl.busy(k)} onRemove={onRemove} />;
               })}
             </div>
           )}
@@ -351,3 +328,48 @@ function BlockedList({ bl }: { bl: Blacklist }) {
     </div>
   );
 }
+
+// One blocked title. Memoized on its row and busy flag: it re-renders only
+// when it changes itself, never for a keystroke elsewhere on the page.
+const BlockedRow = memo(function BlockedRow({
+  row,
+  busy,
+  onRemove,
+}: {
+  row: BlacklistRow;
+  busy: boolean;
+  onRemove: (row: BlacklistKey) => void;
+}) {
+  const t = useT();
+  return (
+    <div
+      className="flex items-center justify-between gap-3"
+      style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid var(--ds-border)", background: "var(--ds-bg-1)" }}
+    >
+      <div className="flex flex-col min-w-0" style={{ gap: 2 }}>
+        <span style={{ fontSize: 13, color: "var(--ds-fg)" }}>
+          {row.title ?? `TMDB #${row.tmdbId}`}
+          <span style={{ color: "var(--ds-fg-subtle)", marginLeft: 8 }}>{row.mediaType === "MOVIE" ? t("adminQueue.blacklist.movie") : t("adminQueue.blacklist.tv")}</span>
+        </span>
+        {/* Blocked-on date in the viewer's locale/timezone (hydration-gated
+            inside LocalDateText — guardrail 16) plus the stored reason. */}
+        <span className="ds-mono" style={{ fontSize: 11, color: "var(--ds-fg-subtle)" }}>
+          <LocalDateText iso={row.createdAt} />
+          {row.reason ? ` · ${row.reason}` : null}
+        </span>
+      </div>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() => onRemove(row)}
+        disabled={busy}
+        title={t("adminQueue.blacklist.removeTitle")}
+        aria-label={t("adminQueue.blacklist.unblockAria", { title: row.title ?? row.tmdbId })}
+        className="shrink-0"
+      >
+        {busy ? <Loader2 className="animate-spin" /> : <X />}
+        {t("adminQueue.blacklist.unblock")}
+      </Button>
+    </div>
+  );
+});

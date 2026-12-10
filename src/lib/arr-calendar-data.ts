@@ -4,9 +4,10 @@
 // alongside a bounded read of the same instance's download queue so a title
 // already on its way reads "downloading", not "missing" with a Search button.
 // Series TMDB ids Sonarr didn't send are filled from the cached tvdb→tmdb map
+// (never a live TMDB lookup — an id not yet known stays unlinked)
 // so entries can link to Summonarr's own pages, and series posters come from
 // the TMDB core cache (Sonarr's artwork is TheTVDB's, which the CSP blocks).
-import { arrErrorKind, arrErrorMessage, arrFetch, resolveTvdbToTmdb, type ArrCfg } from "./arr";
+import { arrErrorKind, arrErrorMessage, arrFetch, resolveTvdbToTmdbCached, type ArrCfg } from "./arr";
 import type { ArrErrorKind } from "./arr-error-kind";
 import { configuredArrCfg, enabledArrInstances, type ArrInstanceRef, type ArrService } from "./arr-admin";
 import {
@@ -105,7 +106,9 @@ async function fillSeriesIds(entries: CalendarEntry[]): Promise<void> {
   const tvdbIds = [...new Set(entries.filter((e) => e.service === "sonarr" && e.tmdbId === null && e.tvdbId !== null).map((e) => e.tvdbId as number))];
   if (tvdbIds.length > 0) {
     try {
-      const { map } = await resolveTvdbToTmdb(tvdbIds);
+      // Known mappings only (the cache, then requests): the report never waits
+      // on a TMDB lookup per unmapped series. The sync warms the cache.
+      const map = await resolveTvdbToTmdbCached(tvdbIds);
       for (const e of entries) if (e.tmdbId === null && e.tvdbId !== null) e.tmdbId = map.get(e.tvdbId) ?? null;
     } catch (err) {
       console.warn("[arr-calendar] tvdb→tmdb lookup failed:", err instanceof Error ? err.message : err);

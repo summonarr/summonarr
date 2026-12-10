@@ -1,5 +1,6 @@
 import { DISCORD_SYNTHETIC_EMAIL_SUFFIX } from "@/lib/user-source";
 import { prisma } from "@/lib/prisma";
+import { checkRateLimit, parseRateLimit } from "@/lib/rate-limit";
 import { defaultPermissionsForRole } from "@/lib/permissions";
 import { sessionForUser } from "@/lib/auto-request";
 import { createMediaRequest, loadRequestContext, type CreateMediaRequestResult } from "@/lib/request-create";
@@ -96,9 +97,18 @@ export async function handlePick(ctx: ComponentContext): Promise<void> {
   // and no note: routing is server-side (an auto-routed instance the user can't
   // use falls back to the default), and the title's metadata is the server's own
   // TMDB search result this pick came from.
+  const requestCtx = await loadRequestContext(dbUser.id);
+
+  // The web POST's per-user request budget, spent on the click: the route spends
+  // it, not the chokepoint. A refused pick files nothing; the user runs /request again.
+  if (!checkRateLimit(`requests:${dbUser.id}`, parseRateLimit(requestCtx.settings.rateLimitRequests, 20), 60 * 1000)) {
+    await editOriginal(appId, token, { content: t("notify.bot.tooFast"), embeds: [], components: [] });
+    return;
+  }
+
   const result = await createMediaRequest(
     sessionForUser(dbUser),
-    await loadRequestContext(dbUser.id),
+    requestCtx,
     { tmdbId: selected.id, mediaType: selected.mediaType === "movie" ? "MOVIE" : "TV" },
     t,
     {

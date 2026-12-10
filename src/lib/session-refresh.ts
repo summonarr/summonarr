@@ -202,6 +202,16 @@ type SessionUser = {
   plexUserId: string | null;
 };
 
+/** The device list shows "last active" coarsely; one write a minute is enough. */
+export const LAST_SEEN_WRITE_INTERVAL_MS = 60_000;
+
+// A row with no usable stamp (or one in the future) is written.
+export function shouldStampLastSeen(lastSeenAt: Date | null | undefined, nowMs: number): boolean {
+  if (!(lastSeenAt instanceof Date)) return true;
+  const age = nowMs - lastSeenAt.getTime();
+  return !(age >= 0 && age < LAST_SEEN_WRITE_INTERVAL_MS);
+}
+
 async function verifyAgainstDb(
   claims: SessionClaims,
   sessionId: string,
@@ -216,9 +226,13 @@ async function verifyAgainstDb(
   if (isRevokedForUser(claims, dbUser)) return null;
   if (await plexMembershipRevoked(claims, dbUser, authSessionRow.createdAt)) return null;
 
-  void prisma.authSession
-    .update({ where: { sessionId }, data: { lastSeenAt: new Date() } })
-    .catch(() => {});
+  // A bearer token takes this path on EVERY request (it never carries
+  // dbCheckedAt), so the stamp is skipped while the row just read is fresh.
+  if (shouldStampLastSeen(authSessionRow.lastSeenAt, Date.now())) {
+    void prisma.authSession
+      .update({ where: { sessionId }, data: { lastSeenAt: new Date() } })
+      .catch(() => {});
+  }
 
   const refreshed = await refreshPrivileges(claims, sessionId, dbUser, ctx);
   if (!refreshed) return null;

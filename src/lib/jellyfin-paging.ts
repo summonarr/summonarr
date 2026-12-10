@@ -116,7 +116,9 @@ export async function fetchPage(
         ...(signal ? { signal } : {}),
       });
       if (!res.ok) {
-        const err = new Error(`Jellyfin fetch failed: ${res.status} at StartIndex=${startIndex}`);
+        // `status` lets a caller tell a server-wide refusal (a revoked key) from
+        // one user's failure without reading the message.
+        const err = Object.assign(new Error(`Jellyfin fetch failed: ${res.status} at StartIndex=${startIndex}`), { status: res.status });
         // Fast-fail non-429 4xx: a 400/401/403 (bad request, revoked or
         // de-elevated API key) can never succeed on retry — retrying just
         // hammers the server for ~12s per page across a multi-page library.

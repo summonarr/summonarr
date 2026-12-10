@@ -8,7 +8,7 @@ import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { handleCommand } from "@/lib/discord-interactions/commands";
 import { handleComponent } from "@/lib/discord-interactions/components";
 import { interactionTranslatorSync } from "@/lib/discord-interactions/reply";
-import { getPublicKey, verifySignature } from "@/lib/discord-interactions/signature";
+import { getPublicKey, signatureHeadersWellFormed, verifySignature } from "@/lib/discord-interactions/signature";
 import { withDiscordTimeout } from "@/lib/discord-interactions/timeout";
 import type { DiscordInteraction } from "@/lib/discord-interactions/types";
 
@@ -22,6 +22,12 @@ export async function POST(req: NextRequest) {
 
   const tooLarge = checkBodySize(req, MAX_BODY_BYTES);
   if (tooLarge) return tooLarge;
+
+  // Headers that can never verify are refused before the body is read or the
+  // key is looked up. Not logged: this is the cheap answer to anonymous noise.
+  if (!signatureHeadersWellFormed(signature, timestamp)) {
+    return new NextResponse("Invalid request signature", { status: 401 });
+  }
 
   // A chunked body has no Content-Length for the check above (Discord sends one,
   // but a proxy can rewrite headers). The read stops at the cap, and the bytes are

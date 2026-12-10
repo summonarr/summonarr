@@ -665,7 +665,8 @@ test("scrub-audit-pii: the userName pass writes and skips on the viewer's REDACT
   assert.match(scrubSrc, /userName: REDACTED_USER_NAME \}/, "the scrub must write the constant");
   for (const file of ["src/app/api/cron/scrub-audit-pii/route.ts", "src/app/api/admin/audit-log/route.ts"]) {
     const src = read(file);
-    assert.match(src, /await scrubAuditPii\(cutoff\)/, `${file} runs the shared scrub`);
+    // The cron also passes its details read point; the manual scrub never does.
+    assert.match(src, /await scrubAuditPii\(cutoff[,)]/, `${file} runs the shared scrub`);
     assert.doesNotMatch(src, /auditLog\.updateMany|REDACTED_USER_NAME/, `${file} carries a scrub of its own`);
   }
 });

@@ -160,15 +160,9 @@ export const GET = withIssueAdmin(async (request, _ctx, session) => {
   }
   const serverInstance = serverInstanceParam ?? DEFAULT_MEDIA_INSTANCE;
 
-  const [plexItem, jellyfinItem, plexInstances, jellyfinInstances] = await Promise.all([
-    prisma.plexLibraryItem.findFirst({
-      where: { tmdbId, mediaType, serverInstance },
-      select: { filePath: true },
-    }),
-    prisma.jellyfinLibraryItem.findFirst({
-      where: { tmdbId, mediaType, serverInstance },
-      select: { filePath: true },
-    }),
+  // Two reads, not four: (tmdbId, mediaType, serverInstance) is each table's
+  // key, so the requested server's row is one entry of its list.
+  const [plexInstances, jellyfinInstances] = await Promise.all([
     prisma.plexLibraryItem.findMany({
       where: { tmdbId, mediaType },
       select: { serverInstance: true, filePath: true },
@@ -180,6 +174,8 @@ export const GET = withIssueAdmin(async (request, _ctx, session) => {
       orderBy: { serverInstance: "asc" },
     }),
   ]);
+  const plexItem = plexInstances.find((r) => r.serverInstance === serverInstance) ?? null;
+  const jellyfinItem = jellyfinInstances.find((r) => r.serverInstance === serverInstance) ?? null;
 
   // Prefer the requested instance's path; fall back to any instance holding the
   // title so the Radarr/Sonarr hint still resolves when the caller hasn't picked

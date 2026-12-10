@@ -184,8 +184,12 @@ export interface PlexEpisodeKey {
   itemId: string;
 }
 
-/** Every episode of a show with its own ratingKey (season 0 included). */
-export async function getPlexEpisodeKeys(serverUrl: string, token: string, showKey: string): Promise<PlexEpisodeKey[]> {
+/**
+ * Every episode of a show with its own ratingKey (season 0 included). `signal`
+ * REJECTS the walk at its next page (guardrail 41): a cut listing never reads
+ * as the whole show.
+ */
+export async function getPlexEpisodeKeys(serverUrl: string, token: string, showKey: string, signal?: AbortSignal): Promise<PlexEpisodeKey[]> {
   if (!/^\d{1,20}$/.test(showKey)) return [];
   const out: PlexEpisodeKey[] = [];
   await plexFetchAllPages(
@@ -201,6 +205,7 @@ export async function getPlexEpisodeKeys(serverUrl: string, token: string, showK
         out.push({ seasonNumber: parentIndex, episodeNumber: index, episodeNumberEnd: null, itemId: key });
       }
     },
+    signal,
   );
   return out;
 }

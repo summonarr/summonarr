@@ -149,6 +149,7 @@ const {
   notifyUsersRequestsDeclinedPush,
   buildVapidContact,
   invalidateApnsRelayCache,
+  __resetVapidBrokenMemoForTests,
   APNS_ALERTS,
   apnsAlertsFor,
 } = await import("../src/lib/push.ts");
@@ -435,6 +436,7 @@ beforeEach(() => {
   settings.clear();
   invalidateFeatureFlagCache(); // the 10s flag cache must not leak across tests
   invalidateApnsRelayCache(); // ditto the 30s relay-config cache
+  __resetVapidBrokenMemoForTests(); // ditto the remembered broken-keypair answer
   warns.length = 0;
   errors.length = 0;
   fetchUrls.length = 0;
@@ -519,7 +521,7 @@ test("a PARTIAL keypair refuses to regenerate: surviving public half returned, m
   assert.equal(settings.get("vapidPublicKey"), "surviving-public-half");
   assert.equal(settings.get("vapidPrivateKey"), undefined); // nothing synthesized
   assert.ok(
-    errors.some((e) => e.includes("VAPID keypair is incomplete")),
+    warns.some((e) => e.includes("VAPID keypair is incomplete")),
     "the operator repair hint must be logged",
   );
   assert.equal(settingFindUniqueKeys.at(-1), "vapidPublicKey");
@@ -1534,4 +1536,56 @@ test("batch push: an empty batch and a requester who is not eligible owe nothing
   assert.deepEqual(await notifyUsersRequestsAvailablePush([]), []);
   userRows = [];
   assert.deepEqual(await notifyUsersRequestsAvailablePush([{ requestedBy: "u-x", title: "A", mediaType: "MOVIE" }]), []);
+});
+
+// A broken stored pair can't be repaired by a request: repeat calls must not
+// each generate a keypair, open the advisory-locked transaction and log again.
+test("a broken VAPID pair is answered from memory: one locked transaction and one log line, until the stored state changes", async () => {
+  resetLogDedup();
+  settings.set("vapidPublicKey", "surviving-public-half");
+  for (let i = 0; i < 5; i++) assert.equal(await getOrCreateVapidPublicKey(), "surviving-public-half");
+  assert.equal(txCalls, 1, "only the first call takes the lock");
+  assert.equal(warns.filter((w) => w.includes("VAPID keypair is incomplete")).length, 1);
+  assert.deepEqual(errors, []);
+
+  // A different broken state is judged afresh, never served the old answer.
+  settings.set("vapidPrivateKey", "");
+  assert.equal(await getOrCreateVapidPublicKey(), "");
+  assert.equal(await getOrCreateVapidPublicKey(), "");
+  assert.equal(txCalls, 2);
+
+  // A repaired pair is returned at once, and a later break is judged and logged again.
+  settings.set("vapidPrivateKey", "restored-private-half");
+  assert.equal(await getOrCreateVapidPublicKey(), "surviving-public-half");
+  assert.equal(txCalls, 2);
+  settings.delete("vapidPrivateKey");
+  assert.equal(await getOrCreateVapidPublicKey(), "surviving-public-half");
+  assert.equal(txCalls, 3);
+  assert.equal(warns.filter((w) => w.includes("VAPID keypair is incomplete")).length, 2);
+});
+
+test("sendApnsTestToUser sends to a few devices at a time, in order, never all at once", async () => {
+  subRows = Array.from({ length: 30 }, (_, i) => iosSub("u-many", `many-${i}`, { label: `d${i}` }));
+  let inFlight = 0;
+  let peak = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return await realFetch(...args);
+    } finally {
+      inFlight--;
+    }
+  }) as typeof fetch;
+  try {
+    const results = await sendApnsTestToUser("u-many");
+    assert.deepEqual(results.map((r) => r.label), subRows.map((r) => r.label));
+    assert.ok(results.every((r) => r.ok));
+    assert.equal(relayCalls.length, 30);
+    assert.ok(peak > 1 && peak <= 8, `peak concurrent sends ${peak}`);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

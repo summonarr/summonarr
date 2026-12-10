@@ -5,7 +5,7 @@ import { isFeatureEnabled } from "@/lib/features";
 import { safeFetchAdminConfigured } from "@/lib/safe-fetch";
 import { encryptForDevice } from "@/lib/push-e2e";
 import { hasPermission, Permission, effectivePermissions, parsePermissions } from "@/lib/permissions";
-import { settleLimit } from "@/lib/concurrency";
+import { mapLimit, settleLimit } from "@/lib/concurrency";
 import { localeForUser, translatorFor } from "@/lib/i18n/server-locale";
 import { titleResolver, type TitleResolver } from "@/lib/tmdb-localize";
 import type { Locale } from "@/lib/i18n/locales";
@@ -85,14 +85,25 @@ type PushRow = {
   publicKey: string | null;
 };
 
-async function getVapidKeysRaw(): Promise<VapidKeys | null> {
+// One read of the VAPID Settings: the usable pair (null unless both halves read
+// non-empty) and a signature of what is stored — which rows exist, and the
+// public value — so a broken state can be recognised again without the locked
+// transaction.
+async function readVapidState(): Promise<{ keys: VapidKeys | null; signature: string }> {
   const rows = await prisma.setting.findMany({
     where: { key: { in: ["vapidPublicKey", "vapidPrivateKey", "smtpFrom", "smtpUser"] } },
   });
   const cfg = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  if (!cfg.vapidPublicKey || !cfg.vapidPrivateKey) return null;
+  const hasPublic = rows.some((r) => r.key === "vapidPublicKey");
+  const hasPrivate = rows.some((r) => r.key === "vapidPrivateKey");
+  const signature = `${hasPublic ? 1 : 0}${hasPrivate ? 1 : 0}${cfg.vapidPrivateKey ? 1 : 0}:${cfg.vapidPublicKey ?? ""}`;
+  if (!cfg.vapidPublicKey || !cfg.vapidPrivateKey) return { keys: null, signature };
   const contact = buildVapidContact(cfg.smtpFrom, cfg.smtpUser);
-  return { publicKey: cfg.vapidPublicKey, privateKey: cfg.vapidPrivateKey, contact };
+  return { keys: { publicKey: cfg.vapidPublicKey, privateKey: cfg.vapidPrivateKey, contact }, signature };
+}
+
+async function getVapidKeysRaw(): Promise<VapidKeys | null> {
+  return (await readVapidState()).keys;
 }
 
 // Builds the VAPID contact ("sub"), which RFC 8292 requires to be a URI.
@@ -110,6 +121,28 @@ export function buildVapidContact(smtpFrom?: string | null, smtpUser?: string | 
 }
 
 const VAPID_UNREADABLE_WARN_KEY = "push:vapid-unreadable";
+const VAPID_PARTIAL_WARN_KEY = "push:vapid-partial";
+
+// A broken stored pair (one half missing, or a value that reads empty) can't
+// be repaired by a request, so its answer is remembered for a short while,
+// keyed on what the Settings read showed: every vapid-key request would
+// otherwise generate a keypair and open a transaction on the global advisory
+// lock only to reach the same answer. Process-wide (guardrail 27a). A repaired
+// or changed pair reads a different signature and is never served from here.
+const VAPID_BROKEN_MEMO_MS = 60_000;
+const vapidBrokenMemo = processSingleton("push:vapidBrokenMemo", () => ({
+  entry: null as { signature: string; publicKey: string; until: number } | null,
+}));
+
+function rememberBrokenVapid(signature: string, publicKey: string): string {
+  vapidBrokenMemo.entry = { signature, publicKey, until: Date.now() + VAPID_BROKEN_MEMO_MS };
+  return publicKey;
+}
+
+/** Test seam: forget the remembered broken-pair answer. */
+export function __resetVapidBrokenMemoForTests(): void {
+  vapidBrokenMemo.entry = null;
+}
 
 // Stores `generated` as the VAPID pair unless one already exists. Runs under
 // advisory lock (1001, 5) so two concurrent requests can't each generate and
@@ -145,10 +178,17 @@ async function storeVapidKeysIfAbsentInTx(tx: PrismaTxClient, generated: { publi
 export async function getOrCreateVapidPublicKey(): Promise<string> {
   // VAPID keys must never change once subscriptions exist: new keys would
   // invalidate every stored browser subscription.
-  const existing = await getVapidKeysRaw();
+  const { keys: existing, signature } = await readVapidState();
   if (existing) {
-    forgetWarnOnChange(VAPID_UNREADABLE_WARN_KEY); // a repaired pair re-arms the warning below
+    // A repaired pair re-arms the warnings below.
+    forgetWarnOnChange(VAPID_UNREADABLE_WARN_KEY);
+    forgetWarnOnChange(VAPID_PARTIAL_WARN_KEY);
+    vapidBrokenMemo.entry = null;
     return existing.publicKey;
+  }
+  const remembered = vapidBrokenMemo.entry;
+  if (remembered && remembered.signature === signature && Date.now() < remembered.until) {
+    return remembered.publicKey;
   }
 
   const generated = generateVapidKeys();
@@ -159,9 +199,14 @@ export async function getOrCreateVapidPublicKey(): Promise<string> {
       // Leave the stored half intact. Return whatever public key exists so a
       // subscription registered against it still validates; never the freshly
       // generated one (its private half was never stored).
-      console.error("[push] VAPID keypair is incomplete — repair the vapidPublicKey/vapidPrivateKey Settings; web push is disabled until then");
+      // Logged once per state (7b): every vapid-key request lands here.
+      warnOnChange(
+        VAPID_PARTIAL_WARN_KEY,
+        signature,
+        "[push] VAPID keypair is incomplete — repair the vapidPublicKey/vapidPrivateKey Settings; web push is disabled until then",
+      );
       const row = await prisma.setting.findUnique({ where: { key: "vapidPublicKey" } });
-      return row?.value ?? "";
+      return rememberBrokenVapid(signature, row?.value ?? "");
     }
     throw err;
   }
@@ -180,7 +225,7 @@ export async function getOrCreateVapidPublicKey(): Promise<string> {
     "unreadable",
     "[push] VAPID key Settings exist but a value is empty or could not be decrypted — repair vapidPublicKey/vapidPrivateKey (or TOKEN_ENCRYPTION_KEY); web push is disabled until then",
   );
-  return "";
+  return rememberBrokenVapid(signature, "");
 }
 
 // ── iOS (APNs via the central relay) ─────────────────────────────────────────
@@ -476,13 +521,12 @@ export async function sendApnsTestToUser(
     url: "/",
     category: "test",
   }));
-  return Promise.all(
-    subs.map(async (s) => ({
-      endpoint: s.endpoint.slice(0, 28) + "…",
-      label: s.label ?? null,
-      ok: await sendApns(s, payloadFor(s.user)),
-    })),
-  );
+  // sendApns never throws, so the bounded map keeps the per-device shape.
+  return mapLimit(subs, PUSH_FANOUT_CONCURRENCY, async (s) => ({
+    endpoint: s.endpoint.slice(0, 28) + "…",
+    label: s.label ?? null,
+    ok: await sendApns(s, payloadFor(s.user)),
+  }));
 }
 
 // Admin broadcast: "update the app" push to EVERY registered iOS device across

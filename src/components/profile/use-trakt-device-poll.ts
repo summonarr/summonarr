@@ -18,9 +18,11 @@ export type PollEnd = Exclude<PollStep, { kind: "pending" } | { kind: "backoff" 
 // - Nothing is scheduled once the component has unmounted, including by a
 //   start request that resolves after it (`begin` is then a no-op).
 // - The lifetime is COUNTED, never a clock (guardrail 16's lesson): each
-//   scheduled wait is spent from it, so the last poll lands on the expiry and
-//   reports "expired". Request time isn't counted, so the run can end a little
-//   after the real expiry — Trakt then answers "expired" itself.
+//   scheduled wait is spent from it, so the last poll lands on the expiry. That
+//   poll is still SENT — a code approved in its last seconds is exchanged — and
+//   only a "not yet" answer to it reports "expired". Request time isn't
+//   counted, so the run can end a little after the real expiry — Trakt then
+//   answers "expired" itself.
 export function useTraktDevicePoll(onEnd: (step: PollEnd) => void) {
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollGen = useRef(0);
@@ -56,17 +58,13 @@ export function useTraktDevicePoll(onEnd: (step: PollEnd) => void) {
     stopPolling();
     if (!mounted.current) return;
     const gen = pollGen.current;
-    // Never wait past the code's expiry: the last poll lands on it and reports.
+    // Never wait past the code's expiry: the last poll lands on it.
     const delayMs = Math.min(Math.max(intervalSeconds, 2) * 1000, Math.max(pollBudgetMs.current, 0));
     pollBudgetMs.current -= delayMs;
     pollTimer.current = setTimeout(() => void poll(intervalSeconds, gen), delayMs);
   }
 
   async function poll(intervalSeconds: number, gen: number) {
-    if (pollBudgetMs.current <= 0) {
-      onEndRef.current({ kind: "expired" });
-      return;
-    }
     const controller = new AbortController();
     inFlight.current = controller;
     const res = await fetchJson(withBasePath("/api/profile/trakt/device/poll"), {
@@ -76,6 +74,11 @@ export function useTraktDevicePoll(onEnd: (step: PollEnd) => void) {
     if (pollGen.current !== gen) return;
     inFlight.current = null;
     const step = readPollAnswer(res.status, res.ok ? res.data : res.body);
+    // The lifetime is spent and the server still has no grant: no further wait.
+    if ((step.kind === "pending" || step.kind === "backoff") && pollBudgetMs.current <= 0) {
+      onEndRef.current({ kind: "expired" });
+      return;
+    }
     switch (step.kind) {
       case "backoff":
         schedulePoll(backoffSeconds(intervalSeconds));

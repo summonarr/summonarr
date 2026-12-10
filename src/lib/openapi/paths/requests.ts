@@ -329,7 +329,7 @@ export const requestsPaths: OpenApiPaths = {
           SEARCH_JOB,
         ),
         "400": { description: "Invalid season, or the request names an instance that no longer exists" },
-        "403": { description: "Missing MANAGE_REQUESTS" },
+        "403": { description: "Missing MANAGE_REQUESTS, or the request is a navigation from another site (Sec-Fetch-Site: cross-site)" },
         "404": { description: "No such request, or (with `?job=`) the job is gone — expired, another user's, or a restart; search again" },
         "409": { description: "Request not approved/available, or the title is not in the arr" },
         "422": { description: "Instance not configured, or the series' TVDB id can't be resolved" },

@@ -22,8 +22,34 @@ test("grouped: playDuration sorts by the chain's total; the bind slots follow th
   assert.match(dataSql, /ORDER BY b\."total_play_duration" DESC NULLS LAST, b\.chain_id DESC/);
   assert.match(dataSql, /LIMIT \$2 OFFSET \$3/);
   const watched = groupedListSql("", 1, "title", "asc", "false");
-  assert.match(watched.dataSql, /WHERE b\.rn = 1 AND b\.chain_watched = FALSE/);
+  assert.match(watched.dataSql, /FROM chains b\s+WHERE 1=1 AND b\.chain_watched = FALSE/);
   assert.match(watched.countSql, /chain_watched = FALSE/);
+});
+
+// The chains are aggregated narrow and paged BEFORE any whole row is read: the
+// wide columns are fetched by primary key for the page's rows only.
+test("grouped: the page is cut on the narrow per-chain aggregate, and only its rows are read whole", () => {
+  for (const sortBy of ["startedAt", "title", "playDuration", "duration", "source", "platform"] as const) {
+    const sql = groupedListSql("", 1, sortBy, "desc", null).dataSql.replace(/\s+/g, " ");
+    const chains = sql.slice(sql.indexOf("chains AS ("), sql.indexOf("page AS ("));
+    const page = sql.slice(sql.indexOf("page AS ("), sql.indexOf("SELECT h.*"));
+    const widen = sql.slice(sql.indexOf("SELECT h.*"));
+    assert.ok(chains && page && widen, sortBy);
+    assert.doesNotMatch(chains, /h\.\*|OVER \(/, `${sortBy}: no whole row and no window inside the aggregate`);
+    assert.match(chains, /GROUP BY COALESCE\(h\."referenceId", h\.id\)/);
+    assert.match(page, /LIMIT \$1 OFFSET \$2/, `${sortBy}: paged before widening`);
+    assert.doesNotMatch(widen, /LIMIT/);
+    assert.match(widen, /JOIN "PlayHistory" h ON h\.id = b\.rep_id/, "whole rows by primary key");
+    // The same order in the page cut and in the final rows.
+    const order = sortBy === "playDuration" ? "total_play_duration" : sortBy;
+    assert.equal(sql.split(`ORDER BY b."${order}" DESC NULLS LAST, b.chain_id DESC`).length, 3, sortBy);
+  }
+  // The latest segment's value is the sort value; its startedAt is the chain's maximum.
+  assert.match(groupedListSql("", 1, "startedAt", "asc", null).dataSql, /MAX\(h\."startedAt"\) AS "startedAt"/);
+  assert.match(
+    groupedListSql("", 1, "platform", "asc", null).dataSql,
+    /\(array_agg\(h\."platform" ORDER BY h\."startedAt" DESC, h\.id DESC\)\)\[1\] AS "platform"/,
+  );
 });
 
 const baseRow = {

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { requireStepUp } from "@/lib/step-up-auth";
@@ -20,7 +20,12 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
-  if (!checkRateLimit(`discord-link:${session.user.id}`, 5, 10 * 60 * 1000)) {
+  // PEEKED here and spent only once the step-up has passed, below: the web
+  // client's first request never carries the password (and a 2FA account's
+  // second carries no code), so spending here cost two or three hits per code.
+  const limitKey = `discord-link:${session.user.id}`;
+  const limitWindowMs = 10 * 60 * 1000;
+  if (!peekRateLimit(limitKey, 5, limitWindowMs)) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
 
@@ -62,6 +67,12 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // the password and before any code is minted (step-up-second-factor.ts).
   const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: body.secondFactor, context: "discord-link" });
   if (factorDenied) return factorDenied;
+
+  // Spend it, now that this request will mint a code. A concurrent request may
+  // have taken the last slot since the peek.
+  if (!checkRateLimit(limitKey, 5, limitWindowMs)) {
+    return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
+  }
 
   // 16 random bytes = 128 bits (32 hex characters), far too many to guess.
   // Only its SHA-256 is stored: the code itself exists only in this response

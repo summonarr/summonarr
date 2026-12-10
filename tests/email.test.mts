@@ -110,6 +110,7 @@ const {
   notifyAdminsNewIssue,
   notifyAdminsIssueMessageEmail,
   notifyUserRequestAvailableEmail,
+  emailBatch,
   sendTestEmail,
   sendNotificationEmailVerification,
   notifyUserSecurityEventEmail,
@@ -120,11 +121,15 @@ const {
 // and features.ts getFeatureFlags (the FEATURE_KEYS findMany). Missing feature
 // rows fall back to defaults — feature.integration.email defaults ON.
 const settings = new Map<string, string>();
+// How many times the email config itself (the read naming smtpHost) was read.
+let emailConfigReads = 0;
 shadowPrismaModel(prisma, "setting", {
-  findMany: async (args: { where: { key: { in: string[] } } }) =>
-    args.where.key.in
+  findMany: async (args: { where: { key: { in: string[] } } }) => {
+    if (args.where.key.in.includes("smtpHost")) emailConfigReads++;
+    return args.where.key.in
       .filter((k) => settings.has(k))
-      .map((k) => ({ key: k, value: settings.get(k) as string })),
+      .map((k) => ({ key: k, value: settings.get(k) as string }));
+  },
 });
 
 type UserRow = { email: string; notificationEmail: string | null; role: string; permissions: bigint; locale?: string | null };
@@ -743,4 +748,40 @@ test("a Resend refusal whose message is not text reports the status instead", as
   await assert.rejects(() => sendTestEmail("admin@example.com"), (err: Error) => err.message === "Resend send failed (422)");
   respond = reply({ message: "Invalid `to` field" });
   await assert.rejects(() => sendTestEmail("admin@example.com"), /Invalid `to` field/);
+});
+
+test("smtp backend: a per-user fan-out sharing one batch reads the config and resolves the host ONCE; without a batch, once per send", async () => {
+  configureResend({ emailBackend: undefined, resendApiKey: undefined, smtpHost: "smtp.mail.test" });
+  const connects: string[] = [];
+  const guard = (net as unknown as { connect: unknown }).connect;
+  (net as unknown as { connect: unknown }).connect = (opts: { host: string }) => {
+    connects.push(opts.host);
+    throw new Error("connection refused (test)");
+  };
+  const send = (batch?: ReturnType<typeof emailBatch>) =>
+    Promise.all(["a", "b", "c"].map((u) =>
+      notifyUserRequestAvailableEmail({ batch, toEmail: `${u}@example.com`, title: "Dune", mediaType: "MOVIE" })));
+  try {
+    emailConfigReads = 0;
+    // A refused connect is worth repeating, so every send stays owed.
+    assert.deepEqual(await send(emailBatch()), [true, true, true]);
+    assert.equal(emailConfigReads, 1);
+    assert.deepEqual(dnsLookups.filter((h) => h === "smtp.mail.test"), ["smtp.mail.test"]);
+    assert.deepEqual(connects, [DEFAULT_PUBLIC_ADDR, DEFAULT_PUBLIC_ADDR, DEFAULT_PUBLIC_ADDR]);
+
+    // The single-send shape is unchanged: its own read and its own resolution.
+    emailConfigReads = 0;
+    dnsLookups.length = 0;
+    await send();
+    assert.equal(emailConfigReads, 3);
+    assert.equal(dnsLookups.filter((h) => h === "smtp.mail.test").length, 3);
+
+    // A batch on a switched-off transport sends nothing and owes nothing.
+    settings.set("enableUserEmails", "false");
+    connects.length = 0;
+    assert.deepEqual(await send(emailBatch()), [false, false, false]);
+    assert.deepEqual(connects, []);
+  } finally {
+    (net as unknown as { connect: unknown }).connect = guard;
+  }
 });

@@ -12,8 +12,10 @@ import {
   continuingUpdateFields,
   finalizeAbsentSessions,
   forceFinalizeSession,
+  hasStoredPoster,
   lookupSessionPosters,
   posterOf,
+  storedShowTmdbId,
   progressPercentOf,
   resolveMediaServerUserCached,
   stripShowPrefix,
@@ -35,6 +37,8 @@ type ResolvedJellyfinSession = {
   msUserId: string;
   tmdbId: number | null;
   mediaType: "MOVIE" | "TV" | null;
+  // The row already holds this title's poster: no lookup this tick.
+  posterStored: boolean;
 };
 
 // The rows a tick may continue, by the three keys a playback can be found under.
@@ -68,8 +72,8 @@ export async function syncJellyfinSessions(instance: MediaInstanceKey, baseUrl: 
   );
 
   const existing = await prefetchExistingRows(instance, valid, userIds);
-  const resolved = await resolveJellyfinSessions(valid, userIds, instance);
-  const posters = await lookupSessionPosters(resolved);
+  const resolved = await resolveJellyfinSessions(valid, userIds, instance, existing);
+  const posters = await lookupSessionPosters(resolved.filter((r) => !r.posterStored));
 
   // One failing write is skipped, not fatal (see writeEachSession).
   const outcomes = await writeEachSession(
@@ -175,6 +179,7 @@ async function resolveJellyfinSessions(
   valid: readonly JellyfinSessionData[],
   userIds: readonly string[],
   instance: MediaInstanceKey,
+  existing: ExistingJellyfinRows,
 ): Promise<ResolvedJellyfinSession[]> {
   // Bulk prefetch JellyfinLibraryItem for movies whose TMDB id isn't in providerIds.
   const itemIdsNeedingLookup = valid
@@ -212,8 +217,12 @@ async function resolveJellyfinSessions(
     valid, 4, async (s, i): Promise<ResolvedJellyfinSession> => {
       let tmdbId: number | null = null;
       let mediaType: "MOVIE" | "TV" | null = s.itemType === "Episode" ? "TV" : s.itemType === "Movie" ? "MOVIE" : null;
+      // The row this playback is already stored under, by id or live key. The
+      // single-use (user, item) fallback is left to the write step.
+      const row = matchByIdOrKey(existing, instance, s);
       if (s.itemType === "Episode") {
-        tmdbId = await resolveShowTmdbId("jellyfin", s.seriesId, instance);
+        // Once per item: a continuing row already holds the show's id.
+        tmdbId = storedShowTmdbId(row, s.itemId, s.seriesId) ?? await resolveShowTmdbId("jellyfin", s.seriesId, instance);
       } else {
         tmdbId = jellyfinProviderTmdbId(s.providerIds);
         if (tmdbId == null && s.itemId) {
@@ -225,7 +234,8 @@ async function resolveJellyfinSessions(
         }
       }
       // A 0 or NaN id is no id.
-      return { s, msUserId: userIds[i], tmdbId: tmdbId && !Number.isNaN(tmdbId) ? tmdbId : null, mediaType };
+      const resolvedId = tmdbId && !Number.isNaN(tmdbId) ? tmdbId : null;
+      return { s, msUserId: userIds[i], tmdbId: resolvedId, mediaType, posterStored: hasStoredPoster(row, s.itemId, resolvedId, mediaType) };
     },
   );
 }
@@ -241,7 +251,7 @@ type JellyfinTick = {
 async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSession): Promise<SessionWriteOutcome> {
   const { s } = r;
   const sessionId = activeSessionId("jellyfin", tick.instance, s.playSessionId);
-  const existing = matchExistingRow(tick, r, sessionId);
+  const existing = matchExistingRow(tick, r);
 
   if (existing) {
     // The matched row stands for a playback the server reports THIS tick, under
@@ -268,6 +278,18 @@ async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSessi
   return createJellyfinSession(tick, r, sessionId);
 }
 
+// The row a session is stored under by id or by live sessionKey — every match
+// short of the single-use (user, item) fallback.
+function matchByIdOrKey(existing: ExistingJellyfinRows, instance: MediaInstanceKey, s: JellyfinSessionData): ActiveSession | undefined {
+  const sessionId = activeSessionId("jellyfin", instance, s.playSessionId);
+  const altSessionId = s.sessionId && s.sessionId !== s.playSessionId ? activeSessionId("jellyfin", instance, s.sessionId) : null;
+  const { byId, byKey } = existing;
+  return byId.get(sessionId)
+    ?? (altSessionId ? byId.get(altSessionId) : undefined)
+    ?? byKey.get(s.playSessionId)
+    ?? (s.sessionId ? byKey.get(s.sessionId) : undefined);
+}
+
 // An existing row's id may not match the Sessions API's current PlaySessionId or s.Id
 // for the same playback (the id changes, and rows from the old, since-removed Jellyfin
 // webhook were keyed differently). Fall back to (userId, itemId) so we update that row
@@ -278,15 +300,10 @@ async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSessi
 // own — losing that watch entirely. This runs in the synchronous prefix of each
 // write (writeEachSession calls them in order), so the delete is seen by the next
 // session's lookup.
-function matchExistingRow(tick: JellyfinTick, r: ResolvedJellyfinSession, sessionId: string): ActiveSession | undefined {
+function matchExistingRow(tick: JellyfinTick, r: ResolvedJellyfinSession): ActiveSession | undefined {
   const { s } = r;
-  const altSessionId = s.sessionId && s.sessionId !== s.playSessionId ? activeSessionId("jellyfin", tick.instance, s.sessionId) : null;
-  const { byId, byKey, byUserItem } = tick.existing;
-  const idMatch =
-    byId.get(sessionId) ??
-    (altSessionId ? byId.get(altSessionId) : undefined) ??
-    byKey.get(s.playSessionId) ??
-    (s.sessionId ? byKey.get(s.sessionId) : undefined);
+  const { byUserItem } = tick.existing;
+  const idMatch = matchByIdOrKey(tick.existing, tick.instance, s);
   if (idMatch) return idMatch;
   const fallbackKey = `${r.msUserId}:${s.itemId ?? ""}`;
   const fallbackRow = byUserItem.get(fallbackKey);

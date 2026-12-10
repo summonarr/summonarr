@@ -870,6 +870,17 @@ test("search on a SEASON issue with a file of the season left on disk is an Epis
   assert.deepEqual(commands(), [{ name: "EpisodeSearch", episodeIds: [201] }]);
 });
 
+test("the EpisodeSearch ids come from the episode list already read — no per-season episode read", async () => {
+  const token = await mintSession();
+  issueRow = { ...SEASON_ISSUE };
+  assert.equal((await postFiles(token, "issue-1", { instance: "", fileIds: [503], then: "search" })).status, 200);
+  assert.deepEqual(commands(), [{ name: "EpisodeSearch", episodeIds: [201] }]);
+  assert.ok(
+    !calls.some((c) => c.method === "GET" && c.path === "/api/v3/episode" && c.query.get("seasonNumber") !== null),
+    "the series' list read for the replace already names every episode id",
+  );
+});
+
 test("a movie: delete through Radarr, mark the grab, and Radarr's redownload is the search — then search mode is MoviesSearch", async () => {
   const token = await mintSession();
   issueRow = { ...MOVIE_ISSUE };

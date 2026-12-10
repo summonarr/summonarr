@@ -932,7 +932,7 @@ const confirmPost = (q: string) => confirm.POST(new Request(`http://localhost:30
 test("the confirm token is stored HASHED — the raw link value is never the stored key", async () => {
   // The token in the URL IS the credential on an unauthenticated route, so a
   // stolen DB dump must not yield working confirmation links.
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4); // a real token is 64 hex characters
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier("u1", "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   await confirmGet(`?token=${raw}`);
   const looked = opsOf("verificationToken.findUnique").map((o) => o.args as string);
@@ -959,7 +959,7 @@ test("an unknown token is refused on both verbs", async () => {
 test("GET does NOT consume the token — only POST binds", async () => {
   // An email scanner or link preview following the URL must not silently
   // confirm the address; GET only renders the confirm form.
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier("u1", "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   await confirmGet(`?token=${raw}`);
   assert.equal(opsOf("verificationToken.deleteMany").length, 0, "GET must not consume the token");
@@ -970,7 +970,7 @@ test("POST consumes the token FIRST so a double-submit can't re-trigger the bind
   // The bind now checks the scoped updateMany's row count, so the token must
   // belong to a user that actually exists in the fake DB.
   const { userId } = await mintSession();
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier(userId, "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   assert.equal((await confirmPost(`?token=${raw}`)).status, 200);
   assert.ok(opsOf("verificationToken.deleteMany").length > 0, "the token must be single-use");
@@ -981,7 +981,7 @@ test("POST consumes the token FIRST so a double-submit can't re-trigger the bind
 });
 
 test("POST binds only onto a still-active, never-purged row — a link clicked after disable/purge can't restore the address", async () => {
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier("u1", "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   await confirmPost(`?token=${raw}`);
   const where = opsOf("user.updateMany")[0]?.args as Record<string, unknown> | undefined;

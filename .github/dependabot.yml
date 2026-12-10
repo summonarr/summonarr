@@ -108,8 +108,8 @@ updates:
       default-days: 7
 
   # Docker base image bumps for the root Dockerfile (the pinned node:*-alpine
-  # image). The postgres image in the compose files is NOT covered here — the
-  # "docker" ecosystem only reads Dockerfiles.
+  # image). The "docker" ecosystem only reads Dockerfiles; the postgres image
+  # in the compose files is the "docker-compose" entry below.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
@@ -126,5 +126,25 @@ updates:
     # `default-days` ONLY: the semver-*-days keys are npm-style and Dependabot
     # rejects them for this ecosystem. See the npm block's cooldown for the
     # graded version.
+    cooldown:
+      default-days: 7
+
+  # The postgres sidecar image in both compose files (the root local-build one
+  # and docker-container/, the one users deploy). Not covered: the postgres
+  # service containers in ci.yml and e2e.yml, which no ecosystem reads.
+  - package-ecosystem: "docker-compose"
+    directories:
+      - "/"
+      - "/docker-container"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels:
+      - "dependencies"
+      - "docker"
+    # Same floor as the Dockerfile entry. (zizmor:dependabot-cooldown)
+    #
+    # `default-days` ONLY: the semver-*-days keys are npm-style and Dependabot
+    # rejects them for this ecosystem.
     cooldown:
       default-days: 7

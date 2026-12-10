@@ -353,6 +353,7 @@ export const adminFixMatchPaths: OpenApiPaths = {
         "400": { description: "Missing/invalid path, or an invalid serverInstance slug" },
         "401": { description: "Not signed in" },
         "403": { description: "No MANAGE_ISSUES permission (ADMIN and ISSUE_ADMIN hold it)" },
+        "429": { description: "More than 300 thumbnails a minute by this caller (plain-text body; Retry-After: 60)" },
         "500": { description: "A relative path, and that Plex instance is not configured" },
         "502": { description: "Upstream fetch failed or returned a non-image" },
       },

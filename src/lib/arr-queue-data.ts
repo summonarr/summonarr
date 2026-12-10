@@ -401,31 +401,75 @@ const manualImportPath = (downloadId: string) => `/api/v3/manualimport?${new URL
 
 export interface ImportChoice { id: number; name: string }
 
-/** The instance's qualities (in its own weight order) and languages — the editor's dropdowns. */
-async function readQualities(cfg: ArrCfg): Promise<Map<number, { name: string; quality: unknown }>> {
-  const defs = await arrFetch<unknown>(cfg, "/api/v3/qualitydefinition");
+// The editor's dropdowns are the instance's whole /api/v3/qualitydefinition
+// and /api/v3/language, which arrFetch caps only by size, projected (and the
+// qualities sorted) synchronously and sent to the browser. A real instance
+// lists a few dozen of each; at most these many are kept, from a raw list read
+// at most PROJECTION_SCAN_FACTOR times that deep (guardrail 5i).
+export const MAX_IMPORT_QUALITIES = 500;
+export const MAX_IMPORT_LANGUAGES = 500;
+
+type QualityDefinition = { weight?: unknown; title?: unknown; quality: { id?: unknown; name?: unknown } };
+
+/** /api/v3/qualitydefinition → the instance's qualities by id, in its own weight order. */
+export function projectImportQualities(defs: unknown): Map<number, { name: string; quality: unknown }> {
   const out = new Map<number, { name: string; quality: unknown }>();
   if (!Array.isArray(defs)) return out;
-  const sorted = [...(defs as Array<{ weight?: unknown; title?: unknown; quality?: { id?: unknown; name?: unknown } | null } | null>)]
-    .filter((d): d is { weight?: unknown; title?: unknown; quality: { id?: unknown; name?: unknown } } => !!d && !!d.quality && typeof d.quality === "object")
-    .sort((a, b) => (typeof a.weight === "number" ? a.weight : 0) - (typeof b.weight === "number" ? b.weight : 0));
-  for (const d of sorted) {
+  const usable: QualityDefinition[] = [];
+  const seen = new Set<number>();
+  for (let i = 0, n = Math.min(defs.length, MAX_IMPORT_QUALITIES * PROJECTION_SCAN_FACTOR); i < n && usable.length < MAX_IMPORT_QUALITIES; i++) {
+    const d = defs[i] as { weight?: unknown; title?: unknown; quality?: { id?: unknown; name?: unknown } | null } | null;
+    if (!d || !d.quality || typeof d.quality !== "object") continue;
     const id = d.quality.id;
-    if (typeof id !== "number" || !Number.isSafeInteger(id)) continue;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || seen.has(id)) continue;
+    seen.add(id);
+    usable.push(d as QualityDefinition);
+  }
+  usable.sort((a, b) => (typeof a.weight === "number" ? a.weight : 0) - (typeof b.weight === "number" ? b.weight : 0));
+  for (const d of usable) {
+    const id = d.quality.id as number;
     const name = typeof d.title === "string" && d.title ? d.title : typeof d.quality.name === "string" ? d.quality.name : String(id);
     out.set(id, { name: name.slice(0, 100), quality: d.quality });
   }
   return out;
 }
 
-async function readLanguages(cfg: ArrCfg): Promise<Map<number, { id: number; name: string }>> {
-  const langs = await arrFetch<unknown>(cfg, "/api/v3/language");
+/** /api/v3/language → the instance's languages by id. */
+export function projectImportLanguages(langs: unknown): Map<number, { id: number; name: string }> {
   const out = new Map<number, { id: number; name: string }>();
   if (!Array.isArray(langs)) return out;
-  for (const l of langs as Array<{ id?: unknown; name?: unknown } | null>) {
-    if (typeof l?.id === "number" && Number.isSafeInteger(l.id) && typeof l.name === "string") out.set(l.id, { id: l.id, name: l.name.slice(0, 100) });
+  for (let i = 0, n = Math.min(langs.length, MAX_IMPORT_LANGUAGES * PROJECTION_SCAN_FACTOR); i < n && out.size < MAX_IMPORT_LANGUAGES; i++) {
+    const l = langs[i] as { id?: unknown; name?: unknown } | null;
+    if (typeof l?.id !== "number" || !Number.isSafeInteger(l.id) || typeof l.name !== "string" || out.has(l.id)) continue;
+    out.set(l.id, { id: l.id, name: l.name.slice(0, 100) });
   }
   return out;
+}
+
+/**
+ * A series' /api/v3/episode list as the catalog a correction's episode ids are
+ * checked against: at most MAX_TITLE_EPISODES kept, from a bounded read — the
+ * same bounds as the picker's projectImportEpisodes (guardrail 5i).
+ */
+export function projectCatalogEpisodes(eps: unknown): Map<number, QueueEpisode> {
+  const episodes = new Map<number, QueueEpisode>();
+  if (!Array.isArray(eps)) return episodes;
+  for (let i = 0, n = Math.min(eps.length, MAX_TITLE_EPISODES * PROJECTION_SCAN_FACTOR); i < n && episodes.size < MAX_TITLE_EPISODES; i++) {
+    const e = eps[i] as { id?: unknown; seasonNumber?: unknown; episodeNumber?: unknown } | null;
+    if (typeof e?.id === "number" && typeof e.seasonNumber === "number" && typeof e.episodeNumber === "number") {
+      episodes.set(e.id, { seasonNumber: e.seasonNumber, episodeNumber: e.episodeNumber });
+    }
+  }
+  return episodes;
+}
+
+/** The instance's qualities (in its own weight order) and languages — the editor's dropdowns. */
+async function readQualities(cfg: ArrCfg): Promise<Map<number, { name: string; quality: unknown }>> {
+  return projectImportQualities(await arrFetch<unknown>(cfg, "/api/v3/qualitydefinition"));
+}
+
+async function readLanguages(cfg: ArrCfg): Promise<Map<number, { id: number; name: string }>> {
+  return projectImportLanguages(await arrFetch<unknown>(cfg, "/api/v3/language"));
 }
 
 export interface ImportListing {
@@ -533,15 +577,7 @@ async function readCatalogSeries(cfg: ArrCfg, ids: readonly number[]): Promise<M
   const rows = await mapLimit(ids, CATALOG_CONCURRENCY, async (id) => {
     const sr = await orNotFound(arrFetch<{ id?: unknown; title?: unknown }>(cfg, `/api/v3/series/${id}`));
     if (!sr || sr.id !== id) return null;
-    const eps = await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${id}`);
-    const episodes = new Map<number, QueueEpisode>();
-    if (Array.isArray(eps)) {
-      for (const e of eps as Array<{ id?: unknown; seasonNumber?: unknown; episodeNumber?: unknown } | null>) {
-        if (typeof e?.id === "number" && typeof e.seasonNumber === "number" && typeof e.episodeNumber === "number") {
-          episodes.set(e.id, { seasonNumber: e.seasonNumber, episodeNumber: e.episodeNumber });
-        }
-      }
-    }
+    const episodes = projectCatalogEpisodes(await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${id}`));
     return { id, title: typeof sr.title === "string" ? sr.title : String(id), episodes };
   });
   for (const sr of rows) if (sr) series.set(sr.id, sr);

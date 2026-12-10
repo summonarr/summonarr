@@ -624,7 +624,7 @@ async function applyToJellyfin(run: DirectionRun, pendingOnly = false): Promise<
     // The user's OWN played state for exactly this batch's items. Without it a
     // mark could double a PlayCount; try next run. An item Jellyfin doesn't
     // return is left to the mark, whose 404 records it "missing".
-    const states = await getJellyfinUserStates(cfg.url, cfg.apiKey, userId, batch.map((m) => m.id));
+    const states = await getJellyfinUserStates(cfg.url, cfg.apiKey, userId, batch.map((m) => m.id), signal);
     played = new Set<string>();
     for (const [id, s] of states) if (s.played) played.add(id);
   } catch (err) {
@@ -679,7 +679,7 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
     token = await plex.userToken(pair.plexUser.sourceUserId, pair.plexUser.isServerAdmin);
     if (!token) { fail(NO_PLEX_ACCESS); return 0; }
     // The account's OWN played state: already watched → "already", no scrobble.
-    viewCounts = await getPlexViewCounts(cfg.url, token, batch.map((m) => m.id));
+    viewCounts = await getPlexViewCounts(cfg.url, token, batch.map((m) => m.id), signal);
   } catch (err) {
     fail(err);
     return 0;
@@ -738,7 +738,7 @@ async function syncProgress(
     // inProgress filter, since On Deck is one episode per show and a short
     // window); a normal run stays on the cheap resume lists.
     const [jfItems, plexItems] = await Promise.all([
-      getJellyfinInProgress(jfCfg.url, jfCfg.apiKey, jfUser, { full }),
+      getJellyfinInProgress(jfCfg.url, jfCfg.apiKey, jfUser, { full, signal }),
       full
         ? getPlexLibrarySections(plexUrl, userToken, signal).then((sections) => getPlexAllInProgress(plexUrl, userToken, sections, signal))
         : getPlexInProgress(plexUrl, userToken),
@@ -775,8 +775,8 @@ async function syncProgress(
     const plexKeys = plays.flatMap((p) => [...targetIdsFor(p, plexTargets)]);
     const jfIds = plays.flatMap((p) => [...targetIdsFor(p, jfTargets)]);
     const [plexStates, jfStates] = await Promise.all([
-      getPlexUserStates(plexUrl, userToken, plexKeys),
-      getJellyfinUserStates(jfCfg.url, jfCfg.apiKey, jfUser, jfIds),
+      getPlexUserStates(plexUrl, userToken, plexKeys, signal),
+      getJellyfinUserStates(jfCfg.url, jfCfg.apiKey, jfUser, jfIds, signal),
     ]);
     if (signal?.aborted) return;
 
@@ -912,7 +912,14 @@ async function buildMarkTargets<R extends { tmdbId: number; mediaType: string }>
   const lists = new Map<string, EpisodeIdRow[]>();
   await mapLimit([...new Set(shows.flatMap(copiesOf))], APPLY_CONCURRENCY, async (copy) => {
     if (signal?.aborted) return;
-    lists.set(copy, await episodesOf(copy));
+    try {
+      lists.set(copy, await episodesOf(copy));
+    } catch (err) {
+      // The run's signal cut the walk at a page (guardrail 41): stop without
+      // an error of its own. Any other failure is the caller's.
+      if (signal?.aborted) return;
+      throw err;
+    }
   });
   // An aborted read is partial; the caller checks the signal and plans nothing.
   if (signal?.aborted) return { movies, episodes };
@@ -1018,7 +1025,7 @@ class PlexServer {
     if (!p) {
       p = this.config().then((c) => {
         if (!c) throw new Error(PLEX_NOT_CONFIGURED);
-        return getPlexEpisodeKeys(c.url, c.token, showKey);
+        return getPlexEpisodeKeys(c.url, c.token, showKey, this.signal);
       });
       p.catch(() => this.episodes.delete(showKey));
       this.episodes.set(showKey, p);
@@ -1069,7 +1076,7 @@ class JellyfinLookups {
     const key = `${slug}\u0000${seriesId}`;
     let p = this.episodes.get(key);
     if (!p) {
-      p = this.config(slug).then((c) => getJellyfinEpisodeIds(c.url, c.apiKey, seriesId));
+      p = this.config(slug).then((c) => getJellyfinEpisodeIds(c.url, c.apiKey, seriesId, this.signal));
       // A failure is not cached: the next pair (or run) may succeed.
       p.catch(() => this.episodes.delete(key));
       this.episodes.set(key, p);
