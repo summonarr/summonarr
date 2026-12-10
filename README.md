@@ -2,7 +2,7 @@
 
 Self-hosted media request aggregator. Browse TMDB (trending, popular, discover, upcoming), request movies and TV, vote on requests, and file issues. Admins approve requests and auto-fulfill via Radarr/Sonarr. Summonarr ingests Plex and Jellyfin libraries plus play history, so users see availability, active sessions, and watch activity in one place.
 
-> **Status:** v0.41.4 — stable and running in production. Found a problem? See [Feedback](#feedback).
+> **Status:** v0.41.5 — stable and running in production. Found a problem? See [Feedback](#feedback).
 
 ## Install
 
@@ -173,6 +173,23 @@ Please report security issues privately per [`SECURITY.md`](./SECURITY.md). In s
 Summonarr is self-hosted and the developer collects no data. The one server the developer runs is the push relay for iOS notifications, which can't be self-hosted and never sees media titles or usernames (see [APNs relay trust](./docker-container/README.md#apns-relay-trust-ios-push)). The iOS app itself talks only to the server you run and to TMDB's image CDN for artwork. See [`PRIVACY.md`](./PRIVACY.md) for the full policy (also used as the App Store privacy policy URL).
 
 ## Changelog
+
+### v0.41.5
+
+**Changed**
+
+- Faster admin Statistics, play statistics, Wrapped and watch-history pages: fewer statements run at once and repeated scans are folded together. New indexes on issue threads and the watch-sync queues are added automatically on upgrade.
+- The play-history poller no longer re-resolves continuing sessions or rewrites its run record every tick, and session "last seen" writes are throttled.
+
+**Fixed**
+
+- Cross-site requests can no longer start a Radarr/Sonarr release search or import-target listing.
+- The fix-match thumbnail proxy, Discord `/status` and `/request` picks, and the public notification-email confirm link are rate-limited.
+- Release names shown to request managers are capped and masked; a watchlist auto-request from Trakt re-checks the user's permissions and active state first.
+- Editing a user's permissions from an out-of-date view is refused (409) instead of silently undoing a change made meanwhile.
+- A Plex unmatch that times out is no longer reported as "did not land".
+- The calendar warm no longer starves season episode lists.
+- The compose healthcheck ignores `http_proxy`; `create-user` refuses reserved email domains.
 
 ### v0.41.4
 
