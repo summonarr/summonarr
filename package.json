@@ -32,7 +32,7 @@
     "@prisma/client": "^7.10.1",
     "jose": "^6.2.19",
     "next": "16.4.6",
-    "openid-client": "^6.8.9",
+    "openid-client": "^6.9.1",
     "pg": "^8.23.1",
     "prisma": "^7.10.1",
     "react": "^19.3.1",
