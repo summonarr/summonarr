@@ -128,6 +128,45 @@ export async function retryTransientRead<T>(
 }
 
 const ERROR_BODY_MAX_CHARS = 64 * 1024;
+// A UTF-16 code unit is never more than three UTF-8 bytes (a four-byte
+// character is two units), so this many bytes always hold the whole head.
+const ERROR_BODY_MAX_BYTES = ERROR_BODY_MAX_CHARS * 4;
+
+/**
+ * The head of a non-2xx answer's body (validation messages, error pages): at
+ * most ERROR_BODY_MAX_CHARS characters, and the body is READ only that far —
+ * the rest of a proxy's giant error page is cancelled, never downloaded and
+ * decoded just to be cut. A failed read answers the status text.
+ */
+export async function readErrorBodyHead(res: Response): Promise<string> {
+  try {
+    const body = res.body;
+    if (!body) return "";
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (size < ERROR_BODY_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = ERROR_BODY_MAX_BYTES - size;
+      const chunk = value.byteLength > room ? value.subarray(0, room) : value;
+      chunks.push(chunk);
+      size += chunk.byteLength;
+    }
+    // Stops the download; a failed cancel changes nothing that was read.
+    if (size >= ERROR_BODY_MAX_BYTES) await reader.cancel().catch(() => {});
+    const bytes = new Uint8Array(size);
+    let at = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, at);
+      at += chunk.byteLength;
+    }
+    const text = new TextDecoder().decode(bytes);
+    return text.length > ERROR_BODY_MAX_CHARS ? text.slice(0, ERROR_BODY_MAX_CHARS) : text;
+  } catch {
+    return res.statusText;
+  }
+}
 
 async function arrRequest(cfg: ArrCfg, path: string, options: ArrFetchOptions): Promise<Response> {
   const { signal, method, body } = options;
@@ -143,11 +182,11 @@ async function arrRequest(cfg: ArrCfg, path: string, options: ArrFetchOptions): 
     });
   const res = isRetryableRead(options) ? await retryTransientRead(send, { signal }) : await send();
   if (!res.ok) {
-    const text = await res.text().catch(() => res.statusText);
-    if (!options.quietErrors) console.error(`[arr] ${sanitizeForLog(path)} → ${res.status}`);
     // Only the head is ever read (validation messages, error pages): a proxy's
-    // giant error page must not stay alive on the error.
-    throw new ArrResponseError(res.status, text.length > ERROR_BODY_MAX_CHARS ? text.slice(0, ERROR_BODY_MAX_CHARS) : text);
+    // giant error page is neither downloaded whole nor kept alive on the error.
+    const text = await readErrorBodyHead(res);
+    if (!options.quietErrors) console.error(`[arr] ${sanitizeForLog(path)} → ${res.status}`);
+    throw new ArrResponseError(res.status, text);
   }
   return res;
 }

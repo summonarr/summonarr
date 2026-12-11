@@ -1,5 +1,7 @@
 // "Wrapped" — a person's year in review, over the same id SET as their stats.
 import { prisma } from "./prisma";
+import { coalesce } from "./concurrency";
+import { activityGeneration } from "./play-history-cache";
 import { getStatsTimeZone } from "./stats-time-zone-data";
 import { zonedMidnightSql } from "./stats-time-zone";
 import { round1, runCapped } from "./play-history-aggregate";
@@ -45,14 +47,23 @@ export interface WrappedBundle {
 export async function getPlayYearsForServerUsers(ids: string[], timeZone?: string): Promise<number[]> {
   if (ids.length === 0) return [];
   const zone = timeZone ?? (await getStatsTimeZone());
-  const { idIn, refs, params } = idScope(ids, zone);
-  const rows = await prisma.$queryRawUnsafe<{ y: number }[]>(
-    `SELECT DISTINCT EXTRACT(YEAR FROM ${localStartedAt(refs[0])})::int AS y
-     FROM "PlayHistory" WHERE "mediaServerUserId" IN (${idIn}) AND watched
-     ORDER BY y DESC`,
-    ...params,
-  );
-  return rows.map((r) => r.y);
+  return coalesce(sharedLoadKey("years", ids, zone), async () => {
+    const { idIn, refs, params } = idScope(ids, zone);
+    const rows = await prisma.$queryRawUnsafe<{ y: number }[]>(
+      `SELECT DISTINCT EXTRACT(YEAR FROM ${localStartedAt(refs[0])})::int AS y
+       FROM "PlayHistory" WHERE "mediaServerUserId" IN (${idIn}) AND watched
+       ORDER BY y DESC`,
+      ...params,
+    );
+    return rows.map((r) => r.y);
+  });
+}
+
+// The key concurrent identical loads meet on. It carries the activity
+// generation, so a load after a finalize never joins a computation from before
+// it (guardrail 19b); nothing is kept once a load settles.
+function sharedLoadKey(what: string, ids: readonly string[], zone: string): string {
+  return `play-history:wrapped-${what}:${activityGeneration()}:${zone}:${JSON.stringify([...ids].sort())}`;
 }
 
 // Hours of the watched plays matching `filter` (an SQL predicate ANDed with watched).
@@ -63,8 +74,13 @@ const watchedHours = (filter = "") => hoursOf(`SUM("playDuration") FILTER (WHERE
 // every query is scoped by the shared `scope` predicate ($ids…, then the year's
 // first day, the next year's first day and the zone). The bounds are the zone's
 // midnights as stored-UTC instants, so the bare column still uses its indexes.
+// Concurrent loads of one (id set, year, zone) share one fan-out.
 export async function getWrappedForServerUsers(ids: string[], year: number, timeZone?: string): Promise<WrappedBundle> {
   const zone = timeZone ?? (await getStatsTimeZone());
+  return coalesce(`${sharedLoadKey("year", ids, zone)}:${year}`, () => computeWrapped(ids, year, zone));
+}
+
+async function computeWrapped(ids: string[], year: number, zone: string): Promise<WrappedBundle> {
   // IN (NULL) on an empty list: matches nothing instead of the "IN ()" syntax error.
   const { idIn, refs: [y1, y2, z], params: binds } = idScope(ids, `${year}-01-01`, `${year + 1}-01-01`, zone);
   const local = localStartedAt(z);
@@ -72,19 +88,22 @@ export async function getWrappedForServerUsers(ids: string[], year: number, time
 
   // At most STATS_STATEMENT_CONCURRENCY in flight, like every aggregate fan-out (guardrail 31).
   const r = await runCapped({
-    totals: () => prisma.$queryRawUnsafe<{ plays: number; hours: number; titles: number }[]>(
+    // Every un-grouped figure of the year in ONE pass over its rows: the
+    // totals, the movie/TV split and the completion counts.
+    totals: () => prisma.$queryRawUnsafe<{
+      plays: number; hours: number; titles: number;
+      movie_titles: number; movie_hours: number; shows: number; episodes: number; tv_hours: number;
+      total: number;
+    }[]>(
       `SELECT COUNT(*) FILTER (WHERE watched)::int AS plays,
               ${watchedHours()} AS hours,
-              COUNT(DISTINCT COALESCE("tmdbId"::text || ':' || COALESCE("mediaType"::text, ''), lower("title"))) FILTER (WHERE watched)::int AS titles
-       FROM "PlayHistory" WHERE ${scope}`,
-      ...binds,
-    ),
-    split: () => prisma.$queryRawUnsafe<{ movie_titles: number; movie_hours: number; shows: number; episodes: number; tv_hours: number }[]>(
-      `SELECT COUNT(DISTINCT COALESCE("tmdbId"::text, lower("title"))) FILTER (WHERE "mediaType" = 'MOVIE' AND watched)::int AS movie_titles,
+              COUNT(DISTINCT COALESCE("tmdbId"::text || ':' || COALESCE("mediaType"::text, ''), lower("title"))) FILTER (WHERE watched)::int AS titles,
+              COUNT(DISTINCT COALESCE("tmdbId"::text, lower("title"))) FILTER (WHERE "mediaType" = 'MOVIE' AND watched)::int AS movie_titles,
               ${watchedHours(`"mediaType" = 'MOVIE' AND `)} AS movie_hours,
               COUNT(DISTINCT COALESCE("tmdbId"::text, lower("title"))) FILTER (WHERE "mediaType" = 'TV' AND watched)::int AS shows,
               COUNT(*) FILTER (WHERE "mediaType" = 'TV' AND watched)::int AS episodes,
-              ${watchedHours(`"mediaType" = 'TV' AND `)} AS tv_hours
+              ${watchedHours(`"mediaType" = 'TV' AND `)} AS tv_hours,
+              COUNT(*)::int AS total
        FROM "PlayHistory" WHERE ${scope}`,
       ...binds,
     ),
@@ -126,10 +145,6 @@ export async function getWrappedForServerUsers(ids: string[], year: number, time
        FROM "PlayHistory" WHERE ${scope} AND watched ORDER BY "playDuration" DESC, "startedAt" ASC, "id" ASC LIMIT 1`,
       ...binds,
     ),
-    completion: () => prisma.$queryRawUnsafe<{ watched: number; total: number }[]>(
-      `SELECT COUNT(*) FILTER (WHERE watched)::int AS watched, COUNT(*)::int AS total FROM "PlayHistory" WHERE ${scope}`,
-      ...binds,
-    ),
     platform: () => prisma.$queryRawUnsafe<{ v: string; c: number }[]>(
       // A blank value (some clients send "") is no answer — it must not win the
       // top slot over a real name.
@@ -145,7 +160,6 @@ export async function getWrappedForServerUsers(ids: string[], year: number, time
   });
 
   const totals = r.totals[0];
-  const split = r.split[0];
   const day = r.day[0];
   const month = r.month[0];
   const long = r.longest[0];
@@ -156,8 +170,8 @@ export async function getWrappedForServerUsers(ids: string[], year: number, time
       hours: round1(totals?.hours ?? 0),
       titles: totals?.titles ?? 0,
     },
-    movies: { titles: split?.movie_titles ?? 0, hours: round1(split?.movie_hours ?? 0) },
-    tv: { shows: split?.shows ?? 0, episodes: split?.episodes ?? 0, hours: round1(split?.tv_hours ?? 0) },
+    movies: { titles: totals?.movie_titles ?? 0, hours: round1(totals?.movie_hours ?? 0) },
+    tv: { shows: totals?.shows ?? 0, episodes: totals?.episodes ?? 0, hours: round1(totals?.tv_hours ?? 0) },
     topTitles: r.top.map((t) => ({
       title: t.title,
       tmdbId: t.tmdbId,
@@ -180,7 +194,8 @@ export async function getWrappedForServerUsers(ids: string[], year: number, time
           startedAt: long.startedAt.toISOString(),
         }
       : null,
-    completion: { watched: r.completion[0]?.watched ?? 0, total: r.completion[0]?.total ?? 0 },
+    // completion.watched is the same count as totals.plays: the year's watched plays.
+    completion: { watched: totals?.plays ?? 0, total: totals?.total ?? 0 },
     topPlatform: r.platform[0]?.v ?? null,
     topDevice: r.device[0]?.v ?? null,
   };

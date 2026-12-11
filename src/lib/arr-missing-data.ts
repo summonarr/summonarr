@@ -19,7 +19,7 @@ import {
   missingMovie,
   missingMovieListing,
   missingSeriesListing,
-  planCutoffSearch,
+  cutoffSearchPlan,
   planSeriesSearch,
   qualityProfileInfo,
   type CutoffMovie,
@@ -38,6 +38,8 @@ import {
 // The object rows of an arr list. The pure rules read fields off every row, so a
 // null or scalar entry in a hostile or broken answer is dropped here, once,
 // instead of throwing out of whichever rule meets it first.
+const rowsBeyond = (rows: unknown, maxRead: number): boolean => Array.isArray(rows) && rows.length > maxRead;
+
 function recordRows<T>(rows: unknown, maxRead = Infinity): T[] {
   const out: T[] = [];
   if (!Array.isArray(rows)) return out;
@@ -412,10 +414,10 @@ export class NothingToUpgradeError extends Error {}
 // Radarr/Sonarr say is below cutoff right now, re-judged live (a row whose file
 // was upgraded since the page loaded is refused, not searched again).
 // Radarr: MoviesSearch for the movie. Sonarr: one EpisodeSearch for the
-// monitored episodes whose file is below cutoff — planCutoffSearch.
+// monitored episodes whose file is below cutoff — cutoffSearchPlan.
 export async function searchCutoff(service: MissingService, instance: string, arrId: number): Promise<MissingSearchResult> {
-  const { commands, seasons, episodes } = await searchCutoffTracked(service, instance, arrId);
-  return { commands, seasons, episodes };
+  const { commands, seasons, episodes, partial } = await searchCutoffTracked(service, instance, arrId);
+  return partial ? { commands, seasons, episodes, partial } : { commands, seasons, episodes };
 }
 
 /**
@@ -436,11 +438,16 @@ export async function searchCutoffTracked(service: MissingService, instance: str
     arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${arrId}`),
     arrFetch<unknown>(cfg, `/api/v3/episodefile?seriesId=${arrId}`),
   ]);
-  const ids = planCutoffSearch(
-    recordRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes),
-    recordRows<SonarrEpisodeFileRow>(files),
+  // Both lists are read a bounded prefix deep, like the Missing search's (guardrail 5i).
+  const plan = cutoffSearchPlan(
+    recordRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes, MAX_EPISODE_ROWS_READ),
+    recordRows<SonarrEpisodeFileRow>(files, MAX_EPISODE_ROWS_READ),
   );
+  const ids = plan.episodeIds;
   if (ids.length === 0) throw new NothingToUpgradeError();
   const queued = [await postArrCommand(cfg, { name: "EpisodeSearch", episodeIds: ids })];
-  return { commands: 1, seasons: [], episodes: ids.length, commandIds: commandIdsOf(queued) };
+  // A list longer than what was read, or a plan the cap cut, searched only in part.
+  const cut = plan.truncated === true || rowsBeyond(episodes, MAX_EPISODE_ROWS_READ) || rowsBeyond(files, MAX_EPISODE_ROWS_READ);
+  const answer = { commands: 1, seasons: [], episodes: ids.length, commandIds: commandIdsOf(queued) };
+  return cut ? { ...answer, partial: true } : answer;
 }

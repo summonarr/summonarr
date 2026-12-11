@@ -133,10 +133,20 @@ export function RequestThread({
     }
   }
 
+  // The ids on screen, for a live event naming a comment already shown.
+  const shownIdsRef = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    shownIdsRef.current = new Set(comments.map((c) => c.id));
+  }, [comments]);
+
   useLiveEvents(
     useCallback(
       (event) => {
         if (event.type !== "request:comment" || event.requestId !== requestId) return;
+        // Already held (the viewer's own send, appended from its POST answer,
+        // or a comment a reload returned): nothing new to read or count, so
+        // the whole thread is not fetched again for its own echo.
+        if (event.commentId && shownIdsRef.current.has(event.commentId)) return;
         if (open) void load(undefined, { silent: true });
         else setCount((c) => c + 1);
       },

@@ -1383,22 +1383,24 @@ export async function getPersonDetails(id: number): Promise<PersonDetails> {
   // v3: credits are deduped per (mediaType, id) — v2 rows can still carry one
   // entry per character, which collide under person-view's `${mediaType}-${id}` key.
   const key = `person:v3:${id}`;
-  const cached = await getCache<PersonDetails>(key);
-  if (cached) return cached;
+  return coalesce(key, async (): Promise<PersonDetails> => {
+    const cached = await getCache<PersonDetails>(key);
+    if (cached) return cached;
 
-  const r = await tmdbFetch<RawPerson>(`/person/${id}`, { append_to_response: "combined_credits" });
-  const result: PersonDetails = {
-    id: r.id, name: r.name ?? "", profilePath: r.profile_path ?? null,
-    knownForDepartment: r.known_for_department ?? "",
-    biography: r.biography ?? "",
-    birthday: r.birthday ?? null,
-    deathday: r.deathday ?? null,
-    placeOfBirth: r.place_of_birth ?? null,
-    credits: personCredits(r.combined_credits?.cast),
-  };
+    const r = await tmdbFetch<RawPerson>(`/person/${id}`, { append_to_response: "combined_credits" });
+    const result: PersonDetails = {
+      id: r.id, name: r.name ?? "", profilePath: r.profile_path ?? null,
+      knownForDepartment: r.known_for_department ?? "",
+      biography: r.biography ?? "",
+      birthday: r.birthday ?? null,
+      deathday: r.deathday ?? null,
+      placeOfBirth: r.place_of_birth ?? null,
+      credits: personCredits(r.combined_credits?.cast),
+    };
 
-  await setCache(key, result, TTL.PERSON);
-  return result;
+    await setCache(key, result, TTL.PERSON);
+    return result;
+  });
 }
 
 // `language` is a TMDB language tag (tmdbLanguageFor) — omitted, the list is
@@ -1414,18 +1416,20 @@ export async function getTVGenres(language?: string | null): Promise<Genre[]> {
 
 async function getGenres(type: "movie" | "tv", language?: string | null): Promise<Genre[]> {
   const key = `genres:${type}${language ? `:${language}` : ""}`;
-  const cached = await getCache<Genre[]>(key);
-  if (cached) return cached;
+  return coalesce(key, async (): Promise<Genre[]> => {
+    const cached = await getCache<Genre[]>(key);
+    if (cached) return cached;
 
-  const r = await tmdbFetch<{ genres?: unknown }>(`/genre/${type}/list`, language ? { language } : {});
-  // A 200 without a usable genres list is served as empty and never cached: a
-  // cached undefined read back as a miss on every call, a cached [] would hide
-  // the filters for the whole TTL.
-  const genres = Array.isArray(r.genres)
-    ? (r.genres as Genre[]).filter((g) => g && typeof g.id === "number" && typeof g.name === "string")
-    : [];
-  if (genres.length > 0) await setCache(key, genres, TTL.GENRES);
-  return genres;
+    const r = await tmdbFetch<{ genres?: unknown }>(`/genre/${type}/list`, language ? { language } : {});
+    // A 200 without a usable genres list is served as empty and never cached: a
+    // cached undefined read back as a miss on every call, a cached [] would hide
+    // the filters for the whole TTL.
+    const genres = Array.isArray(r.genres)
+      ? (r.genres as Genre[]).filter((g) => g && typeof g.id === "number" && typeof g.name === "string")
+      : [];
+    if (genres.length > 0) await setCache(key, genres, TTL.GENRES);
+    return genres;
+  });
 }
 
 // ── Localized TMDB content ──────────────────────────────────────────────────
@@ -1534,6 +1538,13 @@ export async function fetchTitleTranslations(mediaType: MediaType, id: number): 
   return out;
 }
 
+// Only the declared fields: TMDB also sends a per-country priority map on
+// every provider, which would be cached and serialised to the browser on every
+// browse render for nothing.
+function watchProviderFields(p: WatchProvider): WatchProvider {
+  return { provider_id: p.provider_id, provider_name: p.provider_name, logo_path: p.logo_path };
+}
+
 export async function getWatchProviders(type: "movie" | "tv", region = "US"): Promise<WatchProvider[]> {
   // Canonicalize region to a 2-letter ISO code (uppercased) at the source. The
   // movies/tv pages pass sp.watchRegion straight through here (unlike the discover
@@ -1542,22 +1553,27 @@ export async function getWatchProviders(type: "movie" | "tv", region = "US"): Pr
   // calls and land raw in the watch_region query param. Junk → default "US".
   const canonRegion = /^[A-Za-z]{2}$/.test(region) ? region.toUpperCase() : "US";
   const key = `watchproviders:${type}:${canonRegion}`;
-  const cached = await getCache<WatchProvider[]>(key);
-  if (cached) return cached;
+  return coalesce(key, async (): Promise<WatchProvider[]> => {
+    const cached = await getCache<WatchProvider[]>(key);
+    // Projected on the way out too: a row cached before the projection still
+    // holds TMDB's extra fields.
+    if (cached) return cached.map(watchProviderFields);
 
-  const r = await tmdbFetch<{ results?: unknown }>(
-    `/watch/providers/${type}`,
-    { watch_region: canonRegion },
-  );
-  // An entry without a name or logo is dropped rather than thrown on (the sort
-  // reads the name).
-  const providers = (Array.isArray(r.results) ? (r.results as WatchProvider[]) : [])
-    .filter((p) => p && p.logo_path && typeof p.provider_name === "string")
-    .sort((a, b) => a.provider_name.localeCompare(b.provider_name));
+    const r = await tmdbFetch<{ results?: unknown }>(
+      `/watch/providers/${type}`,
+      { watch_region: canonRegion },
+    );
+    // An entry without a name or logo is dropped rather than thrown on (the sort
+    // reads the name).
+    const providers = (Array.isArray(r.results) ? (r.results as WatchProvider[]) : [])
+      .filter((p) => p && p.logo_path && typeof p.provider_name === "string")
+      .map(watchProviderFields)
+      .sort((a, b) => a.provider_name.localeCompare(b.provider_name));
 
-  // An empty list is a degenerate answer, not a region with no providers.
-  if (providers.length > 0) await setCache(key, providers, TTL.GENRES);
-  return providers;
+    // An empty list is a degenerate answer, not a region with no providers.
+    if (providers.length > 0) await setCache(key, providers, TTL.GENRES);
+    return providers;
+  });
 }
 
 // Both top-rated lists, through the one paged-list loader.
@@ -1677,23 +1693,25 @@ export async function getSuggestionsResult(type: "movie" | "tv", id: number): Pr
 
 export async function getMovieCollection(collectionId: number): Promise<TmdbMedia[]> {
   const key = `collection:${collectionId}`;
-  // ?.length (not truthiness): an already-pinned empty row heals on the next
-  // read instead of serving [] for the rest of its 7-day TTL.
-  const cached = await getCache<TmdbMedia[]>(key);
-  if (cached?.length) return cached;
+  return coalesce(key, async (): Promise<TmdbMedia[]> => {
+    // ?.length (not truthiness): an already-pinned empty row heals on the next
+    // read instead of serving [] for the rest of its 7-day TTL.
+    const cached = await getCache<TmdbMedia[]>(key);
+    if (cached?.length) return cached;
 
-  const r = await tmdbFetch<{ id: number; parts?: RawMovie[] }>(`/collection/${collectionId}`);
-  // parts can be absent on a degraded response — every sibling helper guards
-  // its results array; an unguarded .filter threw here. And never cache an
-  // empty result: a transient empty would suppress the collection row for the
-  // full DETAILS TTL (the searchMulti/suggestions convention).
-  const result = (r.parts ?? [])
-    .filter((p) => p.id != null && p.id > 0 && p.poster_path)
-    .sort((a, b) => (a.release_date ?? "").localeCompare(b.release_date ?? ""))
-    .map(normalizeMovie);
+    const r = await tmdbFetch<{ id: number; parts?: RawMovie[] }>(`/collection/${collectionId}`);
+    // parts can be absent on a degraded response — every sibling helper guards
+    // its results array; an unguarded .filter threw here. And never cache an
+    // empty result: a transient empty would suppress the collection row for the
+    // full DETAILS TTL (the searchMulti/suggestions convention).
+    const result = (r.parts ?? [])
+      .filter((p) => p.id != null && p.id > 0 && p.poster_path)
+      .sort((a, b) => (a.release_date ?? "").localeCompare(b.release_date ?? ""))
+      .map(normalizeMovie);
 
-  if (result.length > 0) await setCache(key, result, TTL.DETAILS);
-  return result;
+    if (result.length > 0) await setCache(key, result, TTL.DETAILS);
+    return result;
+  });
 }
 
 export interface PagedResult {
@@ -1717,20 +1735,23 @@ async function loadResultPage<R extends { id: number }>(
   page: number,
   normalize: (r: R) => TmdbMedia,
 ): Promise<PagedResult> {
-  const cached = await getCache<PagedResult>(key);
-  if (cached) return cached;
+  // Concurrent cold callers share one TMDB call, cache write and core sync.
+  return coalesce(key, async (): Promise<PagedResult> => {
+    const cached = await getCache<PagedResult>(key);
+    if (cached) return cached;
 
-  const r = await tmdbFetch<PagedResponse<R>>(path, { ...params, page: String(page) });
-  const result: PagedResult = {
-    items: (Array.isArray(r.results) ? r.results : []).filter((item) => item && item.id != null && item.id > 0).map(normalize),
-    totalPages: totalPagesOf(r.total_pages, page),
-  };
-  // Don't cache an empty page — a transiently-empty/erroring upstream response
-  // would otherwise suppress real results for the full DISCOVER TTL (mirrors
-  // searchMulti's negative-cache guard).
-  if (result.items.length > 0) await setCache(key, result, TTL.DISCOVER);
-  syncTmdbMediaCore(result.items).catch((err) => console.error("[tmdb] TmdbMediaCore sync failed:", err));
-  return result;
+    const r = await tmdbFetch<PagedResponse<R>>(path, { ...params, page: String(page) });
+    const result: PagedResult = {
+      items: (Array.isArray(r.results) ? r.results : []).filter((item) => item && item.id != null && item.id > 0).map(normalize),
+      totalPages: totalPagesOf(r.total_pages, page),
+    };
+    // Don't cache an empty page — a transiently-empty/erroring upstream response
+    // would otherwise suppress real results for the full DISCOVER TTL (mirrors
+    // searchMulti's negative-cache guard).
+    if (result.items.length > 0) await setCache(key, result, TTL.DISCOVER);
+    syncTmdbMediaCore(result.items).catch((err) => console.error("[tmdb] TmdbMediaCore sync failed:", err));
+    return result;
+  });
 }
 
 export async function getPopularMoviesPage(page: number): Promise<PagedResult> {
@@ -1814,7 +1835,9 @@ function sanitizeDiscoverFilters(filters: DiscoverFilters): DiscoverFilters {
   let minRating: string | undefined;
   if (filters.minRating) {
     const n = parseFloat(filters.minRating);
-    minRating = isNaN(n) ? undefined : String(Math.min(10, Math.max(0, n)));
+    // One decimal place: the filter offers whole and half steps, and full float
+    // precision would let 7.1, 7.10000001, … each mint a row and a TMDB call.
+    minRating = isNaN(n) ? undefined : String(Math.round(Math.min(10, Math.max(0, n)) * 10) / 10);
   }
   const normYear = (v: string | undefined): string | undefined => {
     if (!v) return undefined;

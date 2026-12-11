@@ -469,6 +469,8 @@ async function importJellyfinServer(slug: string, everyone: boolean, signal: Abo
   if (identities.length === 0) return;
 
   // One user at a time: these are small requests and the point is to stay light.
+  // The HTTP status the PREVIOUS identity's read failed with, null after a success.
+  let lastFailedStatus: number | null = null;
   for (const identity of identities) {
     if (signal.aborted) {
       result.aborted = true;
@@ -476,14 +478,35 @@ async function importJellyfinServer(slug: string, everyone: boolean, signal: Abo
     }
     try {
       if (!(await importJellyfinIdentity(url, apiKey, slug, identity, isLinked(identity, subjects), signal, result))) return;
+      lastFailedStatus = null;
     } catch (err) {
       // An unreachable server would fail every identity the same way: that is
       // the SERVER's failure, counted and logged once by the run (guardrail 7b).
       if (isTransportFailure(err)) throw err;
+      // So is a refused API key, and a 5xx/429 the next identity gets too: one
+      // doomed request and one log line per user otherwise.
+      const status = httpStatusOf(err);
+      if (isServerWideStatus(status, lastFailedStatus)) throw err;
+      lastFailedStatus = status;
       result.failedIdentities++;
       console.error(`[server-history] Jellyfin history read failed for server user ${identity.id}: ${errorText(err)}`);
     }
   }
+}
+
+function httpStatusOf(err: unknown): number | null {
+  const status = (err as { status?: unknown } | null)?.status;
+  return typeof status === "number" && Number.isInteger(status) ? status : null;
+}
+
+// The API key is the server's own, so a 401/403 is the same answer for every
+// user. A 5xx or 429 may be one user's bad data, so it counts as the server's
+// only when two identities in a row get it. A 400/404 names one user (an id
+// the server no longer has) and stays that identity's failure.
+function isServerWideStatus(status: number | null, previous: number | null): boolean {
+  if (status === null) return false;
+  if (status === 401 || status === 403) return true;
+  return (status >= 500 || status === 429) && status === previous;
 }
 
 function isTransportFailure(err: unknown): boolean {

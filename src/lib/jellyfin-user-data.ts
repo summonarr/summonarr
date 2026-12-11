@@ -288,8 +288,11 @@ export async function getJellyfinInProgress(
   baseUrl: string,
   apiKey: string,
   userId: string,
-  opts: { full?: boolean } = {},
+  opts: { full?: boolean; signal?: AbortSignal } = {},
 ): Promise<JellyfinItemProgress[]> {
+  // An aborted signal ends the walk at its next page and RETURNS the partial
+  // list (guardrail 41): the caller checks the signal and uses none of it.
+  if (opts.signal?.aborted) return [];
   const max = opts.full ? JELLYFIN_FULL_PROGRESS_MAX : JELLYFIN_PROGRESS_MAX;
   const out: JellyfinItemProgress[] = [];
   await walkJellyfinSequential(
@@ -301,7 +304,7 @@ export async function getJellyfinInProgress(
         const p = parseJellyfinItemProgress(raw);
         if (p) out.push(p);
       }
-      return out.length >= max ? STOP_PAGING : undefined;
+      return out.length >= max || opts.signal?.aborted === true ? STOP_PAGING : undefined;
     },
   );
   return out;
@@ -368,12 +371,15 @@ const ItemsEnvelope = v.object({ Items: v.array(v.unknown()) });
 
 /**
  * itemId → that item's progress AS SEEN BY the user; absent = gone. An answer
- * that isn't a QueryResult is a failed read, never "every item is gone".
+ * that isn't a QueryResult is a failed read, never "every item is gone". An
+ * aborted `signal` stops the read before its next chunk and RETURNS what was
+ * read (guardrail 41): the caller checks the signal and uses none of it.
  */
-export async function getJellyfinUserStates(baseUrl: string, apiKey: string, userId: string, ids: readonly string[]): Promise<Map<string, JellyfinItemProgress>> {
+export async function getJellyfinUserStates(baseUrl: string, apiKey: string, userId: string, ids: readonly string[], signal?: AbortSignal): Promise<Map<string, JellyfinItemProgress>> {
   const valid = [...new Set(ids.filter((id) => /^[A-Za-z0-9-]{1,64}$/.test(id)))];
   const out = new Map<string, JellyfinItemProgress>();
   for (let i = 0; i < valid.length; i += JELLYFIN_IDS_CHUNK) {
+    if (signal?.aborted) break;
     const chunk = valid.slice(i, i + JELLYFIN_IDS_CHUNK);
     const res = await safeFetchAdminConfigured(
       jellyfinItemsUrl(baseUrl, [

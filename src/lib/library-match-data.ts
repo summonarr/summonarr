@@ -102,7 +102,7 @@ type ServerSelection = Set<string> | undefined;
 
 /**
  * One server's movie and show listing, or null when it isn't configured. The
- * signal reaches the Plex walk, so an abort stops it mid-listing (it rejects,
+ * signal reaches the Plex and Jellyfin walks, so an abort stops either mid-listing (it rejects,
  * and the caller takes the source-failed path).
  */
 async function listServerInstance(
@@ -117,8 +117,8 @@ async function listServerInstance(
   }
   const cfg = await getJellyfinConfig(slug);
   if (!cfg.url || !cfg.apiKey) return null;
-  const movies = await listJellyfinMatchEntries(cfg.url, cfg.apiKey, slug, "MOVIE", selected);
-  return movies.concat(await listJellyfinMatchEntries(cfg.url, cfg.apiKey, slug, "TV", selected));
+  const movies = await listJellyfinMatchEntries(cfg.url, cfg.apiKey, slug, "MOVIE", selected, signal);
+  return movies.concat(await listJellyfinMatchEntries(cfg.url, cfg.apiKey, slug, "TV", selected, signal));
 }
 
 const SERVER_LABEL: Record<MatchServer, string> = { plex: "Plex", jellyfin: "Jellyfin" };

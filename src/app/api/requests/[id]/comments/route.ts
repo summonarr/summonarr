@@ -142,7 +142,7 @@ export const POST = withAuth(async (req, { params }: RouteContext, session) => {
     return NextResponse.json({ error: t("apiUser.common.notFound") }, { status: 404 });
   }
 
-  emitSSE({ type: "request:comment", requestId: id, userId: request.requestedBy });
+  emitSSE({ type: "request:comment", requestId: id, commentId: comment.id, userId: request.requestedBy });
 
   // Post-commit, so the swallowing variant (guardrail 26). Ids and the title only —
   // the comment body is user text and stays out of the audit trail. The requester is

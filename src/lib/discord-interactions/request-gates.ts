@@ -37,6 +37,24 @@ export async function loadDiscordRequestSettings(): Promise<DiscordRequestSettin
   };
 }
 
+export interface DiscordCommandSettings extends DiscordRequestSettings {
+  // `discordWelcomeChannelId`: the channel /link is confined to, when set.
+  welcomeChannelId: string | null;
+}
+
+/** What every slash command reads before it is dispatched, in ONE query. */
+export async function loadDiscordCommandSettings(): Promise<DiscordCommandSettings> {
+  const rows = await prisma.setting.findMany({
+    where: { key: { in: ["discordWelcomeChannelId", "discordRequireLinkedAccount", "discordAutoApproveRoles"] } },
+  });
+  const setting = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    welcomeChannelId: setting.get("discordWelcomeChannelId")?.trim() || null,
+    requireLinked: setting.get("discordRequireLinkedAccount") === "true",
+    autoApproveRoles: parseAutoApproveRoles(setting.get("discordAutoApproveRoles")),
+  };
+}
+
 /**
  * Whether maintenance refuses a Discord user's write. The web's rule
  * (maintenance.ts): the ADMIN bit of their linked, active account bypasses it,

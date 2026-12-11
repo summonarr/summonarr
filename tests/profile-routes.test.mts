@@ -1266,7 +1266,7 @@ const confirmPost = (q: string) =>
   confirm.POST(new Request(`http://localhost:3000/api/profile/notification-email/confirm${q}`, { method: "POST" }));
 
 test("confirm GET repeats the email's 'if this wasn't you' warning beside the bind line — the click target must give a bystander a reason to stop", async () => {
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4); // a real token is 64 hex characters
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier("someone", "victim@example.com"), expires: new Date(Date.now() + 60_000) }];
   const html = await (await confirmGet(`?token=${raw}`)).text();
   assert.ok(html.includes("victim@example.com"), "the pending address is shown");
@@ -1275,7 +1275,7 @@ test("confirm GET repeats the email's 'if this wasn't you' warning beside the bi
 });
 
 test("confirm POST renders the ERROR page, not success, when the scoped bind matched zero rows (account disabled/purged/deleted inside the TTL)", async () => {
-  const raw = "abcdef0123456789";
+  const raw = "abcdef0123456789".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier("ghost-user", "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   const res = await confirmPost(`?token=${raw}`);
   assert.equal(res.status, 400);
@@ -1290,7 +1290,7 @@ test("confirm POST renders the ERROR page, not success, when the scoped bind mat
 
 test("confirm POST on a live account binds, says so, and audits notification-email-verified for THAT account (no session, so by id)", async () => {
   const { userId } = await mintSession({ provider: "jellyfin" });
-  const raw = "0123456789abcdef";
+  const raw = "0123456789abcdef".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier(userId, "new@example.com"), expires: new Date(Date.now() + 60_000) }];
   const res = await confirmPost(`?token=${raw}`);
   assert.equal(res.status, 200);
@@ -1310,7 +1310,7 @@ test("confirm POST on a live account binds, says so, and audits notification-ema
 
 test("confirm POST does not bind when the token was already consumed (lost the delete race)", async () => {
   const { userId } = await mintSession({ provider: "jellyfin" });
-  const raw = "fedcba9876543210";
+  const raw = "fedcba9876543210".repeat(4);
   verifyTokens = [{ token: hashVerifyToken(raw), identifier: buildVerifyIdentifier(userId, "hijack@example.com"), expires: new Date(Date.now() + 60_000) }];
   consumeMiss = true;
   const res = await confirmPost(`?token=${raw}`);

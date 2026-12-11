@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
@@ -189,6 +189,13 @@ function LinkPicker({
   const loading = write.anyBusy;
 
   const value = !row.manualUserLink ? AUTO : (row.userId ?? NONE);
+  // The full account list is rendered only once this picker is reached for
+  // (hover, focus or touch — all before the list opens). Rendered up front it
+  // was rows x accounts <option>s in the HTML and in every re-render, for a
+  // control that is almost never opened.
+  const [opened, setOpened] = useState(false);
+  const open = () => setOpened(true);
+  const pinnedListed = opened && row.userId !== null && accounts.some((a) => a.id === row.userId);
 
   async function change(next: string) {
     const result = await write.send(`/api/admin/server-users/${encodeURIComponent(row.id)}`, {
@@ -214,6 +221,10 @@ function LinkPicker({
           disabled={loading}
           aria-label={t("adminManage.serverUsers.linkAria", { name: row.username })}
           onChange={(e) => change(e.target.value)}
+          onPointerEnter={open}
+          onPointerDown={open}
+          onTouchStart={open}
+          onFocus={open}
           className="max-w-[170px] truncate md:text-xs"
         >
           <option value={AUTO}>
@@ -222,15 +233,15 @@ function LinkPicker({
               : t("adminManage.serverUsers.automaticUnmatched")}
           </option>
           <option value={NONE}>{t("adminManage.serverUsers.notLinked")}</option>
-          {/* A pinned account missing from the list (deactivated, or past the
-              list's cap) must still show as the selection, not fall back to
-              the first option. */}
-          {row.userId && row.user && !accounts.some((a) => a.id === row.userId) && (
+          {/* A pinned account that the list below does not carry (not opened
+              yet, deactivated, or past the list's cap) must still show as the
+              selection, not fall back to the first option. */}
+          {row.userId && row.user && !pinnedListed && (
             <option key={row.userId} value={row.userId}>
               {row.user.name ?? row.user.email}
             </option>
           )}
-          {accounts.map((a) => (
+          {opened && accounts.map((a) => (
             <option key={a.id} value={a.id}>
               {a.name ?? a.email}
             </option>
@@ -691,7 +702,8 @@ function ServerUserTableHead() {
   );
 }
 
-function ServerUserRow({
+// Memoized: typing in the filter box re-renders only the rows it changes.
+const ServerUserRow = memo(function ServerUserRow({
   u,
   source,
   mdUp,
@@ -792,4 +804,4 @@ function ServerUserRow({
       </td>
     </tr>
   );
-}
+});

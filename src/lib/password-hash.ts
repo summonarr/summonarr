@@ -198,19 +198,23 @@ function paddingRounds(params: ScryptParams): number {
 // Dummy used in failure paths so the response time is independent of whether
 // the user exists. Computed once from a fixed salt at the CURRENT parameters,
 // so a dummy verify costs exactly what a real one does.
-let dummyHashPromise: Promise<string> | null = null;
+// Process-wide like the hash gate: a per-chunk memo would leave the boot
+// warm-up filling only its own copy, and every other chunk would pay the
+// derivation again on its first failure path.
+const dummy = processSingleton("password-hash:dummy", () => ({ promise: null as Promise<string> | null }));
 function getDummyHash(): Promise<string> {
-  if (!dummyHashPromise) {
+  if (!dummy.promise) {
     const salt = Buffer.alloc(SCRYPT_SALT_BYTES, 0);
-    dummyHashPromise = withHashSlot(() => derive("dummy", salt, SCRYPT_KEYLEN, SCRYPT_PARAMS)).then((key) =>
+    const pending = withHashSlot(() => derive("dummy", salt, SCRYPT_KEYLEN, SCRYPT_PARAMS)).then((key) =>
       encode(SCRYPT_PARAMS, salt, key),
     );
+    dummy.promise = pending;
     // A failed warm-up must not poison every later dummy verify.
-    dummyHashPromise.catch(() => {
-      dummyHashPromise = null;
+    pending.catch(() => {
+      if (dummy.promise === pending) dummy.promise = null;
     });
   }
-  return dummyHashPromise;
+  return dummy.promise;
 }
 
 // Warm the dummy hash so the FIRST failure-path call doesn't pay an extra

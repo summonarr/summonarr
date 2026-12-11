@@ -13,6 +13,7 @@
 import { safeFetchTrusted } from "./safe-fetch";
 import { getCache, setCache, TTL } from "./tmdb-cache";
 import { tmdbAuth } from "./tmdb-auth";
+import { forgetReleaseInfoWarning, warnReleaseInfoOnChange } from "./arr-release-info-log";
 import { forgetWarnOnChange, warnOnChange } from "./log-dedup";
 import { posInt } from "./arr-parse";
 import { sonarrSeriesCompletion, type SonarrSeriesCompletion, type SonarrSeriesStatsRow } from "./sonarr-completion";
@@ -53,6 +54,7 @@ export {
   resolveSingleTvdbToTmdb,
   resolveTmdbToTvdb,
   resolveTvdbToTmdb,
+  resolveTvdbToTmdbCached,
 } from "./arr-id-map";
 export { addMovieToRadarr, addSeriesToSonarr, type AddProgress } from "./arr-add";
 export {
@@ -289,18 +291,17 @@ export async function getMovieReleaseInfo(tmdbId: number): Promise<{
         headers: auth.headers,
         timeoutMs: 10_000,
       });
-      const logKey = `arr:release-info:${tmdbId}`;
       if (!res.ok) {
-        warnOnChange(logKey, String(res.status), `[arr] TMDB release dates for ${tmdbId} answered ${res.status}`);
+        warnReleaseInfoOnChange(tmdbId, String(res.status), `[arr] TMDB release dates for ${tmdbId} answered ${res.status}`);
         return null;
       }
       const body = check(TmdbReleaseDates, await res.json());
       // An unusable answer is a failed fetch: nothing is cached.
       if (!body.ok) {
-        warnOnChange(logKey, "unusable", `[arr] TMDB release dates for ${tmdbId} sent an unusable answer`);
+        warnReleaseInfoOnChange(tmdbId, "unusable", `[arr] TMDB release dates for ${tmdbId} sent an unusable answer`);
         return null;
       }
-      forgetWarnOnChange(logKey);
+      forgetReleaseInfoWarning(tmdbId);
       details = releaseInfoFrom(body.value);
       // The answer is good whether or not it could be kept.
       await setCache(cacheKey, details, TTL.DETAILS).catch((err: unknown) => {
@@ -310,7 +311,7 @@ export async function getMovieReleaseInfo(tmdbId: number): Promise<{
     return homeReleaseDates(details);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    warnOnChange(`arr:release-info:${tmdbId}`, message, `[arr] TMDB release dates for ${tmdbId} failed: ${message}`);
+    warnReleaseInfoOnChange(tmdbId, message, `[arr] TMDB release dates for ${tmdbId} failed: ${message}`);
     return null;
   }
 }

@@ -71,7 +71,12 @@ export function ratingOptionLabel(t: Translator, o: RatingOption): string {
 // browser's ICU data can disagree on grouping (guardrail 16's locale cousin).
 export function voteCountLabel(t: Translator, value: string): string {
   if (!value) return t("media.filter.anyVotes");
-  const n = value.replace(/\B(?=(\d{3})+(?!\d))/g, t("media.filter.thousandsSeparator"));
+  // The grouping lookahead rescans the digit run from every position, so it
+  // only ever runs on a short count: a longer or non-numeric value (a
+  // hand-edited link) is shown cut, never grouped.
+  const n = /^\d{1,9}$/.test(value)
+    ? value.replace(/\B(?=(\d{3})+(?!\d))/g, t("media.filter.thousandsSeparator"))
+    : value.slice(0, 20);
   return t("media.filter.votesMin", { n });
 }
 

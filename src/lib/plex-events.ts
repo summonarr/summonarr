@@ -29,6 +29,7 @@ import { triggerFullSync } from "./internal-trigger";
 import { DEFAULT_MEDIA_INSTANCE, activeSessionId, mediaInstanceLabel, parseActiveSessionId, plexSettingKey, type MediaInstanceKey } from "./media-instances";
 import { getMediaInstances } from "./media-instance-registry";
 import { processSingleton } from "./process-singleton";
+import { forgetWarnOnChange, warnOnChange } from "./log-dedup";
 
 // Plex sometimes keeps a quit session in /status/sessions for up to 30 min
 // (mobile/TV clients that close without a clean Stop). When the playhead has
@@ -62,6 +63,22 @@ const recentlyFinalizedPlexSessions = processSingleton(
   () => new Map<string, FinalizedEntry>(),
 );
 const RECENTLY_FINALIZED_TTL_MS = 60 * 60 * 1000;
+// Far above the sessions any real set of servers finalizes in an hour. Past it
+// the oldest entry goes first: a ghost that loses its entry is only re-created
+// and reaped again by the poller's stall detector.
+export const MAX_FINALIZED_LEDGER_ENTRIES = 4_096;
+
+// A Plex sessionKey is a small integer; anything that is not a short plain id
+// is not one, and is never turned into a queue entry, a DB read or a ledger key.
+const PLEX_SESSION_KEY_RE = /^[\w.-]{1,64}$/;
+export function isPlexSessionKey(value: unknown): value is string {
+  return typeof value === "string" && PLEX_SESSION_KEY_RE.test(value);
+}
+
+// Session ops one manager may have queued or running at once. The per-frame cap
+// alone bounds nothing across frames; past this a notification is dropped and
+// the 5s poller, which reads the same state, stays the backstop.
+export const MAX_PENDING_SESSION_OPS = 256;
 
 // `progressMs` is the playhead the poller observed when it finalized (its stall
 // path); writers that never saw one through /status/sessions leave it null.
@@ -70,6 +87,16 @@ export function markPlexSessionFinalized(
   nowMs: number = Date.now(),
   progressMs: number | null = null,
 ): void {
+  // Re-inserted so the map's order stays oldest-first by mark time.
+  recentlyFinalizedPlexSessions.delete(id);
+  if (recentlyFinalizedPlexSessions.size >= MAX_FINALIZED_LEDGER_ENTRIES) {
+    pruneRecentlyFinalized(nowMs);
+    while (recentlyFinalizedPlexSessions.size >= MAX_FINALIZED_LEDGER_ENTRIES) {
+      const oldest = recentlyFinalizedPlexSessions.keys().next();
+      if (oldest.done) break;
+      recentlyFinalizedPlexSessions.delete(oldest.value);
+    }
+  }
   recentlyFinalizedPlexSessions.set(id, { at: nowMs, progressMs });
 }
 
@@ -916,7 +943,19 @@ class PlexEventStreamManager {
   // "paused" landing after the "playing" that followed it). Every op for an id
   // runs after the previous one for that id has settled.
   private sessionQueues = new Map<string, Promise<void>>();
+  private pendingSessionOps = 0;
   private enqueueSessionOp(sessionKey: string, op: () => Promise<void>): void {
+    const overloadKey = `plex-events:session-ops:${this.instance}`;
+    if (this.pendingSessionOps >= MAX_PENDING_SESSION_OPS) {
+      warnOnChange(
+        overloadKey,
+        "full",
+        `[plex-events] ${this.label()} is sending session events faster than they can be applied; dropping the excess (the poller still tracks sessions)`,
+      );
+      return;
+    }
+    if (this.pendingSessionOps === 0) forgetWarnOnChange(overloadKey);
+    this.pendingSessionOps++;
     const id = activeSessionId("plex", this.instance, sessionKey);
     const tail = (this.sessionQueues.get(id) ?? Promise.resolve()).then(op).catch((err) => {
       // Both ops catch their own failures; this only guards the chain.
@@ -924,6 +963,7 @@ class PlexEventStreamManager {
     });
     this.sessionQueues.set(id, tail);
     void tail.then(() => {
+      this.pendingSessionOps--;
       if (this.sessionQueues.get(id) === tail) this.sessionQueues.delete(id);
     });
   }
@@ -951,8 +991,8 @@ class PlexEventStreamManager {
       // A frame is the server's JSON, not our type: only a string key and a
       // numeric offset are ever used as such.
       if (!n || typeof n !== "object") continue;
-      const sessionKey = typeof n.sessionKey === "string" ? n.sessionKey : undefined;
-      if (!sessionKey) continue;
+      if (!isPlexSessionKey(n.sessionKey)) continue;
+      const sessionKey = n.sessionKey;
       const state = typeof n.state === "string" ? n.state : undefined;
       const viewOffset = typeof n.viewOffset === "number" && Number.isFinite(n.viewOffset) ? n.viewOffset : undefined;
       const ratingKey = notificationRatingKey(n.ratingKey);

@@ -25,6 +25,12 @@ export type RawQueryClient = {
 
 type Write = (text: string) => Promise<void>;
 
+// Rows are written in runs of about this many characters (and at least once a
+// page), not one stream chunk each: a chunk per row was one awaited write, one
+// cipher call and one HTTP chunk for every row of the database. A run stays
+// small enough that a page of large rows is never held whole.
+export const EXPORT_WRITE_CHARS = 64 * 1024;
+
 /**
  * How a column's value must be written, from its Postgres type: a Json/jsonb
  * column always takes a JSON literal (a JSON string or number included), a
@@ -57,7 +63,7 @@ export function escapeSQL(value: unknown, kind: ColumnKind = "plain"): string {
   // the entire restore while the export itself returned 200 and looked perfect.
   //
   // The quoted `'{a,b}'` form is deliberate: it stays a plain single-quoted
-  // string, so backup-import's SAFE_LITERAL_RE still accepts it. An ARRAY[...]
+  // string, so backup-import's literal check still accepts it. An ARRAY[...]
   // constructor would be rejected by that validator.
   //
   // A Json column is handled above from its real type (dumpTable reads it), so
@@ -195,10 +201,11 @@ function readPage(tx: RawQueryClient, table: string, order: TableOrder, cursor: 
 
 /**
  * Every row of one table as an INSERT, in primary-key order; resolves to the
- * row count, and calls `onRow` as each one is written (so an export that stops
- * part-way can say how far it got). Output is byte-identical whichever page
- * shape reads it — backup-import is a strict allowlist that pins the statement
- * shape.
+ * row count, and calls `onRow` for each row once its run of statements has
+ * been written (so an export that stops part-way can say how far it got).
+ * Output is byte-identical whichever page shape reads it and however the rows
+ * are grouped into writes — backup-import is a strict allowlist that pins the
+ * statement shape.
  */
 export async function dumpTable(tx: RawQueryClient, table: string, write: Write, onRow: () => void = () => {}): Promise<number> {
   quoteIdent(table, "table name");
@@ -210,6 +217,17 @@ export async function dumpTable(tx: RawQueryClient, table: string, write: Write,
   // Keyset cursor: the previous page's last row, projected onto the key
   // columns. null on the first page.
   let cursor: unknown[] | null = null;
+  let pending = "";
+  let pendingRows = 0;
+  const flush = async (): Promise<void> => {
+    if (pendingRows === 0) return;
+    const text = pending;
+    const written = pendingRows;
+    pending = "";
+    pendingRows = 0;
+    await write(text);
+    for (let i = 0; i < written; i++) onRow();
+  };
   for (;;) {
     const rows = await readPage(tx, table, order, cursor, total);
     if (rows.length === 0) break;
@@ -223,10 +241,13 @@ export async function dumpTable(tx: RawQueryClient, table: string, write: Write,
       // prevents duplicates in fresh dumps, but older dumps (taken before the
       // snapshot fix) may contain them. Skipping a duplicate is strictly better
       // than aborting the entire restore.
-      await write(`INSERT INTO "public"."${table}" (${colList}) VALUES (${values}) ON CONFLICT DO NOTHING;\n`);
+      pending += `INSERT INTO "public"."${table}" (${colList}) VALUES (${values}) ON CONFLICT DO NOTHING;\n`;
+      pendingRows++;
       total++;
-      onRow();
+      if (pending.length >= EXPORT_WRITE_CHARS) await flush();
     }
+    // Nothing is carried across a page read: the reader paces every page.
+    await flush();
     if (rows.length < CHUNK_SIZE) break;
     if (order.keyCols) {
       // Advance the cursor to the last row's key. keyCols are quoted

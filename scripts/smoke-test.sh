@@ -160,7 +160,8 @@ echo ""
 printf "${CYAN}Summonarr smoke test${NC}\n"
 printf "Target:        %s\n" "$URL"
 printf "Origin sent:   %s\n" "$ORIGIN"
-printf "CRON_SECRET:   %s... (%d chars)\n" "${CRON_SECRET:0:8}" "${#CRON_SECRET}"
+# Length only: this output lands in scrollback and shared logs.
+printf "CRON_SECRET:   set (%d chars)\n" "${#CRON_SECRET}"
 printf "Docker access: %s\n" "$([ "$HAVE_DOCKER" = "1" ] && echo "yes" || echo "no — DB tests will skip")"
 printf "Admin cookie:  %s\n" "$([ -n "${ADMIN_COOKIE:-}" ] && echo "provided" || echo "not provided — admin tests will skip")"
 
@@ -208,7 +209,7 @@ case "$code" in
 esac
 
 # 6. Sync orchestrator (advisory-locked, returns 200 even if skipped)
-code=$(curl -s -o /tmp/sync.json -w "%{http_code}" -X POST \
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
   -H "Authorization: Bearer $CRON_SECRET" \
   "$URL/api/sync")
 case "$code" in
@@ -377,7 +378,7 @@ fi
 section "Behaviour"
 
 # 21. machine-session is opt-in (returns 403 by default unless feature enabled)
-code=$(curl -s -o /tmp/ms.json -w "%{http_code}" -X POST \
+code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
   -H "Authorization: Bearer $CRON_SECRET" \
   "$URL/api/auth/machine-session")
 case "$code" in
@@ -427,22 +428,26 @@ section "Behaviour (admin cookie)"
 
 if [ -n "${ADMIN_COOKIE:-}" ]; then
   # 24. revoke-all without confirmPassword
-  code=$(curl -s -o /tmp/revoke.json -w "%{http_code}" -X POST \
+  # Body and status in one capture, never a file: a fixed /tmp path is
+  # world-readable and follows a planted symlink.
+  resp=$(curl -s -w '\n%{http_code}' -X POST \
     -H "Cookie: $ADMIN_COOKIE" -H "Origin: $ORIGIN" \
     -H "Content-Type: application/json" -d '{}' \
     "$URL/api/sessions/revoke-all")
+  code="${resp##*$'\n'}"
+  revoke_body="${resp%$'\n'*}"
   if [ "$code" = "401" ]; then
-    if grep -q "password-required\|session-too-old" /tmp/revoke.json; then
+    if printf '%s' "$revoke_body" | grep -q "password-required\|session-too-old"; then
       pass "revoke-all step-up enforced (401 password-required or session-too-old)"
     else
-      fail "revoke-all step-up reason" "got 401 but unexpected body: $(cat /tmp/revoke.json)"
+      fail "revoke-all step-up reason" "got 401 but unexpected body: $revoke_body"
     fi
   else
     fail "revoke-all without password" "got $code, want 401 (a 403 means the server does not trust Origin '$ORIGIN' — set SMOKE_ORIGIN to its AUTH_URL origin)"
   fi
 
   # 25. /api/sessions GET works with cookie
-  code=$(curl -s -o /tmp/sess.json -w "%{http_code}" \
+  code=$(curl -s -o /dev/null -w "%{http_code}" \
     -H "Cookie: $ADMIN_COOKIE" "$URL/api/sessions")
   [ "$code" = "200" ] && pass "GET /api/sessions (with cookie) → 200" \
     || fail "/api/sessions GET" "got $code"

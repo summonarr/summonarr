@@ -486,24 +486,30 @@ export async function getMyWatchHistory(
   // recomputes, so a fresh load is exact.
   const scopeKey = [...ids].sort().join(",");
   const cursorPage = cursor !== null;
-  const [fetched, total, stats] = await Promise.all([
-    prisma.$queryRaw<RawGroupedRow[]>(historyPageQuery(filter, cursor, MY_HISTORY_PAGE_SIZE + 1)),
-    historyScopeCached(`total:${scopeKey}|${mediaType ?? ""}|${search}`, cursorPage, async () => {
+  // At most TWO pooled connections per request: the page query beside the
+  // scope figures, which run one after another. All four statements used to
+  // start together, so two overlapping first-page loads wanted eight of the
+  // pool's five connections.
+  const scopeFigures = async () => {
+    const total = await historyScopeCached(`total:${scopeKey}|${mediaType ?? ""}|${search}`, cursorPage, async () => {
       const totalRows = await prisma.$queryRaw<{ total: number }[]>(historyCountQuery(filter));
       return totalRows[0]?.total ?? 0;
-    }),
-    historyScopeCached(`stats:${scopeKey}`, cursorPage, async () => {
-      const [playAgg, timeAgg] = await Promise.all([
-        prisma.playHistory.count({
-          where: { mediaServerUserId: { in: ids }, watched: true },
-        }),
-        prisma.playHistory.aggregate({
-          where: { mediaServerUserId: { in: ids } },
-          _sum: { playDuration: true },
-        }),
-      ]);
-      return { plays: playAgg, playSeconds: timeAgg._sum.playDuration ?? 0 };
-    }),
+    });
+    const stats = await historyScopeCached(`stats:${scopeKey}`, cursorPage, async () => {
+      const plays = await prisma.playHistory.count({
+        where: { mediaServerUserId: { in: ids }, watched: true },
+      });
+      const timeAgg = await prisma.playHistory.aggregate({
+        where: { mediaServerUserId: { in: ids } },
+        _sum: { playDuration: true },
+      });
+      return { plays, playSeconds: timeAgg._sum.playDuration ?? 0 };
+    });
+    return { total, stats };
+  };
+  const [fetched, { total, stats }] = await Promise.all([
+    prisma.$queryRaw<RawGroupedRow[]>(historyPageQuery(filter, cursor, MY_HISTORY_PAGE_SIZE + 1)),
+    scopeFigures(),
   ]);
 
   // A cursor only when a further entry exists, so a last page that is exactly
@@ -553,7 +559,10 @@ async function historyScopeCached<T>(key: string, reuse: boolean, compute: () =>
     // a cache clear carries a new generation, so it never joins an older one).
     return coalesce(`my-watch-history:scope:${generation}:${key}`, () => computeAndStore(key, generation, compute));
   }
-  return computeAndStore(key, generation, compute);
+  // A first page never reads the cache, but first pages that OVERLAP share the
+  // computation already in flight: it is as fresh as their own would be, and a
+  // burst of reloads costs one set of full-history statements, not one each.
+  return coalesce(`my-watch-history:scope-fresh:${generation}:${key}`, () => computeAndStore(key, generation, compute));
 }
 
 async function computeAndStore<T>(key: string, generation: number, compute: () => Promise<T>): Promise<T> {

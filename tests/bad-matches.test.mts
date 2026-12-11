@@ -66,7 +66,7 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 // Dynamic imports so the env/console stubs precede the module-graph load.
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
-const { getBadMatchReport, loadArrPathIndex, cachedArrNameIndex } = await import("../src/lib/bad-matches.ts");
+const { getBadMatchReport, loadArrPathIndex, cachedArrNameIndex, _resetArrPathIndexMemoForTests } = await import("../src/lib/bad-matches.ts");
 const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
 const badMatchList = async (activeType?: "MOVIE" | "TV") => (await getBadMatchReport(activeType)).badMatches;
 
@@ -171,6 +171,9 @@ function jfItem(tmdbId: number, mediaType: MediaType, filePath: string | null, s
 // Entries are arr folder paths; the verdict reads their basenames.
 function seedArrPaths(service: "radarr" | "sonarr", entries: [string, number][]): void {
   const key = `arr:${service}:paths`;
+  // A seed stands for a rewritten row; two seeds in one millisecond would
+  // otherwise share an expiry, which is what the derived-index memo keys on.
+  _resetArrPathIndexMemoForTests();
   cacheRows.set(key, {
     key,
     data: JSON.stringify(entries),
@@ -200,6 +203,7 @@ beforeEach(() => {
   settingFindUnique = async () => null;
   coreRows = [];
   cacheRows.clear();
+  _resetArrPathIndexMemoForTests();
   cacheUpserts.length = 0;
   cacheGets.length = 0;
   plexFindManyCalls.length = 0;

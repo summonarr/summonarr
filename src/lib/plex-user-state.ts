@@ -141,14 +141,17 @@ function plexUserState(m: Record<string, unknown>): PlexUserItemState {
  * didn't return is absent: the item is gone. Each chunk is retried like a
  * library page, so one transient 5xx doesn't throw away every state already
  * read; an answer without a MediaContainer is a failed read (never "all gone").
+ * An aborted `signal` stops the read before its next chunk and RETURNS what was
+ * read (guardrail 41): the caller checks the signal and uses none of it.
  */
-export async function getPlexUserStates(serverUrl: string, token: string, keys: readonly string[]): Promise<Map<string, PlexUserItemState>> {
+export async function getPlexUserStates(serverUrl: string, token: string, keys: readonly string[], signal?: AbortSignal): Promise<Map<string, PlexUserItemState>> {
   const base = trimServerBase(serverUrl);
   const valid = [...new Set(keys.filter((k) => /^\d{1,20}$/.test(k)))];
   const out = new Map<string, PlexUserItemState>();
   const queue: string[][] = [];
   for (let i = 0; i < valid.length; i += PLEX_VIEW_COUNT_CHUNK) queue.push(valid.slice(i, i + PLEX_VIEW_COUNT_CHUNK));
   while (queue.length > 0) {
+    if (signal?.aborted) break;
     const chunk = queue.shift()!;
     const items = await withPlexRetry(`metadata read of ${chunk.length} item(s)`, async () => {
       const res = await plexFetch(`${base}/library/metadata/${chunk.join(",")}`, token);
@@ -182,8 +185,8 @@ export async function getPlexUserStates(serverUrl: string, token: string, keys: 
 }
 
 /** ratingKey → viewCount AS SEEN BY `token`'s user (0 = unwatched); absent = gone. */
-export async function getPlexViewCounts(serverUrl: string, token: string, keys: readonly string[]): Promise<Map<string, number>> {
-  const states = await getPlexUserStates(serverUrl, token, keys);
+export async function getPlexViewCounts(serverUrl: string, token: string, keys: readonly string[], signal?: AbortSignal): Promise<Map<string, number>> {
+  const states = await getPlexUserStates(serverUrl, token, keys, signal);
   return new Map([...states].map(([k, s]) => [k, s.viewCount]));
 }
 

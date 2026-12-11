@@ -338,6 +338,10 @@ interface SmtpReply {
 class SmtpConnection {
   private socket: net.Socket | tls.TLSSocket;
   private buffer = "";
+  // The buffer's UTF-8 size, and the offset of the first line the reply scan
+  // has not yet ruled out. Both restart whenever the buffer is cut or dropped.
+  private bufferedBytes = 0;
+  private scanFrom = 0;
   // Decodes across chunk boundaries so a multi-byte character split between two
   // TCP reads is not corrupted.
   private readonly decoder = new StringDecoder("utf8");
@@ -354,10 +358,14 @@ class SmtpConnection {
 
   private attachListeners(): void {
     this.dataListener = (chunk: Buffer) => {
-      this.buffer += this.decoder.write(chunk);
-      // Bound the reply buffer — a hostile relay can't grow it without limit or
-      // force an unbounded O(n²) rescan (findCompleteReplyEnd runs per chunk).
-      if (Buffer.byteLength(this.buffer, "utf8") > MAX_SMTP_REPLY_BYTES) {
+      const text = this.decoder.write(chunk);
+      this.buffer += text;
+      this.bufferedBytes += Buffer.byteLength(text, "utf8");
+      // Bound the reply buffer — a hostile relay can't grow it without limit.
+      // The size is a running count and the scan below resumes where it
+      // stopped, so a reply trickled in tiny segments costs work in its length,
+      // not in length × segments.
+      if (this.bufferedBytes > MAX_SMTP_REPLY_BYTES) {
         this.closed = true;
         const err = new SmtpError("SMTP reply exceeded buffer cap");
         if (this.pending) {
@@ -406,6 +414,8 @@ class SmtpConnection {
     if (idx === -1) return;
     const raw = this.buffer.slice(0, idx);
     this.buffer = this.buffer.slice(idx);
+    this.bufferedBytes = Buffer.byteLength(this.buffer, "utf8");
+    this.scanFrom = 0;
     const reply = parseReply(raw);
     const p = this.pending;
     this.pending = null;
@@ -416,10 +426,14 @@ class SmtpConnection {
   // followed by space) terminated by CRLF. Returns the index *after* that CRLF,
   // or -1 if no complete response is buffered yet.
   private findCompleteReplyEnd(): number {
-    let from = 0;
+    // Complete continuation lines never change, so they are judged once.
+    let from = this.scanFrom;
     while (true) {
       const eol = this.buffer.indexOf("\r\n", from);
-      if (eol === -1) return -1;
+      if (eol === -1) {
+        this.scanFrom = from;
+        return -1;
+      }
       const line = this.buffer.slice(from, eol);
       // A final line is `\d{3} …` (space after the code); continuation is `\d{3}-…`.
       //
@@ -518,6 +532,8 @@ class SmtpConnection {
     });
     this.socket = tlsSocket;
     this.buffer = "";
+    this.bufferedBytes = 0;
+    this.scanFrom = 0;
     this.attachListeners();
   }
 

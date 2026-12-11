@@ -102,7 +102,7 @@ async function provisionPlexUser({
   //    sub is bound here yet — auto-linking on the email match alone would hand the
   //    incoming Plex account control of the existing user. Refuse and require an
   //    admin to perform an explicit, logged-in "link account" (rebind) instead.
-  const byEmail = await prisma.user.findUnique({ where: { email: normalized } });
+  const byEmail = await prisma.user.findUnique({ where: { email: normalized }, select: { id: true } });
   if (byEmail) {
     // Named by the colliding row's id (what an admin needs to rebind) and the
     // email's keyed hash (to correlate with the audit row) — never the address.

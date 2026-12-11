@@ -40,7 +40,7 @@ test("a library title with no plays renders; only an id in neither plays nor a l
   const page = readFileSync(new URL("../src/app/(app)/admin/activity/media/[tmdbId]/page.tsx", import.meta.url), "utf8");
   assert.match(page, /stats\.totalPlays === 0 && stats\.recentPlays\.length === 0 && !stats\.inLibrary\) notFound\(\)/);
   const lib = readFileSync(new URL("../src/lib/play-history-media-stats.ts", import.meta.url), "utf8");
-  assert.match(lib, /inLibrary: r\.mediaInfo === null && resolvedMedia !== null,/, "named from the library cache, not from a play row");
+  assert.match(lib, /inLibrary: mediaInfo === null && resolvedMedia !== null,/, "named from the library cache, not from a play row");
 });
 
 test("the play page shows its times in the statistics zone the history table uses", () => {

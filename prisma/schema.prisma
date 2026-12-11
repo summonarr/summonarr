@@ -941,7 +941,10 @@ model IssueMessage {
   body      String  @db.VarChar(10000)
   fromAdmin Boolean @default(false)
 
-  @@index([issueId])
+  // The thread read's own order (newest first, id tiebreak): a page is an index
+  // range scan that stops at its limit, not a sort of the whole thread. Its
+  // issueId prefix still serves the plain lookups and the cascade.
+  @@index([issueId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([authorId])
 }
 
@@ -1176,7 +1179,9 @@ model WatchSyncMark {
   updatedAt      DateTime      @updatedAt
 
   @@id([pairId, jellyfinItemId])
-  @@index([pairId, status])
+  // createdAt last: a batch is read oldest first, so one status is an ordered
+  // range scan with its limit instead of a sort of the pair's whole queue.
+  @@index([pairId, status, createdAt])
 }
 
 // The Jellyfin → Plex twin of WatchSyncMark: Plex items to mark watched for the
@@ -1195,7 +1200,7 @@ model WatchSyncPlexMark {
   updatedAt     DateTime      @updatedAt
 
   @@id([pairId, plexRatingKey])
-  @@index([pairId, status])
+  @@index([pairId, status, createdAt])
 }
 
 enum AuditAction {

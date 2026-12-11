@@ -28,7 +28,9 @@ export type SSEEvent =
   | { type: "request:deleted"; requestId: string; userId: string }
   // Named request:* on purpose: the /api/events delivery rule keys on that prefix, so the
   // requester (userId match) and every MANAGE_REQUESTS holder get it and nobody else.
-  | { type: "request:comment"; requestId: string; userId: string }
+  // `commentId`: the new comment, so a client that already shows it (its own
+  // send) skips the re-read.
+  | { type: "request:comment"; requestId: string; commentId: string; userId: string }
   | { type: "issue:new"; issueId: string; userId: string }
   | { type: "issue:updated"; issueId: string; status: string; userId: string }
   | { type: "issue:deleted"; issueId: string; userId: string }

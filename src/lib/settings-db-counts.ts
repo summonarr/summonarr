@@ -6,23 +6,48 @@ import { Prisma } from "@/generated/prisma";
 // queued on the pool's five — and the names come back as columns, so adding a
 // count can't shift the label of the ones after it. Enum values are literals:
 // a text parameter has no equality with a Postgres enum column.
+
+// Tables counted several ways are read in ONE pass each: every figure is a
+// FILTER over the same scan (null = every row), where a scalar subquery per
+// figure scanned MediaRequest seven times and TmdbCache twice.
+export function dbCountTables() {
+  return {
+    MediaRequest: {
+      totalRequests: null,
+      pendingRequests: Prisma.sql`"status" = 'PENDING'`,
+      approvedRequests: Prisma.sql`"status" = 'APPROVED'`,
+      availableRequests: Prisma.sql`"status" = 'AVAILABLE'`,
+      declinedRequests: Prisma.sql`"status" = 'DECLINED'`,
+      movieRequests: Prisma.sql`"mediaType" = 'MOVIE'`,
+      tvRequests: Prisma.sql`"mediaType" = 'TV'`,
+    },
+    User: {
+      totalUsers: null,
+      adminUsers: Prisma.sql`"role" = 'ADMIN'`,
+      issueAdminUsers: Prisma.sql`"role" = 'ISSUE_ADMIN'`,
+      discordLinkedUsers: Prisma.sql`"discordId" IS NOT NULL`,
+    },
+    Issue: {
+      totalIssues: null,
+      openIssues: Prisma.sql`"status" = 'OPEN'`,
+      inProgressIssues: Prisma.sql`"status" = 'IN_PROGRESS'`,
+      resolvedIssues: Prisma.sql`"status" = 'RESOLVED'`,
+    },
+    TmdbCache: {
+      tmdbCacheEntries: Prisma.sql`"key" NOT LIKE 'omdb:%'`,
+      omdbCacheEntries: Prisma.sql`"key" LIKE 'omdb:%'`,
+    },
+    TmdbMediaCore: {
+      tmdbCoreEntries: null,
+      tmdbCoreMovies: Prisma.sql`"mediaType" = 'MOVIE'`,
+      tmdbCoreTv: Prisma.sql`"mediaType" = 'TV'`,
+    },
+  } satisfies Record<string, Record<string, Prisma.Sql | null>>;
+}
+
+// The counts that are one figure per scan.
 export function dbCountQueries(now: Date) {
   return {
-    totalRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest"`,
-    pendingRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "status" = 'PENDING'`,
-    approvedRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "status" = 'APPROVED'`,
-    availableRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "status" = 'AVAILABLE'`,
-    declinedRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "status" = 'DECLINED'`,
-    movieRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "mediaType" = 'MOVIE'`,
-    tvRequests: Prisma.sql`SELECT COUNT(*) FROM "MediaRequest" WHERE "mediaType" = 'TV'`,
-    totalUsers: Prisma.sql`SELECT COUNT(*) FROM "User"`,
-    adminUsers: Prisma.sql`SELECT COUNT(*) FROM "User" WHERE "role" = 'ADMIN'`,
-    issueAdminUsers: Prisma.sql`SELECT COUNT(*) FROM "User" WHERE "role" = 'ISSUE_ADMIN'`,
-    discordLinkedUsers: Prisma.sql`SELECT COUNT(*) FROM "User" WHERE "discordId" IS NOT NULL`,
-    totalIssues: Prisma.sql`SELECT COUNT(*) FROM "Issue"`,
-    openIssues: Prisma.sql`SELECT COUNT(*) FROM "Issue" WHERE "status" = 'OPEN'`,
-    inProgressIssues: Prisma.sql`SELECT COUNT(*) FROM "Issue" WHERE "status" = 'IN_PROGRESS'`,
-    resolvedIssues: Prisma.sql`SELECT COUNT(*) FROM "Issue" WHERE "status" = 'RESOLVED'`,
     plexItems: Prisma.sql`SELECT COUNT(*) FROM "PlexLibraryItem"`,
     jellyfinItems: Prisma.sql`SELECT COUNT(*) FROM "JellyfinLibraryItem"`,
 
@@ -54,8 +79,6 @@ export function dbCountQueries(now: Date) {
         AND EXISTS (SELECT 1 FROM "TVEpisodeCache" e WHERE e."tmdbId" = j."tmdbId" AND e.source = 'jellyfin')
     `,
 
-    tmdbCacheEntries: Prisma.sql`SELECT COUNT(*) FROM "TmdbCache" WHERE "key" NOT LIKE 'omdb:%'`,
-    omdbCacheEntries: Prisma.sql`SELECT COUNT(*) FROM "TmdbCache" WHERE "key" LIKE 'omdb:%'`,
     upcomingItems: Prisma.sql`SELECT COUNT(*) FROM "UpcomingCacheItem"`,
     episodeCacheEntries: Prisma.sql`SELECT COUNT(*) FROM "TVEpisodeCache"`,
     radarrWanted: Prisma.sql`SELECT COUNT(*) FROM "RadarrWantedItem"`,
@@ -63,25 +86,38 @@ export function dbCountQueries(now: Date) {
     sonarrWanted: Prisma.sql`SELECT COUNT(*) FROM "SonarrWantedItem"`,
     sonarrAvailable: Prisma.sql`SELECT COUNT(*) FROM "SonarrAvailableItem"`,
     deletionVotes: Prisma.sql`SELECT COUNT(*) FROM "DeletionVote"`,
-    tmdbCoreEntries: Prisma.sql`SELECT COUNT(*) FROM "TmdbMediaCore"`,
-    tmdbCoreMovies: Prisma.sql`SELECT COUNT(*) FROM "TmdbMediaCore" WHERE "mediaType" = 'MOVIE'`,
-    tmdbCoreTv: Prisma.sql`SELECT COUNT(*) FROM "TmdbMediaCore" WHERE "mediaType" = 'TV'`,
     playHistoryEntries: Prisma.sql`SELECT COUNT(*) FROM "PlayHistory"`,
     mediaServerUsers: Prisma.sql`SELECT COUNT(*) FROM "MediaServerUser"`,
     discordCacheEntries: Prisma.sql`SELECT COUNT(*) FROM "DiscordSearchCache" WHERE "expiresAt" > ${now}`,
   };
 }
 
-export type DbCounts = { [K in keyof ReturnType<typeof dbCountQueries>]: number };
+type Tables = ReturnType<typeof dbCountTables>;
+type FoldedName = { [T in keyof Tables]: keyof Tables[T] }[keyof Tables];
+
+export type DbCounts = { [K in keyof ReturnType<typeof dbCountQueries> | FoldedName]: number };
 
 export async function readDbCounts(now: Date): Promise<DbCounts> {
   const queries = dbCountQueries(now);
-  const names = Object.keys(queries) as Array<keyof DbCounts>;
-  // One Prisma.sql value (guardrail 23a). The aliases are the constant keys
-  // above, never input.
+  const scalarNames = Object.keys(queries) as Array<keyof typeof queries>;
+  const tables: Record<string, Record<string, Prisma.Sql | null>> = dbCountTables();
+  const foldedNames = Object.values(tables).flatMap((counts) => Object.keys(counts));
+  // One derived table per folded table; each is an aggregate with no GROUP BY,
+  // so exactly one row, and the cross join is one row too.
+  const passes = Object.entries(tables).map(([table, counts], i) => {
+    const columns = Object.entries(counts).map(([name, filter]) =>
+      filter
+        ? Prisma.sql`COUNT(*) FILTER (WHERE ${filter}) AS ${Prisma.raw(`"${name}"`)}`
+        : Prisma.sql`COUNT(*) AS ${Prisma.raw(`"${name}"`)}`,
+    );
+    return Prisma.sql`(SELECT ${Prisma.join(columns)} FROM ${Prisma.raw(`"${table}"`)}) ${Prisma.raw(`t${i}`)}`;
+  });
+  const scalars = scalarNames.map((name) => Prisma.sql`(${queries[name]}) AS ${Prisma.raw(`"${name}"`)}`);
+  // One Prisma.sql value (guardrail 23a). The table names and aliases are the
+  // constant keys above, never input.
   const rows = await prisma.$queryRaw<Array<Record<string, bigint | number | null>>>(
-    Prisma.sql`SELECT ${Prisma.join(names.map((name) => Prisma.sql`(${queries[name]}) AS ${Prisma.raw(`"${name}"`)}`))}`,
+    Prisma.sql`SELECT ${Prisma.join([Prisma.raw("*"), ...scalars])} FROM ${Prisma.join(passes, " CROSS JOIN ")}`,
   );
   const row = rows[0] ?? {};
-  return Object.fromEntries(names.map((name) => [name, Number(row[name] ?? 0)])) as DbCounts;
+  return Object.fromEntries([...foldedNames, ...scalarNames].map((name) => [name, Number(row[name] ?? 0)])) as DbCounts;
 }

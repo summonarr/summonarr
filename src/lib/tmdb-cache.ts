@@ -104,14 +104,39 @@ export async function getCache<T>(key: string, schema?: Schema<T>): Promise<T | 
   return (await getCacheEntry<T>(key, schema))?.value ?? null;
 }
 
-// Batch variant of getCache — one findMany instead of N sequential point reads
-// (the tvdb→tmdb resolver hits this on every sync run). Same semantics as
-// getCache: expired rows are misses and are lazily deleted (serve-stale
-// namespaces excepted), malformed JSON is a miss.
+/**
+ * Most keys one batch read (or its lazy delete) puts in a single `in` list.
+ * Callers hand these helpers library-sized lists, and past Postgres's 32,766
+ * bind parameters Prisma splits a read into parallel statements on one
+ * connection (guardrail 23c) — so the helpers chunk, one statement at a time.
+ */
+export const CACHE_KEY_CHUNK = 5_000;
+
+// Each distinct key once, in CACHE_KEY_CHUNK-sized lists.
+function keyChunks(keys: readonly string[]): string[][] {
+  const distinct = [...new Set(keys)];
+  const chunks: string[][] = [];
+  for (let i = 0; i < distinct.length; i += CACHE_KEY_CHUNK) chunks.push(distinct.slice(i, i + CACHE_KEY_CHUNK));
+  return chunks;
+}
+
+// The rows stored under `keys`, read one chunk after another.
+async function readRows(keys: readonly string[]): Promise<Array<{ key: string; data: string; expiresAt: Date }>> {
+  const rows: Array<{ key: string; data: string; expiresAt: Date }> = [];
+  for (const chunk of keyChunks(keys)) {
+    for (const row of await prisma.tmdbCache.findMany({ where: { key: { in: chunk } } })) rows.push(row);
+  }
+  return rows;
+}
+
+// Batch variant of getCache — one findMany per CACHE_KEY_CHUNK keys instead of
+// N sequential point reads (the tvdb→tmdb resolver hits this on every sync
+// run). Same semantics as getCache: expired rows are misses and are lazily
+// deleted (serve-stale namespaces excepted), malformed JSON is a miss.
 export async function getCacheMany<T>(keys: readonly string[], schema?: Schema<T>): Promise<Map<string, T>> {
   const out = new Map<string, T>();
   if (keys.length === 0) return out;
-  const rows = await prisma.tmdbCache.findMany({ where: { key: { in: [...keys] } } });
+  const rows = await readRows(keys);
   const now = new Date();
   const expired: string[] = [];
   for (const row of rows) {
@@ -124,8 +149,13 @@ export async function getCacheMany<T>(keys: readonly string[], schema?: Schema<T
     if (parsed.ok) out.set(row.key, parsed.value);
   }
   if (expired.length > 0) {
-    // expiresAt guard so a concurrent setCache upsert isn't clobbered by stale-read cleanup
-    prisma.tmdbCache.deleteMany({ where: { key: { in: expired }, expiresAt: { lt: new Date() } } }).catch(() => {});
+    // expiresAt guard so a concurrent setCache upsert isn't clobbered by stale-read cleanup.
+    // Detached, one chunk after another; a failed chunk ends the cleanup (the purge reaps the rest).
+    void (async () => {
+      for (const chunk of keyChunks(expired)) {
+        await prisma.tmdbCache.deleteMany({ where: { key: { in: chunk }, expiresAt: { lt: new Date() } } });
+      }
+    })().catch(() => {});
   }
   return out;
 }
@@ -139,7 +169,7 @@ export async function getCacheStale<T>(key: string, schema?: Schema<T>): Promise
   return parsed.ok ? { value: parsed.value, isStale: new Date() > row.expiresAt } : { value: null, isStale: false };
 }
 
-// Batch variant of getCacheStale — one findMany instead of N point reads. Same
+// Batch variant of getCacheStale — one findMany per CACHE_KEY_CHUNK keys instead of N point reads. Same
 // semantics: expired rows are served with isStale=true (never deleted);
 // missing/unparseable keys are absent from the map (the `{ value: null }` case).
 export async function getCacheStaleMany<T>(
@@ -148,7 +178,7 @@ export async function getCacheStaleMany<T>(
 ): Promise<Map<string, { value: T; isStale: boolean }>> {
   const out = new Map<string, { value: T; isStale: boolean }>();
   if (keys.length === 0) return out;
-  const rows = await prisma.tmdbCache.findMany({ where: { key: { in: [...keys] } } });
+  const rows = await readRows(keys);
   const now = new Date();
   for (const row of rows) {
     // malformed rows are misses, same as getCacheStale

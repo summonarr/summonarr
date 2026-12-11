@@ -473,7 +473,8 @@ function matchEntry(item: JellyfinItem & { Id: string }, serverInstance: string,
 /**
  * Every Movie or Series of the selected libraries as the library match check
  * judges it — each copy and each item with no TMDB id, which the sync's
- * one-row-per-TMDB-id map drops. A Series' path is its folder.
+ * one-row-per-TMDB-id map drops. A Series' path is its folder. An aborted
+ * `signal` rejects the walk at its next page (guardrail 41).
  */
 export async function listJellyfinMatchEntries(
   baseUrl: string,
@@ -481,6 +482,7 @@ export async function listJellyfinMatchEntries(
   serverInstance: string,
   mediaType: "MOVIE" | "TV",
   libraryIds?: Set<string>,
+  signal?: AbortSignal,
 ): Promise<ServerMatchEntry[]> {
   const query = (parent: ItemsParam) => jellyfinItemsUrl(baseUrl, [
     parent,
@@ -509,7 +511,7 @@ export async function listJellyfinMatchEntries(
   // The same item can sit under two selected libraries' parents: listed once,
   // where it first appears in library order.
   const out = new Map<string, ServerMatchEntry>();
-  for (const entries of await readPerLibrary(libraryIds, query, apiKey, collect)) {
+  for (const entries of await readPerLibrary(libraryIds, query, apiKey, collect, signal)) {
     for (const [id, entry] of entries) if (!out.has(id)) out.set(id, entry);
   }
   return Array.from(out.values());

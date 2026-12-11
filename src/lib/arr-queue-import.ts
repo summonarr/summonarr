@@ -75,10 +75,23 @@ export type ManualImportRow = {
 
 const MAX_PATH = 4_096;
 
+// The lists INSIDE one manualimport row are as long as the arr cares to send,
+// and each is projected synchronously, so each keeps a cap and is read at most
+// PROJECTION_SCAN_FACTOR times that deep (guardrail 5i). One file never holds
+// more episodes than a correction may name (MAX_OVERRIDE_EPISODES), nor more
+// languages than a correction may (parseImportSelection's 50).
+/** The most episodes read off one manualimport row — one correction's own limit. */
+export const MAX_ROW_EPISODES = 500;
+export const MAX_ROW_LANGUAGE_IDS = 50;
+// Sonarr's releaseType is one of SONARR_RELEASE_TYPES; anything longer is not one.
+const MAX_RELEASE_TYPE_LEN = 40;
+
 function rowEpisodes(row: ManualImportRow): Array<QueueEpisode & { id: number | null }> {
   if (!Array.isArray(row.episodes)) return [];
   const out: Array<QueueEpisode & { id: number | null }> = [];
-  for (const e of row.episodes as Array<{ id?: unknown; seasonNumber?: unknown; episodeNumber?: unknown } | null>) {
+  const list = row.episodes as Array<{ id?: unknown; seasonNumber?: unknown; episodeNumber?: unknown } | null>;
+  for (let i = 0, k = Math.min(list.length, MAX_ROW_EPISODES * PROJECTION_SCAN_FACTOR); i < k && out.length < MAX_ROW_EPISODES; i++) {
+    const e = list[i];
     const s = nonNegInt(e?.seasonNumber);
     const n = nonNegInt(e?.episodeNumber);
     if (s !== null && n !== null) out.push({ seasonNumber: s, episodeNumber: n, id: posInt(e?.id) });
@@ -133,25 +146,33 @@ function importTargetLabel(service: QueueService, r: ManualImportRow): string | 
 function importLanguages(r: ManualImportRow): { languages: string[]; languageIds: number[] } {
   const single = singleLanguage(r);
   const languageList = Array.isArray(r.languages) ? r.languages : single ? [single] : [];
-  const languages = (languageList as Array<{ name?: unknown } | null>)
-    .map((l) => (typeof l?.name === "string" ? l.name : ""))
-    .filter(Boolean)
-    .slice(0, 10);
-  const languageIds = Array.isArray(r.languages)
-    ? (r.languages as Array<{ id?: unknown } | null>)
-        .map((l) => (typeof l?.id === "number" && Number.isSafeInteger(l.id) ? l.id : null))
-        .filter((id): id is number => id !== null)
-    : [];
+  const scan = Math.min(languageList.length, MAX_ROW_LANGUAGE_IDS * PROJECTION_SCAN_FACTOR);
+  const languages: string[] = [];
+  for (let i = 0; i < scan && languages.length < 10; i++) {
+    const name = (languageList[i] as { name?: unknown } | null)?.name;
+    if (typeof name === "string" && name) languages.push(name.slice(0, 100));
+  }
+  const languageIds: number[] = [];
+  if (Array.isArray(r.languages)) {
+    for (let i = 0; i < scan && languageIds.length < MAX_ROW_LANGUAGE_IDS; i++) {
+      const id = (r.languages[i] as { id?: unknown } | null)?.id;
+      if (typeof id === "number" && Number.isSafeInteger(id)) languageIds.push(id);
+    }
+  }
   return { languages, languageIds };
 }
 
 // Why the arr would not import it on its own: masked (guardrail 5e), bounded.
 function importRejections(r: ManualImportRow): string[] {
   if (!Array.isArray(r.rejections)) return [];
-  return (r.rejections as Array<{ reason?: unknown } | null>)
-    .map((x) => safeMessage(x?.reason, MAX_MESSAGE_LEN) ?? "")
-    .filter(Boolean)
-    .slice(0, MAX_MESSAGES);
+  const out: string[] = [];
+  const list = r.rejections as Array<{ reason?: unknown } | null>;
+  // Masking is several regex passes per entry: stop at the cap, and read a bounded prefix.
+  for (let i = 0, n = Math.min(list.length, MAX_MESSAGES * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_MESSAGES; i++) {
+    const reason = safeMessage(list[i]?.reason, MAX_MESSAGE_LEN) ?? "";
+    if (reason) out.push(reason);
+  }
+  return out;
 }
 
 function importQuality(r: ManualImportRow): { quality: string | null; qualityId: number | null } {
@@ -190,7 +211,7 @@ export function importCandidates(service: QueueService, raw: unknown): ImportCan
       movieId: service === "radarr" ? posInt(r.movie?.id) : null,
       seriesId: service === "sonarr" ? posInt(r.series?.id) : null,
       episodeIds: eps.map((e) => e.id).filter((id): id is number => id !== null),
-      releaseType: service === "sonarr" && typeof r.releaseType === "string" ? r.releaseType : null,
+      releaseType: service === "sonarr" && typeof r.releaseType === "string" ? r.releaseType.slice(0, MAX_RELEASE_TYPE_LEN) : null,
     });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));

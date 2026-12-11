@@ -6,7 +6,7 @@ import { arrErrorMessage, arrFetch, ArrResponseError, asRecord, unusableAnswer, 
 import { requireArrCfg, type ArrVariant } from "./arr-config";
 import { findEpisodeId, requireRadarrMovie, requireSonarrSeries } from "./arr-lookup";
 import { forgetWarnOnChange, warnOnChange } from "./log-dedup";
-import { int, languageNamesOf, namesOf, protocolOf, safeMessage } from "./arr-parse";
+import { PROJECTION_SCAN_FACTOR, int, languageNamesOf, namesOf, protocolOf, safeMessage, text } from "./arr-parse";
 import { sanitizeForLog } from "./sanitize";
 import { seriesReleaseScopeSearchable } from "./release-scope";
 import { check, v } from "./validate";
@@ -124,12 +124,18 @@ const ReleaseCore = v.object({
 
 const finiteOr = (value: unknown, fallback: number): number => (typeof value === "number" && Number.isFinite(value) ? value : fallback);
 const finiteOrNull = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
-const MAX_REJECTIONS = 50;
+export const MAX_REJECTIONS = 50;
+const MAX_REJECTION_LEN = 300;
+const MAX_INDEXER_LEN = 200;
+// Free text an indexer or the arr wrote, relayed to delegates: one line each,
+// credentials masked (a reason can quote the URL it tried), bounded — and the
+// list is read only a bounded prefix far (guardrail 5i).
 function rejectionsOf(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
-  for (let i = 0; i < value.length && out.length < MAX_REJECTIONS; i++) {
-    if (typeof value[i] === "string") out.push(value[i] as string);
+  for (let i = 0, n = Math.min(value.length, MAX_REJECTIONS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_REJECTIONS; i++) {
+    const reason = safeMessage(value[i], MAX_REJECTION_LEN);
+    if (reason !== null) out.push(reason);
   }
   return out;
 }
@@ -153,10 +159,12 @@ export function toArrRelease(raw: unknown): ArrRelease | null {
   const { guid, indexerId, downloadAllowed, quality } = core.value;
   return {
     guid,
-    title: typeof row.title === "string" ? row.title : "",
+    // Bounded like every other upstream string: the count of releases is capped
+    // downstream, the size of each one's text here.
+    title: text(row.title),
     size: finiteOr(row.size, 0),
     indexerId,
-    indexer: typeof row.indexer === "string" ? row.indexer : "",
+    indexer: text(row.indexer, MAX_INDEXER_LEN),
     quality: {
       quality: { id: quality.quality.id, name: quality.quality.name ?? "" },
       revision: { version: quality.revision?.version ?? 1 },

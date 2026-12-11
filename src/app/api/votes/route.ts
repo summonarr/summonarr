@@ -74,9 +74,10 @@ async function voteRefusal(
   // "any library" as far as they are concerned, and the vote button on the detail page is
   // gated on the same per-user availability.
   const visible = await getVisibleServerInstances(session);
+  // Presence only: never the row (it carries the on-disk path).
   const [inPlex, inJellyfin] = await Promise.all([
-    prisma.plexLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.plex } } }),
-    prisma.jellyfinLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.jellyfin } } }),
+    prisma.plexLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.plex } }, select: { tmdbId: true } }),
+    prisma.jellyfinLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.jellyfin } }, select: { tmdbId: true } }),
   ]);
   if (!inPlex && !inJellyfin) return "not-in-library";
 

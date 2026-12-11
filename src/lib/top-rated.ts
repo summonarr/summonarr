@@ -43,7 +43,8 @@ export interface TopRatedQuery {
 // an unknown mediaType (it showed both sections under a "TV only" chip).
 const YEAR = /^\d{4}$/;
 const DECIMAL = /^\d+(\.\d+)?$/;
-const COUNT = /^\d+$/;
+// Capped: the bar groups the digits for display, and no vote count is longer.
+const COUNT = /^\d{1,9}$/;
 
 // `get` is URLSearchParams.get or a page's searchParamGetter.
 export function parseTopRatedQuery(get: (key: string) => string | null | undefined): TopRatedQuery {

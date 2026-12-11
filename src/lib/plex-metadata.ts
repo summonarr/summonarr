@@ -100,10 +100,12 @@ export function extractTmdbIdFromGuids(guids?: ReadonlyArray<{ id?: unknown }> |
  */
 export function extractLegacyExternalId(item: Pick<PlexMetadataItem, "Guid" | "guid">): { tvdbId?: number; imdbId?: string } | null {
   if (item.Guid?.length || typeof item.guid !== "string" || !item.guid) return null;
-  const tv = item.guid.match(/thetvdb:\/\/(\d+)/);
+  // Bounded like the tmdb readers: the id is looked up in INT4 columns, where
+  // one out-of-range value fails the whole batched read.
+  const tv = item.guid.match(/thetvdb:\/\/(\d{1,10})(?!\d)/);
   if (tv) {
     const n = parseInt(tv[1], 10);
-    if (!isNaN(n)) return { tvdbId: n };
+    if (isTmdbIdInRange(n)) return { tvdbId: n };
   }
   const im = item.guid.match(/imdb:\/\/(tt\d+)/);
   if (im) return { imdbId: im[1] };

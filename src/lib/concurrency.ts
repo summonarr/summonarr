@@ -1,4 +1,5 @@
 import "server-only";
+import { processSingleton } from "./process-singleton";
 
 // Bounded-concurrency runners. Several hot paths fan out a large list of async
 // work (paged TMDB list fetches, per-item OMDB rating lookups). A bare
@@ -74,7 +75,9 @@ export async function settleLimit<T, R>(
  * callers key with their cache key (`movie:603:details`, `trakt:popular:tv`),
  * which is already globally unique.
  */
-const inflight = new Map<string, Promise<unknown>>();
+// Process-wide, not per chunk copy of this module (guardrail 27a): callers in
+// different server chunks asking for one key must share the one execution.
+const inflight = processSingleton("concurrency:inflight", () => new Map<string, Promise<unknown>>());
 export function coalesce<T>(key: string, factory: () => Promise<T>): Promise<T> {
   const existing = inflight.get(key) as Promise<T> | undefined;
   if (existing) return existing;

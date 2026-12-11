@@ -229,7 +229,7 @@ for (const m of ["plexLibraryItem", "jellyfinLibraryItem", "tVEpisodeCache", "ac
   shadowPrismaModel(prisma, m, { findMany: boom, findFirst: boom, findUnique: boom, count: boom });
 }
 
-const { loadCalendarTitles, buildCalendarFeed, resolveCalendarToken, warmCalendarCache, MAX_CALENDAR_WARM_FETCHES, settledCalendarTitle } =
+const { loadCalendarTitles, buildCalendarFeed, resolveCalendarToken, warmCalendarCache, MAX_CALENDAR_WARM_FETCHES, CALENDAR_WARM_SEASON_RESERVE, settledCalendarTitle, __resetCalendarFeedMemoForTests } =
   await import("../src/lib/calendar-feed.ts");
 const feedRoute = await import("../src/app/api/calendar/feed/[token]/route.ts");
 const profileRoute = await import("../src/app/api/profile/calendar/route.ts");
@@ -325,6 +325,7 @@ beforeEach(() => {
   warns.length = 0;
   errors.length = 0;
   invalidateFeatureFlagCache();
+  __resetCalendarFeedMemoForTests();
 });
 
 // ── 1. pure selection rules ─────────────────────────────────────────────────
@@ -850,4 +851,102 @@ test("warm: feature off ⇒ skipped without reading anything", async () => {
   assert.equal(r.skipped, "disabled");
   assert.equal(reads.filter((x) => x !== "user.findUnique:id").length, 0);
   assert.equal(fetchCalls.length, 0);
+});
+
+// A full budget's worth of stale dates used to take every call, every run, so
+// no season episode list was ever warmed and the feed had no episode events.
+test("warm: season episode lists keep a share of the budget when the dates alone would fill it", async () => {
+  const me = addUser();
+  const now = new Date();
+  requests = Array.from({ length: MAX_CALENDAR_WARM_FETCHES + 20 }, (_, i) => ({
+    requestedBy: me.id, tmdbId: 20_000 + i, mediaType: "MOVIE" as const, title: `M${i}`, status: "APPROVED", createdAt: now,
+  }));
+  watchlist = [{ userId: me.id, tmdbId: 200, mediaType: "TV", title: "Airing", createdAt: now }];
+
+  const r = await warmCalendarCache();
+  const paths = fetchCalls.map((u) => u.pathname);
+  assert.ok(paths.includes("/3/tv/200/season/1"), "the season list is warmed");
+  // The seasons' unused share goes back to the dates: the whole budget is spent.
+  assert.equal(r.fetched, MAX_CALENDAR_WARM_FETCHES);
+  assert.ok(CALENDAR_WARM_SEASON_RESERVE > 0 && CALENDAR_WARM_SEASON_RESERVE < MAX_CALENDAR_WARM_FETCHES);
+});
+
+// In title order the newest titles were refreshed on every run and the rest
+// never; a title with no dates at all could sit behind them for good.
+test("warm: when the dates outnumber the budget, a title with no row goes first, then the longest expired", async () => {
+  const me = addUser();
+  const total = MAX_CALENDAR_WARM_FETCHES + 10;
+  const MIN = 60_000;
+  // Index 0 is the NEWEST request (first in title order) and the most recently
+  // expired; the highest index is the oldest request and the longest expired.
+  requests = Array.from({ length: total }, (_, i) => ({
+    requestedBy: me.id, tmdbId: 30_000 + i, mediaType: "MOVIE" as const, title: `M${i}`, status: "APPROVED",
+    createdAt: new Date(Date.now() - i * MIN),
+  }));
+  for (let i = 0; i < total; i++) {
+    putCache(`movie:${30_000 + i}:release-info:v2`, { primary: iso(5) }, new Date(Date.now() - (i + 1) * MIN));
+  }
+  // The oldest request of all has no row.
+  requests.push({
+    requestedBy: me.id, tmdbId: 39_999, mediaType: "MOVIE", title: "Never fetched", status: "APPROVED",
+    createdAt: new Date(Date.now() - (total + 1) * MIN),
+  });
+
+  await warmCalendarCache();
+  const fetchedIds = new Set(fetchCalls.map((u) => Number(u.pathname.split("/")[3])));
+  assert.equal(fetchedIds.size, MAX_CALENDAR_WARM_FETCHES);
+  assert.ok(fetchedIds.has(39_999), "the title with no dates is fetched");
+  // Skipped: exactly the most recently expired ones.
+  const skipped = requests.map((r) => r.tmdbId).filter((id) => !fetchedIds.has(id)).sort((a, b) => a - b);
+  assert.deepEqual(skipped, Array.from({ length: 11 }, (_, i) => 30_000 + i));
+});
+
+test("feed route: a built document is reused for later polls, and every poll is still authorized", async () => {
+  const me = addUser();
+  const t = withToken(me);
+  requests = [{ requestedBy: me.id, tmdbId: 31, mediaType: "MOVIE", title: "First", status: "APPROVED", createdAt: new Date() }];
+  putCache("movie:31:release-info:v2", { primary: iso(3), digital: null, physical: null });
+  const first = await (await getFeed(`${t}.ics`)).text();
+  assert.ok(first.includes("First"));
+
+  // A second poll builds nothing: no title or cache read, the same document.
+  requests.push({ requestedBy: me.id, tmdbId: 32, mediaType: "MOVIE", title: "Second", status: "APPROVED", createdAt: new Date() });
+  putCache("movie:32:release-info:v2", { primary: iso(4), digital: null, physical: null });
+  reads.length = 0;
+  const again = await getFeed(`${t}.ics`);
+  assert.equal(again.status, 200);
+  assert.equal(await again.text(), first);
+  assert.deepEqual(reads.filter((r) => r === "mediaRequest.findMany" || r === "tmdbCache.findMany"), []);
+  assert.ok(reads.includes("user.findUnique:calendarTokenHash"), "the token is still resolved on every poll");
+
+  // Once the reuse window is over, the next poll sees the new title.
+  __resetCalendarFeedMemoForTests();
+  assert.ok((await (await getFeed(`${t}.ics`)).text()).includes("Second"));
+
+  // A revoked token gets nothing, whatever is memoized.
+  me.calendarTokenHash = null;
+  assert.equal((await getFeed(`${t}.ics`)).status, 404);
+});
+
+test("feed route: the all-requests document is built once for every manager, never served to a non-manager", async () => {
+  const a = addUser({ role: "ADMIN" });
+  const b = addUser({ role: "ADMIN" });
+  const plain = addUser();
+  const [ta, tb, tp] = [withToken(a), withToken(b), withToken(plain)];
+  requests = [{ requestedBy: plain.id, tmdbId: 33, mediaType: "MOVIE", title: "Shared", status: "APPROVED", createdAt: new Date() }];
+  putCache("movie:33:release-info:v2", { primary: iso(3), digital: null, physical: null });
+
+  const one = await getFeed(`${ta}.ics`, "?scope=all");
+  assert.equal(one.status, 200);
+  reads.length = 0;
+  const two = await getFeed(`${tb}.ics`, "?scope=all");
+  assert.equal(await two.text(), await one.text());
+  assert.equal(reads.filter((r) => r === "mediaRequest.findMany").length, 0, "the second manager's poll reuses the first's build");
+  assert.equal((await getFeed(`${tp}.ics`, "?scope=all")).status, 404);
+
+  // Concurrent cold polls share one build.
+  __resetCalendarFeedMemoForTests();
+  reads.length = 0;
+  await Promise.all([getFeed(`${ta}.ics`, "?scope=all"), getFeed(`${tb}.ics`, "?scope=all")]);
+  assert.equal(reads.filter((r) => r === "mediaRequest.findMany").length, 1);
 });

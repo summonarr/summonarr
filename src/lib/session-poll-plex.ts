@@ -23,10 +23,12 @@ import {
   finalizeAbsentSessions,
   forceFinalizeSession,
   isJitterBackstep,
+  hasStoredPoster,
   lookupSessionPosters,
   mediaTypeOfItem,
   playheadMovedFrom,
   posterOf,
+  storedShowTmdbId,
   progressPercentOf,
   resolveMediaServerUserCached,
   stripShowPrefix,
@@ -162,6 +164,8 @@ type ResolvedPlexSession = {
   msUserId: string;
   tmdbId: number | null;
   mediaType: "MOVIE" | "TV" | null;
+  // The row already holds this title's poster: no lookup this tick.
+  posterStored: boolean;
 };
 
 type PlexTick = {
@@ -239,13 +243,14 @@ export async function syncPlexSessions(instance: MediaInstanceKey, serverUrl: st
     ? await prisma.activeSession.findMany({ where: { id: { in: sessionIds } } })
     : [];
 
-  const resolved = await resolvePlexSessions(valid, instance, plexAdminId);
-  const posters = await lookupSessionPosters(resolved);
+  const existing = new Map(existingRows.map((r) => [r.id, r]));
+  const resolved = await resolvePlexSessions(valid, instance, plexAdminId, existing);
+  const posters = await lookupSessionPosters(resolved.filter((r) => !r.posterStored));
   releaseGoneDlnaSessions(instance, valid);
 
   const tick: PlexTick = {
     instance, serverUrl, token, now, nowMs, plexAdminId,
-    existing: new Map(existingRows.map((r) => [r.id, r])),
+    existing,
     posters,
   };
   // Run per-session writes in parallel; one failing is skipped, not fatal.
@@ -277,6 +282,7 @@ async function resolvePlexSessions(
   valid: readonly PlexSessionData[],
   instance: MediaInstanceKey,
   plexAdminId: string | null,
+  existing: ReadonlyMap<string, ActiveSession>,
 ): Promise<ResolvedPlexSession[]> {
   // Bulk prefetch: PlexLibraryItem fallbacks for movies whose TMDB id isn't in Guid.
   // serverInstance-scoped: ratingKeys are small server-local integers, so two
@@ -337,8 +343,10 @@ async function resolvePlexSessions(
       let tmdbId: number | null = null;
       let mediaType = mediaTypeOfItem(s.type);
       if (s.type === "episode") {
-        // For episodes, resolve the TMDB ID from the show (grandparent), not the episode item itself
-        tmdbId = await resolveShowTmdbId("plex", s.grandparentRatingKey, instance);
+        // For episodes, resolve the TMDB ID from the show (grandparent), not the
+        // episode item itself — once per item: a continuing row already holds it.
+        tmdbId = storedShowTmdbId(existing.get(sessionId), s.ratingKey, s.grandparentRatingKey)
+          ?? await resolveShowTmdbId("plex", s.grandparentRatingKey, instance);
       } else {
         tmdbId = extractTmdbIdFromGuids(s.Guid);
         if (tmdbId == null && s.ratingKey) {
@@ -349,7 +357,8 @@ async function resolvePlexSessions(
           }
         }
       }
-      return { s, sessionId, msUserId: userIds[i], tmdbId, mediaType };
+      const posterStored = hasStoredPoster(existing.get(sessionId), s.ratingKey, tmdbId, mediaType);
+      return { s, sessionId, msUserId: userIds[i], tmdbId, mediaType, posterStored };
     },
   );
 }

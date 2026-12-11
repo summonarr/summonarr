@@ -137,13 +137,23 @@ export function rootFolderFor(path: string | null, rootFolders: readonly string[
   return best;
 }
 
+/**
+ * The seasons one title shows — the edit's own limit. A series resource's
+ * `seasons` is as long as the arr cares to send and every title read projects
+ * and sorts it, so it is read at most PROJECTION_SCAN_FACTOR times this deep
+ * and a repeated season number keeps its first entry (guardrail 5i).
+ */
+export const MAX_TITLE_SEASONS = 1_000;
+
 function seasonsOf(v: unknown): TitleSeason[] {
   if (!Array.isArray(v)) return [];
   const out: TitleSeason[] = [];
-  for (const s of v) {
-    const season = obj(s);
+  const seen = new Set<number>();
+  for (let i = 0, k = Math.min(v.length, MAX_TITLE_SEASONS * PROJECTION_SCAN_FACTOR); i < k && out.length < MAX_TITLE_SEASONS; i++) {
+    const season = obj(v[i]);
     const n = nonNegInt(season?.seasonNumber);
-    if (!season || n === null) continue;
+    if (!season || n === null || seen.has(n)) continue;
+    seen.add(n);
     const st = obj(season.statistics);
     out.push({
       seasonNumber: n,
@@ -627,11 +637,18 @@ export function projectFiles(service: ArrService, raw: unknown, episodes: readon
     list.push({ seasonNumber: e.seasonNumber, episodeNumber: e.episodeNumber });
     byFile.set(e.episodeFileId, list);
   }
+  // Each file's episodes are ordered ONCE here, never per file row: rows that
+  // repeat one id would otherwise each re-sort the same list (guardrail 5i).
+  for (const list of byFile.values()) list.sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber);
   const out: TitleFile[] = [];
-  for (const x of raw.slice(0, MAX_TITLE_FILE_IDS * PROJECTION_SCAN_FACTOR)) {
-    const f = obj(x);
+  // A file id is one file: a repeated row is dropped through the Set, so the
+  // episode pairs sent out never exceed the episode list's own length.
+  const seen = new Set<number>();
+  for (let i = 0, n = Math.min(raw.length, MAX_TITLE_FILE_IDS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_TITLE_FILE_IDS; i++) {
+    const f = obj(raw[i]);
     const id = posInt(f?.id);
-    if (!f || id === null) continue;
+    if (!f || id === null || seen.has(id)) continue;
+    seen.add(id);
     const { quality, qualityTags } = qualityOf(f.quality);
     out.push({
       id,
@@ -650,7 +667,7 @@ export function projectFiles(service: ArrService, raw: unknown, episodes: readon
       sceneName: textOrNull(f.sceneName, 500),
       edition: service === "radarr" ? textOrNull(f.edition, 100) : null,
       seasonNumber: service === "sonarr" ? nonNegInt(f.seasonNumber) : null,
-      episodes: service === "sonarr" ? (byFile.get(id) ?? []).sort((a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber) : [],
+      episodes: service === "sonarr" ? (byFile.get(id) ?? []) : [],
       media: mediaOf(f.mediaInfo),
     });
   }

@@ -1,3 +1,4 @@
+import { inListChunks } from "@/lib/in-list-chunks";
 import { NextRequest, NextResponse } from "next/server";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { prisma } from "@/lib/prisma";
@@ -292,18 +293,10 @@ async function replaceInstanceRows(instance: MediaInstanceKey, movieRows: PlexLi
 async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexLibraryRow[], tvRows: PlexLibraryRow[]): Promise<Set<string>> {
   // The already-present check is scoped to the instance being written: another
   // server's row for the same tmdbId must not mask inserting this server's own.
-  const [existingMovies, existingTv] = await Promise.all([
-    prisma.plexLibraryItem.findMany({
-      where: { mediaType: "MOVIE", serverInstance: instance, tmdbId: { in: movieRows.map((r) => r.tmdbId) } },
-      select: { tmdbId: true },
-    }),
-    prisma.plexLibraryItem.findMany({
-      where: { mediaType: "TV", serverInstance: instance, tmdbId: { in: tvRows.map((r) => r.tmdbId) } },
-      select: { tmdbId: true },
-    }),
+  const [existingMovieSet, existingTvSet] = await Promise.all([
+    storedTmdbIds(instance, "MOVIE", movieRows),
+    storedTmdbIds(instance, "TV", tvRows),
   ]);
-  const existingMovieSet = new Set(existingMovies.map((r) => r.tmdbId));
-  const existingTvSet    = new Set(existingTv.map((r) => r.tmdbId));
   const newMovieRows = movieRows.filter((r) => !existingMovieSet.has(r.tmdbId));
   const newTvRows    = tvRows.filter((r)    => !existingTvSet.has(r.tmdbId));
   const incomingRatingKeys = [...newMovieRows, ...newTvRows]
@@ -318,12 +311,31 @@ async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexL
       // Scoped to the instance being written: the same small integer ratingKey
       // can legitimately exist on another server — only THIS server's mapping
       // is stale.
-      await tx.plexLibraryItem.deleteMany({ where: { serverInstance: instance, plexRatingKey: { in: incomingRatingKeys } } });
+      // One awaited statement per chunk (guardrail 23c): the window is bounded
+      // by time, not by count.
+      for (const keys of inListChunks(incomingRatingKeys)) {
+        await tx.plexLibraryItem.deleteMany({ where: { serverInstance: instance, plexRatingKey: { in: keys } } });
+      }
     }
     if (newMovieRows.length > 0) await batchCreateMany(tx.plexLibraryItem, newMovieRows);
     if (newTvRows.length    > 0) await batchCreateMany(tx.plexLibraryItem, newTvRows);
   }, { timeout: BATCH_TX_TIMEOUT });
   return showKeysOf(newTvRows);
+}
+
+// Which of `rows`' tmdbIds this server already stores for the type. The window
+// is bounded by time, not by count, so the list is read in chunks, one after
+// another (guardrail 23c).
+async function storedTmdbIds(instance: MediaInstanceKey, mediaType: "MOVIE" | "TV", rows: readonly PlexLibraryRow[]): Promise<Set<number>> {
+  const stored = new Set<number>();
+  for (const ids of inListChunks(rows.map((r) => r.tmdbId))) {
+    const found = await prisma.plexLibraryItem.findMany({
+      where: { mediaType, serverInstance: instance, tmdbId: { in: ids } },
+      select: { tmdbId: true },
+    });
+    for (const r of found) stored.add(r.tmdbId);
+  }
+  return stored;
 }
 
 // The ratingKeys of the TV rows a write produced: the rows the file-path patch

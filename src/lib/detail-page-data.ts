@@ -141,26 +141,31 @@ function arrQueueReads(isMovie: boolean, tmdbId: number) {
   };
 }
 
+// Every request on this title the viewer made or filed for someone, at any
+// status, in ONE read: the live requests, the permanent declines and the
+// own-request flag below are all derived from it.
+function viewerTitleRequests(tmdbId: number, mediaType: DetailMediaType, userId: string) {
+  return prisma.mediaRequest.findMany({
+    where: { tmdbId, mediaType, OR: [{ requestedBy: userId }, { filedBy: userId }] },
+    select: { arrInstance: true, status: true, permanentlyDeclined: true, requestedBy: true },
+  });
+}
+type ViewerTitleRequests = ReturnType<typeof viewerTitleRequests>;
+
 // Every live request of the viewer's on this title, 4K included; the non-4K
 // ones; and whether the main button owns one. The hero's Requested badge counts
 // every non-4K one; the main button owns only the default one or the one on the
 // slug this title auto-routes to (resolveMainButtonRequested) — the rest belong
 // to their "Request on X" button.
-function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, userId: string) {
-  const requests = prisma.mediaRequest.findMany({
-    where: { tmdbId: media.id, mediaType, requestedBy: userId, status: { not: "DECLINED" } },
-    select: { arrInstance: true },
-  });
+function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, userId: string, titleRequests: ViewerTitleRequests) {
+  // The viewer's OWN rows only: one they filed for someone else is not theirs.
+  const own = titleRequests.then((all) => all.filter((r) => r.requestedBy === userId));
+  const requests = own.then((mine) => mine.filter((r) => r.status !== "DECLINED"));
   const userRequestsP = requests.then((rows) => rows.filter((r) => r.arrInstance !== FOURK_ARR_INSTANCE));
   // Permanent declines, per instance. The main button's is decided like its
   // `requested`: the default instance or the slug this title auto-routes to,
   // which is the instance the request route would check (priorRequestGate).
-  const declinedSlugs = prisma.mediaRequest
-    .findMany({
-      where: { tmdbId: media.id, mediaType, requestedBy: userId, permanentlyDeclined: true },
-      select: { arrInstance: true },
-    })
-    .then((rows) => rows.map((r) => r.arrInstance));
+  const declinedSlugs = own.then((mine) => mine.filter((r) => r.permanentlyDeclined).map((r) => r.arrInstance));
   return {
     requests,
     userRequests: userRequestsP,
@@ -173,7 +178,7 @@ function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, user
 }
 
 // The viewer's own marks on the title: a deletion vote, the watchlist, hidden.
-function viewerMarkReads(tmdbId: number, mediaType: DetailMediaType, userId: string) {
+function viewerMarkReads(tmdbId: number, mediaType: DetailMediaType, userId: string, titleRequests: ViewerTitleRequests) {
   const viewerKey = { userId_tmdbId_mediaType: { userId, tmdbId, mediaType } };
   return {
     deletionVote: prisma.deletionVote.findFirst({
@@ -182,12 +187,7 @@ function viewerMarkReads(tmdbId: number, mediaType: DetailMediaType, userId: str
     }),
     // Same rule as the vote route's own-request refusal: ever requested, at
     // any status, or filed on someone's behalf.
-    ownRequest: prisma.mediaRequest
-      .findFirst({
-        where: { tmdbId, mediaType, OR: [{ requestedBy: userId }, { filedBy: userId }] },
-        select: { id: true },
-      })
-      .then((row) => !!row),
+    ownRequest: titleRequests.then((rows) => rows.length > 0),
     onWatchlist: prisma.watchlistItem.findUnique({ where: viewerKey, select: { id: true } }).then((row) => !!row),
     onHidden: prisma.hiddenItem.findUnique({ where: viewerKey, select: { id: true } }).then((row) => !!row),
   };
@@ -239,11 +239,13 @@ export async function loadDetailPageState(
     }),
   );
 
+  const titleRequests = viewerTitleRequests(tmdbId, mediaType, userId);
+
   const reads = await allNamed({
     ...libraryReads(visible, tmdbId, mediaType),
     ...arrQueueReads(isMovie, tmdbId),
-    ...viewerRequestReads(media, mediaType, userId),
-    ...viewerMarkReads(tmdbId, mediaType, userId),
+    ...viewerRequestReads(media, mediaType, userId, titleRequests),
+    ...viewerMarkReads(tmdbId, mediaType, userId, titleRequests),
     blacklisted,
     // Named instances (non-default, non-4K): an explicit "Request on X" button
     // for each configured one the viewer may target. Shared with GET

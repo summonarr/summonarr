@@ -256,17 +256,33 @@ function applyPlexMatch(s: PlexSession, guid: string, name: string, year: string
   return safeFetchAdminConfigured(itemUrl(s, "/match?") + new URLSearchParams(params), { method: "PUT", headers: s.headers, timeoutMs: 30_000 });
 }
 
+// Whether the item still carries a match (any guid Plex resolved) — null when
+// it could not be read.
+async function itemStillMatched(s: PlexSession): Promise<boolean | null> {
+  const res = await safeFetchAdminConfigured(itemUrl(s, "?includeGuids=1"), { headers: s.headers, timeoutMs: 10_000 }).catch(() => null);
+  const json = res?.ok ? await readJsonOrNull(res) : null;
+  const meta = firstPlexMetadata(json);
+  if (!meta) return null;
+  const guid = meta.guid;
+  // An unmatched item keeps only a `local://` guid and lists no provider ids.
+  return plexGuidIds(meta).length > 0 || (typeof guid === "string" && guid !== "" && !guid.startsWith("local://"));
+}
+
 // Unmatches the item (and, on a title's first copy, runs Plex's library-wide
 // bundle clean to clear stale metadata bundles before the re-match). True when
 // the unmatch landed: from then on a failed re-match leaves the item UNMATCHED
-// in Plex, not merely unchanged.
+// in Plex, not merely unchanged. A PUT with no answer (a timeout, a dropped
+// connection) may still have been applied, so the item is read back; if that
+// read gives no answer either, it counts as landed — the warning that the item
+// may be unmatched is the safe side.
 async function unmatchItem(s: PlexSession, cleanBundles: boolean): Promise<boolean> {
   const res = await safeFetchAdminConfigured(itemUrl(s, "/unmatch"), { method: "PUT", headers: s.headers, timeoutMs: 30_000 }).catch(() => null);
   if (cleanBundles) {
     await safeFetchAdminConfigured(`${s.serverUrl}/library/clean/bundles`, { method: "PUT", headers: s.headers, timeoutMs: 60_000 }).catch(() => null);
   }
   await pause(3_000);
-  return res?.ok === true;
+  if (res !== null) return res.ok;
+  return (await itemStillMatched(s)) !== true;
 }
 
 async function applyFirstMatch(

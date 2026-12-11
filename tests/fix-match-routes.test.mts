@@ -125,6 +125,10 @@ const plexRows: LibRow[] = [];
 const jellyfinRows: LibRow[] = [];
 
 const tmdbCacheRows = new Map<string, string>();
+const tmdbCacheStamps = new Map<string, { data: string; expiresAt: Date }>();
+let tmdbCacheStampSeq = 0;
+// Reads that transfer a row's data (an expiry-only probe is not one).
+const tmdbCacheBlobReads: string[] = [];
 
 // Every prisma/tx op, in order — the where-clauses ARE the contract here.
 type Op = { op: string; args?: unknown };
@@ -266,9 +270,16 @@ const fakePrisma = {
     },
   },
   tmdbCache: {
-    findUnique: async (args: { where: { key: string } }) => {
+    findUnique: async (args: { where: { key: string }; select?: { expiresAt?: boolean } }) => {
       const data = tmdbCacheRows.get(args.where.key);
-      return data === undefined ? null : { key: args.where.key, data };
+      if (data === undefined) return null;
+      // A rewritten row carries a new expiry, as setCache gives it.
+      const stamp = tmdbCacheStamps.get(args.where.key);
+      const expiresAt = stamp?.data === data ? stamp.expiresAt : new Date(Date.now() + 3_600_000 + ++tmdbCacheStampSeq);
+      tmdbCacheStamps.set(args.where.key, { data, expiresAt });
+      if (args.select?.expiresAt) return { expiresAt };
+      tmdbCacheBlobReads.push(args.where.key);
+      return { key: args.where.key, data, expiresAt };
     },
     deleteMany: async () => ({ count: 0 }),
   },
@@ -338,6 +349,7 @@ const { GET: fixMatchStatus } = await import("../src/app/api/admin/fix-match/sta
 const { clearCandidateCache } = await import("../src/lib/fix-match-candidate-cache.ts");
 const { GET: fixMatchJobs } = await import("../src/app/api/admin/fix-match/jobs/route.ts");
 const { _clearArrListCacheForTests } = await import("../src/lib/fix-match-shared.ts");
+const { _resetArrPathIndexMemoForTests } = await import("../src/lib/bad-matches.ts");
 const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
 
 type Req = InstanceType<typeof NextRequest>;
@@ -407,6 +419,9 @@ beforeEach(() => {
   errors.length = 0;
   settings.clear();
   tmdbCacheRows.clear();
+  tmdbCacheStamps.clear();
+  tmdbCacheBlobReads.length = 0;
+  _resetArrPathIndexMemoForTests();
   plexRows.length = 0;
   jellyfinRows.length = 0;
   otherInstanceHolders = 0;
@@ -1705,8 +1720,12 @@ test("file-info?serverInstance=remote: paths come from the named instance, and e
   ]);
   assert.deepEqual(body.jellyfinInstances, [{ serverInstance: "remote", filePath: "/d/jf-rem.mkv" }]);
 
-  const scoped = opsOf("plexLibraryItem.findFirst")[0].args as { where: Record<string, unknown> };
-  assert.equal(scoped.where.serverInstance, "remote");
+  // The requested server's row is one entry of the enumeration: no second,
+  // instance-scoped read per table.
+  assert.equal(opsOf("plexLibraryItem.findFirst").length, 0);
+  assert.equal(opsOf("jellyfinLibraryItem.findFirst").length, 0);
+  assert.equal(opsOf("plexLibraryItem.findMany").length, 1);
+  assert.equal(opsOf("jellyfinLibraryItem.findMany").length, 1);
   const enumerated = opsOf("plexLibraryItem.findMany")[0].args as { where: Record<string, unknown> };
   assert.equal(enumerated.where.serverInstance, undefined, "the enumeration is deliberately cross-instance");
 });
@@ -2720,11 +2739,26 @@ test("file-info answers from the shared Radarr folder map when it is warm, and n
   const fromMap = await (await fileInfo(req(fileInfoUrl({ tmdbId: "111", mediaType: "MOVIE" }), { headers: a.header }), undefined)).json() as { arrTmdbId: number | null };
   assert.equal(fromMap.arrTmdbId, 333);
 
+  // The next open reuses the index built from that row: the library-sized map
+  // is not transferred and parsed again while the stored row is unchanged.
+  const mapReads = () => tmdbCacheBlobReads.filter((k) => k === "arr:radarr:paths").length;
+  assert.equal(mapReads(), 1);
+  const again = await (await fileInfo(req(fileInfoUrl({ tmdbId: "111", mediaType: "MOVIE" }), { headers: a.header }), undefined)).json() as { arrTmdbId: number | null };
+  assert.equal(again.arrTmdbId, 333);
+  assert.equal(mapReads(), 1);
+
   // Two titles under that folder name: the map gives no answer and the exact
   // path lookup decides.
   tmdbCacheRows.set("arr:radarr:paths", JSON.stringify([["/a/Right Film (2010)", 333], ["/b/Right Film (2010)", 444]]));
   const exact = await (await fileInfo(req(fileInfoUrl({ tmdbId: "111", mediaType: "MOVIE" }), { headers: a.header }), undefined)).json() as { arrTmdbId: number | null };
   assert.equal(exact.arrTmdbId, 222);
+  assert.equal(mapReads(), 2, "a rewritten row is read again");
+
+  // A dropped row (an admin cache clear) is a miss at once, never the old index.
+  tmdbCacheRows.delete("arr:radarr:paths");
+  tmdbCacheRows.set("arr:radarr:paths", JSON.stringify([["/radarr/movies/Right Film (2010)", 555]]));
+  const rebuilt = await (await fileInfo(req(fileInfoUrl({ tmdbId: "111", mediaType: "MOVIE" }), { headers: a.header }), undefined)).json() as { arrTmdbId: number | null };
+  assert.equal(rebuilt.arrTmdbId, 555);
 });
 
 test("file-info: with the Radarr integration switched off, Radarr is never called", async () => {
@@ -3022,6 +3056,40 @@ test("the admin is told WHY a remap failed: a locked Jellyfin item, a Plex match
   assert.match(body.error, /different candidate/);
   assert.ok(!/unmatched/i.test(body.error), "the unmatch never landed — the item is not unmatched");
   assert.ok(errors.some((e) => e.includes("(FixMatchDiagnosticError)") && e.includes("Plex resolved to tmdb://111")), "the upstream state stays in the server log");
+});
+
+test("POST (plex): an unmatch with NO answer is read back — an item left without a match is reported UNMATCHED, one still matched is not", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001" });
+  const post = () => fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, canonicalGuid: "plex://movie/xyz" }, a.header), undefined);
+  const base = plexRemapResponder(PLEX_DEFAULT, "1001", 111);
+
+  // Plex applied the unmatch but answered too late: the item now carries only
+  // its local guid, and the re-match never confirms.
+  respond = (url) => {
+    if (url.pathname === "/library/metadata/1001/unmatch") throw new Error("timed out");
+    if (url.pathname === "/library/metadata/1001/matches") return okJson({ MediaContainer: { SearchResult: [] } });
+    if (url.pathname === "/library/metadata/1001") return okJson({ MediaContainer: { Metadata: [{ guid: "local://1001" }] } });
+    return base(url);
+  };
+  let res = await post();
+  assert.equal(res.status, 502);
+  let body = await res.json() as { error: string };
+  assert.ok(/unmatched/i.test(body.error), `expected the UNMATCHED message, got: ${body.error}`);
+
+  // The unmatch never reached Plex: the item still carries its old match, so
+  // nothing says it is unmatched.
+  respond = (url) => {
+    if (url.pathname === "/library/metadata/1001/unmatch") throw new Error("connection refused");
+    if (url.pathname === "/library/metadata/1001/matches") return okJson({ MediaContainer: { SearchResult: [] } });
+    return base(url);
+  };
+  res = await post();
+  assert.equal(res.status, 502);
+  body = await res.json() as { error: string };
+  assert.match(body.error, /^Plex did not confirm the match to TMDB #222/);
+  assert.ok(!/unmatched/i.test(body.error), `the item kept its match, got: ${body.error}`);
 });
 
 test("when EVERY copy of a Jellyfin title fails, the first copy's diagnosis is what the admin sees", async () => {

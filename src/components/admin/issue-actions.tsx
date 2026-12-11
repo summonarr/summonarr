@@ -527,6 +527,11 @@ function FixFileDialog({
   // and this window with its result and warnings — mid-request. Unmounting
   // (the window closing) releases it, and any refresh asked for meanwhile runs then.
   useEffect(() => holdLiveRefresh(), []);
+  // An unmount that never went through close() (Back, a route change) must end
+  // a running search's poll loop too: superseding it turns isAlive false.
+  useEffect(() => () => {
+    releaseReqRef.current++;
+  }, []);
 
   async function loadReleases(targetInstance: string) {
     const reqId = ++releaseReqRef.current;

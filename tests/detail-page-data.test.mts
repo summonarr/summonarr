@@ -43,6 +43,7 @@ let available: Array<{ service: "radarr" | "sonarr"; tmdbId: number; arrInstance
 let failArrLinks = false;
 let libraryCalls: Array<{ model: string; args: { where: Where; select?: Record<string, boolean> } }> = [];
 let warns: string[] = [];
+let viewerRequestReads = 0;
 
 beforeEach(() => {
   invalidateShow4kVisibilityCache();
@@ -55,6 +56,7 @@ beforeEach(() => {
   failArrLinks = false;
   libraryCalls = [];
   warns = [];
+  viewerRequestReads = 0;
   invalidateFeatureFlagCache();
   invalidateBlacklistCache();
 });
@@ -87,13 +89,13 @@ shadowPrismaModel(prisma, "setting", {
 shadowPrismaModel(prisma, "blacklistItem", { findMany: async () => [] });
 shadowPrismaModel(prisma, "user", { findUnique: async () => ({ role: "USER", permissions: null, mediaServerGrants: null, instanceGrants: null }) });
 shadowPrismaModel(prisma, "mediaRequest", {
-  findMany: async ({ where, select }: { where: Where; select?: Record<string, boolean> }) =>
-    requests.filter((r) => whereMatches(r, where)).map((r) => project(r, select)),
-  // The own-request read: `OR` over requestedBy / filedBy.
-  findFirst: async ({ where }: { where: Where & { OR?: Where[] } }) => {
+  // `OR` over requestedBy / filedBy: the loader's one read of the viewer's rows.
+  findMany: async ({ where, select }: { where: Where & { OR?: Where[] }; select?: Record<string, boolean> }) => {
     const { OR, ...rest } = where;
-    const row = requests.find((r) => whereMatches(r, rest) && (!OR || OR.some((alt) => whereMatches(r, alt))));
-    return row ? { id: "r" } : null;
+    if (OR) viewerRequestReads++;
+    return requests
+      .filter((r) => whereMatches(r, rest) && (!OR || OR.some((alt) => whereMatches(r, alt))))
+      .map((r) => project(r, select));
   },
 });
 shadowPrismaModel(prisma, "deletionVote", { findFirst: async () => null });
@@ -182,6 +184,23 @@ test("ownRequest follows the vote route: ever requested at any status, or filed 
   assert.equal((await loadDetailPageState(USER, MOVIE, "MOVIE")).ownRequest, true);
   requests = [{ ...request(""), requestedBy: "u_2" }, { ...request(""), tmdbId: 551 }];
   assert.equal((await loadDetailPageState(USER, MOVIE, "MOVIE")).ownRequest, false);
+});
+
+test("the viewer's rows on the title are read once, and a request filed for someone else is not the filer's own", async () => {
+  const declined = { ...request("anime", "DECLINED"), permanentlyDeclined: true };
+  requests = [
+    request(""),
+    declined,
+    // Filed BY this viewer FOR another account: counts for ownRequest only.
+    { ...request("4k"), requestedBy: "u_2", filedBy: "u_1" },
+    { ...request("kids", "DECLINED"), requestedBy: "u_2", filedBy: "u_1", permanentlyDeclined: true },
+  ];
+  const state = await loadDetailPageState(USER, MOVIE, "MOVIE");
+  assert.equal(viewerRequestReads, 1, "one read answers the requests, the declines and ownRequest");
+  assert.equal(state.requested, true);
+  assert.equal(state.requested4k, false, "the 4K request belongs to the account it was filed for");
+  assert.deepEqual(state.permanentlyDeclined, { main: false, fourK: false, named: ["anime"] });
+  assert.equal(state.ownRequest, true);
 });
 
 test("4K queue and availability are withheld until a 4K instance is configured and the viewer may request 4K", async () => {

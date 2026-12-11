@@ -123,9 +123,11 @@ async function resolveImdbRefs(
   out: ResolvedLegacyItem[],
 ): Promise<boolean> {
   if (imdbRefs.length === 0) return true;
-  const cached: Map<string, ImdbToTmdbCache> = await getCacheMany(imdbRefs.map((r) => imdbCacheKey(r.imdbId)), ImdbToTmdbCacheSchema);
-  // One lookup per distinct id: two copies of a title share an imdb id.
-  const uncached = [...new Set(imdbRefs.map((r) => r.imdbId).filter((id) => !cached.has(imdbCacheKey(id))))];
+  // One key and one lookup per distinct id: two copies of a title share an
+  // imdb id. getCacheMany reads a library-sized key list in chunks.
+  const imdbIds = [...new Set(imdbRefs.map((r) => r.imdbId))];
+  const cached: Map<string, ImdbToTmdbCache> = await getCacheMany(imdbIds.map(imdbCacheKey), ImdbToTmdbCacheSchema);
+  const uncached = imdbIds.filter((id) => !cached.has(imdbCacheKey(id)));
   let complete = true;
   if (uncached.length > 0) {
     const auth = tmdbAuth();

@@ -53,6 +53,9 @@ export function parseBrowseFilters(
 ): BrowseFilters {
   const out: BrowseFilters = { hideAvailable: get("hideAvailable") === "1" };
   for (const key of BROWSE_FILTER_KEYS) out[key] = get(key) || undefined;
+  // The rule the TMDB query applies: a count it would ignore is "not set" here
+  // too, so the select and the chip never show a filter that isn't applied.
+  if (out.minVoteCount && !/^\d{1,9}$/.test(out.minVoteCount)) out.minVoteCount = undefined;
   if (mediaType) for (const key of NOT_APPLICABLE[mediaType]) out[key] = undefined;
   return out;
 }

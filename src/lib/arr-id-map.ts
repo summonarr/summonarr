@@ -166,6 +166,21 @@ export async function resolveTvdbToTmdb(
 }
 
 /**
+ * The tvdb→tmdb mappings already KNOWN — the cache, then a request that stored
+ * both ids — with no TMDB call. For cosmetic enrichment on a request path (the
+ * admin calendar's links and posters), which must never wait on TMDB: the sync
+ * warms the same cache through resolveTvdbToTmdb, and an id still unknown is
+ * simply left out.
+ */
+export async function resolveTvdbToTmdbCached(tvdbIds: number[]): Promise<Map<number, number>> {
+  const map = new Map<number, number>();
+  if (tvdbIds.length === 0) return map;
+  const uncached = await readCachedTvdbMappings(tvdbIds, map);
+  if (uncached.length > 0) await resolveFromRequests(uncached, map);
+  return map;
+}
+
+/**
  * Resolves a single tvdbId to its tmdbId (cache → MediaRequest → TMDB). Returns null
  * when it can't be resolved. Used by the Sonarr webhook to evict the tmdbId-keyed
  * wanted-cache row when a Download event carries only a tvdbId and no MediaRequest

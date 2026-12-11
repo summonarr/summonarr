@@ -22,7 +22,9 @@ test("the download queue load rejects a 200 that is not the report", () => {
 
 test("a Plex playing frame's notification fields are type-checked before use", () => {
   const src = read("src/lib/plex-events.ts");
-  assert.match(src, /typeof n\.sessionKey === "string"/);
+  // The session key goes through isPlexSessionKey: a string of a bounded, plain shape.
+  assert.match(src, /if \(!isPlexSessionKey\(n\.sessionKey\)\) continue;/);
+  assert.match(src, /isPlexSessionKey\(value: unknown\): value is string \{\s*return typeof value === "string" &&/);
   assert.match(src, /typeof n\.viewOffset === "number"/);
 });
 

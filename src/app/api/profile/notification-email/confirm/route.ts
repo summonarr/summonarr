@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { hashVerifyToken, parseVerifyIdentifier } from "@/lib/notification-email-verify";
+import { checkRateLimit, getClientIpKey } from "@/lib/rate-limit";
 import { localeForRequest, translatorFor } from "@/lib/i18n/server-locale";
 import type { Locale } from "@/lib/i18n/locales";
 import type { Translator } from "@/lib/i18n/translate";
@@ -32,7 +33,7 @@ const pageHead = (locale: Locale) => `<!doctype html><html lang="${locale}"><hea
 const BODY_OPEN = `<body style="font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;background:#09090b;color:#e4e4e7;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center">
 <div style="max-width:420px;margin:16px;padding:28px;text-align:center;border:1px solid #27272a;border-radius:12px;background:#18181b">`;
 
-function resultPage(locale: Locale, title: string, message: string, ok: boolean): NextResponse {
+function resultPage(locale: Locale, title: string, message: string, ok: boolean, status = ok ? 200 : 400): NextResponse {
   const html = `${pageHead(locale)}<title>${escapeHtml(title)}</title></head>
 ${BODY_OPEN}
 <div style="font-size:34px;line-height:1;margin-bottom:12px">${ok ? "✓" : "⚠"}</div>
@@ -40,10 +41,20 @@ ${BODY_OPEN}
 <p style="font-size:13px;color:#a1a1aa;line-height:1.55;margin:0">${escapeHtml(message)}</p>
 </div></body></html>`;
   return new NextResponse(html, {
-    status: ok ? 200 : 400,
+    status,
     headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
   });
 }
+
+// A token is 32 random bytes as hex (generateVerifyToken). Anything else can
+// match no row, so it is answered without a database read.
+const TOKEN_SHAPE = /^[0-9a-f]{64}$/;
+
+// Anonymous callers are bounded per address before any lookup: the route is
+// public, and each lookup takes a connection from the small shared pool. A real
+// confirmation is two requests (the form, then the click).
+const CONFIRM_LIMIT = 30;
+const CONFIRM_WINDOW_MS = 60_000;
 
 type VerifyRow = { token: string; identifier: string; expires: Date };
 
@@ -59,7 +70,12 @@ async function loadVerifyRow(
   if (!token) {
     return resultPage(locale, t("apiAuth.emailConfirm.invalidLinkTitle"), t("apiAuth.emailConfirm.missingToken"), false);
   }
-  const row = await prisma.verificationToken.findUnique({ where: { token: hashVerifyToken(token) } });
+  if (!checkRateLimit(`notif-email-confirm:${getClientIpKey(req.headers)}`, CONFIRM_LIMIT, CONFIRM_WINDOW_MS)) {
+    return resultPage(locale, t("apiAuth.common.tooManyRequests"), t("apiUser.common.tooManyRequestsShortly"), false, 429);
+  }
+  const row = TOKEN_SHAPE.test(token)
+    ? await prisma.verificationToken.findUnique({ where: { token: hashVerifyToken(token) } })
+    : null;
   if (!row) {
     return resultPage(locale, t("apiAuth.emailConfirm.usedTitle"), t("apiAuth.emailConfirm.usedBody"), false);
   }

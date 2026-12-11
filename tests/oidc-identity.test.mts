@@ -230,6 +230,14 @@ shadowPrismaModel(prisma, "account", {
       ? accounts.find((a) => a.provider === w.provider && a.providerAccountId === w.providerAccountId)
       : accounts.find((a) => a.id === args.where.id);
     if (!row) return null;
+    // The returning-user lookup: the account's own columns plus a nested
+    // selection of its user.
+    const nested = (args.select as { user?: { select?: Record<string, boolean> } } | undefined)?.user;
+    if (nested && typeof nested === "object") {
+      const flat = Object.fromEntries(Object.entries(args.select as Record<string, unknown>).filter(([k]) => k !== "user")) as Record<string, boolean>;
+      const u = users.find((x) => x.id === row.userId);
+      return { ...pick(row, flat), user: u ? pick(u, nested.select ?? {}) : null };
+    }
     if (args.select) return pick(row, args.select);
     return args.include?.user ? { ...row, user: users.find((u) => u.id === row.userId) ?? null } : { ...row };
   },

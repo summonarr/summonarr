@@ -198,6 +198,15 @@ export interface MissingSeries {
   seasons: MissingSeason[];
 }
 
+/**
+ * The seasons one missing series lists. A row's `seasons` array is as long as
+ * the arr cares to send, so it is read at most PROJECTION_SCAN_FACTOR times
+ * this deep and a repeated season number is one season (guardrail 5i).
+ */
+export const MAX_MISSING_SEASONS = 1_000;
+// Sonarr's status is one short word ("continuing", "ended", "upcoming", "deleted").
+const MAX_STATUS_LEN = 40;
+
 export function missingSeries(row: SonarrSeriesRow, instance: string): MissingSeries | null {
   const arrId = posInt(row.id);
   if (arrId === null) return null;
@@ -208,13 +217,17 @@ export function missingSeries(row: SonarrSeriesRow, instance: string): MissingSe
   if (missing === 0) return null;
   const seasons: MissingSeason[] = [];
   if (completion.basis === "seasons" && Array.isArray(row.seasons)) {
-    for (const s of row.seasons as Array<{ seasonNumber?: unknown; statistics?: SonarrSeasonStats | null }>) {
+    const list = row.seasons as Array<{ seasonNumber?: unknown; statistics?: SonarrSeasonStats | null }>;
+    const seen = new Set<number>();
+    for (let i = 0, n = Math.min(list.length, MAX_MISSING_SEASONS * PROJECTION_SCAN_FACTOR); i < n && seasons.length < MAX_MISSING_SEASONS; i++) {
+      const s = list[i];
       const seasonNumber = posInt(s?.seasonNumber);
       const stats = s?.statistics;
-      if (seasonNumber === null || stats == null || typeof stats !== "object") continue;
+      if (seasonNumber === null || stats == null || typeof stats !== "object" || seen.has(seasonNumber)) continue;
       const aired = count(stats.episodeCount);
       const m = Math.max(0, aired - count(stats.episodeFileCount));
       if (m === 0) continue;
+      seen.add(seasonNumber);
       seasons.push({ seasonNumber, missing: m, aired, lastAired: iso(arrDateMs(stats.previousAiring)) });
     }
     seasons.sort((a, b) => a.seasonNumber - b.seasonNumber);
@@ -227,7 +240,7 @@ export function missingSeries(row: SonarrSeriesRow, instance: string): MissingSe
     title: text(row.title),
     year: posInt(row.year),
     monitored: row.monitored === true,
-    status: typeof row.status === "string" && row.status !== "" ? row.status : null,
+    status: typeof row.status === "string" && row.status !== "" ? row.status.slice(0, MAX_STATUS_LEN) : null,
     posterPath: null,
     missing,
     aired: completion.episodeCount,
@@ -523,17 +536,49 @@ export function planCutoffSearch(
   episodes: ReadonlyArray<SonarrEpisodeRow & { episodeFileId?: unknown }>,
   files: readonly SonarrEpisodeFileRow[],
 ): number[] {
+  return cutoffSearchPlan(episodes, files).episodeIds;
+}
+
+export interface CutoffSearchPlan {
+  episodeIds: number[];
+  /** Present (true) only when a cap cut the plan: rows never judged, or ids left out. */
+  truncated?: true;
+}
+
+/**
+ * planCutoffSearch, saying whether a cap cut it. Both lists are a series'
+ * whole /api/v3/episode and /api/v3/episodefile, capped upstream only by size,
+ * and the ids go back as ONE command body — so each list is read at most
+ * MAX_EPISODE_ROWS_READ deep, an episode id counts once, and at most
+ * MAX_TITLE_EPISODES ids are planned (guardrail 5i), as planSeriesSearch does.
+ */
+export function cutoffSearchPlan(
+  episodes: ReadonlyArray<SonarrEpisodeRow & { episodeFileId?: unknown }>,
+  files: readonly SonarrEpisodeFileRow[],
+): CutoffSearchPlan {
   const below = new Set<number>();
-  for (const f of files) {
+  const fileScan = Math.min(files.length, MAX_EPISODE_ROWS_READ);
+  for (let i = 0; i < fileScan; i++) {
+    const f = files[i];
     const id = posInt(f?.id);
     if (id !== null && f.qualityCutoffNotMet === true) below.add(id);
   }
-  const ids: number[] = [];
-  for (const e of episodes) {
+  const ids = new Set<number>();
+  const scan = Math.min(episodes.length, MAX_EPISODE_ROWS_READ);
+  let cut = fileScan < files.length || scan < episodes.length;
+  for (let i = 0; i < scan; i++) {
+    const e = episodes[i];
     const id = posInt(e?.id);
     const fileId = posInt(e?.episodeFileId);
     if (id === null || fileId === null || e.hasFile !== true || e.monitored !== true) continue;
-    if (below.has(fileId)) ids.push(id);
+    if (!below.has(fileId) || ids.has(id)) continue;
+    if (ids.size >= MAX_TITLE_EPISODES) {
+      cut = true;
+      break;
+    }
+    ids.add(id);
   }
-  return ids.sort((a, b) => a - b);
+  const plan: CutoffSearchPlan = { episodeIds: [...ids].sort((a, b) => a - b) };
+  if (cut) plan.truncated = true;
+  return plan;
 }

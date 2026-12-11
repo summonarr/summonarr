@@ -679,6 +679,8 @@ test("isAllowlisted stops at a path separator", () => {
   // silently exempting a brand new route from the gate.
   assert.equal(isAllowlisted("health"), true);
   assert.equal(isAllowlisted("health-internal/secrets"), false);
-  assert.equal(isAllowlisted("auth/sign-in/credentials"), true);
+  assert.equal(isAllowlisted("setup/import"), true);
+  // auth/ is no longer a public subtree: its pre-auth routes are exact entries.
+  assert.equal(isAllowlisted("auth/sign-in/credentials"), false);
   assert.equal(isAllowlisted("authorization/admin"), false);
 });

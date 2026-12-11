@@ -38,8 +38,10 @@ concurrency:
   cancel-in-progress: false
 
 # Workflow-level default. Jobs override with the wider scopes they need
-# (packages: write, id-token: write, attestations: write for the publish
-# job). Scorecard's TokenPermissionsID flagged the missing top-level
+# (packages: write, security-events: write for the publish job; provenance
+# and SBOM come from BuildKit, so no id-token or attestations scope — add
+# them only with an attest-build-provenance step). Scorecard's
+# TokenPermissionsID flagged the missing top-level
 # block; this gives every future job that doesn't opt-in least-privilege
 # by default.
 permissions:
@@ -216,8 +218,6 @@ jobs:
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
       security-events: write
 
     steps:

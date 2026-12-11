@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { withAdmin } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
 import { getArrDiskSpace } from "@/lib/arr-stats";
+import { runCapped } from "@/lib/play-history-aggregate";
 import {
   countActiveUsers,
   getFulfillmentStats,
@@ -19,44 +20,39 @@ export const dynamic = "force-dynamic";
 // the same functions /admin/stats renders (admin-stats-data.ts), so the two
 // can't disagree about what a number means.
 export const GET = withAdmin(async (_req, _ctx, _session) => {
-  const [
-    requestsByStatus,
-    requestsByType,
-    totalUsers,
-    issuesByStatus,
-    fulfillment,
-    requestsByMonth,
-    recentRequests,
-    library,
-    episodesBySource,
-    topRequesters,
-    pendingQueue,
-    stuck,
-    diskSpace,
-  ] = await Promise.all([
-    // One grouped read per breakdown, not a count per figure: every query here
-    // runs at once, and the pool has five connections.
-    prisma.mediaRequest.groupBy({ by: ["status"], _count: { _all: true } }),
-    prisma.mediaRequest.groupBy({ by: ["mediaType"], _count: { _all: true } }),
-    // Accounts that can sign in — disabled and purged ones used to be counted.
-    countActiveUsers(),
-    prisma.issue.groupBy({ by: ["status"], _count: { _all: true } }),
-    getFulfillmentStats(null),
-    getRequestsByMonth(),
-    prisma.mediaRequest.findMany({
-      orderBy: { createdAt: "desc" },
-      take: 10,
-      select: { title: true, mediaType: true, status: true, createdAt: true },
+  // Three statements at a time (the loaders issue theirs in turn — inTurn in
+  // admin-stats-data.ts): the pool has five connections, and every read here
+  // used to start at once. One grouped read per breakdown, not a count per
+  // figure.
+  const [db, diskSpace] = await Promise.all([
+    runCapped({
+      requestsByStatus: () => prisma.mediaRequest.groupBy({ by: ["status"], _count: { _all: true } }),
+      requestsByType: () => prisma.mediaRequest.groupBy({ by: ["mediaType"], _count: { _all: true } }),
+      // Accounts that can sign in — disabled and purged ones used to be counted.
+      totalUsers: () => countActiveUsers(),
+      issuesByStatus: () => prisma.issue.groupBy({ by: ["status"], _count: { _all: true } }),
+      fulfillment: () => getFulfillmentStats(null),
+      requestsByMonth: () => getRequestsByMonth(),
+      recentRequests: () =>
+        prisma.mediaRequest.findMany({
+          orderBy: { createdAt: "desc" },
+          take: 10,
+          select: { title: true, mediaType: true, status: true, createdAt: true },
+        }),
+      library: () => getLibraryStats(),
+      episodesBySource: () => prisma.tVEpisodeCache.groupBy({ by: ["source"], _sum: { runtime: true } }),
+      topRequesters: () => getTopRequesters(null),
+      pendingQueue: () => getPendingQueue(),
+      stuck: () => getStuckRequests(),
     }),
-    getLibraryStats(),
-    prisma.tVEpisodeCache.groupBy({ by: ["source"], _sum: { runtime: true } }),
-    getTopRequesters(null),
-    getPendingQueue(),
-    getStuckRequests(),
-    // External Radarr/Sonarr HTTP fan-out — runs inside the batch so its
-    // latency overlaps the DB aggregates instead of adding to them serially.
+    // External Radarr/Sonarr HTTP fan-out — no pool connection, so it overlaps
+    // the DB reads instead of adding to them serially.
     getArrDiskSpace(),
   ]);
+  const {
+    requestsByStatus, requestsByType, totalUsers, issuesByStatus, fulfillment, requestsByMonth,
+    recentRequests, library, episodesBySource, topRequesters, pendingQueue, stuck,
+  } = db;
 
   const serverBreakdown = (source: "plex" | "jellyfin") => {
     const p = library.perService[source];

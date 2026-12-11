@@ -12,6 +12,7 @@ import { getMediaInstances, registeredSlugsForUpdateInTx } from "@/lib/media-ins
 import { isValidContentRatingCap } from "@/lib/content-rating";
 import {
   contentCapBeyondOwn,
+  expectedPermissionsVerdict,
   instanceGrantsBeyondOwn,
   isSelfPrivilegeField,
   isUserNotifKey,
@@ -47,6 +48,8 @@ import { isPrismaErrorCode } from "@/lib/prisma-errors";
 type UpdateBody = {
   role?: string;
   permissions?: string;
+  // Not a field: the mask a `permissions` change was built on (optional).
+  expectedPermissions?: unknown;
   movieQuotaLimit?: number | null;
   movieQuotaDays?: number | null;
   tvQuotaLimit?: number | null;
@@ -154,7 +157,7 @@ export const PATCH = withPermission(Permission.MANAGE_USERS)(async (
   if (field === undefined) return json({ error: t("apiAdmin.users.noRecognizedFields") }, 400);
   if (field === "mediaServer") return editMediaServer(ctx, body.mediaServer);
   if (field === "maxContentRating") return editContentCap(ctx, body.maxContentRating);
-  if (field === "permissions") return editPermissions(ctx, body.permissions);
+  if (field === "permissions") return editPermissions(ctx, body.permissions, body.expectedPermissions);
   if (field === "instanceGrants") return editInstanceGrants(ctx, body.instanceGrants);
   if (field === "mediaServerGrants") return editMediaServerGrants(ctx, body.mediaServerGrants);
   if (isUserQuotaField(field)) return editQuota(ctx, field, body[field]);
@@ -247,7 +250,7 @@ async function editContentCap(ctx: EditContext, raw: string | null | undefined):
   );
 }
 
-async function editPermissions(ctx: EditContext, raw: string | undefined): Promise<NextResponse> {
+async function editPermissions(ctx: EditContext, raw: string | undefined, expected: unknown): Promise<NextResponse> {
   const { t, id, session, isSelf, callerIsAdmin } = ctx;
   const parsed = parseAndValidatePermissions(raw);
   if (parsed === null) {
@@ -265,6 +268,13 @@ async function editPermissions(ctx: EditContext, raw: string | undefined): Promi
   }
   const targetUser = await prisma.user.findUnique({ where: { id }, select: { permissions: true, role: true, name: true } });
   if (!targetUser) return notFound(t);
+
+  // The body replaces the whole mask. An editor that names the mask its change
+  // was built on is refused when the stored one has moved on since: writing it
+  // would silently put back a permission someone else just removed.
+  const basis = expectedPermissionsVerdict(targetUser.permissions, expected);
+  if (basis === "invalid") return json({ error: t("apiAdmin.users.permissionsInvalid") }, 400);
+  if (basis === "stale") return json({ error: t("apiAdmin.users.stateChanged") }, 409);
 
   // A non-admin MANAGE_USERS holder must not edit an admin's permissions or grant
   // the ADMIN superbit. The lockstep guards below stop role/bit desync; this stops
@@ -305,7 +315,12 @@ async function editPermissions(ctx: EditContext, raw: string | undefined): Promi
     // above would otherwise leave the ADMIN bit out of step with it. A miss
     // reads as P2025, the same "gone" answer as a deleted row; a retry then
     // validates against the new role.
-    (db) => db.user.update({ where: { id, role: targetUser.role }, data: { permissions: parsed } }),
+    // A checked write also matches the mask that was just compared, so an edit
+    // landing between that read and this write is a miss too, never overwritten.
+    (db) => db.user.update({
+      where: { id, role: targetUser.role, ...(basis === "match" ? { permissions: targetUser.permissions } : {}) },
+      data: { permissions: parsed },
+    }),
     { action: "USER_PERMISSIONS_CHANGE", details: { ...targetDetails(id, targetUser.name), before: targetUser.permissions.toString(), after: parsed.toString() } },
     { permissions: parsed.toString() },
   );

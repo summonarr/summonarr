@@ -597,22 +597,43 @@ export function isTransientEmailFailure(err: unknown): boolean {
   return true;
 }
 
+// One fan-out's shared transport: the email Settings are read, and the SMTP
+// host resolved and validated, ONCE for the whole batch — on first use —
+// instead of once per recipient. A failure of that read fails every send of
+// the batch the same way a per-send read would have (logged, kept owed when it
+// can pass). Hand one to each per-user notifier call of a batch; never keep
+// one past the batch (a settings change must reach the next one).
+export type EmailBatch = { transport(): Promise<{ cfg: EmailConfig; smtp: SmtpConfig | undefined } | null> };
+
+export function emailBatch(): EmailBatch {
+  let shared: ReturnType<EmailBatch["transport"]> | null = null;
+  return {
+    transport: () =>
+      (shared ??= (async () => {
+        const cfg = await getEmailConfig();
+        if (!cfg || !isBackendConfigured(cfg)) return null;
+        return { cfg, smtp: await batchSmtpConfig(cfg) };
+      })()),
+  };
+}
+
 // Answers true when the send FAILED in a way worth repeating
 // (isTransientEmailFailure) — the request notices keep that mail owed
 // (guardrail 14f). False: sent, switched off, or refused for good. Never throws.
 async function sendUserTemplate(
-  to: { toEmail: string; locale?: string | null },
+  to: { toEmail: string; locale?: string | null; batch?: EmailBatch },
   titleRef: TitleRef | null,
   build: (lang: Lang, title: string, cfg: EmailConfig) => { subject: string; html: string },
   logLabel: string,
 ): Promise<boolean> {
   try {
-    const cfg = await getEmailConfig();
+    const shared = to.batch ? await to.batch.transport() : null;
+    const cfg = to.batch ? shared?.cfg : await getEmailConfig();
     if (!cfg || !isBackendConfigured(cfg)) return false;
     const lang = langFor(to.locale);
     const title = titleRef ? await localizedTitleFor(titleRef, to.locale) : "";
     const { subject, html } = build(lang, title, cfg);
-    await sendOne(cfg, to.toEmail, subject, html);
+    await sendOne(cfg, to.toEmail, subject, html, shared?.smtp);
     return false;
   } catch (err) {
     console.error(`[email] Failed to send ${logLabel} notification:`, err instanceof Error ? err.message : err);
@@ -869,6 +890,8 @@ export async function notifyUserRequestApprovedEmail(data: {
   tmdbId?: number;
   /** The recipient's stored User.locale (null → the instance default). */
   locale?: string | null;
+  /** A fan-out's shared transport (emailBatch), so the batch reads the config once. */
+  batch?: EmailBatch;
 }): Promise<boolean> {
   return sendUserTemplate(data, { title: data.title, tmdbId: data.tmdbId, mediaType: data.mediaType }, (lang, title, cfg) => {
     const { t } = lang;
@@ -898,6 +921,8 @@ export async function notifyUserRequestDeclinedEmail(data: {
   posterPath?: string | null;
   /** The recipient's stored User.locale (null → the instance default). */
   locale?: string | null;
+  /** A fan-out's shared transport (emailBatch), so the batch reads the config once. */
+  batch?: EmailBatch;
 }): Promise<boolean> {
   return sendUserTemplate(data, { title: data.title, tmdbId: data.tmdbId, mediaType: data.mediaType }, (lang, title, cfg) => {
     const { t } = lang;
@@ -927,6 +952,8 @@ export async function notifyUserRequestAvailableEmail(data: {
   tmdbId?: number;
   /** The recipient's stored User.locale (null → the instance default). */
   locale?: string | null;
+  /** A fan-out's shared transport (emailBatch), so the batch reads the config once. */
+  batch?: EmailBatch;
 }): Promise<boolean> {
   const mediaSlug = data.mediaType === "MOVIE" ? "movie" : "tv";
   const deepLink = data.tmdbId ? `/${mediaSlug}/${data.tmdbId}` : "/requests";

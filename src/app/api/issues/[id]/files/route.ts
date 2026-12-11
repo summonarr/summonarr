@@ -16,7 +16,6 @@ import {
   deleteTitleFiles,
   editTitle,
   findTitle,
-  loadSeasonEpisodes,
   loadTitleFiles,
   loadTitleHistory,
   markHistoryFailed,
@@ -251,17 +250,13 @@ export const GET = withAdmin(async (req, { params }: RouteContext, session) => {
   });
 });
 
-/** Sonarr's episode ids for S/E pairs, from each season's own episode list. */
-async function episodeIdsFor(instance: string, seriesId: number, episodes: readonly EpisodeRef[]): Promise<number[]> {
-  const ids: number[] = [];
-  for (const season of new Set(episodes.map((e) => e.seasonNumber))) {
-    const list = await loadSeasonEpisodes(instance, seriesId, season);
-    for (const e of episodes) {
-      if (e.seasonNumber !== season) continue;
-      const hit = list.find((x) => x.episodeNumber === e.episodeNumber);
-      if (hit) ids.push(hit.id);
-    }
-  }
+/**
+ * Sonarr's episode ids for S/E pairs, from the series' episode list read for
+ * this replace. A delete never changes an episode's id, so no re-read per
+ * season; the list is indexed once (episodesFor), never searched per pair.
+ */
+function episodeIdsFor(list: readonly TitleEpisode[], episodes: readonly EpisodeRef[]): number[] {
+  const ids = episodesFor(episodes, list).map((e) => e.id);
   if (ids.length === 0) throw new NotOnTitleError("episode");
   return ids;
 }
@@ -272,6 +267,7 @@ async function runSearch(
   instance: string,
   arrId: number,
   uncovered: readonly ReplaceableFile[],
+  seriesEpisodes: readonly TitleEpisode[],
 ): Promise<"queued" | "nothingMissing"> {
   switch (search.kind) {
     case "movie":
@@ -281,13 +277,13 @@ async function runSearch(
       await searchSeason(instance, arrId, search.seasonNumber);
       return "queued";
     case "episodes":
-      await searchEpisodes(instance, arrId, await episodeIdsFor(instance, arrId, search.episodes));
+      await searchEpisodes(instance, arrId, episodeIdsFor(seriesEpisodes, search.episodes));
       return "queued";
     case "plan": {
       // The deleted episodes only: a season pack per emptied season, the rest by
       // name. The episode ids are read BEFORE any command, so a failed read
       // queues nothing.
-      const episodeIds = search.episodes.length > 0 ? await episodeIdsFor(instance, arrId, search.episodes) : [];
+      const episodeIds = search.episodes.length > 0 ? episodeIdsFor(seriesEpisodes, search.episodes) : [];
       // Sequential. A refusal part-way leaves the commands already queued RUNNING
       // on Sonarr (the Missing plan's rule, searchMissingTracked): answering a
       // failure would record no IssueGrab — the replacement's import would never
@@ -332,7 +328,7 @@ async function runSearch(
         // EpisodeSearch names them explicitly instead.
         const episodes = episodesOf(uncovered);
         if (episodes.length === 0) return "nothingMissing";
-        await searchEpisodes(instance, arrId, await episodeIdsFor(instance, arrId, episodes));
+        await searchEpisodes(instance, arrId, episodeIdsFor(seriesEpisodes, episodes));
         return "queued";
       }
   }
@@ -625,7 +621,7 @@ async function runFollowUp(
   let searchError: unknown = null;
   if (search) {
     try {
-      const outcome = await runSearch(search, instance, loaded.arrId, uncovered);
+      const outcome = await runSearch(search, instance, loaded.arrId, uncovered, loaded.episodes);
       searched = outcome === "queued";
       nothingMissing = outcome === "nothingMissing";
     } catch (err) {

@@ -15,8 +15,9 @@
 // running. A 404 (the job expired, or a restart dropped it) is the route's own
 // answer and is returned like any other — its `error` says to search again;
 // so is the route's own JSON 502. A network failure on the first request
-// rejects, as a bare fetch would.
-import { jobIdOf, pollJob } from "./job-poll";
+// rejects, as a bare fetch would; a first request left unanswered past its
+// deadline is "no answer" (status 0).
+import { jobIdOf, pollJob, startJobRequest } from "./job-poll";
 
 export interface ReleaseSearchAnswer {
   /** The HTTP status of the search's answer; 0 when none came (no job id, out of polls, or too many failed polls in a row). */
@@ -35,6 +36,8 @@ export interface ReleaseSearchOptions {
   maxPolls?: number;
   /** Failed polls in a row before giving up (job-poll.ts's default). */
   failLimit?: number;
+  /** How long the first request may go unanswered (job-poll.ts's default); a test passes a short one. */
+  startTimeoutMs?: number;
 }
 
 export const RELEASE_SEARCH_POLL_MS = 2_000;
@@ -51,10 +54,11 @@ export async function runReleaseSearchJob(
   opts: ReleaseSearchOptions = {},
 ): Promise<ReleaseSearchAnswer | null> {
   const alive = opts.isAlive ?? (() => true);
-  const res = await fetchFn(url + (url.includes("?") ? "&async=1" : "?async=1"));
+  const res = await startJobRequest(fetchFn, url + (url.includes("?") ? "&async=1" : "?async=1"), {}, null, opts.startTimeoutMs);
   if (!alive()) return null;
-  const data: unknown = await res.json().catch(() => null);
-  if (!alive()) return null;
+  // The first request never answered: no answer, like a run of failed polls.
+  if (res === null) return { status: 0, data: null };
+  const data = res.data;
   if (res.status !== 202) return { status: res.status, data };
   const job = jobIdOf(data);
   if (job === null) return { status: 0, data: null };

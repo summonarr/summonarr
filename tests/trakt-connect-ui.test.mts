@@ -72,7 +72,15 @@ test("the start answer's code needs both strings; interval and lifetime fall bac
 // scheduled wait spends, so no Date.now() can reach a render path.
 test("the code's lifetime bounds the polling", () => {
   assert.match(hook, /pollBudgetMs\.current = expiresInSeconds \* 1000;/);
-  assert.match(hook, /async function poll\([^)]*\) \{\s*if \(pollBudgetMs\.current <= 0\) \{\s*onEndRef\.current\(\{ kind: "expired" \}\);\s*return;/);
+  // The wait that spends the lifetime still sends its request: a code approved
+  // in its last seconds is exchanged. Only a "not yet" answer to it expires.
+  const pollFn = hook.slice(hook.indexOf("async function poll("), hook.indexOf("/** Starts polling a new code."));
+  assert.doesNotMatch(pollFn, /async function poll\([^)]*\) \{\s*if \(pollBudgetMs/, "no expiry before the request is sent");
+  assert.match(
+    pollFn,
+    /readPollAnswer\([^;]*\);[\s\S]*?if \(\(step\.kind === "pending" \|\| step\.kind === "backoff"\) && pollBudgetMs\.current <= 0\) \{\s*onEndRef\.current\(\{ kind: "expired" \}\);\s*return;/,
+  );
+  assert.ok(pollFn.indexOf("await fetchJson(") < pollFn.indexOf("pollBudgetMs.current <= 0"), "the budget is read only after the answer");
   assert.match(hook, /Math\.max\(pollBudgetMs\.current, 0\)\);\s*pollBudgetMs\.current -= delayMs;/, "each wait is spent, and none goes past the expiry");
   assert.doesNotMatch(src, /Date\.now\(\)/, "no clock read in the component");
   assert.doesNotMatch(hook, /Date\.now\(\)/, "no clock read in the poll loop");

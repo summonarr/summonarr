@@ -14,7 +14,7 @@ import { cleanupKey, sonarrStatusIsAiring, type CleanupMediaType } from "./libra
 import type { NwArrSeasonStat } from "./never-watched";
 import { processSingleton } from "./process-singleton";
 import { safeMessage } from "./arr-parse";
-import { getCache } from "./tmdb-cache";
+import { getCacheMany } from "./tmdb-cache";
 import { TmdbToTvdbCache } from "./arr-id-map";
 
 export type ArrService = "radarr" | "sonarr";
@@ -387,33 +387,49 @@ export async function lookupTmdbToTvdb(tmdbIds: readonly number[], mode: CrossRe
   const out = new Map<number, number | null>();
   const ids = [...new Set(tmdbIds)];
   if (mode === "fetch") {
+    const unanswered: number[] = [];
     await mapLimit(ids, CROSS_REF_CONCURRENCY, async (id) => {
       const tvdbId = await resolveTmdbToTvdb(id);
-      if (tvdbId !== null || (await cachedCrossRef(id)) !== undefined) out.set(id, tvdbId);
+      if (tvdbId !== null) out.set(id, tvdbId);
+      else unanswered.push(id);
     });
+    // A null with a cache row after it is "TMDB names none"; without one, the
+    // lookup failed.
+    for (const [id, cached] of await cachedCrossRefs(unanswered)) out.set(id, cached);
     return out;
   }
-  const misses: number[] = [];
-  await mapLimit(ids, CROSS_REF_CONCURRENCY, async (id) => {
-    const cached = await cachedCrossRef(id);
-    if (cached !== undefined) out.set(id, cached);
-    else misses.push(id);
-  });
+  const cached = await cachedCrossRefs(ids);
+  for (const [id, tvdbId] of cached) out.set(id, tvdbId);
+  const misses = ids.filter((id) => !cached.has(id));
   if (misses.length > 0) scheduleCrossRefFill(misses);
   return out;
 }
 
-/** The cached cross-reference: the tvdb id, null for "TMDB names none", undefined for no (readable) row. */
-async function cachedCrossRef(tmdbId: number): Promise<number | null | undefined> {
-  try {
-    // The row resolveTmdbToTvdb writes; any other shape is a miss, since its
-    // tvdb id picks which Sonarr series a cleanup deletes.
-    const cached = await getCache(tmdbToTvdbCacheKey(tmdbId), TmdbToTvdbCache);
-    return cached ? cached.tvdbId : undefined;
-  } catch {
-    // An unreadable cache row is a miss — never a verdict, never a throw.
-    return undefined;
+// Keys per cache read: well under Postgres's bind-parameter limit.
+const CROSS_REF_READ_CHUNK = 1_000;
+
+/**
+ * The cached cross-references of many shows, one read per chunk rather than
+ * one per show: the tvdb id, or null for "TMDB names none". An id absent from
+ * the map has no (readable) row.
+ */
+async function cachedCrossRefs(tmdbIds: readonly number[]): Promise<Map<number, number | null>> {
+  const out = new Map<number, number | null>();
+  for (let i = 0; i < tmdbIds.length; i += CROSS_REF_READ_CHUNK) {
+    const chunk = tmdbIds.slice(i, i + CROSS_REF_READ_CHUNK);
+    try {
+      // The row resolveTmdbToTvdb writes; any other shape is a miss, since its
+      // tvdb id picks which Sonarr series a cleanup deletes.
+      const rows = await getCacheMany(chunk.map(tmdbToTvdbCacheKey), TmdbToTvdbCache);
+      for (const id of chunk) {
+        const row = rows.get(tmdbToTvdbCacheKey(id));
+        if (row) out.set(id, row.tvdbId);
+      }
+    } catch {
+      // An unreadable chunk is all misses — never a verdict, never a throw.
+    }
   }
+  return out;
 }
 
 export interface ArrTargets {

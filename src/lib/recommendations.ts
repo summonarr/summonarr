@@ -1985,6 +1985,24 @@ export async function getUserRecommendations(
   const cached = await prisma.userRecommendation.findMany({
     where: { userId },
     orderBy: { rank: "asc" },
+    // Only what the shelf reads. The per-pick seed list (up to MAX_REASON_SEEDS
+    // objects on each stored row) is loaded only for a surface that renders it.
+    select: {
+      tmdbId: true,
+      mediaType: true,
+      title: true,
+      overview: true,
+      posterPath: true,
+      backdropPath: true,
+      releaseDate: true,
+      voteAverage: true,
+      reasonTmdbId: true,
+      reasonTitle: true,
+      reasonMediaType: true,
+      reasonSource: true,
+      seedCount: true,
+      ...(includeSeeds ? { reasonSeeds: true } : {}),
+    },
   });
   if (cached.length === 0) return [];
 

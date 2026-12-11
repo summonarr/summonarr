@@ -378,3 +378,11 @@ test("boot warms the dummy hash in the background, never on the import path", ()
   const start = boot.slice(boot.indexOf("function startBackgroundJobs("));
   assert.match(start, /import\("@\/lib\/password-hash"\)\s*\.then\(\(\{ warmPasswordHashing \}\) => warmPasswordHashing\(\)\)/);
 });
+
+test("the dummy hash is warmed once per process: another chunk's copy pays no second derivation", async () => {
+  await dummyVerify(); // the hash is cached by this copy (boot's warm-up, in production)
+  // A second copy, as the sign-in chunk would load it (guardrail 27a).
+  const secondCopy = "../src/lib/password-hash.ts?chunk=dummy-memo";
+  const other: typeof import("../src/lib/password-hash.ts") = await import(secondCopy);
+  assert.equal(await workOf(() => other.dummyVerify()), CURRENT_WORK, "one verify, not a warm-up plus a verify");
+});

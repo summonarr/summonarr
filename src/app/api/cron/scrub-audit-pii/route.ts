@@ -1,6 +1,6 @@
 import { logAudit, getAuditPiiRetentionDays } from "@/lib/audit";
 import { SCRUB_AUDIT_PII_LOCK_ID } from "@/lib/advisory-lock";
-import { scrubAuditPii } from "@/lib/audit-pii-scrub";
+import { readDetailsScrubPoint, scrubAuditPii, stampDetailsScrubPoint } from "@/lib/audit-pii-scrub";
 import { defineCronRoute } from "@/lib/cron-route";
 
 export const POST = defineCronRoute({
@@ -17,7 +17,11 @@ export const POST = defineCronRoute({
     // (audit-pii-scrub.ts): IP address, user agent and user name on every old
     // row, the details of login/logout events, and the target-user names in
     // admin-action details, once they pass the retention cutoff.
-    const { scrubbed, authDetailsCleared, adminDetailsScrubbed } = await scrubAuditPii(cutoff);
+    // The details pass alone starts from where the last complete run got to
+    // (audit-pii-scrub.ts); a run that throws stamps nothing.
+    const point = await readDetailsScrubPoint();
+    const { scrubbed, authDetailsCleared, adminDetailsScrubbed } = await scrubAuditPii(cutoff, { detailsSince: point.since });
+    await stampDetailsScrubPoint(cutoff, point.through);
 
     await logAudit({
       userId: "system",

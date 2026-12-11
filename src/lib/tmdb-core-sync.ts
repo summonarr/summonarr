@@ -1,6 +1,7 @@
 import { prisma } from "./prisma";
 import { BATCH_TX_TIMEOUT } from "./batch-write";
 import { libraryDetailsTtl } from "./tmdb-cache";
+import { processSingleton } from "./process-singleton";
 import type { TmdbMedia } from "./tmdb-types";
 
 const LIST_TTL_MS = 12 * 3600 * 1000;
@@ -60,10 +61,24 @@ function sortedForUpsert<T extends Pick<TmdbMedia, "id" | "mediaType">>(items: r
   return [...items].sort((a, b) => a.id - b.id || a.mediaType.localeCompare(b.mediaType));
 }
 
+// One list sync at a time, process-wide. The callers start it detached on every
+// cold list load, and each run is one upsert per title in sequence on a single
+// pooled connection: a page that loads several cold lists used to open that
+// many of these at once and take most of the small pool for cache bookkeeping,
+// queueing the page's own reads behind them. In line, they hold one connection.
+const listSyncQueue = processSingleton("tmdb-core-sync:list-queue", () => ({ tail: Promise.resolve() as Promise<unknown> }));
+
 // Failures are thrown, not logged: every caller logs them once under its own
 // scope (tmdb.ts, the prewarm), and logging here too printed each one twice.
+// A failed run rejects its own caller only; the next one in line still runs.
 export async function syncTmdbMediaCore(items: TmdbMedia[]): Promise<void> {
   if (!items.length) return;
+  const run = listSyncQueue.tail.then(() => writeListRows(items));
+  listSyncQueue.tail = run.catch(() => {});
+  return run;
+}
+
+async function writeListRows(items: TmdbMedia[]): Promise<void> {
   const expiresAt = new Date(Date.now() + LIST_TTL_MS);
   const sorted = sortedForUpsert(items);
   await prisma.$transaction(

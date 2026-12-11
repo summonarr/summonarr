@@ -122,7 +122,8 @@ const EXCEPTIONS: Array<{ route: string; reason: string }> = [
  */
 const METHOD_EXCEPTIONS: Array<{ op: string; reason: string }> = [];
 
-const HTTP_FILES = new Set(["route.ts", "route.tsx"]);
+// Every name Next serves as a route handler with the default pageExtensions.
+const HTTP_FILES = new Set(["route.ts", "route.tsx", "route.js", "route.jsx"]);
 
 function walk(dir: string, out: string[]): void {
   for (const entry of readdirSync(dir)) {

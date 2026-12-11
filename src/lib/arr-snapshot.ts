@@ -138,18 +138,70 @@ const store = processSingleton<Store>("arr-snapshot:store", () => ({ entries: ne
 const refreshing = processSingleton("arr-snapshot:refreshing", () => new Set<string>());
 
 /**
+ * The query parameters each kept read's handler reads (a `job` poll aside,
+ * which is never kept). Anything else is not part of what was read: left in
+ * the key, `?x=1`, `?x=2`, … would each be kept as a separate view and re-read
+ * in the background for a day. A handler reads a name's FIRST value, so only
+ * that one counts. A path not listed keeps every parameter.
+ * tests/arr-snapshot-query-params.test.mts holds this to the route files.
+ */
+export const SNAPSHOT_QUERY_PARAMS: Readonly<Record<string, readonly string[]>> = {
+  "/api/admin/queue": [],
+  "/api/admin/arr-health": [],
+  "/api/admin/missing": ["service", "mode"],
+  "/api/admin/missing/episodes": ["instance", "seriesId"],
+  "/api/admin/arr/history": ["service", "instance", "page", "pageSize", "kind"],
+  "/api/admin/arr/blocklist": ["service", "instance", "page", "pageSize"],
+  "/api/admin/arr/calendar": ["start", "end", "unmonitored"],
+  "/api/admin/arr/title": ["service", "instance", "id", "tmdbId"],
+  "/api/admin/arr/title/episodes": ["service", "instance", "id", "season"],
+  "/api/admin/arr/title/files": ["service", "instance", "id"],
+  "/api/admin/arr/title/history": ["service", "instance", "id"],
+  "/api/admin/arr/tasks": [],
+  "/api/admin/arr/providers": [],
+  "/api/admin/arr/storage": [],
+};
+
+/** A key and URL longer than this together are not kept: neither is charged to the byte budget. */
+export const SNAPSHOT_MAX_KEY_CHARS = 2048;
+/** At most this many views are kept, whatever their size (the oldest-used go first). */
+export const SNAPSHOT_MAX_ENTRIES = 2000;
+
+// The parameters that name what was read, in the order sent; `cached` is the
+// switch itself.
+function readParams(u: URL): [string, string][] {
+  const allowed = Object.hasOwn(SNAPSHOT_QUERY_PARAMS, routePathOf(u.pathname)) ? SNAPSHOT_QUERY_PARAMS[routePathOf(u.pathname)] : null;
+  const seen = new Set<string>();
+  const params: [string, string][] = [];
+  for (const [k, v] of u.searchParams) {
+    if (k === "cached") continue;
+    if (allowed) {
+      if (!allowed.includes(k) || seen.has(k)) continue;
+      seen.add(k);
+    }
+    params.push([k, v]);
+  }
+  return params;
+}
+
+/**
  * The snapshot key of a read, or null when the read is never snapshotted (a
- * background-job poll answers the job, not the page). Query parameters are
- * sorted so `?a=1&b=2` and `?b=2&a=1` are one page; `cached` is the switch
- * itself, not part of what was read.
+ * background-job poll answers the job, not the page). Only the parameters the
+ * read's handler reads are part of it (SNAPSHOT_QUERY_PARAMS), sorted so
+ * `?a=1&b=2` and `?b=2&a=1` are one page.
  */
 export function snapshotKey(url: string | URL, locale: string): string | null {
   const u = typeof url === "string" ? new URL(url) : url;
   if (u.searchParams.has("job")) return null;
-  const params = [...u.searchParams]
-    .filter(([k]) => k !== "cached")
-    .sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1));
+  const params = readParams(u).sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1));
   return `${locale}|${u.pathname}?${new URLSearchParams(params).toString()}`;
+}
+
+/** The URL a background refresh re-reads: the read's own parameters only. */
+export function snapshotUrl(url: string | URL): string {
+  const u = new URL(url);
+  u.search = new URLSearchParams(readParams(u)).toString();
+  return u.toString();
 }
 
 /**
@@ -180,19 +232,21 @@ export function rememberSnapshot(
   drop(key);
   // The per-answer cap is on the wire size; the total budget is charged in memory.
   if (utf8Bytes > SNAPSHOT_MAX_ENTRY_BYTES) return;
+  const url = meta.url ?? prev?.url ?? null;
+  if (key.length + (url?.length ?? 0) > SNAPSHOT_MAX_KEY_CHARS) return;
   const bytes = snapshotCharge(body, utf8Bytes);
   // A background refresh is not a view: it keeps the last time an admin looked.
   const viewedAt = meta.viewed === false && prev ? prev.viewedAt : now;
   // Re-inserting puts the key last: Map order is the LRU order.
   store.entries.set(key, {
     body, at: now, bytes, viewedAt,
-    url: meta.url ?? prev?.url ?? null,
+    url,
     locale: meta.locale ?? prev?.locale ?? null,
     failures: 0,
     failedAt: null,
   });
   store.bytes += bytes;
-  while (store.bytes > SNAPSHOT_MAX_BYTES) {
+  while (store.bytes > SNAPSHOT_MAX_BYTES || store.entries.size > SNAPSHOT_MAX_ENTRIES) {
     const oldest = store.entries.keys().next().value;
     if (oldest === undefined) break;
     drop(oldest);
@@ -308,8 +362,7 @@ export function snapshotted<Ctx, S extends SummonarrSession>(
     const generation = store.generation;
     const res = await handler(req, ctx, session);
     if (key) {
-      const url = new URL(req.url);
-      url.searchParams.delete("cached");
+      const url = new URL(snapshotUrl(req.url));
       // Re-run by the background refresh; the latest registration wins (one handler per route).
       store.handlers.set(routePathOf(url.pathname), { handler: handler as unknown as AnyHandler, ctx });
       // Cleared (a config write) or a title dropped while this read was out:

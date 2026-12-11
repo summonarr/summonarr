@@ -56,12 +56,12 @@ export default async function RecentlyAddedPage() {
   const posters = merged.length > 0 ? await resolvePosterMap(merged) : {};
   const items = merged.map((i) => ({ ...i, posterPath: posters[posterPathKey(i.tmdbId, i.mediaType)] ?? null }));
   // The media-activity page 404s for a title nobody has played, so an unplayed
-  // tile links to the title page instead.
+  // tile links to the title page instead. Grouped in Postgres: `distinct` is
+  // applied by the client, which first read every play row of these titles.
   const playedRows = items.length > 0
-    ? await prisma.playHistory.findMany({
-        where: { tmdbId: { in: items.map((i) => i.tmdbId) } },
-        distinct: ["tmdbId", "mediaType"],
-        select: { tmdbId: true, mediaType: true },
+    ? await prisma.playHistory.groupBy({
+        by: ["tmdbId", "mediaType"],
+        where: { tmdbId: { in: [...new Set(items.map((i) => i.tmdbId))] } },
       })
     : [];
   const played = new Set(playedRows.map((r) => `${r.mediaType}:${r.tmdbId}`));

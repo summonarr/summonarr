@@ -150,8 +150,17 @@ const accountModel = {
   count: async (args: { where: { userId: string; provider: string } }) =>
     accounts.filter((r) => r.userId === args.where.userId && r.provider === args.where.provider).length,
 };
+// Runs just before the pre-filing re-read answers (simulates a change mid-run).
+let onConnFindFirst: ((userId: string) => void) | null = null;
 const connModel = {
   findUnique: async (args: { where: { userId: string } }) => conns.find((c) => c.userId === args.where.userId) ?? null,
+  // The pre-filing re-read: the user's connection while they are still active.
+  findFirst: async (args: { where: { userId: string; user: { deactivatedAt: null; purgedAt: null } } }) => {
+    onConnFindFirst?.(args.where.userId);
+    const c = conns.find((x) => x.userId === args.where.userId);
+    const u = users.find((x) => x.id === args.where.userId);
+    return c && u && !u.deactivatedAt && !u.purgedAt ? { ...c, user: { ...u } } : null;
+  },
   findMany: async (args: { where: { user: { deactivatedAt: null; purgedAt: null; accounts: { some: { provider: string } } } } }) => {
     void args;
     return conns
@@ -293,6 +302,7 @@ beforeEach(() => {
   users = [];
   ledger = [];
   accountUpdateFailures = [];
+  onConnFindFirst = null;
   lockedReads = 0;
   resetLogDedup();
   trakt.__resetTraktPendingForTests();

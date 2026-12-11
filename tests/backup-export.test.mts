@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
-const { dumpTable, escapeSQL, writeEnumTypes } = await import("../src/lib/backup-export.ts");
+const { dumpTable, escapeSQL, writeEnumTypes, EXPORT_WRITE_CHARS } = await import("../src/lib/backup-export.ts");
 const { BACKUP_ENUMS } = await import("../src/lib/backup-schema.ts");
 
 type Row = Record<string, unknown>;
@@ -43,8 +43,27 @@ test("a table with a primary key is read in keyset pages after the previous page
   assert.doesNotMatch(pages[1].sql, /OFFSET/);
   assert.match(pages[1].sql, /WHERE \("id"\) > \(\$1\) ORDER BY "id" LIMIT 1000$/);
   assert.deepEqual(pages[1].values, ["r00999"]);
-  assert.equal(out[0], `INSERT INTO "public"."Thing" ("id", "n") VALUES ('r00000', 0) ON CONFLICT DO NOTHING;\n`);
+  const text = out.join("");
+  assert.ok(text.startsWith(`INSERT INTO "public"."Thing" ("id", "n") VALUES ('r00000', 0) ON CONFLICT DO NOTHING;\n`));
   assert.equal(out.at(-1), "-- Table: Thing (2345 rows)\n\n");
+});
+
+test("rows are written in runs, not one write each, and the bytes are the same statements in order", async () => {
+  const out: string[] = [];
+  await dumpTable(fakeTx(rows(2_345), ["id"]), "Thing", async (s) => { out.push(s); });
+  const inserts = out.slice(0, -1);
+  // At least one write per page, and never a write per row.
+  assert.ok(inserts.length >= 3 && inserts.length < 100, `${inserts.length} writes for 2,345 rows`);
+  for (const run of inserts) {
+    assert.ok(run.endsWith(";\n"), "a run ends on a whole statement");
+    // A run closes as soon as it reaches the size, so it overshoots by less than one row.
+    assert.ok(run.length < EXPORT_WRITE_CHARS + 200, "a run is bounded");
+  }
+  const lines = inserts.join("").split("\n").filter(Boolean);
+  assert.equal(lines.length, 2_345);
+  lines.forEach((line, i) => {
+    assert.equal(line, `INSERT INTO "public"."Thing" ("id", "n") VALUES ('r${String(i).padStart(5, "0")}', ${i}) ON CONFLICT DO NOTHING;`);
+  });
 });
 
 test("a table with no primary key is read in OFFSET pages in ctid order", async () => {
@@ -66,11 +85,14 @@ test("an unsafe table name is refused before any query", async () => {
 test("a dump that stops part-way has counted every row it wrote", async () => {
   let counted = 0;
   let writes = 0;
-  const failing = async () => {
-    if (++writes === 1_500) throw new Error("reader went away");
+  let rowsWritten = 0;
+  const failing = async (text: string) => {
+    if (++writes === 3) throw new Error("reader went away");
+    rowsWritten += text.split("\n").filter(Boolean).length;
   };
   await assert.rejects(dumpTable(fakeTx(rows(2_345), ["id"]), "Thing", failing, () => { counted++; }), /reader went away/);
-  assert.equal(counted, 1_499);
+  assert.ok(rowsWritten > 0 && rowsWritten < 2_345);
+  assert.equal(counted, rowsWritten, "only rows whose write went through are counted");
 });
 
 test("enum types are written once each, quotes escaped", async () => {
