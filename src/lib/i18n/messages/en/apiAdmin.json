@@ -195,6 +195,7 @@
   "apiAdmin.settings.snowflake": "Setting \"{key}\" must be a numeric Discord snowflake",
   "apiAdmin.settings.test.email": "Email test failed. Check your email settings.",
   "apiAdmin.settings.test.radarr": "Radarr connection failed",
+  "apiAdmin.settings.keyRequiredForNewServer": "Enter the API key again when you change the server address.",
   "apiAdmin.settings.test.radarr4k": "Radarr 4K connection failed",
   "apiAdmin.settings.test.sonarr": "Sonarr connection failed",
   "apiAdmin.settings.test.sonarr4k": "Sonarr 4K connection failed",

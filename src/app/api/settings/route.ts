@@ -27,6 +27,7 @@ import { isOidcConfigured } from "@/lib/oidc";
 import { databaseKnowsTimeZone, invalidateStatsTimeZone } from "@/lib/stats-time-zone-data";
 import { invalidatePlayHistorySettings } from "@/lib/play-history";
 import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
+import { storedKeyWouldMoveServers } from "@/lib/settings-key-rebind";
 import {
   DISCORD_SNOWFLAKE_RE,
   MASKED_VALUE,
@@ -464,6 +465,24 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
   if (conflict) return NextResponse.json({ error: conflict }, { status: 400 });
 
   const { submitted, ignored } = submittedSettings(checked.values, stored);
+
+  // A stored API key never follows a URL to a different server: probing the new
+  // address (and every later sync) would send it there. See settings-key-rebind.
+  for (const p of probes) {
+    if (
+      storedKeyWouldMoveServers(
+        stored.get(p.urlKey),
+        submitted.get(p.urlKey),
+        stored.get(p.keyKey),
+        submitted.get(p.keyKey),
+      )
+    ) {
+      return NextResponse.json(
+        { error: t("apiAdmin.settings.keyRequiredForNewServer"), [p.errorKey]: t("apiAdmin.settings.keyRequiredForNewServer") },
+        { status: 400 },
+      );
+    }
+  }
   const entries = changedSettings(submitted, stored);
   const changedKeys = entries.map(([k]) => k);
 

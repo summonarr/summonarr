@@ -195,6 +195,7 @@
   "apiAdmin.settings.snowflake": "Einstellung „{key}“ muss ein numerischer Discord-Snowflake sein",
   "apiAdmin.settings.test.email": "E-Mail-Test fehlgeschlagen. Überprüfen Sie Ihre E-Mail-Einstellungen.",
   "apiAdmin.settings.test.radarr": "Verbindung zu Radarr fehlgeschlagen",
+  "apiAdmin.settings.keyRequiredForNewServer": "Gib den API-Schlüssel erneut ein, wenn du die Serveradresse änderst.",
   "apiAdmin.settings.test.radarr4k": "Verbindung zu Radarr 4K fehlgeschlagen",
   "apiAdmin.settings.test.sonarr": "Verbindung zu Sonarr fehlgeschlagen",
   "apiAdmin.settings.test.sonarr4k": "Verbindung zu Sonarr 4K fehlgeschlagen",
