@@ -793,7 +793,7 @@ test("PATCH: a Jellyfin URL that fails the connectivity probe is never written �
   settings.set("jellyfinApiKey", "working-key");
   const admin = await mintSession("ADMIN");
   // Default respond() throws ⇒ getJellyfinMediaFolders throws ⇒ 422, no write.
-  const res = await PATCH(patchReq(JSON.stringify({ jellyfinUrl: "http://10.0.0.3:8096" }), admin.header), undefined);
+  const res = await PATCH(patchReq(JSON.stringify({ jellyfinUrl: "http://10.0.0.3:8096", jellyfinApiKey: "working-key" }), admin.header), undefined);
   assert.equal(res.status, 422, "a failed Jellyfin probe must surface as 422, like Radarr/Sonarr/Plex");
   const body = (await res.json()) as { ok: boolean; jellyfinError?: string };
   assert.equal(body.ok, false);
@@ -819,7 +819,7 @@ test("PATCH: a Jellyfin URL that passes the probe persists → 200 + jellyfinTes
     }
     throw new Error(`unexpected fetch ${url}`);
   };
-  const res = await PATCH(patchReq(JSON.stringify({ jellyfinUrl: "http://10.0.0.4:8096" }), admin.header), undefined);
+  const res = await PATCH(patchReq(JSON.stringify({ jellyfinUrl: "http://10.0.0.4:8096", jellyfinApiKey: "working-key" }), admin.header), undefined);
   assert.equal(res.status, 200);
   const body = (await res.json()) as { ok: boolean; jellyfinTested?: boolean };
   assert.equal(body.ok, true);
@@ -1285,7 +1285,7 @@ test("PATCH: Save & Test again right after a save resends the URL — it re-test
     throw new Error(`unexpected fetch ${url}`);
   };
   const admin = await mintSession("ADMIN");
-  const body = JSON.stringify({ radarrUrl: "http://10.0.0.7:7878", radarrApiKey: MASK });
+  const body = JSON.stringify({ radarrUrl: "http://10.0.0.7:7878", radarrApiKey: "stored-radarr-key" });
   for (const attempt of ["the save", "the immediate re-test"]) {
     const res = await PATCH(patchReq(body, admin.header), undefined);
     assert.equal(res.status, 200, `${attempt} is not throttled`);
@@ -1294,6 +1294,20 @@ test("PATCH: Save & Test again right after a save resends the URL — it re-test
   assert.equal(fetchCalls.length, 2, "one probe per press");
   assert.deepEqual(upsertCalls.map((u) => u.create.value), ["http://10.0.0.7:7878"], "written once — the re-test changed nothing");
   assert.equal(auditAttempts.length, 1, "and audited once, not again with identical before/after");
+});
+
+test("PATCH: a new server address with the key left masked is refused (400) — the stored key is never sent to the new address", async () => {
+  settings.set("radarrUrl", "http://10.0.0.8:7878");
+  settings.set("radarrApiKey", "stored-radarr-key");
+  respond = (url) => {
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const admin = await mintSession("ADMIN");
+  const res = await PATCH(patchReq(JSON.stringify({ radarrUrl: "http://10.0.0.66:7878", radarrApiKey: MASK }), admin.header), undefined);
+  assert.equal(res.status, 400);
+  assert.equal(fetchCalls.length, 0, "nothing was sent to the new address");
+  assert.equal(upsertCalls.length, 0, "nothing was written");
+  assert.equal(settings.get("radarrUrl"), "http://10.0.0.8:7878");
 });
 
 test("PATCH: an empty body, an all-masked body and an all-unchanged body answer {ok:true} with no write and no audit row", async () => {
