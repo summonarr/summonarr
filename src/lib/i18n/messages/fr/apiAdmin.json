@@ -195,6 +195,7 @@
   "apiAdmin.settings.snowflake": "Le paramètre « {key} » doit être un snowflake Discord numérique",
   "apiAdmin.settings.test.email": "Échec du test d’e-mail. Vérifiez vos paramètres d’e-mail.",
   "apiAdmin.settings.test.radarr": "Échec de la connexion à Radarr",
+  "apiAdmin.settings.keyRequiredForNewServer": "Saisissez à nouveau la clé API lorsque vous changez l'adresse du serveur.",
   "apiAdmin.settings.test.radarr4k": "Échec de la connexion à Radarr 4K",
   "apiAdmin.settings.test.sonarr": "Échec de la connexion à Sonarr",
   "apiAdmin.settings.test.sonarr4k": "Échec de la connexion à Sonarr 4K",

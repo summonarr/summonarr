@@ -195,6 +195,7 @@
   "apiAdmin.settings.snowflake": "设置“{key}”必须是数字形式的 Discord snowflake",
   "apiAdmin.settings.test.email": "邮件测试失败。请检查你的邮件设置。",
   "apiAdmin.settings.test.radarr": "Radarr 连接失败",
+  "apiAdmin.settings.keyRequiredForNewServer": "更改服务器地址时，请重新输入 API 密钥。",
   "apiAdmin.settings.test.radarr4k": "Radarr 4K 连接失败",
   "apiAdmin.settings.test.sonarr": "Sonarr 连接失败",
   "apiAdmin.settings.test.sonarr4k": "Sonarr 4K 连接失败",
