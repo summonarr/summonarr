@@ -1,5 +1,16 @@
 # Changelog
 
+### v0.41.6
+
+**Fixed**
+
+- Changing the address of Radarr, Sonarr (including 4K) or Jellyfin in Settings now needs the API key entered again. The stored key is no longer sent to the new address.
+- The same for notification channels: changing a webhook, ntfy or Gotify address needs its secret or token entered again.
+
+**Changed**
+
+- The changelog moved from the README to CHANGELOG.md, and the README has a section for people coming from Overseerr, Jellyseerr, Seerr or Ombi.
+
 ### v0.41.5
 
 **Changed**
