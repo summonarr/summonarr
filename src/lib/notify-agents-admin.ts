@@ -1,5 +1,6 @@
 import "server-only";
 import { redactUrlForLog } from "./safe-fetch";
+import { storedKeyWouldMoveServers } from "./settings-key-rebind";
 import {
   isAgentKind,
   parseStoredConfig,
@@ -153,6 +154,16 @@ export function parseAgentInput(
   const secret = parseSecretInput(body.secret, existing !== null);
   if (secret === INVALID_SECRET) return { ok: false, error: "secret" };
 
+  // A changed address keeps no stored secret: otherwise the next delivery or
+  // test would send the token to the new host. See settings-key-rebind.
+  if (existing && secret === undefined) {
+    const storedUrl = configUrl(existing.config);
+    const nextUrl = configUrl(cfg.config);
+    if (storedKeyWouldMoveServers(storedUrl, nextUrl, existing.secret ?? undefined, undefined)) {
+      return { ok: false, error: "secretRequiredForNewServer" };
+    }
+  }
+
   // Gotify refuses every message without an application token. A PATCH that
   // leaves the secret alone keeps the stored one, so an enabled channel needs
   // one there (a row from before this guard may have none); a disabled one may
@@ -163,4 +174,12 @@ export function parseAgentInput(
   }
 
   return { ok: true, input: { kind, name, enabled: enabledRaw, events, config: cfg.config, secret } };
+}
+
+function configUrl(config: unknown): string | undefined {
+  if (config && typeof config === "object" && "url" in config) {
+    const url = (config as { url?: unknown }).url;
+    if (typeof url === "string") return url;
+  }
+  return undefined;
 }

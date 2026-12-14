@@ -295,6 +295,7 @@
   "apiAdmin.agents.error.priority": "La priorité est hors limites (ntfy 1–5, Gotify 0–10).",
   "apiAdmin.agents.error.secret": "Le secret est trop long ou contient un saut de ligne.",
   "apiAdmin.agents.error.gotifyToken": "Gotify nécessite un jeton d'application.",
+  "apiAdmin.agents.error.secretRequiredForNewServer": "Saisissez à nouveau le jeton lorsque vous changez l'adresse du serveur.",
   "apiAdmin.agents.error.tooMany": "Vous pouvez configurer jusqu'à {max} canaux.",
   "apiAdmin.agents.error.rateLimited": "Trop d'envois de test. Patientez une minute puis réessayez.",
   "apiAdmin.agents.error.invalidStored": "Les paramètres enregistrés de ce canal ne sont plus valides. Modifiez-le et enregistrez-le à nouveau.",

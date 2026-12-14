@@ -295,6 +295,7 @@
   "apiAdmin.agents.error.priority": "La priorità è fuori intervallo (ntfy 1–5, Gotify 0–10).",
   "apiAdmin.agents.error.secret": "Il segreto è troppo lungo o contiene un a capo.",
   "apiAdmin.agents.error.gotifyToken": "Gotify richiede un token dell'applicazione.",
+  "apiAdmin.agents.error.secretRequiredForNewServer": "Inserisci di nuovo il token quando cambi l'indirizzo del server.",
   "apiAdmin.agents.error.tooMany": "Puoi configurare fino a {max} canali.",
   "apiAdmin.agents.error.rateLimited": "Troppi invii di prova. Attendi un minuto e riprova.",
   "apiAdmin.agents.error.invalidStored": "Le impostazioni salvate di questo canale non sono più valide. Modificalo e salvalo di nuovo.",
