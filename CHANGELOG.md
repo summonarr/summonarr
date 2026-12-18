@@ -1,5 +1,13 @@
 # Changelog
 
+### v0.41.7
+
+v0.41.6 was tagged but never published: its arm64 image still carried a vulnerable busybox, so the release stopped at the security scan. Everything listed under v0.41.6 below ships in this release.
+
+**Fixed**
+
+- The runtime image requires busybox 1.37.0-r33 or later (also busybox-binsh and ssl_client), fixing CVE-2026-38754 and CVE-2026-38753 on both amd64 and arm64.
+
 ### v0.41.6
 
 **Fixed**

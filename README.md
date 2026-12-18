@@ -2,7 +2,7 @@
 
 Self-hosted media request aggregator. Browse TMDB (trending, popular, discover, upcoming), request movies and TV, vote on requests, and file issues. Admins approve requests and auto-fulfill via Radarr/Sonarr. Summonarr ingests Plex and Jellyfin libraries plus play history, so users see availability, active sessions, and watch activity in one place.
 
-> **Status:** v0.41.6 — stable and running in production. Found a problem? See [Feedback](#feedback).
+> **Status:** v0.41.7 — stable and running in production. Found a problem? See [Feedback](#feedback).
 
 <!-- Screenshots: add 5-6 images here, see the screenshot list. -->
 
