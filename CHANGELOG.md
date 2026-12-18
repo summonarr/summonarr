@@ -10,6 +10,8 @@
 **Changed**
 
 - The changelog moved from the README to CHANGELOG.md, and the README has a section for people coming from Overseerr, Jellyseerr, Seerr or Ombi.
+- Runtime image moved to Node 26.14.0 (Alpine 3.23) and rebuilt with current Alpine security updates.
+- Dependencies: Next.js and eslint-config-next 16.5.3, jose 6.3.1, openid-client 6.9.1; dev tooling: native TypeScript 7.1.2, ESLint 10.17.0, Playwright 1.66.1.
 
 ### v0.41.5
 
