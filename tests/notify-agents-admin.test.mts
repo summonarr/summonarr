@@ -73,6 +73,22 @@ test("edit: the kind is fixed, omitted fields keep their stored value, secret is
   }
 });
 
+test("edit: a new address with the secret left alone is refused while a secret is stored, so the token never follows the URL", () => {
+  const existing = { kind: "webhook", name: "Hook", enabled: true, events: ["request.created"], config: { url: "https://hook.example/in" }, secret: "Bearer stored" };
+  assert.deepEqual(
+    parseAgentInput({ config: { url: "https://other.example/in" } }, existing),
+    { ok: false, error: "secretRequiredForNewServer" },
+  );
+  const retyped = parseAgentInput({ config: { url: "https://other.example/in" }, secret: "Bearer new" }, existing);
+  assert.ok(retyped.ok && retyped.input.secret === "Bearer new", "a new address with the token typed again is accepted");
+  const cleared = parseAgentInput({ config: { url: "https://other.example/in" }, secret: null }, existing);
+  assert.ok(cleared.ok && cleared.input.secret === null, "clearing the token with the move is accepted");
+  const samehost = parseAgentInput({ config: { url: "https://hook.example/other" } }, existing);
+  assert.ok(samehost.ok && samehost.input.secret === undefined, "another path on the same server keeps the stored token");
+  const noSecret = parseAgentInput({ config: { url: "https://other.example/in" } }, { ...existing, secret: null });
+  assert.ok(noSecret.ok, "with no stored token there is nothing to carry over");
+});
+
 test("the route body cap is the text-bearing tier (guardrail 30): an 8,000-char CJK template must reach templateTooLong, not a 413", () => {
   assert.equal(AGENT_BODY_CAP, 64 * 1024);
 });

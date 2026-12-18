@@ -295,6 +295,7 @@
   "apiAdmin.agents.error.priority": "优先级超出范围（ntfy 为 1–5，Gotify 为 0–10）。",
   "apiAdmin.agents.error.secret": "密钥过长或包含换行符。",
   "apiAdmin.agents.error.gotifyToken": "Gotify 需要应用令牌。",
+  "apiAdmin.agents.error.secretRequiredForNewServer": "更改服务器地址时请重新输入令牌。",
   "apiAdmin.agents.error.tooMany": "最多可配置 {max} 个通道。",
   "apiAdmin.agents.error.rateLimited": "测试发送过于频繁，请稍候一分钟再试。",
   "apiAdmin.agents.error.invalidStored": "此通道保存的设置已失效，请编辑后重新保存。",

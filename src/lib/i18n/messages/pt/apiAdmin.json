@@ -295,6 +295,7 @@
   "apiAdmin.agents.error.priority": "A prioridade está fora do intervalo (ntfy 1–5, Gotify 0–10).",
   "apiAdmin.agents.error.secret": "O segredo é longo demais ou contém uma quebra de linha.",
   "apiAdmin.agents.error.gotifyToken": "O Gotify precisa de um token de aplicativo.",
+  "apiAdmin.agents.error.secretRequiredForNewServer": "Digite o token novamente ao alterar o endereço do servidor.",
   "apiAdmin.agents.error.tooMany": "Você pode configurar até {max} canais.",
   "apiAdmin.agents.error.rateLimited": "Envios de teste demais. Aguarde um minuto e tente novamente.",
   "apiAdmin.agents.error.invalidStored": "As configurações salvas deste canal não são mais válidas. Edite e salve novamente.",

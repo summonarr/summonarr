@@ -295,6 +295,7 @@
   "apiAdmin.agents.error.priority": "The priority is out of range (ntfy 1–5, Gotify 0–10).",
   "apiAdmin.agents.error.secret": "The secret is too long or contains a line break.",
   "apiAdmin.agents.error.gotifyToken": "Gotify needs an application token.",
+  "apiAdmin.agents.error.secretRequiredForNewServer": "Enter the token again when you change the server address.",
   "apiAdmin.agents.error.tooMany": "You can configure up to {max} channels.",
   "apiAdmin.agents.error.rateLimited": "Too many test sends. Wait a minute and try again.",
   "apiAdmin.agents.error.invalidStored": "This channel's saved settings are no longer valid. Edit and save it again.",
