@@ -11,6 +11,7 @@ import {
   RETRY_AFTER_HEADER,
 } from "../shared";
 import type { OpenApiSchema, OpenApiPaths } from "../types";
+import { MAX_SINGLE_RESTORE_BODY_BYTES } from "@/lib/backup-import";
 
 // One AuditLog row — the whole prisma row, as GET /admin/audit-log pages it and
 // the JSON export streams it (JSON.stringify of each row).
@@ -553,7 +554,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
     post: {
       tags: ["Admin – Backup"],
       summary: "Import database backup (ADMIN)",
-      description: "DESTRUCTIVE: truncates and replaces the database from an encrypted dump. The body is the raw encrypted dump bytes (not multipart), at most BACKUP_MAX_RESTORE_MB (default 4096 MB) plus 4 KB. The dump's schema fingerprint must match this server's. Audited BACKUP_IMPORT, failed attempts included. 5 per hour per admin.",
+      description: `DESTRUCTIVE: truncates and replaces the database from an encrypted dump. The body is the raw encrypted dump bytes (not multipart), at most ${Math.round(MAX_SINGLE_RESTORE_BODY_BYTES / (1024 * 1024))} MB in this one request: a larger dump goes through the chunked upload (POST /admin/backup/db-import-chunk), up to BACKUP_MAX_RESTORE_MB (default 4096 MB) plus 4 KB. The dump's schema fingerprint must match this server's. Audited BACKUP_IMPORT, failed attempts included. 5 per hour per admin.`,
       requestBody: {
         required: true,
         content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } },
@@ -590,7 +591,9 @@ export const adminMaintenancePaths: OpenApiPaths = {
         },
         "400": { description: "Empty body, not an encrypted Summonarr dump, or unreadable" },
         "409": { description: "Schema fingerprint mismatch — nothing touched" },
-        "413": { description: "Body (or decrypted SQL) over the size cap" },
+        "413": {
+          description: `${tooLargeAnswer(MAX_SINGLE_RESTORE_BODY_BYTES).description} — use the chunked upload (POST /admin/backup/db-import-chunk) for a larger dump; or the decrypted SQL is over BACKUP_MAX_RESTORE_MB`,
+        },
         "429": { description: "More than 5 restores in an hour" },
         "500": { description: "Restore failed" },
         "503": { description: "BACKUP_DB_PASSWORD is unset or shorter than 12 characters" },

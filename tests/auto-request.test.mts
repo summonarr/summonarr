@@ -314,6 +314,7 @@ let createThrows: Error | null = null;
 const mediaRequestModel = {
   findFirst: async (args: { where: Record<string, unknown> }) => {
     rec("mediaRequest.findFirst", args);
+    if (args.where?.permanentlyDeclined === true) return existingRequest?.permanentlyDeclined ? existingRequest : null;
     if ("requestedBy" in (args.where ?? {})) return existingRequest;
     return null;
   },

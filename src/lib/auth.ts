@@ -118,8 +118,17 @@ export function invalidateUserSession(userId: string): void {
   markUserForceRevalidate(userId);
 }
 
+// Which session to revoke: its current `sessionId`, or the row's stable primary
+// key. A privilege rotation (session-refresh.ts refreshPrivileges) RENAMES the
+// row's sessionId, so a caller that looked the row up and then deletes by the
+// sessionId it read can lose a race with a rotation: its delete matches nothing
+// (P2025, read as "already revoked") while the device carries on under the new
+// id. A caller that already holds the row deletes by `{ rowId }`, which a
+// rotation never changes. Sign-out passes the token's own sessionId.
+export type SessionRevokeTarget = string | { rowId: string };
+
 export async function revokeSessionById(
-  sessionId: string,
+  target: SessionRevokeTarget,
   guard?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0], userId: string) => Promise<void>,
 ): Promise<void> {
   // Deliberately does NOT touch sessionsRevokedAt.
@@ -141,14 +150,20 @@ export async function revokeSessionById(
   // its whole (now indefinite) life. Revoking a laptop therefore signed out every iOS device
   // that had been signed in longer. Revoke-all still stamps a cutoff ("now"), which
   // is correct for its everywhere semantics.
+  const where = typeof target === "string" ? { sessionId: target } : { id: target.rowId };
+  // The sessionIds to mark after the commit: the one named (a string target),
+  // plus the one the row carried when it was DELETED — the delete returns the
+  // row, so a rename that landed before it is the id that gets marked.
+  const marks = typeof target === "string" ? [target] : [];
   try {
-    await prisma.$transaction(async (tx) => {
+    const deleted = await prisma.$transaction(async (tx) => {
       if (guard) {
-        const row = await tx.authSession.findUnique({ where: { sessionId }, select: { userId: true } });
+        const row = await tx.authSession.findUnique({ where, select: { userId: true } });
         if (row) await guard(tx, row.userId);
       }
-      await tx.authSession.delete({ where: { sessionId } });
+      return tx.authSession.delete({ where, select: { sessionId: true } });
     });
+    if (deleted?.sessionId && !marks.includes(deleted.sessionId)) marks.push(deleted.sessionId);
   } catch (err) {
     // Idempotent: a concurrent revoke of the SAME session (a retried native
     // sign-out, or the admin route racing the user's own DELETE /api/sessions)
@@ -163,38 +178,17 @@ export async function revokeSessionById(
   // failed revoke propagates so the caller returns 500 instead of auditing a
   // phantom revocation that left the AuthSession row live (it would resurrect on
   // restart).
-  markSessionForceRevoked(sessionId);
+  for (const sessionId of marks) markSessionForceRevoked(sessionId);
 }
 
 function isPrismaNotFound(err: unknown): boolean {
   return isPrismaErrorCode(err, "P2025");
 }
 
-export async function revokeAllUserSessions(
-  userId: string,
-  guard?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>,
-): Promise<void> {
-  // The read, the delete and the sessionsRevokedAt stamp share one $transaction,
-  // so either all of them land or none do. Without it, a failed stamp could leave
-  // the rows deleted but no cutoff set, and a JWT still inside its short
-  // dbCheckedAt fast-path window (see session-refresh.ts) could keep working.
-  const sessionIds = await prisma.$transaction(async (tx) => {
-    if (guard) await guard(tx); // e.g. role re-read under lock 42 (admin routes)
-    const sessions = await tx.authSession.findMany({
-      where: { userId },
-      select: { sessionId: true },
-    });
-    await tx.authSession.deleteMany({ where: { userId } });
-    await tx.user.update({
-      where: { id: userId },
-      data: { sessionsRevokedAt: new Date() },
-    });
-    return sessions.map((s) => s.sessionId);
-  });
-
-  for (const sessionId of sessionIds) markSessionForceRevoked(sessionId);
-  markUserForceRevalidate(userId);
-}
+// revokeAllUserSessions lives in session-refresh.ts — the Plex membership
+// re-check there revokes through it, and session-refresh cannot import this
+// module (auth.ts → session-server.ts → session-refresh.ts would be a cycle).
+export { revokeAllUserSessions } from "@/lib/session-refresh";
 
 // Revokes every session of `userId` EXCEPT `keepSessionId` — used when a user
 // changes their own two-factor enrollment, so a session an attacker may already
@@ -211,15 +205,28 @@ export async function revokeAllUserSessions(
 // deliberately no standalone wrapper. Returns the revoked session ids; the
 // caller marks each with markSessionForceRevoked only AFTER its transaction
 // commits (guardrail 27). One query at a time on the tx connection (23c).
+//
+// Rows are taken by their stable primary key, never by sessionId: a privilege
+// rotation renames a row's sessionId, so `sessionId != keep` would delete the
+// caller's own row if it was renamed mid-transaction, and a delete keyed on the
+// sessionIds read could miss a renamed row. The caller's row is resolved to its
+// id once, at the start; the rows read are deleted by id. A rename that lands
+// between the read and the delete still deletes the row, but the id returned is
+// the pre-rename one — so callers also markUserForceRevalidate after the commit.
 export async function revokeOtherUserSessionsInTx(
   tx: Pick<typeof prisma, "authSession">,
   userId: string,
   keepSessionId: string | undefined,
 ): Promise<string[]> {
-  const where = keepSessionId
-    ? { userId, sessionId: { not: keepSessionId } }
-    : { userId };
-  const sessions = await tx.authSession.findMany({ where, select: { sessionId: true } });
-  await tx.authSession.deleteMany({ where });
+  const keepRow = keepSessionId
+    ? await tx.authSession.findUnique({ where: { sessionId: keepSessionId }, select: { id: true, userId: true } })
+    : null;
+  const keepId = keepRow && keepRow.userId === userId ? keepRow.id : null;
+  const sessions = await tx.authSession.findMany({
+    where: keepId ? { userId, id: { not: keepId } } : { userId },
+    select: { id: true, sessionId: true },
+  });
+  if (sessions.length === 0) return [];
+  await tx.authSession.deleteMany({ where: { userId, id: { in: sessions.map((s) => s.id) } } });
   return sessions.map((s) => s.sessionId);
 }

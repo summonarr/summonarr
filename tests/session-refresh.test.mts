@@ -94,7 +94,7 @@ const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { verifyAndRefreshSession } = await import("../src/lib/session-refresh.ts");
-const { invalidateCachedSessionChecks, markSessionForceRevoked, markUserForceRevalidate } = await import("../src/lib/session-revocation.ts");
+const { invalidateCachedSessionChecks, markSessionForceRevoked, markUserForceRevalidate, shouldForceDbCheck } = await import("../src/lib/session-revocation.ts");
 const { NEVER_EXPIRES_AT_SEC } = await import("../src/lib/session-lifetime.ts");
 const { Permission, PRESETS } = await import("../src/lib/permissions.ts");
 
@@ -125,6 +125,8 @@ const sessionRows = new Set<string>();
 // token's iat in mint()). The former ADMIN 7d ceiling anchored on it — the
 // no-ceiling pin below mints a session born 8 days ago to prove it's gone.
 const sessionCreatedAt = new Map<string, Date>();
+// Owner of each AuthSession row — what a sign-out-everywhere reads and deletes by.
+const sessionOwner = new Map<string, string>();
 let dbReads = 0;
 let settingReads = 0;
 let throwOnDb = false; // fast-path proof: any model read throws
@@ -211,7 +213,21 @@ const txStub = {
       sessionCreatedAt.delete(args.where.sessionId);
       sessionRows.add(args.data.sessionId);
       if (born) sessionCreatedAt.set(args.data.sessionId, born);
+      const owner = sessionOwner.get(args.where.sessionId);
+      if (owner) sessionOwner.set(args.data.sessionId, owner);
       return {};
+    },
+    // revokeAllUserSessions (the Plex membership revoke): read, then delete.
+    findMany: async (args: { where: { userId: string } }) =>
+      [...sessionRows].filter((sid) => sessionOwner.get(sid) === args.where.userId).map((sessionId) => ({ sessionId })),
+    deleteMany: async (args: { where: { userId: string } }) => {
+      let count = 0;
+      for (const sid of [...sessionRows]) {
+        if (sessionOwner.get(sid) !== args.where.userId) continue;
+        sessionRows.delete(sid);
+        count++;
+      }
+      return { count };
     },
   },
   user: {
@@ -275,6 +291,7 @@ async function mint(opts: MintOpts = {}): Promise<{
     notificationEmail: null,
   });
   sessionRows.add(sessionId);
+  sessionOwner.set(sessionId, userId);
   const iat = opts.iat ?? Math.floor(Date.now() / 1000);
   // AuthSession.createdAt defaults to the token's iat, so a token minted with an
   // old iat models an old session (the no-ceiling pin overrides it explicitly).
@@ -1056,7 +1073,10 @@ test("membership TEETH: a plex USER shared on NO instance is revoked on the slow
     membershipSettings = {};
   });
 
-  const { userId, token } = await mint({ provider: "plex", role: "USER" });
+  const { userId, sessionId, token } = await mint({ provider: "plex", role: "USER" });
+  // A second device of the same account (a native app): its row must go too.
+  sessionRows.add("sess-teeth-phone");
+  sessionOwner.set("sess-teeth-phone", userId);
   assert.equal(
     await verifyAndRefreshSession(token, COOKIE),
     null,
@@ -1068,6 +1088,11 @@ test("membership TEETH: a plex USER shared on NO instance is revoked on the slow
     usersById.get(userId)?.sessionsRevokedAt instanceof Date,
     "the recheck must revoke ALL the user's sessions by advancing sessionsRevokedAt",
   );
+  // Every device's row is deleted, not only the cutoff stamped — a row left
+  // behind stays listed as a live device (a native one forever).
+  assert.ok(!sessionRows.has(sessionId), "this session's row is deleted");
+  assert.ok(!sessionRows.has("sess-teeth-phone"), "every other device's row is deleted");
+  assert.equal(shouldForceDbCheck(userId, "any-session"), true, "the user is sent to the DB check on this process");
 });
 
 test("a plex account holding the ADMIN permission BIT (role USER) is exempt from the membership recheck", async (t) => {

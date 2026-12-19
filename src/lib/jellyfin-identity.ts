@@ -280,9 +280,10 @@ export type JellyfinAddressProbe = { from: string; to: string; fromId: string | 
  *  - the new address's Id is known: a different Id from the old server's
  *    (stamp, else a live read of the old address) retires the old one; the new
  *    Id is stamped in the same transaction. The same Id retires nothing.
- *  - the new address could not be read: the old server's Id is KEPT (never
- *    deleted before a successful re-read), and the stamp after the commit or
- *    the next sync retires it if the address turns out to be another server.
+ *  - the new address could not be read: the old server's Id is retired and
+ *    its stamp deleted (fail closed). The stamp after the commit or the next
+ *    sync writes the Id it reads; the same Id admits the old identities again,
+ *    another keeps them refused.
  *  - the old server's Id is unknown: nothing is retired (fail open, see above).
  *  - the address cleared: the stamp is kept for the address that comes next.
  */
@@ -303,9 +304,17 @@ export async function settleJellyfinAddressChangeInTx(
   const oldId = stamp ?? (fits ? probe.fromId : null);
   const newId = fits ? probe.toId : null;
   if (newId === null) {
-    // Kept (or, when only a live read knew it, written) so the re-read after
-    // the commit can tell a different server from the same one.
-    if (stamp === null && oldId !== null) await tx.setting.upsert({ where: { key: stampKey }, create: { key: stampKey, value: oldId }, update: { value: oldId } });
+    // The slug may now reach another server, and nothing says which: retire the
+    // old one and drop its stamp, so sign-in of the old server's identities
+    // fails closed (jellyfinIdentityFromRetiredServer: no current Id refuses)
+    // until a read of the new address stamps an Id. When that Id is the old one
+    // after all (the address was only briefly unreachable), the retirement
+    // names the current server and admits its identities again. An old Id that
+    // is unknown retires nothing (no Id-less entry, see above).
+    if (oldId !== null) {
+      await recordJellyfinServerRetiredInTx(tx, slug, oldId, now);
+      if (stamp !== null) await tx.setting.deleteMany({ where: { key: stampKey } });
+    }
     return true;
   }
   if (oldId !== null && oldId !== newId) await recordJellyfinServerRetiredInTx(tx, slug, oldId, now);
@@ -315,10 +324,14 @@ export async function settleJellyfinAddressChangeInTx(
 
 /**
  * A de-registered slug: retires the server it pointed at (its stamp, else the
- * Id read live at `storedUrl` before the transaction), BEFORE the stamp is
- * deleted with the slug's other keys.
+ * Id read live at its stored address before the transaction), BEFORE the stamp
+ * is deleted with the slug's other keys. Takes the address row's lock.
  */
-export async function retireRemovedJellyfinInTx(tx: PrismaTxClient, slug: string, storedUrl: string, probe: JellyfinAddressProbe | undefined): Promise<void> {
+export async function retireRemovedJellyfinInTx(tx: PrismaTxClient, slug: string, probe: JellyfinAddressProbe | undefined): Promise<void> {
+  // The address row is locked FIRST, as every stamp writer does (the stamper
+  // locks it before it touches the stamp or this list): taking the list's row
+  // first here would close a lock cycle with a stamp in flight.
+  const storedUrl = await lockJellyfinUrlInTx(tx, slug);
   const stamp = (await tx.setting.findUnique({ where: { key: jellyfinSettingKey(slug, "ServerId") }, select: { value: true } }))?.value || null;
   const live = probe !== undefined && storedUrl !== "" && sameServerUrl(probe.from, storedUrl) ? probe.fromId : null;
   await recordJellyfinServerRetiredInTx(tx, slug, stamp ?? live);

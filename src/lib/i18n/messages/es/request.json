@@ -11,6 +11,8 @@
   "request.onBehalf.collapsed": "Ya solicitado o disponible para ese usuario",
   "request.somethingWrong": "Algo salió mal",
   "request.networkError": "Error de red; inténtalo de nuevo",
+  "request.noAnswer": "Aún no hay respuesta: la solicitud puede completarse igualmente. Recarga la página para comprobarlo antes de volver a intentarlo.",
+  "request.watchlistNoAnswer": "Aún no hay respuesta: puede que se añada igualmente. Recarga la página para comprobarlo antes de volver a intentarlo.",
   "request.requestedToast": "Solicitado «{title}»",
   "request.requestMovie": "Solicitar película",
   "request.requestTv": "Solicitar serie",

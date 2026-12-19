@@ -102,25 +102,26 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
 
   // Strict `=== true`: a stray truthy value (e.g. the string "false") must not
   // sign the user out of every device.
-  let revoked: { all: true } | { sessionId: string; deviceLabel: string | null };
+  let revoked: { all: true } | { sessionId: string; rowId: string; deviceLabel: string | null };
   if (body.all === true) {
     revoked = { all: true };
   } else if (body.sessionId && typeof body.sessionId === "string") {
     const record = await prisma.authSession.findUnique({
       where: { sessionId: body.sessionId },
-      select: { userId: true, deviceLabel: true },
+      select: { id: true, userId: true, deviceLabel: true },
     });
     if (!record || record.userId !== id) {
       return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     }
-    revoked = { sessionId: body.sessionId, deviceLabel: record.deviceLabel };
+    revoked = { sessionId: body.sessionId, rowId: record.id, deviceLabel: record.deviceLabel };
   } else {
     return NextResponse.json({ error: t("apiAdmin.users.provideSessionId") }, { status: 400 });
   }
 
   try {
     if ("all" in revoked) await revokeEverySession(id, session.user.permissions);
-    else await revokeSessionById(revoked.sessionId, (tx) => assertTargetNotAdminInTx(tx, id, session.user.permissions));
+    // By the row's primary key: a privilege rotation renames the sessionId.
+    else await revokeSessionById({ rowId: revoked.rowId }, (tx) => assertTargetNotAdminInTx(tx, id, session.user.permissions));
   } catch (err) {
     if (err instanceof TargetBecameAdminError) return refusalResponse("admin", t);
     if (err instanceof TargetOutranksCallerError) return refusalResponse("outranks", t);

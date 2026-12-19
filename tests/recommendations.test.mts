@@ -126,6 +126,8 @@ interface UserRow {
   jellyfinUserId: string | null;
   deactivatedAt: Date | null;
   purgedAt: Date | null;
+  // Per-server view grants (guardrail 35), read by the visibility resolver.
+  mediaServerGrants?: unknown;
 }
 interface AuthSessionRow {
   userId: string;
@@ -223,7 +225,9 @@ let watchlistFindManyCalls = 0;
 shadowPrismaModel(prisma, "user", {
   findUnique: async (args: { where: { id: string } }) => {
     const u = users.find((x) => x.id === args.where.id);
-    return u ? { plexUserId: u.plexUserId, jellyfinUserId: u.jellyfinUserId } : null;
+    return u
+      ? { plexUserId: u.plexUserId, jellyfinUserId: u.jellyfinUserId, role: "USER", permissions: 0n, mediaServerGrants: u.mediaServerGrants ?? null }
+      : null;
   },
   findMany: async (args: {
     where: { deactivatedAt: null; purgedAt: null; authSessions: { some: { lastSeenAt: { gte: Date } } } };
@@ -429,13 +433,17 @@ let mdblistKeyConfigured = false;
 // feature.behavior.forYouCoWatch (guardrail 40c) — OFF unless a test turns it on,
 // exactly like a fresh install. Call setCoWatch, which also drops the flag cache.
 let coWatchOn = false;
+// The media-server registry Settings (plexInstances / jellyfinInstances), read
+// by the per-viewer visibility resolver. Empty = no named server, nothing restricted.
+const registrySettings = new Map<string, string>();
 function setCoWatch(on: boolean): void {
   coWatchOn = on;
   invalidateFeatureFlagCache();
 }
 shadowPrismaModel(prisma, "setting", {
   findUnique: async (args: { where: { key: string } }) =>
-    omdbKeyConfigured && args.where.key === "omdbApiKey" ? { key: "omdbApiKey", value: "test-omdb-key" }
+    registrySettings.has(args.where.key) ? { key: args.where.key, value: registrySettings.get(args.where.key) }
+    : omdbKeyConfigured && args.where.key === "omdbApiKey" ? { key: "omdbApiKey", value: "test-omdb-key" }
     : mdblistKeyConfigured && args.where.key === "mdblistApiKey" ? { key: "mdblistApiKey", value: "test-mdblist-key" }
     : null,
   findMany: async (args?: { where?: { key?: { in?: string[] } } }) =>
@@ -886,7 +894,22 @@ shadowPrismaModel(prisma, "recommendationTitle", {
 // collectAllLibraryItems walks both library tables; one shared row set is enough
 // here (the helper dedupes across sources anyway).
 let libraryThrows = false;
-const libraryFindMany = async (args: { where: { mediaType: MT; OR?: unknown }; take: number }) => {
+// The visibility resolver's holdings reads (titlesHiddenFromViewer): keyed by
+// title, filtered by serverInstance IN / NOT IN. Kept apart from libraryRows so
+// a title placed here never becomes a graph source.
+let visibilityLibraryRows: { tmdbId: number; mediaType: MT; serverInstance: string }[] = [];
+type InstanceFilter = { in?: string[]; notIn?: string[] };
+const libraryFindMany = async (args: {
+  where: { mediaType: MT; OR?: Array<{ mediaType: MT; tmdbId: { in: number[] } }>; serverInstance?: InstanceFilter };
+  take: number;
+}) => {
+  const instance = args.where.serverInstance;
+  if (instance) {
+    return visibilityLibraryRows
+      .filter((r) => args.where.OR?.some((c) => c.mediaType === r.mediaType && c.tmdbId.in.includes(r.tmdbId)))
+      .filter((r) => (instance.in ? instance.in.includes(r.serverInstance) : !instance.notIn?.includes(r.serverInstance)))
+      .map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType }));
+  }
   // The cheapest way to make refreshRecommendationGraph throw outright:
   // collectGraphSources walks the library, and nothing above it catches.
   if (libraryThrows) throw new Error("library read failed");
@@ -1180,6 +1203,8 @@ beforeEach(() => {
   coWatchRows = [];
   coWatchDeletes = 0;
   coWatchReads = 0;
+  registrySettings.clear();
+  visibilityLibraryRows = [];
   setCoWatch(false);
   // blacklist.ts caches its resolved set module-globally for 30s — without this
   // a test's blacklist rows leak into every later test in the file.
@@ -4102,6 +4127,73 @@ test("40c co-watch never counts toward seed coverage — it cannot make a TMDB-o
   const result = await computeRecommendationsForUser("u1");
   assert.equal(result.conclusive, false, "an uncovered seed stays uncovered");
   assert.ok(result.candidates.some((c) => c.tmdbId === 601), "the co-watch vote itself still counts");
+});
+
+test("40c co-watch SQL: a person is the linked account (FK, then the provider subject on an unpinned row), else the provider identity — never one row per server", async () => {
+  // The distinct-viewer floors (≥ 3 watched both, ≥ 2 did not, ≥ 5 people)
+  // count PEOPLE. Counted per MediaServerUser row, a subject-linked identity
+  // without the FK beside its account's own rows, or one plex.tv account on two
+  // Plex servers, filled several seats. The SQL runs in Postgres; its person
+  // expression is pinned here piece by piece.
+  setCoWatch(true);
+  lastCoWatchQuery = null;
+  await refreshRecommendationGraph();
+  const q = lastCoWatchQuery as { text: string; values: unknown[] } | null;
+  assert.ok(q, "the co-watch aggregate ran");
+  const sql = q.text.replace(/\s+/g, " ");
+  assert.match(
+    sql,
+    /person_titles AS \( SELECT COALESCE\( m\."userId", up\."id", uj\."id", m\."source" \|\| ':' \|\| m\."sourceUserId" \) AS person,/,
+    "FK, then the Plex subject's account, then the Jellyfin subject's, then source:sourceUserId (one plex.tv account across servers)",
+  );
+  assert.doesNotMatch(sql, /m\."id"\) AS person/, "a MediaServerUser row id is never a person");
+  // The subject branches are AUTOMATIC resolution: they skip a row an admin
+  // pinned (guardrail 34), so a manual unlink stays its own identity.
+  assert.match(
+    sql,
+    /LEFT JOIN "User" up ON m\."userId" IS NULL AND m\."manualUserLink" = false AND m\."source" = 'plex' AND up\."plexUserId" = m\."sourceUserId"/,
+  );
+  assert.match(
+    sql,
+    /LEFT JOIN "User" uj ON m\."userId" IS NULL AND m\."manualUserLink" = false AND m\."source" = 'jellyfin' AND uj\."jellyfinUserId" = m\."sourceUserId"/,
+  );
+  // No deactivated/purged filter on the subject join: the linkage rule never
+  // filters on it (guardrail 34), so a person doesn't split when one is set.
+  assert.doesNotMatch(sql, /deactivatedAt|purgedAt/);
+});
+
+test("40c co-watch ON: a target held only on a server the viewer has no grant for earns no co-watch credit (guardrail 35a)", async () => {
+  linkUser();
+  setCoWatch(true);
+  playHistoryRows = [{ mediaServerUserId: "msu1", tmdbId: 60, mediaType: "MOVIE", watched: true, startedAt: daysAgo(1) }];
+  // 601 is held only on the restricted "remote" server; 602 on the default one.
+  seedCoWatch({ tmdbId: 60, mediaType: "MOVIE" }, [
+    { tmdbId: 601, mediaType: "MOVIE" },
+    { tmdbId: 602, mediaType: "MOVIE" },
+  ]);
+  registrySettings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote", restricted: true }]));
+  visibilityLibraryRows = [
+    { tmdbId: 601, mediaType: "MOVIE", serverInstance: "remote" },
+    { tmdbId: 602, mediaType: "MOVIE", serverInstance: "" },
+  ];
+
+  const ungranted = await computeRecommendationsForUser("u1");
+  assert.ok(!ungranted.candidates.some((c) => c.tmdbId === 601), "the restricted server's holding is never surfaced through co-watching");
+  const visible = ungranted.candidates.find((c) => c.tmdbId === 602);
+  assert.ok(visible, "a target the viewer can see still counts");
+
+  // The same edges, with the grant: both count, and 602's credit is unchanged
+  // (a hidden target is skipped in place, never shifting the ones behind it).
+  users[0]!.mediaServerGrants = { plex: { remote: { view: true } } };
+  const granted = await computeRecommendationsForUser("u1");
+  assert.ok(granted.candidates.some((c) => c.tmdbId === 601), "a granted viewer sees it");
+  assert.equal(granted.candidates.find((c) => c.tmdbId === 602)!.score, visible.score);
+
+  // Also held on a server the viewer CAN see: not hidden.
+  users[0]!.mediaServerGrants = null;
+  visibilityLibraryRows.push({ tmdbId: 601, mediaType: "MOVIE", serverInstance: "" });
+  const alsoVisible = await computeRecommendationsForUser("u1");
+  assert.ok(alsoVisible.candidates.some((c) => c.tmdbId === 601));
 });
 
 test("scoring passes: the decay-sum is strongest-first and bounded; language and abandon are per-title multipliers", () => {

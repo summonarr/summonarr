@@ -351,3 +351,37 @@ test("reused slug (34e): a slug with no retirement on record is judged exactly a
   settings.set("jellyfinRemoteServerId", "server-b");
   assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), null);
 });
+
+test("reused slug (34e): an address moved to a server whose Id can't be read fails closed until a stamp, then the same Id admits again and another keeps refusing", async () => {
+  const { settleJellyfinAddressChangeInTx } = await import("../src/lib/jellyfin-identity.ts");
+  boundAdmin();
+  settings.set("jellyfinRemoteServerId", "server-a");
+  const tx = {
+    setting: {
+      findUnique: fakePrisma.setting.findUnique,
+      upsert: async (args: { where: { key: string }; create: { value: string } }) => {
+        settings.set(args.where.key, args.create.value);
+        return {};
+      },
+      deleteMany: async (args: { where: { key: string } }) => ({ count: settings.delete(args.where.key) ? 1 : 0 }),
+    },
+  };
+  const from = "http://10.77.20.2:8096";
+  const to = "http://10.77.20.99:8096";
+  const restamp = await settleJellyfinAddressChangeInTx(
+    tx as never, "remote", from, to, { from, to, fromId: null, toId: null }, new Date("2026-06-01T00:00:00Z"),
+  );
+  assert.equal(restamp, true, "the address is stamped again after the commit");
+  assert.equal(settings.has("jellyfinRemoteServerId"), false, "the old server's stamp is dropped");
+  assert.deepEqual(
+    (JSON.parse(settings.get("jellyfinRetiredServers:remote") ?? "[]") as Array<{ serverId: string | null }>).map((r) => r.serverId),
+    ["server-a"],
+  );
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch", "fails closed while the new server is unknown");
+  // The re-read finds the same server after all: its identities sign in again.
+  settings.set("jellyfinRemoteServerId", "server-a");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), null);
+  // Another server: they stay refused.
+  settings.set("jellyfinRemoteServerId", "server-b");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
+});

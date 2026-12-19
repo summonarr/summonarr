@@ -290,6 +290,8 @@ function defaultCreate(args: { data: Record<string, unknown> }): Record<string, 
 let createImpls: Array<(args: { data: Record<string, unknown> }) => Record<string, unknown>> = [];
 let requestCounts: number[] = []; // shifted per mediaRequest.count call
 let existingRow: Record<string, unknown> | null = null; // the caller's own prior request
+// The caller's permanently declined request for this title on ANOTHER instance.
+let otherInstanceBan: { id: string } | null = null;
 let greenlitRow: { status: string; cleanedUpAt?: Date | null } | null = null; // any APPROVED/AVAILABLE peer
 let earlierPendingRow: { id: string } | null = null; // a pending peer (notify dedupe)
 // Scripted answers for successive PENDING-peer reads (shifted per read); empty ⇒
@@ -303,6 +305,8 @@ const mediaRequestModel = {
   findFirst: async (args: { where: Record<string, unknown> }) => {
     rec("mediaRequest.findFirst", args);
     const w = args.where ?? {};
+    // The any-instance permanent-decline check, then the per-instance duplicate check.
+    if (w.permanentlyDeclined === true) return otherInstanceBan ?? (existingRow?.permanentlyDeclined === true ? existingRow : null);
     if ("requestedBy" in w) return existingRow; // the pre-tx duplicate check
     if (w.status && typeof w.status === "object" && "in" in (w.status as object)) {
       // A lookup carrying `cleanedUpAt: null` never sees a stamped (removed) peer.
@@ -582,6 +586,7 @@ beforeEach(() => {
   createImpls = [];
   requestCounts = [];
   existingRow = null;
+  otherInstanceBan = null;
   staleThread = [];
   staleDeleteCount = 1;
   greenlitRow = null;
@@ -983,6 +988,20 @@ test("a title already in a library short-circuits with 200 { alreadyAvailable } 
   assert.equal(opsOf("mediaRequest.create").length, 0);
   assert.deepEqual(sseEvents, []);
   assert.equal(afterTasks.length, 0);
+});
+
+test("a permanent decline on ANOTHER instance refuses the title with the same 403; the check is not instance-scoped", async () => {
+  const a = await mintSession();
+  otherInstanceBan = { id: "req-banned-4k" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "This request has been permanently denied" });
+  assert.equal(txCalls, 0, "a refused request never opens the tx");
+  const ban = opsOf("mediaRequest.findFirst").map((o) => (o.args as { where: Record<string, unknown> }).where)
+    .find((w) => w.permanentlyDeclined === true);
+  assert.ok(ban, "the permanent-decline lookup ran");
+  assert.equal("arrInstance" in ban, false, "a permanent decline blocks the title on every instance");
+  assert.equal(ban.requestedBy, a.userId);
 });
 
 test("duplicates: PENDING → 409; permanently declined → 403; a plain DECLINED row is CAS-deleted and re-requested fresh", async () => {

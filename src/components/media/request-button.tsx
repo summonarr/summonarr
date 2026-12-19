@@ -18,7 +18,7 @@ import {
 } from "@/components/icons";
 import Link from "next/link";
 import { withBasePath } from "@/lib/base-path";
-import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
+import { ARR_WRITE_TIMEOUT_MS, fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { v } from "@/lib/validate";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
@@ -471,13 +471,21 @@ function OnBehalfPanel({
           init: jsonInit("POST", { items: [{ tmdbId, mediaType }], onBehalfOfUserId: obUserId }),
           schema: BulkAnswer,
           signal,
+          // The bulk route pushes an auto-approval to Radarr/Sonarr before it answers.
+          timeoutMs: ARR_WRITE_TIMEOUT_MS,
           fallbackError: t("request.somethingWrong"),
         }),
       { ifBusy: "skip" },
     );
     if (!res) return;
     if (!res.ok) {
-      setObMsg(res.kind === "network" || res.kind === "timeout" ? t("request.networkError") : res.error);
+      setObMsg(
+        res.kind === "timeout"
+          ? t("request.noAnswer")
+          : res.kind === "network"
+            ? t("request.networkError")
+            : res.error,
+      );
       setObMsgError(true);
       return;
     }

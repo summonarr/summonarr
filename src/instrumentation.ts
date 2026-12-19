@@ -344,6 +344,15 @@ function startBackgroundJobs(): void {
     .then(({ warmPasswordHashing }) => warmPasswordHashing())
     .catch((err) => console.error("[auth] Password hashing warm-up error:", err));
 
+  // A restore or chunked upload killed mid-run leaves its scratch dir (for a
+  // restore, a decrypted copy of the database) behind; nothing else removes it.
+  import("@/lib/restore-scratch")
+    .then(({ sweepStaleRestoreScratch }) => sweepStaleRestoreScratch())
+    .then(({ failed }) => {
+      if (failed.length > 0) console.warn("[backup] could not remove stale restore scratch dirs:", failed.join(", "));
+    })
+    .catch((err) => console.warn("[backup] restore scratch sweep failed:", err));
+
   // From here on a Radarr/Sonarr webhook may schedule a monitor run, so the
   // admin nav's queue count follows the queue (arr-watch-trigger.ts). Armed at
   // boot only: a build or a test that drives a webhook starts nothing.

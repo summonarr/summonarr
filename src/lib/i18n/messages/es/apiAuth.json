@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "El cuerpo de la solicitud está vacío",
   "apiAuth.setup.emptyChunk": "El fragmento está vacío.",
   "apiAuth.setup.fileTooLarge": "El archivo supera el límite de {mb} MB.",
+  "apiAuth.setup.singleUploadTooLarge": "Esta subida supera el límite de {mb} MB por solicitud. Las copias más grandes deben usar la subida por fragmentos (la página de restauración la usa automáticamente).",
   "apiAuth.setup.inProgress": "Ya hay otra subida en curso. Espera a que termine o cancélala.",
   "apiAuth.setup.incomplete": "Subida incompleta: se recibieron {received} de {expected} bytes declarados. Vuelve a empezar desde el fragmento 0.",
   "apiAuth.setup.missingUploadId": "Falta X-Upload-Id.",

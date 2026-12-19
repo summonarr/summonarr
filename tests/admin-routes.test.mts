@@ -92,6 +92,10 @@ type AuthRow = { userId: string; deviceLabel: string | null; createdAt: Date };
 
 const usersById = new Map<string, DbUser>();
 const authSessionsById = new Map<string, AuthRow>();
+function txSessionKey(where: { sessionId?: string; id?: string }): string {
+  if (where.sessionId !== undefined) return where.sessionId;
+  return where.id?.startsWith("row-") ? where.id.slice(4) : "";
+}
 const settings = new Map<string, string>();
 const playHistoryById = new Map<string, Record<string, unknown>>();
 type ServerUserRow = {
@@ -233,15 +237,18 @@ function makeTx() {
       },
     },
     authSession: {
-      findUnique: async (args: { where: { sessionId: string } }) => {
-        const row = authSessionsById.get(args.where.sessionId);
+      // By sessionId, or by the row's primary key (`row-<sessionId>`, as the
+      // global findUnique below hands it out) — the single revoke deletes by id.
+      findUnique: async (args: { where: { sessionId?: string; id?: string } }) => {
+        const row = authSessionsById.get(txSessionKey(args.where));
         return row ? { userId: row.userId, createdAt: row.createdAt } : null;
       },
-      delete: async (args: { where: { sessionId: string } }) => {
+      delete: async (args: { where: { sessionId?: string; id?: string } }) => {
         if (txAuthDeleteThrows) throw new Error("AuthSession delete exploded (unit test)");
         txOps.push({ op: "authSession.delete", args });
-        authSessionsById.delete(args.where.sessionId);
-        return {};
+        const key = txSessionKey(args.where);
+        const existed = authSessionsById.delete(key);
+        return existed ? { sessionId: key } : {};
       },
       deleteMany: async (args: { where: { userId: string } }) => {
         if (txAuthDeleteThrows) throw new Error("AuthSession deleteMany exploded (unit test)");

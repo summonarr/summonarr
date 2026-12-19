@@ -234,8 +234,10 @@ shadowPrismaModel(prisma, "jellyfinLibraryItem", {
   },
 });
 shadowPrismaModel(prisma, "mediaRequest", {
-  findMany: async () => existingRequests,
-  findFirst: async () => ownRequest,
+  findMany: async (args?: { where?: { permanentlyDeclined?: boolean } }) =>
+    args?.where?.permanentlyDeclined === true ? existingRequests.filter((r) => (r as { permanentlyDeclined?: boolean }).permanentlyDeclined) : existingRequests,
+  findFirst: async (args?: { where?: { permanentlyDeclined?: boolean } }) =>
+    args?.where?.permanentlyDeclined === true ? ((ownRequest as { permanentlyDeclined?: boolean } | null)?.permanentlyDeclined ? ownRequest : null) : ownRequest,
   count: async () => 0,
 });
 

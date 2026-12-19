@@ -14,6 +14,7 @@
   "apiAdmin.backup.emptyChunk": "Empty chunk body.",
   "apiAdmin.backup.exportInProgress": "Another backup export is already running. Try again when it finishes.",
   "apiAdmin.backup.fileTooLarge": "File exceeds the {mb} MB limit.",
+  "apiAdmin.backup.singleUploadTooLarge": "This upload is over the {mb} MB single-request limit. Larger backups must use the chunked upload (the restore page uses it automatically).",
   "apiAdmin.backup.incomplete": "Upload incomplete: received {received} of {expected} declared bytes. Restart from chunk 0.",
   "apiAdmin.backup.invalidUploadHeaders": "Missing or invalid upload headers.",
   "apiAdmin.backup.invalidUploadParams": "Invalid upload parameters.",

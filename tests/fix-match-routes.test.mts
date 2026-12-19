@@ -3033,6 +3033,41 @@ test("a remap's progress never moves backwards: searching, then applying, then c
   assert.ok(monotonic(), `item mode: ${phases.join(" → ")}`);
 });
 
+test("a committed remap drops the activity cache (guardrail 19b) — title mode, item mode and the route; a failed run does not", async () => {
+  const { runFixMatch } = await import("../src/lib/fix-match-run.ts");
+  const { currentActivityGeneration } = await import("../src/lib/play-history-cache.ts");
+  configureServers();
+  const actor: Parameters<typeof runFixMatch>[1] = { userId: "u", userName: "U", ctx: { ipAddress: "127.0.0.1", userAgent: null, provider: null } };
+  const t = (await import("../src/lib/i18n/server-locale.ts")).translatorFor("en");
+  const run = (input: Record<string, unknown>) =>
+    runFixMatch({ server: "plex", mediaType: "MOVIE", correctTmdbId: 222, serverInstance: "", canonicalGuid: "plex://movie/xyz", tmdbId: 111, ...input } as Parameters<typeof runFixMatch>[0],
+      actor, { background: false }, t);
+
+  // Nothing in the library under that id: refused before anything moved.
+  let gen = currentActivityGeneration();
+  await assert.rejects(run({ tmdbId: 999 }));
+  assert.equal(currentActivityGeneration(), gen, "a failed run moved no plays and leaves the cache");
+
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001" });
+  respond = plexRemapResponder(PLEX_DEFAULT, "1001", 222);
+  gen = currentActivityGeneration();
+  assert.deepEqual(await run({}), { ok: true });
+  assert.ok(currentActivityGeneration() > gen, "title mode: the plays moved to the corrected id, so the stats are recomputed");
+
+  storeMatchReport([wrongCopyFlag({ server: "plex", itemKey: "1001", serverTmdbId: 111, path: "/d/a.mkv" })]);
+  gen = currentActivityGeneration();
+  assert.deepEqual(await run({ tmdbId: 111, itemKey: "1001", itemPath: "/d/a.mkv" }), { ok: true });
+  assert.ok(currentActivityGeneration() > gen, "item mode (the library match check's Fix)");
+
+  // The route's synchronous answer runs the same job.
+  const a = await admin();
+  jellyfinRows.push({ tmdbId: 333, mediaType: "MOVIE", serverInstance: "", filePath: "/d/b.mkv", jellyfinItemId: "aaaaaaaa" });
+  respond = jellyfinRemapResponder(JF_DEFAULT, "aaaaaaaa", 444);
+  gen = currentActivityGeneration();
+  assert.equal((await fixMatch(postBody({ server: "jellyfin", tmdbId: 333, mediaType: "MOVIE", correctTmdbId: 444 }, a.header), undefined)).status, 200);
+  assert.ok(currentActivityGeneration() > gen, "the POST route");
+});
+
 test("the admin is told WHY a remap failed: a locked Jellyfin item, a Plex match that never confirmed", async () => {
   const a = await admin();
   configureServers();

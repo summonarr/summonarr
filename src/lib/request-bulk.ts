@@ -336,6 +336,9 @@ export async function classifyItems(
 // item's ROUTED instance and the target's visible servers.
 interface ItemState {
   existingByKey: Map<string, { id: string; status: string; permanentlyDeclined: boolean }>;
+  // Titles the target holds a permanent decline for on ANY instance: it refuses
+  // the title to them, not one copy of it (request-create.ts priorRequestGate).
+  permanentlyDeclinedKeys: Set<string>;
   libraryAvailSet: Set<string>;
   arrAvailSet: Set<string>;
 }
@@ -351,10 +354,14 @@ async function loadItemState(
   const instPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType, arrInstance: slugOf(i) }));
   const movieItems = items.filter((i) => i.mediaType === "MOVIE");
   const tvItems = items.filter((i) => i.mediaType === "TV");
-  const [existingReqs, plexItems, jellyfinItems, radarrAvail, sonarrAvail] = await Promise.all([
+  const [existingReqs, bannedReqs, plexItems, jellyfinItems, radarrAvail, sonarrAvail] = await Promise.all([
     prisma.mediaRequest.findMany({
       where: { requestedBy: ctx.targetUserId, OR: instPairs },
       select: { id: true, tmdbId: true, mediaType: true, status: true, permanentlyDeclined: true },
+    }),
+    prisma.mediaRequest.findMany({
+      where: { requestedBy: ctx.targetUserId, permanentlyDeclined: true, OR: orPairs },
+      select: { tmdbId: true, mediaType: true },
     }),
     prisma.plexLibraryItem.findMany({
       where: { OR: orPairs, serverInstance: { in: visible.plex } },
@@ -383,7 +390,12 @@ async function loadItemState(
   const arrAvailSet = new Set<string>();
   for (const r of radarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "MOVIE"));
   for (const r of sonarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "TV"));
-  return { existingByKey: new Map(existingReqs.map((r) => [keyOf(r.tmdbId, r.mediaType), r])), libraryAvailSet, arrAvailSet };
+  return {
+    existingByKey: new Map(existingReqs.map((r) => [keyOf(r.tmdbId, r.mediaType), r])),
+    permanentlyDeclinedKeys: new Set(bannedReqs.map((r) => keyOf(r.tmdbId, r.mediaType))),
+    libraryAvailSet,
+    arrAvailSet,
+  };
 }
 
 // One item's verdict: create it, replace a stale ordinary decline, or skip it
@@ -411,6 +423,7 @@ function itemVerdict(
   const arrAvailSet = state.arrAvailSet;
   const arrCounts = arrAvailSet.has(k) && canAutoApproveInstance(targetPerms, inst, grants, it.mediaType) && filerMay(inst, it.mediaType, serverAll4k, true);
   if ((!inst.skipLibraryCheck && state.libraryAvailSet.has(k)) || arrCounts) return "already-available";
+  if (state.permanentlyDeclinedKeys.has(k)) return "skipped-declined";
   const ex = state.existingByKey.get(k);
   if (!ex) return "create";
   if (ex.permanentlyDeclined) return "skipped-declined";

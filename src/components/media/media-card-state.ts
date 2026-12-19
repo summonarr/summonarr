@@ -3,7 +3,8 @@
 // shared POST (postMediaRequest). The unit suite covers both
 // (tests/media-card-state.test.mts).
 import type { TmdbMedia } from "@/lib/tmdb-types";
-import { postMediaRequest } from "@/lib/client/media-request";
+import { MEDIA_REQUEST_TIMEOUT_MS, postMediaRequest } from "@/lib/client/media-request";
+import { DEFAULT_FETCH_TIMEOUT_MS } from "@/lib/client/fetch-json";
 import { check, v } from "@/lib/validate";
 import { isVisiblyAvailable } from "./availability-rules";
 
@@ -67,11 +68,14 @@ export type CardRequestOutcome =
       error), so the card returns to idle; a 5xx or 429 may pass, so it offers
       Retry. `message` is the route's own reason, when it gave one. */
   | { kind: "refused"; transient: boolean; message: string | null }
-  /** No answer: the network, or no answer within CARD_REQUEST_TIMEOUT_MS. */
+  /** No answer: the network, no answer within CARD_REQUEST_TIMEOUT_MS (the
+      request may still go through), or a page that was not the route's. */
   | { kind: "no-answer" };
 
-// A request can run the token fetch, the POST and one token refresh + resend.
-export const CARD_REQUEST_TIMEOUT_MS = 30_000;
+// A request can run the token fetch and the POST, and the POST can wait on
+// Radarr/Sonarr (an auto-approval is pushed before the route answers), so the
+// card waits at least as long as the POST itself is allowed to.
+export const CARD_REQUEST_TIMEOUT_MS = DEFAULT_FETCH_TIMEOUT_MS + MEDIA_REQUEST_TIMEOUT_MS;
 
 const CreatedBody = v.nullable(v.object({ alreadyAvailable: v.optional(v.boolean()) }));
 const ErrorBody = v.object({ error: v.string() });
@@ -115,6 +119,13 @@ export async function submitCardRequest(
     const res = await postMediaRequest({ tmdbId: media.id, mediaType }, requestToken, {
       signal: withDeadline(signal, CARD_REQUEST_TIMEOUT_MS),
     });
+    // The route never redirects: an answer that arrived through one came from
+    // something in front of the app (an auth proxy's sign-in page), and its
+    // 200 says nothing about the request.
+    if (res.redirected) {
+      await res.body?.cancel().catch(() => {});
+      return { kind: "no-answer" };
+    }
     const body: unknown = await res.json().catch(() => null);
     return readCardRequestAnswer(res.status, body);
   } catch {

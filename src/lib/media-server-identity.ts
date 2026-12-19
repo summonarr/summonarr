@@ -11,8 +11,8 @@
 // lands only while the slug's address is still the one that was read — under
 // the address row's lock (lockJellyfinUrlInTx), which every save that moves the
 // address takes first. A sync that read the old address before a save moved
-// the slug can't write the old server's Id back over the new one. (A first
-// stamp, which replaces nothing, compares the address right before writing.)
+// the slug can't write the old server's Id back over the new one, and a first
+// stamp can't land after a removal deleted the slug.
 import { prisma } from "./prisma";
 import { lockJellyfinUrlInTx, recordJellyfinServerRetiredInTx, type JellyfinAddressProbe } from "./jellyfin-identity";
 import { getPlexMachineId, PLEX_IDENTITY_TIMEOUT_MS } from "./plex";
@@ -66,16 +66,12 @@ async function stampJellyfin(slug: string): Promise<void> {
   const key = jellyfinSettingKey(slug, "ServerId");
   const stored = (await prisma.setting.findUnique({ where: { key }, select: { value: true } }))?.value || null;
   if (stored === id) return;
-  if (stored === null) {
-    // A first stamp replaces nothing, so there is nothing to retire: the
-    // address is compared right before the write. A save landing inside that
-    // last step leaves the previous server's Id stamped, and the next stamp
-    // reads the new address, sees a different Id and retires it then.
-    const url = (await prisma.setting.findUnique({ where: { key: jellyfinSettingKey(slug, "Url") }, select: { value: true } }))?.value ?? "";
-    if (url.trim() === "" || !sameServerUrl(url, probedUrl)) return;
-    await prisma.setting.upsert({ where: { key }, create: { key, value: id }, update: { value: id } });
-    return;
-  }
+  // Every write — a first stamp too — happens under the address row's lock,
+  // after re-reading the address: a save that moved the slug, or a removal that
+  // deleted it, either committed first (the address no longer matches, or is
+  // gone, and nothing is written) or waits for this commit (and then retires or
+  // deletes what was written). An unlocked first stamp could land after a
+  // removal and leave an orphan stamp for the next server under the slug.
   await prisma.$transaction(async (tx) => {
     // The address may have moved while the read was in flight: then this Id is
     // the previous server's, and the save already settled the stamp.

@@ -193,3 +193,14 @@ test("bulk: the on-behalf audit row keeps counts and the filed titles, never the
   assert.match(CODE, /created: createdCount, resultCounts: countResults\(results\), filed: filedTitles\(outcomes\) \}/);
   assert.doesNotMatch(CODE, /created: createdCount, results \}/, "a 50-row array in every audit row");
 });
+
+test("bulk: a permanent decline on ANY instance skips the title, like the single POST", () => {
+  // The per-instance existing-request read finds only this instance's row, so a
+  // ban on another instance was a way around the decline. The ban read is keyed
+  // on the title alone (orPairs carries no arrInstance) and decides first.
+  assert.match(CODE, /where: \{ requestedBy: ctx\.targetUserId, permanentlyDeclined: true, OR: orPairs \}/);
+  assert.match(CODE, /const orPairs = items\.map\(\(i\) => \(\{ tmdbId: i\.tmdbId, mediaType: i\.mediaType \}\)\);/);
+  const ban = CODE.indexOf('if (state.permanentlyDeclinedKeys.has(k)) return "skipped-declined";');
+  const create = CODE.indexOf('if (!ex) return "create";');
+  assert.ok(ban > 0 && create > ban, "the any-instance ban is checked before a title with no row here is created");
+});

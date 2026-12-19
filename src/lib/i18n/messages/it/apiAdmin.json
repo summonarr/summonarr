@@ -14,6 +14,7 @@
   "apiAdmin.backup.emptyChunk": "Corpo del blocco vuoto.",
   "apiAdmin.backup.exportInProgress": "Un’altra esportazione del backup è già in corso. Riprova quando sarà terminata.",
   "apiAdmin.backup.fileTooLarge": "Il file supera il limite di {mb} MB.",
+  "apiAdmin.backup.singleUploadTooLarge": "Questo caricamento supera il limite di {mb} MB per richiesta. I backup più grandi devono usare il caricamento a blocchi (la pagina di ripristino lo usa automaticamente).",
   "apiAdmin.backup.incomplete": "Caricamento incompleto: ricevuti {received} byte su {expected} dichiarati. Ricomincia dal blocco 0.",
   "apiAdmin.backup.invalidUploadHeaders": "Intestazioni di caricamento mancanti o non valide.",
   "apiAdmin.backup.invalidUploadParams": "Parametri di caricamento non validi.",

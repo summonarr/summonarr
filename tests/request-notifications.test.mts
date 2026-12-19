@@ -47,7 +47,7 @@
 // the pref selects) — recipients stay empty so no channel ever reaches its own
 // wire except the deliberately-scripted Resend POST. Dynamic imports keep the
 // stubs ahead of the module graph (trakt.test pattern).
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 
@@ -122,8 +122,8 @@ const {
 } = await import("../src/lib/request-notifications.ts");
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const { drainOutbox } = await import("../src/lib/outbox-drain.ts");
-const { notifyRequestStatusChanges } = await import("../src/lib/request-notifications.ts");
-const { AVAILABLE_CHANNELS, OUTBOX_MAX_ATTEMPTS } = await import("../src/lib/outbox.ts");
+const { notifyRequestStatusChanges, deliverAvailableChannel, deliverDecisionChannel } = await import("../src/lib/request-notifications.ts");
+const { AVAILABLE_CHANNELS, OUTBOX_MAX_ATTEMPTS, OUTBOX_LOCK_HEARTBEAT_MS, OUTBOX_LOCK_MINUTES } = await import("../src/lib/outbox.ts");
 
 // ── prisma stubs ────────────────────────────────────────────────────────────
 // One Setting map serves the feature-flag read AND every channel's config read
@@ -251,10 +251,17 @@ shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => [] });
 type OutboxDelete = { where: { dedupeKey?: { in: string[] }; id?: { in: string[] } } };
 const outboxDeletes: OutboxDelete[] = [];
 let outboxDeleteImpl: (args: OutboxDelete) => Promise<unknown> = async () => ({ count: 0 });
+// A channel still sending renews its rows' lock (holdOutboxLock): updateMany.
+type OutboxRenew = { where: { dedupeKey: { in: string[] } }; data: { lockedUntil: Date } };
+const outboxRenewals: OutboxRenew[] = [];
 shadowPrismaModel(prisma, "outbox", {
   deleteMany: async (args: OutboxDelete) => {
     outboxDeletes.push(args);
     return outboxDeleteImpl(args);
+  },
+  updateMany: async (args: OutboxRenew) => {
+    outboxRenewals.push(args);
+    return { count: args.where.dedupeKey.in.length };
   },
 });
 // The drain re-reads each owed request's status. null: every request exists
@@ -353,6 +360,7 @@ beforeEach(() => {
   resendStatus = 200;
   outboxDeletes.length = 0;
   outboxDeleteImpl = async () => ({ count: 0 });
+  outboxRenewals.length = 0;
   invalidateFeatureFlagCache(); // the 10s flag cache must not leak across tests
   warns.length = 0;
   errors.length = 0;
@@ -1278,4 +1286,60 @@ test("approve/decline: a mail that failed stays owed under its own kind", async 
   await waitFor(() => settledKeys().length === AVAILABLE_CHANNELS.length - 1, "the delivered channels settled");
   await quiesce();
   assert.deepEqual(settledKeys(), AVAILABLE_CHANNELS.filter((c) => c !== "email").map((c) => `request.approved:d1:${c}`).sort());
+});
+
+// ── a slow channel keeps its rows owned until it returns ────────────────────
+//
+// A channel is settled only once its sender returns. Past OUTBOX_LOCK_MINUTES
+// the drain would take the rows mid-send and send them again, so the deliver
+// functions renew the lock every OUTBOX_LOCK_HEARTBEAT_MS while the sender runs
+// and stop the moment it returns.
+
+async function heldWhileSending(
+  t: TestContext,
+  start: () => Promise<void>,
+  key: string,
+): Promise<void> {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let release!: () => void;
+  createManyImpl = (args) => new Promise((r) => { release = () => r({ count: args.data.length }); });
+  const done = start();
+  await waitFor(() => createManyCalls.length === 1, "the inbox send started");
+
+  const before = Date.now();
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS);
+  await drain();
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS);
+  await drain();
+  assert.equal(outboxRenewals.length, 2, "renewed once per heartbeat while the sender is pending");
+  for (const r of outboxRenewals) {
+    assert.deepEqual(r.where.dedupeKey.in, [key]);
+    assert.ok(r.data.lockedUntil.getTime() >= before + OUTBOX_LOCK_MINUTES * 60_000 - 1_000, "pushed a whole lock period out");
+  }
+  assert.equal(outboxDeletes.length, 0, "nothing settled while the channel is still sending");
+
+  release();
+  await done;
+  assert.deepEqual(settledKeys(), [key]);
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS * 3);
+  await drain();
+  assert.equal(outboxRenewals.length, 2, "the heartbeat stops once the sender returns");
+}
+
+test("outbox: a 'now available' channel still sending keeps its rows locked, and stops renewing once it returns", async (t) => {
+  const winner = { ...reqRow("slow", null), requestedBy: "user-slow" } as never;
+  await heldWhileSending(t, () => deliverAvailableChannel("inbox", [winner], "test"), "request.available:slow:inbox");
+});
+
+test("outbox: an approve/decline channel still sending keeps its rows locked, and stops renewing once it returns", async (t) => {
+  await heldWhileSending(t, () => deliverDecisionChannel("APPROVED", "inbox", [decided("slow")], "test"), "request.approved:slow:inbox");
+});
+
+test("outbox: a channel that throws still stops renewing", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  createManyImpl = async () => { throw new Error("db down (unit test)"); };
+  await deliverDecisionChannel("APPROVED", "inbox", [decided("boom")], "test");
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS * 3);
+  await drain();
+  assert.equal(outboxRenewals.length, 0);
 });

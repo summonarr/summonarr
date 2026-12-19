@@ -18,7 +18,7 @@ if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
 }
 
 const { prisma } = await import("../src/lib/prisma.ts");
-const { shadowPrismaModel } = await import("./_helpers.mts");
+const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { loadWatchLinks } = await import("../src/lib/watch-links-data.ts");
 
 const MACHINE = "0123456789abcdef0123456789abcdef01234567";
@@ -45,11 +45,16 @@ beforeEach(() => {
   jellyfinRows = [];
   libraryCalls = [];
   settingWrites = [];
+  lockedRows = [];
+  onAddressRead = null;
 });
 
 shadowPrismaModel(prisma, "setting", {
-  findUnique: async ({ where }: { where: { key: string } }) =>
-    where.key in settings ? { key: where.key, value: settings[where.key] } : null,
+  findUnique: async ({ where }: { where: { key: string } }) => {
+    const row = where.key in settings ? { key: where.key, value: settings[where.key] } : null;
+    onAddressRead?.(where.key);
+    return row;
+  },
   findMany: async ({ where }: { where: { key: { in: string[] } } }) =>
     where.key.in.filter((k) => k in settings).map((k) => ({ key: k, value: settings[k] })),
   upsert: async ({ where, create }: { where: { key: string }; create: { key: string; value: string } }) => {
@@ -58,6 +63,20 @@ shadowPrismaModel(prisma, "setting", {
     return create;
   },
 });
+// The stamper writes inside a transaction that first locks the address row
+// (lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`). The
+// stub runs the callback on the same in-memory settings; `onAddressRead` fires
+// when the address is read without that lock or when the lock is taken — a test
+// commits a "concurrent" removal there.
+let lockedRows: string[] = [];
+let onAddressRead: ((key: string) => void) | null = null;
+shadowPrismaClientMethod(prisma, "$queryRaw", async (query: { values?: unknown[] }) => {
+  const key = String(query.values?.[0]);
+  lockedRows.push(key);
+  onAddressRead?.(key);
+  return key in settings ? [{ value: settings[key] }] : [];
+});
+shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: typeof prisma) => Promise<unknown>) => fn(prisma));
 shadowPrismaModel(prisma, "user", {
   findUnique: async () => {
     identityReads++;
@@ -281,4 +300,29 @@ test("the stamper stores a changed identity once and keeps the stored one on a f
 test("the stamper never throws and writes nothing for an unconfigured server", async () => {
   await stampMediaServerIdentities({ plexInstances: [{ slug: "" }], jellyfinInstances: [{ slug: "" }] });
   assert.deepEqual(settingWrites, []);
+});
+
+test("a first stamp is written under the address row's lock, so a removal committed meanwhile leaves no orphan stamp", async () => {
+  settings = { jellyfinRemoteUrl: "http://jf.example.com", jellyfinRemoteApiKey: "k", jellyfinInstances: JSON.stringify([{ slug: "remote" }]) };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    // The server Id is read; from here on the next look at the address — an
+    // unlocked read or the lock — happens after a removal of the slug committed
+    // (the removal deletes the address and the stamp with the slug's keys).
+    onAddressRead = (key) => {
+      if (key !== "jellyfinRemoteUrl") return;
+      onAddressRead = null;
+      delete settings.jellyfinRemoteUrl;
+      delete settings.jellyfinRemoteServerId;
+    };
+    return new Response(JSON.stringify({ Id: JF_SERVER }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "remote" }] });
+    assert.deepEqual(lockedRows, ["jellyfinRemoteUrl"], "the address is re-read under its row lock");
+    assert.equal(settings.jellyfinRemoteServerId, undefined, "no stamp outlives the removal");
+    assert.deepEqual(settingWrites, []);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });

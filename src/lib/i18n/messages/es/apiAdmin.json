@@ -14,6 +14,7 @@
   "apiAdmin.backup.emptyChunk": "El fragmento está vacío.",
   "apiAdmin.backup.exportInProgress": "Ya hay otra exportación de copia de seguridad en curso. Inténtalo de nuevo cuando termine.",
   "apiAdmin.backup.fileTooLarge": "El archivo supera el límite de {mb} MB.",
+  "apiAdmin.backup.singleUploadTooLarge": "Esta subida supera el límite de {mb} MB por solicitud. Las copias más grandes deben usar la subida por fragmentos (la página de restauración la usa automáticamente).",
   "apiAdmin.backup.incomplete": "Subida incompleta: se recibieron {received} de {expected} bytes declarados. Vuelve a empezar desde el fragmento 0.",
   "apiAdmin.backup.invalidUploadHeaders": "Faltan las cabeceras de subida o no son válidas.",
   "apiAdmin.backup.invalidUploadParams": "Parámetros de subida no válidos.",

@@ -86,6 +86,11 @@ function makeClient(txId: number | null) {
   return {
     // The registry save lock (readMediaInstanceRegistryForSave); nothing to model.
     $executeRaw: async () => 0,
+    // lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`.
+    $queryRaw: async (query: { values?: unknown[] }) => {
+      const value = settings.get(String(query.values?.[0]));
+      return value === undefined ? [] : [{ value }];
+    },
     setting: {
       findMany: async (args?: { where?: { key?: { in?: string[] } } }) => {
         const only = args?.where?.key?.in;

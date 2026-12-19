@@ -584,7 +584,7 @@ async function cleanUpRemovedInstance(
   // this slug can't sign in as them; re-adding this same server still can. An
   // Id that was never stamped is the one read live at its address before the
   // transaction; unknown either way, nothing is recorded (fail open, 34e).
-  if (service === "jellyfin") await retireRemovedJellyfinInTx(tx, slug, await storedValue(tx, jellyfinSettingKey(slug, "Url")), jellyfinProbes.get(slug));
+  if (service === "jellyfin") await retireRemovedJellyfinInTx(tx, slug, jellyfinProbes.get(slug));
   // The connection/ancillary keys AND the upstream watch-record status
   // (guardrail 14d). A status left behind is inherited by a server later
   // registered under the same slug: it reads "ok" for up to 7 days before

@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "Corps de requête vide",
   "apiAuth.setup.emptyChunk": "Corps du fragment vide.",
   "apiAuth.setup.fileTooLarge": "Le fichier dépasse la limite de {mb} Mo.",
+  "apiAuth.setup.singleUploadTooLarge": "Cet envoi dépasse la limite de {mb} Mo par requête. Les sauvegardes plus volumineuses doivent passer par l’envoi fragmenté (la page de restauration l’utilise automatiquement).",
   "apiAuth.setup.inProgress": "Un autre téléversement est déjà en cours. Attendez qu'il se termine ou annulez-le.",
   "apiAuth.setup.incomplete": "Téléversement incomplet : {received} octets reçus sur {expected} déclarés. Recommencez à partir du fragment 0.",
   "apiAuth.setup.missingUploadId": "X-Upload-Id manquant.",

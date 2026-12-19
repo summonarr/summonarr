@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "Leerer Anfrageinhalt",
   "apiAuth.setup.emptyChunk": "Leerer Blockinhalt.",
   "apiAuth.setup.fileTooLarge": "Die Datei überschreitet das Limit von {mb} MB.",
+  "apiAuth.setup.singleUploadTooLarge": "Dieser Upload überschreitet die Grenze von {mb} MB pro Anfrage. Größere Sicherungen müssen den Upload in Blöcken verwenden (die Wiederherstellungsseite nutzt ihn automatisch).",
   "apiAuth.setup.inProgress": "Es läuft bereits ein anderer Upload. Warten Sie, bis er abgeschlossen ist, oder brechen Sie ihn ab.",
   "apiAuth.setup.incomplete": "Upload unvollständig: {received} von {expected} angegebenen Bytes empfangen. Beginnen Sie erneut bei Block 0.",
   "apiAuth.setup.missingUploadId": "X-Upload-Id fehlt.",

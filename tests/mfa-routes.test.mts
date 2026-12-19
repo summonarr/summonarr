@@ -228,7 +228,8 @@ shadowPrismaModel(prisma, "authSession", {
   findMany: async ({ where }: { where: Where }) => sessions.filter((s) => matches(s, where)),
   upsert: async ({ create }: { create: Row }) => {
     sessionWrites++;
-    sessions.push({ ...create });
+    // The stable primary key a rotation never renames (Prisma's cuid default).
+    sessions.push({ id: `row-${String(create.sessionId)}`, ...create });
     return create;
   },
   update: async () => ({}),
@@ -420,7 +421,7 @@ function mfa(body: Row, headers: Record<string, string> = {}) {
 
 async function sessionFor(user: Row): Promise<string> {
   const sessionId = `sess-${++seq}`;
-  sessions.push({ sessionId, userId: user.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: user.id, expiresAt: new Date(Date.now() + 86_400_000) });
   const iat = Math.floor(Date.now() / 1000);
   const jwt = await signSessionJwt(
     {
@@ -1637,7 +1638,7 @@ test("a second-factor refusal offers a passkey only to a session the challenge r
   seedPasskey(u.id);
   seedRecoveryCodes(u.id as string, ["AAAA-BBBB-CCCC-DDDD"]);
   const sessionId = `sess-${++seq}`;
-  sessions.push({ sessionId, userId: u.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: u.id, expiresAt: new Date(Date.now() + 86_400_000) });
   const iat = Math.floor(Date.now() / 1000);
   const ssoJwt = await signSessionJwt(
     { id: u.id as string, role: "USER", permissions: "0", provider: "oidc", sessionId, expiresAt: iat + 86_400 },
@@ -1666,7 +1667,7 @@ test("self-deletion from the native app keeps its shipped contract: password onl
   const u = await seedUser();
   seedTotp(u.id as string);
   const sessionId = `sess-${++seq}`;
-  sessions.push({ sessionId, userId: u.id, expiresAt: new Date(NEVER_EXPIRES_AT_SEC * 1000), createdAt: new Date() });
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: u.id, expiresAt: new Date(NEVER_EXPIRES_AT_SEC * 1000), createdAt: new Date() });
   const nativeJwt = await signSessionJwt(
     {
       id: u.id as string, role: "USER", permissions: "0", provider: "credentials", sessionId,
@@ -1866,6 +1867,7 @@ for (const c of SIGN_OUT_CASES) {
     assert.equal(failing.changed(), false, "the change and the sign-out roll back together");
     assert.equal(sessions.filter((s) => s.userId === a.id).length, 2);
     assert.equal(marked(devA.otherSid), false, "no mark for a revoke that never committed");
+    assert.equal(shouldForceDbCheck(a.id as string, "renamed-session"), false, "nor a user mark");
     failCommitOfRevokeTx = false;
 
     // The same change committing: the other session is gone and marked, this
@@ -1879,6 +1881,9 @@ for (const c of SIGN_OUT_CASES) {
     assert.deepEqual(sessions.filter((s) => s.userId === b.id).map((s) => s.sessionId), [devB.keepSid]);
     assert.equal(marked(devB.otherSid), true, "the revoked session is forced onto the slow path");
     assert.equal(marked(devB.keepSid), false, "the device making the change is not");
+    // A revoked row a rotation renamed mid-transaction carries an id nobody
+    // marked: the user's every session is sent to the DB check instead.
+    assert.equal(shouldForceDbCheck(b.id as string, "renamed-session"), true, "the user is force-revalidated after the commit");
     await new Promise((r) => setImmediate(r));
     const row = audit.find((x) => x.action === "MFA_CHANGE" && x.userId === b.id);
     assert.equal(JSON.parse(row!.details as string).otherSessionsRevoked, 1);

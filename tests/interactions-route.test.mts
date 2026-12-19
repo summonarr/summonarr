@@ -385,7 +385,12 @@ shadowPrismaModel(prisma, "mediaRequest", {
     }
     return { count };
   },
-  findMany: async (args: unknown) => { rec("mediaRequest.findMany", args); return []; },
+  findMany: async (args: { where?: { id?: { in?: string[] }; status?: string } }) => {
+    rec("mediaRequest.findMany", args);
+    const w = args?.where;
+    // The post-push re-read of which approvals still stand.
+    return w?.id?.in && w.status ? requestRows.filter((r) => w.id!.in!.includes(r.id) && r.status === w.status).map((r) => ({ id: r.id })) : [];
+  },
   findFirst: async (args: { where: { status?: string | { in?: string[] }; id?: unknown } }) => {
     rec("mediaRequest.findFirst", args.where);
     if (args.where.status === "PENDING" && args.where.id === undefined) {
@@ -1735,6 +1740,27 @@ test("/watchlist list: a forged menu value is refused before any delete", async 
   assert.deepEqual(opsOf("watchlistItem.deleteMany"), []);
 });
 
+test("/watchlist buttons during maintenance: Add and Remove refuse a member and write nothing; the ADMIN bit lets the click through", async () => {
+  linkMember();
+  tmdbSearchResults = [MATRIX];
+  watchlistRows = [{ userId: "u-member", tmdbId: 1399, mediaType: "TV", title: "Game of Thrones", createdAt: new Date() }];
+  const cmd = slash("watchlist", [sub("add", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }])]);
+  await run(cmd);
+  settings.set("maintenanceEnabled", "true");
+
+  await run(click(`wladd:${cmd.id}:${MEMBER}:0`));
+  assert.match(String(lastEdit().content), /under maintenance/);
+  assert.deepEqual(opsOf("watchlistItem.create"), []);
+
+  await run(click(`wlrm:${MEMBER}`, MEMBER, ["TV:1399"]));
+  assert.match(String(lastEdit().content), /under maintenance/);
+  assert.deepEqual(opsOf("watchlistItem.deleteMany"), []);
+
+  appUsers[0].permissions = 1n; // the ADMIN bit, on a USER-role account
+  await run(click(`wlrm:${MEMBER}`, MEMBER, ["TV:1399"]));
+  assert.equal(opsOf("watchlistItem.deleteMany").length, 1, "the ADMIN bit bypasses maintenance");
+});
+
 test("/issue: only titles in the reporter's library are offered; the pick files ONE issue as the linked account and a second click cannot file another", async () => {
   linkMember();
   tmdbSearchResults = [MATRIX, { id: 604, title: "The Matrix Reloaded", release_date: "2003-05-15", poster_path: null, overview: "", vote_average: 7 }];
@@ -2285,6 +2311,51 @@ test("/status reads 'in queue' from the request's OWN instance only", async () =
   } finally {
     shadowPrismaModel(prisma, "mediaRequest", origReq);
     shadowPrismaModel(prisma, "radarrWantedItem", origWanted);
+  }
+});
+
+test("/status and the search badges ignore a switched-OFF integration's stale wanted cache", async () => {
+  linkMember();
+  const origReq = (prisma as unknown as { mediaRequest: Record<string, unknown> }).mediaRequest;
+  const origRadarr = (prisma as unknown as { radarrWantedItem: Record<string, unknown> }).radarrWantedItem;
+  const origSonarr = (prisma as unknown as { sonarrWantedItem: Record<string, unknown> }).sonarrWantedItem;
+  let radarrReads = 0;
+  let sonarrReads = 0;
+  shadowPrismaModel(prisma, "mediaRequest", {
+    ...origReq,
+    findMany: async () => [{ title: "Dune", mediaType: "MOVIE", status: "APPROVED", tmdbId: 438631, arrInstance: "" }],
+  });
+  shadowPrismaModel(prisma, "radarrWantedItem", { ...origRadarr, findMany: async () => { radarrReads++; return [{ tmdbId: 438631, arrInstance: "" }]; } });
+  shadowPrismaModel(prisma, "sonarrWantedItem", { ...origSonarr, findMany: async () => { sonarrReads++; return [{ tmdbId: 1399, arrInstance: "" }]; } });
+  try {
+    settings.set("feature.integration.radarr", "false");
+    settings.set("feature.integration.sonarr", "false");
+    invalidateFeatureFlagCache();
+    await run(slash("status", []));
+    assert.match(String(lastEdit().content), /APPROVED — Pending/, "a stale row of a switched-off Radarr is not 'in queue'");
+
+    const { attachAvailability } = await import("../src/lib/discord-interactions/search.ts");
+    const visible = { plex: [], jellyfin: [] } as unknown as Parameters<typeof attachAvailability>[1];
+    const base = { title: "x", releaseYear: "2020", posterPath: null, overview: "", voteAverage: 0 };
+    const results = [{ ...base, id: 438631, mediaType: "movie" as const }, { ...base, id: 1399, mediaType: "tv" as const }];
+    const off = await attachAvailability(results, visible);
+    assert.deepEqual(off.map((r) => r.arrPending), [false, false]);
+    assert.equal(radarrReads + sonarrReads, 0, "a switched-off integration's tables are not read");
+
+    settings.delete("feature.integration.radarr");
+    settings.delete("feature.integration.sonarr");
+    invalidateFeatureFlagCache();
+    const on = await attachAvailability(results, visible);
+    assert.deepEqual(on.map((r) => r.arrPending), [true, true]);
+    await run(slash("status", []));
+    assert.match(String(lastEdit().content), /APPROVED — In Queue/);
+  } finally {
+    settings.delete("feature.integration.radarr");
+    settings.delete("feature.integration.sonarr");
+    invalidateFeatureFlagCache();
+    shadowPrismaModel(prisma, "mediaRequest", origReq);
+    shadowPrismaModel(prisma, "radarrWantedItem", origRadarr);
+    shadowPrismaModel(prisma, "sonarrWantedItem", origSonarr);
   }
 });
 

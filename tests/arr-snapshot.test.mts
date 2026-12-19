@@ -232,6 +232,20 @@ test("dropArrTitleSnapshots drops every title-manager view of that title on that
   assert.equal(dropArrTitleSnapshots({ service: "sonarr", instance: "anime", arrId: 21, tmdbId: null }), 1);
 });
 
+test("dropArrTitleSnapshots drops a title read kept by tmdbId when the removed resource carried no tmdb id (Sonarr v3) — by the arr id its answer names", () => {
+  const byTmdb = "http://x/api/admin/arr/title?service=sonarr&instance=&tmdbId=1399";
+  const otherTitle = "http://x/api/admin/arr/title?service=sonarr&instance=&tmdbId=1400";
+  const otherInstance = "http://x/api/admin/arr/title?service=sonarr&instance=anime&tmdbId=1399";
+  const junk = "http://x/api/admin/arr/title?service=sonarr&instance=&tmdbId=1401";
+  rememberSnapshot(snapshotKey(byTmdb, "en")!, JSON.stringify({ title: { arrId: 21, title: "GoT" }, tags: [] }));
+  rememberSnapshot(snapshotKey(otherTitle, "en")!, JSON.stringify({ title: { arrId: 22 } }));
+  rememberSnapshot(snapshotKey(otherInstance, "en")!, JSON.stringify({ title: { arrId: 21 } }));
+  rememberSnapshot(snapshotKey(junk, "en")!, "not json");
+  assert.equal(dropArrTitleSnapshots({ service: "sonarr", instance: "", arrId: 21, tmdbId: null }), 1);
+  assert.equal(readSnapshot(snapshotKey(byTmdb, "en")!), null);
+  for (const u of [otherTitle, otherInstance, junk]) assert.ok(readSnapshot(snapshotKey(u, "en")!), u);
+});
+
 test("a live read that was out across an invalidation keeps nothing — a clear, or its title dropped — but still answers", async () => {
   // Each read is held open until released, so the invalidation lands while it is out.
   const held: Array<() => void> = [];

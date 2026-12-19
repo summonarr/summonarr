@@ -1,6 +1,7 @@
 import { DISCORD_SYNTHETIC_EMAIL_SUFFIX } from "@/lib/user-source";
 import { prisma } from "@/lib/prisma";
 import { escMd } from "@/lib/discord-notify";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import { editOriginal, replyTitles, truncateText, withinDiscordReadBudget } from "../reply";
 import type { CommandContext } from "../types";
 
@@ -15,8 +16,11 @@ async function queuedApprovedKeys(
   requests: ReadonlyArray<{ status: string; mediaType: string; tmdbId: number; arrInstance: string }>,
 ): Promise<Set<string>> {
   const approved = requests.filter((r) => r.status === "APPROVED");
-  const movieIds = approved.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId);
-  const tvIds = approved.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId);
+  // A switched-off integration's cache is never refreshed again, so it reads as
+  // tracking nothing, exactly as the web badges do (arrIntegrationsOn).
+  const on = approved.length > 0 ? await arrIntegrationsOn() : { radarr: false, sonarr: false };
+  const movieIds = on.radarr ? approved.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId) : [];
+  const tvIds = on.sonarr ? approved.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId) : [];
   const [radarr, sonarr] = await Promise.all([
     movieIds.length > 0
       ? prisma.radarrWantedItem.findMany({ where: { tmdbId: { in: movieIds } }, select: { tmdbId: true, arrInstance: true } })

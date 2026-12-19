@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { serializeSessionCookie } from "@/lib/session-cookie";
+import { parseSessionCookie, serializeSessionCookie } from "@/lib/session-cookie";
 import { NATIVE_CLIENT_HEADER, hasNativeClientHeader } from "@/lib/mobile-auth";
-import type { SignInResult } from "@/lib/auth";
+import { verifySessionJwt } from "@/lib/session-jwt";
+import { revokeSessionById, type SignInResult } from "@/lib/auth";
 import type { Translator } from "@/lib/i18n/translate";
 
 // Shown when signInAndMintSession throws AccountDeactivatedError — i.e. the
@@ -53,9 +54,37 @@ export function buildSignInResponse(
       "Set-Cookie",
       serializeSessionCookie(result.token, { maxAgeSeconds: result.expiresInSeconds }),
     );
+    // Best-effort and never awaited: it never throws, and the sign-in answer
+    // must not wait on (or fail with) the old session's delete. Detached work
+    // survives the response on this single long-lived server (guardrail 17).
+    void endReplacedBrowserSession(req, result);
   }
   for (const cookie of opts?.extraSetCookies ?? []) {
     res.headers.append("Set-Cookie", cookie);
   }
   return res;
+}
+
+// Signing in again in the same browser ends the session that browser held: the
+// new cookie overwrites the old one, so the old session would otherwise stay
+// listed (and valid for any copy of its token) until its deadline. Called only
+// for a COOKIE sign-in, after the new session is minted; the old token must
+// verify as a cookie-bound session (guardrail 6h) — a bearer/native session is
+// never touched here, whatever the request carries. Never throws: a failed
+// revoke is logged and the sign-in stands.
+export async function endReplacedBrowserSession(
+  req: { headers: Headers },
+  result: Pick<SignInResult, "sessionId" | "transport">,
+): Promise<void> {
+  if (result.transport !== "cookie") return;
+  if (hasNativeClientHeader(req.headers.get(NATIVE_CLIENT_HEADER))) return;
+  try {
+    const oldToken = parseSessionCookie(req.headers.get("cookie"));
+    if (!oldToken) return;
+    const claims = await verifySessionJwt(oldToken, "cookie");
+    if (!claims?.sessionId || claims.sessionId === result.sessionId) return;
+    await revokeSessionById(claims.sessionId);
+  } catch (err) {
+    console.warn("[auth] ending the replaced browser session failed:", err);
+  }
 }

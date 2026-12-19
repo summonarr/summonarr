@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "Corpo della richiesta vuoto",
   "apiAuth.setup.emptyChunk": "Corpo del blocco vuoto.",
   "apiAuth.setup.fileTooLarge": "Il file supera il limite di {mb} MB.",
+  "apiAuth.setup.singleUploadTooLarge": "Questo caricamento supera il limite di {mb} MB per richiesta. I backup più grandi devono usare il caricamento a blocchi (la pagina di ripristino lo usa automaticamente).",
   "apiAuth.setup.inProgress": "Un altro caricamento è già in corso. Attendi che finisca o annullalo.",
   "apiAuth.setup.incomplete": "Caricamento incompleto: ricevuti {received} byte su {expected} dichiarati. Ricomincia dal blocco 0.",
   "apiAuth.setup.missingUploadId": "X-Upload-Id mancante.",

@@ -253,7 +253,7 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   // ARR_REPUSH_BACKOFF_MS gates retries to ~daily (lastArrPushAt is stamped on every
   // attempt, success or fail) so a permanently-unresolvable request doesn't churn hourly.
   const repushCutoff = new Date(Date.now() - ARR_REPUSH_BACKOFF_MS);
-  const stillApproved: Array<{ id: string; tmdbId: number; mediaType: string; arrInstance: string; qualityProfileId: number | null; requestedBy: string; createdAt: Date }> = [];
+  const stillApproved: Array<{ id: string; tmdbId: number; mediaType: string; arrInstance: string; qualityProfileId: number | null; requestedBy: string; createdAt: Date; approvedAt: Date | null }> = [];
   for (const ids of inChunks(approved.map((r) => r.id))) {
     const rows = await prisma.mediaRequest.findMany({
       where: {
@@ -261,7 +261,7 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
         status: "APPROVED",
         OR: [{ lastArrPushAt: null }, { lastArrPushAt: { lte: repushCutoff } }],
       },
-      select: { id: true, tmdbId: true, mediaType: true, arrInstance: true, qualityProfileId: true, requestedBy: true, createdAt: true },
+      select: { id: true, tmdbId: true, mediaType: true, arrInstance: true, qualityProfileId: true, requestedBy: true, createdAt: true, approvedAt: true },
     });
     for (const r of rows) stillApproved.push(r);
   }
@@ -272,7 +272,9 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   // whose fetch failed this run keeps its stale rows, and pushing against state we
   // couldn't read risks re-adding an item that's actually there — both wait for a run
   // that actually synced their instance.
-  const candidates = stillApproved.filter((r) => arrInstanceRefreshed(r, flags, arr));
+  const refreshed = stillApproved.filter((r) => arrInstanceRefreshed(r, flags, arr));
+  const greenlit = await greenlitTitles(refreshed.filter((r) => r.approvedAt === null));
+  const candidates = refreshed.filter((r) => r.approvedAt !== null || greenlit.has(titleKey(r)));
   const movieIds = [...new Set(candidates.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId))];
   const tvIds    = [...new Set(candidates.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId))];
   const knownRadarrSet = new Set<string>();
@@ -358,6 +360,36 @@ export function arrInstanceRefreshed(req: { mediaType: string; arrInstance: stri
   return req.mediaType === "MOVIE"
     ? radarrEnabled && arr.radarrSyncedSlugs.has(req.arrInstance)
     : sonarrEnabled && arr.sonarrSyncedSlugs.has(req.arrInstance);
+}
+
+function titleKey(r: { tmdbId: number; mediaType: string; arrInstance: string }): string {
+  return `${r.mediaType}:${vkey(r.tmdbId, r.arrInstance)}`;
+}
+
+// An APPROVED row with no approvedAt made no decision of its own: it is a mirror
+// copy, created APPROVED because the title was already greenlit on its instance
+// (request-create.ts, request-bulk.ts). Rows older than the column were stamped
+// once (guardrail 34a), so every real approval carries one. A mirror is re-pushed
+// only while some request for the same title and instance still stands as a
+// decision — approvedAt set, APPROVED or AVAILABLE, not removed by a cleanup
+// (guardrail 14b). Once its source is declined the mirror vouches for nothing,
+// and re-adding the title from it would undo the decline. Returns the titleKeys
+// of the still-greenlit titles; read in chunks, one after another (guardrail 23c).
+async function greenlitTitles(mirrors: ReadonlyArray<{ tmdbId: number; mediaType: string; arrInstance: string }>): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (mirrors.length === 0) return out;
+  const wanted = new Set(mirrors.map(titleKey));
+  for (const tmdbIds of inChunks([...new Set(mirrors.map((r) => r.tmdbId))])) {
+    const rows = await prisma.mediaRequest.findMany({
+      where: { tmdbId: { in: tmdbIds }, status: { in: ["APPROVED", "AVAILABLE"] }, approvedAt: { not: null }, cleanedUpAt: null },
+      select: { tmdbId: true, mediaType: true, arrInstance: true },
+    });
+    for (const r of rows) {
+      const key = titleKey(r);
+      if (wanted.has(key)) out.add(key);
+    }
+  }
+  return out;
 }
 
 // The available-request history only grows, so these `tmdbId IN` reads are

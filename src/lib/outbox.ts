@@ -286,3 +286,53 @@ export async function settleOutbox(kind: string, channel: string, subjectIds: re
     console.warn(`[outbox] could not settle ${kind}/${channel}; the drain will repeat it:`, err instanceof Error ? err.message : String(err));
   }
 }
+
+/**
+ * How often a channel still sending renews its rows' lock. Well inside
+ * OUTBOX_LOCK_MINUTES, so a missed or failed renewal or two still leaves the
+ * row owned.
+ */
+export const OUTBOX_LOCK_HEARTBEAT_MS = 5 * 60_000;
+
+/**
+ * Push these rows' lock another OUTBOX_LOCK_MINUTES out. Never throws: a failed
+ * renewal only warns — the worst case is the drain repeating that channel
+ * (at-least-once), which is what happened before renewals existed.
+ */
+export async function extendOutboxLock(kind: string, channel: string, subjectIds: readonly string[]): Promise<void> {
+  if (subjectIds.length === 0) return;
+  try {
+    await prisma.outbox.updateMany({
+      where: { dedupeKey: { in: subjectIds.map((id) => outboxKey(kind, id, channel)) } },
+      data: { lockedUntil: new Date(Date.now() + OUTBOX_LOCK_MINUTES * 60_000) },
+    });
+  } catch (err) {
+    console.warn(`[outbox] could not renew the lock on ${kind}/${channel}:`, err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
+ * Keep these rows owned while their channel is still sending. A channel is
+ * settled only once its sender returns, and a big backlog, a slow SMTP server
+ * or serial Discord DMs can take longer than OUTBOX_LOCK_MINUTES; without a
+ * renewal the drain would take the rows mid-send and the recipients would get
+ * the notice twice. Returns the stop function — call it in a `finally` once the
+ * sender has returned. Renewals never overlap, and the timer never keeps the
+ * process alive.
+ */
+export function holdOutboxLock(kind: string, channel: string, subjectIds: readonly string[]): () => void {
+  if (subjectIds.length === 0) return () => {};
+  const ids = [...subjectIds];
+  let renewing = false;
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (renewing || stopped) return;
+    renewing = true;
+    void extendOutboxLock(kind, channel, ids).finally(() => { renewing = false; });
+  }, OUTBOX_LOCK_HEARTBEAT_MS);
+  (timer as { unref?: () => void }).unref?.();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}

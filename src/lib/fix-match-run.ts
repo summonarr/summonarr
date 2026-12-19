@@ -6,6 +6,7 @@ import { dropCandidatesFor, dropCandidatesForTitles } from "@/lib/fix-match-cand
 import { cachedTmdbTitle } from "@/lib/fix-match-shared";
 import { resolveIssueAfterAction } from "@/lib/issue-transitions";
 import { logAudit } from "@/lib/audit";
+import { clearActivityCache } from "@/lib/play-history";
 import { PlexUnmatchedError } from "@/lib/fix-match-plex";
 import { FixMatchDiagnosticError } from "@/lib/fix-match-remote";
 import {
@@ -29,7 +30,13 @@ export type { FixMatchActor, FixMatchInput } from "@/lib/fix-match-apply";
 export async function runFixMatch(input: FixMatchInput, actor: FixMatchActor, opts: RunOpts, t: Translator): Promise<FixMatchJobResult> {
   const state: RunState = { remoteRemapped: false, plexKeysTouched: [] };
   try {
-    return await runFixMatchOnce(input, actor, opts, t, state);
+    const result = await runFixMatchOnce(input, actor, opts, t, state);
+    // The remap's transaction has committed and moved the title's (or the
+    // item's) PlayHistory rows to the corrected id: the memoized activity
+    // aggregates still name the old title until dropped (guardrail 19b). After
+    // the commit only (27) — a failed run moved nothing.
+    clearActivityCache();
+    return result;
   } finally {
     // Whatever happened, Plex's answer for the items this run touched may have
     // changed — a cached candidate list would describe them as they were

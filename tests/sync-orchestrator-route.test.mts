@@ -3637,6 +3637,36 @@ test("demote: a mirror copy with no approval of its own follows its approved pee
   assert.equal(requests.get("req-hd-unreviewed")?.status, "PENDING", "another instance's approval is not this title's");
 });
 
+// ── re-push: a mirror copy follows its source's decision ────────────────────
+// A request for a title already approved on its instance is created APPROVED
+// with no approvedAt of its own (a mirror). Once the source is declined the
+// mirror vouches for nothing: re-adding the title from it would undo the decline.
+
+test("re-push: a mirror copy whose source was declined is never pushed to Radarr", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-source", tmdbId: 960, mediaType: "MOVIE", requestedBy: "u-clean", status: "DECLINED" });
+  seedRequest({ id: "req-mirror", tmdbId: 960, mediaType: "MOVIE", requestedBy: "u-other", status: "APPROVED" });
+  // An approval of the same tmdbId on ANOTHER instance does not vouch for this one.
+  seedRequest({ id: "req-4k", tmdbId: 960, mediaType: "MOVIE", arrInstance: "4k", requestedBy: "u-other", status: "APPROVED", approvedAt: APPROVED_AT, lastArrPushAt: new Date() });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(radarrAddAttempts().map((c) => c.url.pathname), [], "a mirror of a declined request must not re-add the title");
+  assert.equal(requests.get("req-mirror")?.lastArrPushAt, null, "no attempt was made");
+});
+
+test("re-push counterpart: a mirror copy whose source still stands is pushed", async () => {
+  cleanupScenario();
+  // The source's own push is inside the backoff, so the mirror is the one sent.
+  seedRequest({ id: "req-source", tmdbId: 961, mediaType: "MOVIE", requestedBy: "u-clean", status: "APPROVED", approvedAt: APPROVED_AT, lastArrPushAt: new Date() });
+  seedRequest({ id: "req-mirror", tmdbId: 961, mediaType: "MOVIE", requestedBy: "u-other", status: "APPROVED" });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.ok(radarrAddAttempts().length > 0, "the still-greenlit title is put back in Radarr");
+  assert.notEqual(requests.get("req-mirror")?.lastArrPushAt, null, "the mirror carried the push");
+});
+
 // ── the Sonarr hold when the Sonarr refresh THROWS ──────────────────────────
 // A refresh that throws before it learns the configured instances used to leave
 // an EMPTY set, which the completeness gate read as "no instance is the oracle":

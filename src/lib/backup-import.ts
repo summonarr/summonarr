@@ -9,7 +9,7 @@
 
 import { promises as fsp, createReadStream } from "node:fs";
 import path from "node:path";
-import { restoreScratchDir } from "@/lib/restore-scratch";
+import { markScratchDirLive, releaseScratchDir, restoreScratchDir } from "@/lib/restore-scratch";
 import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import {
   hasEncryptedMagic,
@@ -28,6 +28,7 @@ import { invalidateCachedSessionChecks } from "@/lib/session-revocation";
 import { clearArrSnapshots } from "@/lib/arr-snapshot";
 import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
 import { lockSetupInTx } from "@/lib/setup-lock";
+import { readBodyBytesCapped } from "@/lib/body-size";
 
 // Verbose INSERT-per-row encoding inflates row data 3–5×. The validated
 // statements are spooled to a temp file (never held in memory), so this cap
@@ -43,6 +44,43 @@ function configuredMaxRestoreBytes(): number {
 }
 export const MAX_PLAINTEXT_BYTES = configuredMaxRestoreBytes();
 export const MAX_CIPHERTEXT_BYTES = MAX_PLAINTEXT_BYTES + 4096;
+
+// The single-request restore routes (/api/admin/backup/db-import,
+// /api/setup/import) take at most what the chunk routes take per chunk. Next
+// buffers every non-GET body for proxy.ts only up to proxyClientMaxBodySize
+// (next.config.ts) and TRUNCATES past it rather than refusing, so a larger
+// single-request upload reached the decryptor cut short and failed as "invalid
+// password or corrupted backup". Anything bigger goes through the chunked
+// upload. Keep it equal to the chunk routes' MAX_CHUNK_BYTES, below the proxy
+// limit (tests/security-invariants.test.mts).
+export const MAX_SINGLE_RESTORE_BODY_BYTES = 20 * 1024 * 1024;
+
+/**
+ * The body of a single-request restore, or why it can't be one: over the cap
+ * by its Content-Length, or (with no Content-Length) by reading it up to the
+ * cap; or empty.
+ */
+export async function singleRestoreBody(
+  req: Request,
+): Promise<{ body: ReadableStream<Uint8Array> } | { refused: "tooLarge" | "empty" }> {
+  const declared = parseInt(req.headers.get("content-length") ?? "", 10);
+  if (!Number.isNaN(declared)) {
+    if (declared > MAX_SINGLE_RESTORE_BODY_BYTES) return { refused: "tooLarge" };
+    return req.body ? { body: req.body } : { refused: "empty" };
+  }
+  // No length declared (chunked transfer): read it, giving up past the cap.
+  const bytes = await readBodyBytesCapped(req, MAX_SINGLE_RESTORE_BODY_BYTES);
+  if (bytes === null) return { refused: "tooLarge" };
+  if (bytes.length === 0) return { refused: "empty" };
+  return {
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+  };
+}
 // 10 minutes minimum, then one second per MB of plaintext, so a multi-GB
 // restore isn't rolled back by a timeout sized for 500 MB. Every statement is
 // its own round trip inside the one transaction, so a dump of many small rows
@@ -86,6 +124,7 @@ class StatementSpool {
     if (this.parts.length === 0) return;
     if (!this.fh) {
       this.dir = await fsp.mkdtemp(path.join(await restoreScratchDir(), "summonarr-restore-"));
+      markScratchDirLive(this.dir);
       this.file = path.join(this.dir, "statements.bin");
       this.fh = await fsp.open(this.file, "w", 0o600);
     }
@@ -136,6 +175,7 @@ class StatementSpool {
     this.fh = null;
     if (this.dir) {
       await fsp.rm(this.dir, { recursive: true, force: true }).catch(() => {});
+      releaseScratchDir(this.dir);
       this.dir = null;
     }
   }
@@ -820,7 +860,24 @@ function fingerprintVerdict(parsed: ParsedDump): BackupFailure | { warnings: str
   return { warnings };
 }
 
-const TRUNCATE_STMT = `TRUNCATE TABLE ${BACKUP_TABLES.map((t) => `"public"."${t}"`).join(", ")} RESTART IDENTITY`;
+// The sync's staging buffers are NOT truncated. A sync loads its rows into
+// them OUTSIDE any transaction (library-staging.ts, episode-cache.ts) and then
+// swaps them in under its own advisory lock, so no lock the restore could take
+// covers the load: a TRUNCATE landing between the load and the swap emptied the
+// buffer, and the swap then deleted the source's rows and copied in only what
+// was staged after the restore — often nothing, a wiped library until the next
+// full sync. Every staged row is scoped to its run's random runId and swept by
+// age, so leaving them is safe: the restored live tables are replaced by that
+// sync's fresh copy (or kept), and a dump's own staged rows (an export taken
+// mid-sync) replay under a runId no live run uses and are swept like any
+// crashed run's.
+export const RESTORE_UNTRUNCATED_TABLES: ReadonlySet<string> = new Set([
+  "TVEpisodeCacheStaging",
+  "PlexLibraryItemStaging",
+  "JellyfinLibraryItemStaging",
+] satisfies (typeof BACKUP_TABLES)[number][]);
+
+const TRUNCATE_STMT = `TRUNCATE TABLE ${BACKUP_TABLES.filter((t) => !RESTORE_UNTRUNCATED_TABLES.has(t)).map((t) => `"public"."${t}"`).join(", ")} RESTART IDENTITY`;
 
 // INSERT INTO "public"."<Table>" (...) ...  — capture the table name to attribute
 // conflict-skipped rows in the response summary. Statements are already validated
@@ -831,7 +888,9 @@ const INSERT_TABLE_RE = /^INSERT INTO "public"\."([^"]+)"/i;
 // Older exports (pre-snapshot fix) could emit duplicate rows when a sync wrote
 // between paginated SELECTs. Force-append ON CONFLICT DO NOTHING so the restore
 // tolerates those dumps instead of aborting on the first collision. The
-// TRUNCATE guarantees the only duplicates possible are within the dump itself.
+// TRUNCATE guarantees the only duplicates possible are within the dump itself
+// (bar the untruncated staging buffers, whose skipped rows are not counted: a
+// second restore of the same dump meets the first one's leftovers there).
 // The "already has a conflict clause" test must be anchored at the end of the
 // statement: an unanchored /ON CONFLICT/i also matches that text inside row
 // data (an issue message quoting a Postgres error, a cached TMDB overview),
@@ -874,7 +933,7 @@ async function restoreInTransaction(
       const affected = await tx.$executeRawUnsafe(withConflictTail(stmt));
       counts.executed++;
       const m = INSERT_TABLE_RE.exec(stmt);
-      if (m && typeof affected === "number" && affected === 0) {
+      if (m && typeof affected === "number" && affected === 0 && !RESTORE_UNTRUNCATED_TABLES.has(m[1])) {
         const table = m[1];
         counts.conflictSkippedByTable[table] = (counts.conflictSkippedByTable[table] ?? 0) + 1;
         counts.conflictSkippedTotal++;

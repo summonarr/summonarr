@@ -3,6 +3,7 @@ import { escMd } from "@/lib/discord-notify";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { addToWatchlist, takeWatchlistAddToken } from "@/lib/watchlist-add";
 import { sessionForUser } from "@/lib/auto-request";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { TMDB_POSTER_BASE, editOriginal, loadPending, replyTitles, requireLinkedSiteAccount, truncateText } from "../reply";
 import { PENDING_WATCHLIST_ADD } from "../pending-schemas";
 import { watchlistListPayload } from "../commands/watchlist";
@@ -26,6 +27,12 @@ export async function handleWatchlistAdd(ctx: ComponentContext): Promise<void> {
   const linked = await requireLinkedSiteAccount(t, discordUserId);
   if ("refusal" in linked) {
     await editOriginal(appId, token, { content: linked.refusal, embeds: [], components: [] });
+    return;
+  }
+  // A watchlist write, so maintenance decides it like the web routes (the
+  // linked account's ADMIN bit; the button outlives the command).
+  if (await maintenanceGuard(sessionForUser(linked.user))) {
+    await editOriginal(appId, token, { content: t("notify.bot.maintenance"), embeds: [], components: [] });
     return;
   }
   if (!takeWatchlistAddToken(linked.user.id)) {
@@ -59,6 +66,12 @@ export async function handleWatchlistRemove(ctx: ComponentContext): Promise<void
   const linked = await requireLinkedSiteAccount(t, discordUserId);
   if ("refusal" in linked) {
     await editOriginal(appId, token, { content: linked.refusal, embeds: [], components: [] });
+    return;
+  }
+  // A watchlist write, so maintenance decides it like the web routes (the
+  // linked account's ADMIN bit; the button outlives the command).
+  if (await maintenanceGuard(sessionForUser(linked.user))) {
+    await editOriginal(appId, token, { content: t("notify.bot.maintenance"), embeds: [], components: [] });
     return;
   }
   // The web DELETE's per-user budget.

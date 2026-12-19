@@ -103,7 +103,8 @@ function useCardRequest(media: TmdbMedia, requestToken: string | undefined) {
         setState(outcome.transient ? "error" : "idle");
         return;
       case "no-answer":
-        toast({ title: t("media.networkError"), variant: "error" });
+        // It may have gone through: say so rather than "network error, try again".
+        toast({ title: t("request.noAnswer"), variant: "error" });
         setState("error");
         return;
     }

@@ -220,6 +220,10 @@ const READERS = [
   // only when the title was approved, else to PENDING, so a never-approved
   // request is never re-pushed to Radarr/Sonarr.
   "src/lib/sync-orchestrator-marking.ts",
+  // The sync's re-push sends a mirror copy (APPROVED, no approval of its own)
+  // only while a request for the title on its instance still carries one, so a
+  // declined source is never undone by its mirror.
+  "src/lib/sync-orchestrator-arr.ts",
 ];
 // Readers that name the column inside raw SQL. The AST write scan below can't
 // see into SQL text, so each one is held to read-only SQL instead: no

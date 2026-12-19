@@ -14,6 +14,7 @@
   "apiAdmin.backup.emptyChunk": "Corps du fragment vide.",
   "apiAdmin.backup.exportInProgress": "Une autre exportation de sauvegarde est déjà en cours. Réessayez lorsqu’elle sera terminée.",
   "apiAdmin.backup.fileTooLarge": "Le fichier dépasse la limite de {mb} Mo.",
+  "apiAdmin.backup.singleUploadTooLarge": "Cet envoi dépasse la limite de {mb} Mo par requête. Les sauvegardes plus volumineuses doivent passer par l’envoi fragmenté (la page de restauration l’utilise automatiquement).",
   "apiAdmin.backup.incomplete": "Téléversement incomplet : {received} octets reçus sur {expected} déclarés. Recommencez à partir du fragment 0.",
   "apiAdmin.backup.invalidUploadHeaders": "En-têtes de téléversement manquants ou invalides.",
   "apiAdmin.backup.invalidUploadParams": "Paramètres de téléversement invalides.",

@@ -415,7 +415,9 @@ async function verifiedMeta(tmdbId: number, mediaType: "MOVIE" | "TV"): Promise<
 }
 
 // The requester's own earlier request for this title on this instance.
-// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403. An
+// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403 —
+// a permanent decline on ANY instance, since it refuses the title to this user,
+// not one copy of it (another instance is not a way around it). An
 // ordinary decline is not terminal: its row is remembered and deleted in the
 // create transaction (commitRequest) — deleting it here destroyed the row (and
 // the admin's adminNote) on every path that then aborts without creating a
@@ -427,6 +429,13 @@ async function priorRequestGate(
   instanceSlug: string,
   t: Translator,
 ): Promise<{ ok: true; staleDeclinedId: string | null } | { ok: false; refusal: Refusal }> {
+  const banned = await prisma.mediaRequest.findFirst({
+    where: { tmdbId, mediaType, requestedBy: userId, permanentlyDeclined: true },
+    select: { id: true },
+  });
+  if (banned) {
+    return { ok: false, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") };
+  }
   const existing = await prisma.mediaRequest.findFirst({
     where: { tmdbId, mediaType, requestedBy: userId, arrInstance: instanceSlug },
   });

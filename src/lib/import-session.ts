@@ -13,7 +13,7 @@ import { promises as fs, createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import path from "node:path";
 import { MAX_CIPHERTEXT_BYTES } from "@/lib/backup-import";
-import { restoreScratchDir } from "@/lib/restore-scratch";
+import { markScratchDirLive, releaseScratchDir, restoreScratchDir } from "@/lib/restore-scratch";
 import { processSingleton } from "@/lib/process-singleton";
 
 // IDLE window: bumped to now+TTL on every chunk (appendChunkUnsafe), so this is the
@@ -67,6 +67,7 @@ async function cleanupSession(s: Session): Promise<void> {
   } catch {
     // already gone — fine
   }
+  releaseScratchDir(s.tempDir);
 }
 
 export type SessionStartOpts = {
@@ -149,6 +150,7 @@ export async function startSession(
     if (slot !== "free") return { ok: true, session: slot };
 
     const tempDir = await fs.mkdtemp(await tempPrefix());
+    markScratchDirLive(tempDir);
     const session: Session = {
       uploadId: opts.uploadId,
       tempDir,

@@ -88,7 +88,14 @@ let rows: Row[] = [];
 const writes: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }> = [];
 // Throws on the rollback write (data.status === "PENDING") when set.
 let rollbackThrows = false;
-shadowPrismaModel(prisma, "mediaRequest", {
+// Throws on the follow-up's post-push status re-read when set.
+let reReadThrows = false;
+const mediaRequestStub = {
+  // The follow-up's re-read of which approved rows are still APPROVED.
+  findMany: async (args: { where: { id: { in: string[] }; status: string } }) => {
+    if (reReadThrows) throw new Error("pool timeout");
+    return rows.filter((r) => args.where.id.in.includes(r.id) && r.status === args.where.status).map((r) => ({ id: r.id }));
+  },
   updateMany: async (args: { where: { id: string; status?: string }; data: Record<string, unknown> }) => {
     writes.push(args);
     if (rollbackThrows && args.data.status === "PENDING") throw new Error("pool timeout");
@@ -101,7 +108,8 @@ shadowPrismaModel(prisma, "mediaRequest", {
     }
     return { count };
   },
-});
+};
+shadowPrismaModel(prisma, "mediaRequest", mediaRequestStub);
 const ownerReads: string[][] = [];
 shadowPrismaModel(prisma, "user", {
   // notifyRequestStatusChanges' one owner read: the ids it was asked about.
@@ -118,6 +126,8 @@ beforeEach(() => {
   rows = [];
   writes.length = 0;
   rollbackThrows = false;
+  reReadThrows = false;
+  shadowPrismaModel(prisma, "mediaRequest", mediaRequestStub);
   sse.length = 0;
   errors.length = 0;
   ownerReads.length = 0;
@@ -254,6 +264,7 @@ test("the download check goes to every row that kept its backstop — all but a 
 });
 
 test("'approved' goes only to requesters whose approval stands, never to the admin deciding their own request", async () => {
+  rows = [approvedRow("pushed"), approvedRow("unknown"), approvedRow("mine")];
   const settled = [
     { row: followRow("pushed", "u-pushed"), outcome: { kind: "pushed" as const } },
     { row: followRow("unknown", "u-unknown"), outcome: { kind: "unknown" as const, error: null } },
@@ -280,6 +291,7 @@ test("an approval that did not stand has its queued 'approved' notice cancelled 
       return { count: keys.length };
     },
   });
+  rows = [approvedRow("pushed"), approvedRow("unknown")];
   const settled = [
     { row: followRow("pushed", "u-pushed"), outcome: { kind: "pushed" as const } },
     { row: followRow("unknown", "u-unknown"), outcome: { kind: "unknown" as const, error: null } },
@@ -294,6 +306,55 @@ test("an approval that did not stand has its queued 'approved' notice cancelled 
     cancelled.sort(),
     ["failed", "rolled"].flatMap((id) => channels.map((c) => `request.approved:${id}:${c}`)).sort(),
   );
+});
+
+// The push takes seconds; another admin may decline the row meanwhile
+// (APPROVED → DECLINED is allowed). The requester was told "declined" by that
+// decision and must not then be told "approved", now or by the drain.
+test("an approval declined while its push ran gets no 'approved' and its queued notice is cancelled", async () => {
+  const cancelled: string[] = [];
+  shadowPrismaModel(prisma, "outbox", {
+    deleteMany: async (args: { where: { dedupeKey: { in: string[] } } }) => {
+      const keys = args.where.dedupeKey.in;
+      if (keys.some((k) => k.endsWith(":discord")) && keys.some((k) => k.endsWith(":email"))) cancelled.push(...keys);
+      return { count: keys.length };
+    },
+  });
+  rows = [approvedRow("kept"), { ...approvedRow("raced"), status: "DECLINED", pendingNotifyAt: null }];
+  const settled = [
+    { row: followRow("kept", "u-kept"), outcome: { kind: "pushed" as const } },
+    { row: followRow("raced", "u-raced"), outcome: { kind: "pushed" as const } },
+  ];
+  followUpDecidedApprovals(settled, { actorId: "admin-1", checkName: "test:download-check", logScope: "test" });
+  for (let i = 0; i < 50 && (ownerReads.length === 0 || cancelled.length === 0); i++) await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(ownerReads, [["u-kept"]]);
+  const channels = ["discord", "push", "inbox", "agents", "email"];
+  assert.deepEqual(cancelled.sort(), channels.map((c) => `request.approved:raced:${c}`).sort());
+});
+
+test("a failed post-push re-read announces nothing and leaves the standing notices to the drain", async () => {
+  const cancelled: string[] = [];
+  shadowPrismaModel(prisma, "outbox", {
+    deleteMany: async (args: { where: { dedupeKey: { in: string[] } } }) => {
+      const keys = args.where.dedupeKey.in;
+      if (keys.some((k) => k.endsWith(":discord")) && keys.some((k) => k.endsWith(":email"))) cancelled.push(...keys);
+      return { count: keys.length };
+    },
+  });
+  reReadThrows = true;
+  rows = [approvedRow("pushed")];
+  const settled = [
+    { row: followRow("pushed", "u-pushed"), outcome: { kind: "pushed" as const } },
+    { row: followRow("rolled", "u-rolled"), outcome: { kind: "rolled-back" as const, error: null } },
+  ];
+  followUpDecidedApprovals(settled, { actorId: "admin-1", checkName: "test:download-check", logScope: "test" });
+  for (let i = 0; i < 50 && cancelled.length === 0; i++) await new Promise((r) => setImmediate(r));
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(ownerReads, []);
+  const channels = ["discord", "push", "inbox", "agents", "email"];
+  assert.deepEqual(cancelled.sort(), channels.map((c) => `request.approved:rolled:${c}`).sort());
 });
 
 test("the transition table: every target differs from its source, and AVAILABLE is terminal", () => {

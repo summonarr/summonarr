@@ -4,6 +4,7 @@ import { tmdbAuth } from "@/lib/tmdb-auth";
 import { effectivePermissions, parseMediaServerGrants } from "@/lib/permissions";
 import { getMediaInstanceAccessLists, visibleInstancesFor, type VisibleServerInstances } from "@/lib/media-visibility";
 import { check, v } from "@/lib/validate";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import type { TmdbResult } from "./types";
 
 const TMDB_HOSTS = ["api.themoviedb.org"];
@@ -40,8 +41,10 @@ export async function attachAvailability(
     tmdbId: r.id,
     mediaType: r.mediaType === "movie" ? ("MOVIE" as const) : ("TV" as const),
   }));
-  const movieIds = results.filter((r) => r.mediaType === "movie").map((r) => r.id);
-  const tvIds    = results.filter((r) => r.mediaType === "tv").map((r) => r.id);
+  // A switched-off integration's stale cache badges nothing (arrIntegrationsOn).
+  const on = await arrIntegrationsOn();
+  const movieIds = on.radarr ? results.filter((r) => r.mediaType === "movie").map((r) => r.id) : [];
+  const tvIds    = on.sonarr ? results.filter((r) => r.mediaType === "tv").map((r) => r.id) : [];
 
   const [plexRows, jfRows, requestRows, radarrRows, sonarrRows] = await Promise.all([
     // Library rows are scoped to the servers the searching user may see — a restricted

@@ -11,6 +11,8 @@
   "request.onBehalf.collapsed": "Already requested or available for that user",
   "request.somethingWrong": "Something went wrong",
   "request.networkError": "Network error — please try again",
+  "request.noAnswer": "No answer yet — the request may still go through. Reload the page to check before trying again.",
+  "request.watchlistNoAnswer": "No answer yet — it may still be added. Reload the page to check before trying again.",
   "request.requestedToast": "Requested “{title}”",
   "request.requestMovie": "Request Movie",
   "request.requestTv": "Request TV Show",

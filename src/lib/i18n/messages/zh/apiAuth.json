@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "请求体为空",
   "apiAuth.setup.emptyChunk": "分块内容为空。",
   "apiAuth.setup.fileTooLarge": "文件超出 {mb} MB 限制。",
+  "apiAuth.setup.singleUploadTooLarge": "此上传超出单次请求 {mb} MB 的上限。更大的备份必须使用分块上传（恢复页面会自动使用）。",
   "apiAuth.setup.inProgress": "已有另一个上传正在进行。请等待其完成或取消。",
   "apiAuth.setup.incomplete": "上传未完成：已接收声明的 {expected} 字节中的 {received} 字节。请从分块 0 重新开始。",
   "apiAuth.setup.missingUploadId": "缺少 X-Upload-Id。",

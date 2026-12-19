@@ -14,6 +14,7 @@
   "apiAdmin.backup.emptyChunk": "Corpo do bloco vazio.",
   "apiAdmin.backup.exportInProgress": "Outra exportação de backup já está em andamento. Tente novamente quando ela terminar.",
   "apiAdmin.backup.fileTooLarge": "O arquivo excede o limite de {mb} MB.",
+  "apiAdmin.backup.singleUploadTooLarge": "Este envio excede o limite de {mb} MB por requisição. Backups maiores devem usar o envio em blocos (a página de restauração o usa automaticamente).",
   "apiAdmin.backup.incomplete": "Envio incompleto: recebidos {received} de {expected} bytes declarados. Recomece do bloco 0.",
   "apiAdmin.backup.invalidUploadHeaders": "Cabeçalhos de envio ausentes ou inválidos.",
   "apiAdmin.backup.invalidUploadParams": "Parâmetros de envio inválidos.",

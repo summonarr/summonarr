@@ -11,6 +11,8 @@
   "request.onBehalf.collapsed": "Für diesen Benutzer bereits angefragt oder verfügbar",
   "request.somethingWrong": "Etwas ist schiefgelaufen",
   "request.networkError": "Netzwerkfehler – bitte erneut versuchen",
+  "request.noAnswer": "Noch keine Antwort – die Anfrage kann trotzdem durchgehen. Lade die Seite neu, um es zu prüfen, bevor du es erneut versuchst.",
+  "request.watchlistNoAnswer": "Noch keine Antwort – der Titel wird möglicherweise trotzdem hinzugefügt. Lade die Seite neu, um es zu prüfen, bevor du es erneut versuchst.",
   "request.requestedToast": "„{title}“ angefragt",
   "request.requestMovie": "Film anfragen",
   "request.requestTv": "Serie anfragen",

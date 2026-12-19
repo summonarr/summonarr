@@ -165,6 +165,40 @@ test("guardrail 30: the proxy body buffer sits just above the largest legitimate
   assert.ok(proxyLimit <= 24 * MiB, "the proxy buffer must not drift back up for every anonymous POST");
 });
 
+test("guardrail 30: the single-request restore routes take no more than one chunk, and say to use the chunked upload past it", () => {
+  // Why: past proxyClientMaxBodySize Next hands the route a TRUNCATED body, so
+  // a single-request restore over it decrypted short and failed as "invalid
+  // password". Both routes accepted up to MAX_CIPHERTEXT_BYTES (~4 GB) by
+  // Content-Length; they must refuse anything past the chunk cap with a 413
+  // that names the chunked upload.
+  const MiB = 1024 * 1024;
+  const lib = readFileSync(join(SRC, "lib/backup-import.ts"), "utf8");
+  const single = /export const MAX_SINGLE_RESTORE_BODY_BYTES = (\d+) \* 1024 \* 1024;/.exec(lib);
+  assert.ok(single, "MAX_SINGLE_RESTORE_BODY_BYTES must be a literal N * 1024 * 1024");
+  const chunk = /const MAX_CHUNK_BYTES = (\d+) \* 1024 \* 1024;/.exec(
+    readFileSync(join(SRC, "app/api/admin/backup/db-import-chunk/route.ts"), "utf8"),
+  );
+  assert.ok(chunk);
+  assert.equal(Number(single[1]) * MiB, Number(chunk[1]) * MiB, "one request carries what one chunk may");
+  const m = /proxyClientMaxBodySize:\s*"(\d+)mb"/.exec(readFileSync(join(process.cwd(), "next.config.ts"), "utf8"));
+  assert.ok(m);
+  assert.ok(Number(single[1]) * MiB < Number(m[1]) * MiB, "the single-request cap must stay below the proxy limit");
+  for (const [file, key] of [
+    ["app/api/admin/backup/db-import/route.ts", "apiAdmin.backup.singleUploadTooLarge"],
+    ["app/api/setup/import/route.ts", "apiAuth.setup.singleUploadTooLarge"],
+  ] as const) {
+    const src = readFileSync(join(SRC, file), "utf8");
+    assert.ok(src.includes("singleRestoreBody(req)"), `${file} must read its body through singleRestoreBody`);
+    assert.ok(!src.includes("MAX_CIPHERTEXT_BYTES"), `${file} must not cap a single request at the whole-restore limit`);
+    assert.ok(src.includes(`t("${key}"`) && /status: 413/.test(src), `${file} must answer 413 with ${key}`);
+    const en = JSON.parse(readFileSync(join(SRC, `lib/i18n/messages/en/${key.split(".")[0]}.json`), "utf8")) as Record<string, string>;
+    assert.match(en[key], /chunked upload/, `${key} must tell the caller to use the chunked upload`);
+  }
+  // The API document words the 413 with the same cap and the same way out.
+  const spec = readFileSync(join(SRC, "lib/openapi/paths/admin-maintenance.ts"), "utf8");
+  assert.match(spec, /"413": \{\s*description: `\$\{tooLargeAnswer\(MAX_SINGLE_RESTORE_BODY_BYTES\)\.description\} — use the chunked upload/);
+});
+
 test("HSTS covers this host only: includeSubDomains and preload are the operator's call", () => {
   // Why: a self-hosted instance often sits on the operator's own apex or parent
   // domain (https://example.com/request). includeSubDomains forced HTTPS on

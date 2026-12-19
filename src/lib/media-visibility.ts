@@ -167,7 +167,27 @@ export async function titlesHiddenFromViewer(
 ): Promise<MediaTitleKey[]> {
   const lists = await getMediaInstanceAccessLists();
   if (!lists.anyRestricted) return [];
-  const visible = await visibleForSession(session, lists);
+  return hiddenForVisible(lists, await visibleForSession(session, lists), keys);
+}
+
+// titlesHiddenFromViewer for a caller holding a bare user id (the For You
+// compute, which runs from a cron with no session). The same rule, the same
+// fast paths: nothing restricted, an ADMIN or a fully granted user pays no key
+// read. A missing row is the least-privileged viewer.
+export async function titlesHiddenFromUserId(
+  userId: string,
+  keys: MediaTitleKey[] | (() => Promise<MediaTitleKey[]>),
+): Promise<MediaTitleKey[]> {
+  const lists = await getMediaInstanceAccessLists();
+  if (!lists.anyRestricted) return [];
+  return hiddenForVisible(lists, await visibleForUserId(userId, lists), keys);
+}
+
+async function hiddenForVisible(
+  lists: { plex: MediaInstanceAccess[]; jellyfin: MediaInstanceAccess[] },
+  visible: VisibleServerInstances,
+  keys: MediaTitleKey[] | (() => Promise<MediaTitleKey[]>),
+): Promise<MediaTitleKey[]> {
   const allVisible =
     lists.plex.every((i) => visible.plex.includes(i.slug)) &&
     lists.jellyfin.every((i) => visible.jellyfin.includes(i.slug));
@@ -231,9 +251,18 @@ async function hiddenAmong(keys: MediaTitleKey[], visible: VisibleServerInstance
 export async function getVisibleServerInstancesForUserId(
   userId: string | null | undefined,
 ): Promise<VisibleServerInstances> {
-  const { plex, jellyfin, anyRestricted } = await getMediaInstanceAccessLists();
-  if (!userId || !anyRestricted) return visibleInstancesFor(0n, {}, plex, jellyfin);
+  const lists = await getMediaInstanceAccessLists();
+  if (!userId || !lists.anyRestricted) return visibleInstancesFor(0n, {}, lists.plex, lists.jellyfin);
+  return visibleForUserId(userId, lists);
+}
 
+// The user-id half of the resolver, over instance lists the caller already
+// loaded (titlesHiddenFromUserId reads the registry once).
+async function visibleForUserId(
+  userId: string,
+  lists: { plex: MediaInstanceAccess[]; jellyfin: MediaInstanceAccess[] },
+): Promise<VisibleServerInstances> {
+  const { plex, jellyfin } = lists;
   const row = await prisma.user.findUnique({
     where: { id: userId },
     select: { role: true, permissions: true, mediaServerGrants: true },

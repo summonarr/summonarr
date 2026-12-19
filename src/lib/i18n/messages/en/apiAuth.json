@@ -147,6 +147,7 @@
   "apiAuth.setup.emptyBody": "Empty request body",
   "apiAuth.setup.emptyChunk": "Empty chunk body.",
   "apiAuth.setup.fileTooLarge": "File exceeds the {mb} MB limit.",
+  "apiAuth.setup.singleUploadTooLarge": "This upload is over the {mb} MB single-request limit. Larger backups must use the chunked upload (the restore page uses it automatically).",
   "apiAuth.setup.inProgress": "Another upload is already in progress. Wait for it to finish or cancel it.",
   "apiAuth.setup.incomplete": "Upload incomplete: received {received} of {expected} declared bytes. Restart from chunk 0.",
   "apiAuth.setup.missingUploadId": "Missing X-Upload-Id.",

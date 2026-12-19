@@ -887,28 +887,41 @@ test("PATCH: an old server whose Id was never stamped is read live; when it can'
   assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
 });
 
-test("PATCH: a new address that can't be read keeps the old stamp; the re-read that finds another server retires it then", async () => {
+test("PATCH: a new address that can't be read retires the old server and drops its stamp (fail closed); the re-read stamps what it finds", async () => {
   settings.set("jellyfinUrl", "http://10.0.0.9:8096");
   settings.set("jellyfinApiKey", "working-key");
   settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
   const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096", { "10.0.0.5": null });
   assert.equal(res.status, 200);
   assert.equal(settings.get("jellyfinUrl"), "http://10.0.0.5:8096");
-  assert.equal(settings.get("jellyfinServerId"), OLD_JELLYFIN_SERVER_ID, "never deleted before a successful re-read");
-  assert.equal(settings.get("jellyfinRetiredServers:"), undefined);
-  assert.equal(deleteManyCalls.length, 0);
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID], "the old server is retired in the save's transaction");
+  assert.equal(settings.get("jellyfinServerId"), undefined, "no stamp until a read of the new address names its server");
+  assert.ok(deleteManyCalls.some((c) => c.where.key === "jellyfinServerId"), "the stamp is deleted, not left to vouch for the new address");
   assert.equal(idReads("10.0.0.5"), 2, "read before the save, and again after the commit");
 
-  // The next stamp (library sync) reads the new address: another server.
+  // The next stamp (library sync) reads the new address: the SAME server after
+  // all. It is stamped; nothing more is retired, and the retirement now names
+  // the current server, so its identities sign in again.
   const { stampMediaServerIdentities } = await import("../src/lib/media-server-identity.ts");
+  respond = (u) => (u.hostname === "10.0.0.5" && u.pathname === "/System/Info/Public" ? okJson({ Id: OLD_JELLYFIN_SERVER_ID }) : new Response("no", { status: 503 }));
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
+  assert.equal(settings.get("jellyfinServerId"), OLD_JELLYFIN_SERVER_ID);
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID]);
+
+  // A later read finding another server retires the stamped one then.
   respond = (u) => (u.hostname === "10.0.0.5" && u.pathname === "/System/Info/Public" ? okJson({ Id: NEW_JELLYFIN_SERVER_ID }) : new Response("no", { status: 503 }));
   await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
-  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID], "the replaced Id is retired by the stamp itself");
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID, OLD_JELLYFIN_SERVER_ID]);
   assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
+});
 
-  // The same Id read again changes nothing.
-  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
-  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID]);
+test("PATCH: a new address that can't be read, from an old server whose Id is unknown too, retires nothing (no Id-less entry)", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096", { "10.0.0.9": null, "10.0.0.5": null });
+  assert.equal(res.status, 200);
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined);
+  assert.equal(settings.get("jellyfinServerId"), undefined);
 });
 
 test("stamp: an Id read from an address a save moved away from meanwhile is never written", async () => {

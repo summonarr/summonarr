@@ -234,10 +234,10 @@ function makeClient(txId: number | null) {
         settings.set(args.where.key, args.create.value);
         return { key: args.where.key, value: args.create.value };
       },
-      deleteMany: async (args: { where: { key: { in: string[] } } }) => {
+      deleteMany: async (args: { where: { key: string | { in: string[] } } }) => {
         record("setting", "deleteMany", args.where);
         let count = 0;
-        for (const key of args.where.key.in) {
+        for (const key of typeof args.where.key === "string" ? [args.where.key] : args.where.key.in) {
           if (settings.delete(key)) count++;
         }
         return { count };
@@ -1293,6 +1293,7 @@ test("baseVersion must be a string when sent", async () => {
 const { processSingleton } = await import("../src/lib/process-singleton.ts");
 const { watchSyncRemovedPairKey } = await import("../src/lib/watch-sync-data.ts");
 const { jellyfinRetiredServersKey } = await import("../src/lib/jellyfin-identity.ts");
+const { stampMediaServerIdentities } = await import("../src/lib/media-server-identity.ts");
 
 // plex-membership.ts's per-slug cache state (a processSingleton, guardrail 27a).
 // expirePlexMembershipCache bumps `generation`, which is what these pin.
@@ -1420,7 +1421,7 @@ test("GUARDRAIL 34e: a Jellyfin slug re-addressed to ANOTHER server retires its 
   assert.ok(lock >= 0 && lock < stampWrite && ops[lock].txId !== null && ops[lock].txId === ops[stampWrite].txId, "address row locked, then the stamp written, in one transaction");
 });
 
-test("GUARDRAIL 34e: a re-addressed Jellyfin slug whose new server can't be read keeps its stamp; one whose old Id is unknown retires nothing", async () => {
+test("GUARDRAIL 34e: a re-addressed Jellyfin slug whose new server can't be read retires its Id and drops the stamp; one whose old Id is unknown retires nothing", async () => {
   const admin = await mintSession("ADMIN");
   seedJellyfinRemote(JF_ID_A);
   const save = (url: string, apiKey: string) =>
@@ -1428,18 +1429,52 @@ test("GUARDRAIL 34e: a re-addressed Jellyfin slug whose new server can't be read
 
   jellyfinIds({});
   assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
-  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_A, "never deleted before a successful re-read");
-  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
+  assert.deepEqual(retiredOf("remote"), [JF_ID_A], "the old server is retired: the new address may be another server");
+  assert.equal(settings.has("jellyfinRemoteServerId"), false, "no stamp vouches for the unread address (sign-in fails closed)");
   assert.equal(fetchUrls.filter((u) => u === "http://10.0.0.77:8096/System/Info/Public").length, 2, "read before the save and again after it");
+  const lock = ops.findLastIndex((o) => o.op === "lockRow" && (o.where as { key?: string }).key === "jellyfinRemoteUrl");
+  const drop = ops.findLastIndex((o) => o.op === "deleteMany" && (o.where as { key?: unknown }).key === "jellyfinRemoteServerId");
+  assert.ok(lock >= 0 && lock < drop && ops[lock].txId !== null && ops[lock].txId === ops[drop].txId, "dropped under the address lock, in the save's transaction");
+
+  // The address answers later with the SAME Id: it is stamped again and
+  // nothing more is retired (the retirement then names the current server).
+  jellyfinIds({ "10.0.0.77": JF_ID_A });
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "remote" }] });
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_A);
+  assert.deepEqual(retiredOf("remote"), [JF_ID_A]);
+
+  settings.clear();
+  fetchUrls.length = 0;
+  seedJellyfinRemote(null);
+  jellyfinIds({});
+  assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
+  assert.ok(fetchUrls.includes("http://10.0.0.9:8096/System/Info/Public"), "an unstamped old server is read live");
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false, "no Id-less retirement is ever written");
+  assert.equal(settings.has("jellyfinRemoteServerId"), false);
 
   settings.clear();
   fetchUrls.length = 0;
   seedJellyfinRemote(null);
   jellyfinIds({ "10.0.0.77": JF_ID_B });
   assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
-  assert.ok(fetchUrls.includes("http://10.0.0.9:8096/System/Info/Public"), "an unstamped old server is read live");
-  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false, "no Id-less retirement is ever written");
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false, "unknown old Id: nothing retired");
   assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_B);
+});
+
+test("GUARDRAIL 34e: removing a Jellyfin server locks its address row BEFORE it reads the stamp or writes the retired list (the stamper's order)", async () => {
+  const admin = await mintSession("ADMIN");
+  seedJellyfinRemote(JF_ID_A);
+  assert.equal((await POST(postReq({ service: "jellyfin", instances: [] }, admin.header), undefined)).status, 200);
+  const keyOf = (o: (typeof ops)[number]) => (o.where as { key?: string } | undefined)?.key;
+  const retiredWrite = ops.findIndex((o) => o.op === "upsert" && keyOf(o) === jellyfinRetiredServersKey("remote"));
+  const before = ops.slice(0, retiredWrite);
+  const lock = before.findIndex((o) => o.op === "lockRow" && keyOf(o) === "jellyfinRemoteUrl");
+  // The removal's own read of the stamp (the probe before the transaction reads it too).
+  const stampRead = before.findLastIndex((o) => o.op === "findUnique" && keyOf(o) === "jellyfinRemoteServerId");
+  assert.ok(lock >= 0, "the address row is locked");
+  assert.ok(lock < stampRead && stampRead < retiredWrite, `lock ${lock}, stamp read ${stampRead}, retired write ${retiredWrite}`);
+  assert.ok(ops[lock].txId !== null && ops[lock].txId === ops[retiredWrite].txId, "in the save's transaction");
+  assert.deepEqual(retiredOf("remote"), [JF_ID_A]);
 });
 
 test("GUARDRAIL 34e: removing a Jellyfin server whose Id was never stamped retires the Id read live at its address, or nothing when that read fails", async () => {

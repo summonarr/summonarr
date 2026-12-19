@@ -7,7 +7,12 @@ import {
   type SessionClaims,
   type SessionTransport,
 } from "@/lib/session-jwt";
-import { cachedSessionCheckIsStale, markSessionForceRevoked, shouldForceDbCheck } from "@/lib/session-revocation";
+import {
+  cachedSessionCheckIsStale,
+  markSessionForceRevoked,
+  markUserForceRevalidate,
+  shouldForceDbCheck,
+} from "@/lib/session-revocation";
 import { getCachedPlexAllowlist, getConfirmedPlexAllowlist } from "@/lib/plex-membership";
 import type { PlexServerMembers } from "@/lib/plex";
 import {
@@ -286,8 +291,9 @@ function isRevokedForUser(claims: SessionClaims, dbUser: SessionUser): boolean {
 // (unconfigured / plex.tv error) — fail open and don't revoke.
 //
 // True when the user is no longer shared: ALL of their sessions (every device)
-// are then revoked by advancing sessionsRevokedAt past their tokens' iat, and
-// this request is refused.
+// are then revoked (revokeAllUserSessions: every row deleted and
+// sessionsRevokedAt advanced past their tokens' iat), and this request is
+// refused.
 //
 // A miss in the CACHED set never revokes on its own: that set can predate a
 // share (sign-in asks plex.tv live, so a member invited since the last fetch
@@ -327,10 +333,42 @@ async function plexMembershipRevoked(
     sessionCreatedAt instanceof Date ? sessionCreatedAt.getTime() : 0,
   );
   if (!confirmed || memberOf(confirmed)) return false;
-  await prisma.user
-    .update({ where: { id: claims.id }, data: { sessionsRevokedAt: new Date() } })
-    .catch(() => {});
+  // Every device's row goes too, not only the cutoff: a cutoff alone left the
+  // rows listed as live devices (a native one forever). Best-effort as before —
+  // a failed revoke still refuses this request, and the next slow-path check
+  // tries again.
+  await revokeAllUserSessions(claims.id).catch(() => {});
   return true;
+}
+
+// Signs `userId` out everywhere: deletes every AuthSession row and stamps
+// sessionsRevokedAt = now. The read, the delete and the stamp share one
+// $transaction, so either all of them land or none do. Without it, a failed
+// stamp could leave the rows deleted but no cutoff set, and a JWT still inside
+// its short dbCheckedAt fast-path window could keep working. The in-memory
+// marks follow the commit (guardrail 27). Re-exported by auth.ts; it lives here
+// because the Plex membership re-check above calls it and this module cannot
+// import auth.ts (auth.ts → session-server.ts → here).
+export async function revokeAllUserSessions(
+  userId: string,
+  guard?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>,
+): Promise<void> {
+  const sessionIds = await prisma.$transaction(async (tx) => {
+    if (guard) await guard(tx); // e.g. role re-read under lock 42 (admin routes)
+    const sessions = await tx.authSession.findMany({
+      where: { userId },
+      select: { sessionId: true },
+    });
+    await tx.authSession.deleteMany({ where: { userId } });
+    await tx.user.update({
+      where: { id: userId },
+      data: { sessionsRevokedAt: new Date() },
+    });
+    return sessions.map((s) => s.sessionId);
+  });
+
+  for (const sessionId of sessionIds) markSessionForceRevoked(sessionId);
+  markUserForceRevalidate(userId);
 }
 
 // The claims carrying the DB's current role and permissions (raw decimal;

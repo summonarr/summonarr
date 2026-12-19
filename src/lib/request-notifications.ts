@@ -9,7 +9,7 @@ import { claimAvailableNotificationWinners } from "./notify-available";
 import { buildNotificationData } from "./notification-data";
 import { emitNotificationEvents } from "./notify-agents";
 import type { NotifyEvent } from "./notify-events";
-import { OUTBOX_APPROVED_KIND, OUTBOX_AVAILABLE_KIND, OUTBOX_DECLINED_KIND, settleOutbox, type AvailableChannel, type NoticeChannel } from "./outbox";
+import { OUTBOX_APPROVED_KIND, OUTBOX_AVAILABLE_KIND, OUTBOX_DECLINED_KIND, holdOutboxLock, settleOutbox, type AvailableChannel, type NoticeChannel } from "./outbox";
 
 interface RequestInfo {
   requestedBy: string;
@@ -192,11 +192,15 @@ const AVAILABLE_SENDERS: Record<AvailableChannel, (winners: AvailableWinner[], l
 export async function deliverAvailableChannel(channel: AvailableChannel, winners: AvailableWinner[], logScope: string): Promise<void> {
   if (winners.length === 0) return;
   let failed: FailedIndexes;
+  // The rows stay owned while the channel sends, however long it takes.
+  const release = holdOutboxLock(OUTBOX_AVAILABLE_KIND, channel, winners.map((w) => w.id));
   try {
     failed = await AVAILABLE_SENDERS[channel](winners, logScope);
   } catch (err) {
     console.error(`[${logScope}] ${channel} available notify failed:`, err instanceof Error ? err.message : err);
     return;
+  } finally {
+    release();
   }
   const owed = owedIds(winners, failed, channel, logScope);
   await settleOutbox(OUTBOX_AVAILABLE_KIND, channel, winners.filter((w) => !owed.has(w.id)).map((w) => w.id));
@@ -610,18 +614,23 @@ async function deliverStatusChannel(
   logScope: string,
 ): Promise<void> {
   const live = targets.filter((t) => owners.has(t.requestedBy));
+  const kind = status === "APPROVED" ? OUTBOX_APPROVED_KIND : OUTBOX_DECLINED_KIND;
   let failed: FailedIndexes = undefined;
+  // The rows stay owned while the channel sends, however long it takes.
+  const release = holdOutboxLock(kind, channel, live.map((t) => t.id));
   try {
     if (live.length > 0) failed = await STATUS_SENDERS[channel](status, live, owners, logScope);
   } catch (err) {
     console.error(`[${logScope}] ${CHANNEL_LOG_LABEL[channel]} notify failed:`, err instanceof Error ? err.message : err);
     return;
+  } finally {
+    release();
   }
   // The senders' indexes are into `live`: the failed ones stay owed; every
   // other target — a disabled requester's included — is settled.
   const owed = owedIds(live, failed, channel, logScope);
   await settleOutbox(
-    status === "APPROVED" ? OUTBOX_APPROVED_KIND : OUTBOX_DECLINED_KIND,
+    kind,
     channel,
     targets.filter((t) => !owed.has(t.id)).map((t) => t.id),
   );

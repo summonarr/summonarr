@@ -189,3 +189,12 @@ test("the new picker hints exist in every locale", () => {
     }
   }
 });
+
+test("the on-behalf POST waits as long as an arr write, and running out of time reads as no answer yet", () => {
+  // The bulk route pushes an auto-approval to Radarr/Sonarr before it answers;
+  // a plain 30 s write gave up while that was still running.
+  const fn = declText("submitOnBehalf");
+  assert.match(fn, /fetchJson\(withBasePath\("\/api\/requests\/bulk"\), \{[\s\S]*timeoutMs: ARR_WRITE_TIMEOUT_MS,/);
+  assert.match(fn, /res\.kind === "timeout"\s*\?\s*t\("request\.noAnswer"\)/);
+  assert.doesNotMatch(fn, /res\.kind === "timeout" \? t\("request\.networkError"\)|\|\| res\.kind === "timeout"/);
+});

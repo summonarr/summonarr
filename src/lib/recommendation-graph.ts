@@ -938,6 +938,16 @@ async function coWatchDisplay(targets: GraphSource[]): Promise<Map<string, CoWat
 // One aggregate, in the database: the per-person title sets never leave
 // Postgres, only the edges that clear every floor do.
 //
+// A PERSON is the account an identity belongs to by the read side's own
+// linkage rule (linkedIdentityBranches, guardrail 34): the FK; else, for a row
+// an admin has not pinned, the account whose provider subject
+// (User.plexUserId / jellyfinUserId, both unique) is the row's sourceUserId;
+// else the provider identity itself, `source:sourceUserId`, so one plex.tv
+// account seen on two Plex servers is still one person. A row an admin
+// unlinked by hand (pinned, no FK) is its own identity by that same key.
+// Counting each MediaServerUser row as a person let one viewer fill several
+// seats of the distinct-viewer floors.
+//
 // The per-person cap (COWATCH_MAX_TITLES_PER_PERSON) can only UNDER-count
 // `together`, which keeps the "at least COWATCH_MIN_VIEWERS watched both" floor
 // safe. It would NOT keep the non-viewer floor safe — an under-counted pair could
@@ -964,8 +974,18 @@ async function queryCoWatchEdges(): Promise<CoWatchEdgeRow[]> {
             WHERE "plays" > 0
         ),
         person_titles AS (
-          SELECT COALESCE(m."userId", m."id") AS person, w."tmdbId", w."mediaType", MAX(w.at) AS at
+          SELECT COALESCE(
+                   m."userId",
+                   up."id",
+                   uj."id",
+                   m."source" || ':' || m."sourceUserId"
+                 ) AS person,
+                 w."tmdbId", w."mediaType", MAX(w.at) AS at
           FROM watched w JOIN "MediaServerUser" m ON m."id" = w."mediaServerUserId"
+          LEFT JOIN "User" up ON m."userId" IS NULL AND m."manualUserLink" = false
+                             AND m."source" = 'plex' AND up."plexUserId" = m."sourceUserId"
+          LEFT JOIN "User" uj ON m."userId" IS NULL AND m."manualUserLink" = false
+                             AND m."source" = 'jellyfin' AND uj."jellyfinUserId" = m."sourceUserId"
           GROUP BY 1, 2, 3
         ),
         people AS MATERIALIZED (

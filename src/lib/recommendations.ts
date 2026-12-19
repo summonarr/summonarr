@@ -8,6 +8,7 @@ import { getBlacklistSet } from "@/lib/blacklist";
 import { batchCreateMany, BATCH_TX_TIMEOUT } from "@/lib/batch-write";
 import { qualityMultiplier, withTmdbTerm } from "@/lib/recommendation-quality";
 import { isFeatureEnabled } from "@/lib/features";
+import { titlesHiddenFromUserId, type MediaTitleKey } from "@/lib/media-visibility";
 import {
   emptyGraphResult,
   fetchFallbackPool,
@@ -1379,6 +1380,7 @@ function tallyCandidates(
   graphed: ReadonlyMap<string, TmdbMedia[]>,
   coWatched: ReadonlyMap<string, TmdbMedia[]>,
   excluded: KnownTitles,
+  coWatchHidden: ReadonlySet<string>,
 ): CandidateTally {
   const tally: CandidateTally = { scored: new Map(), languageWeight: new Map(), totalLanguageWeight: 0, coveredSeeds: 0, rawSuggestions: 0 };
   for (const seed of seeds) {
@@ -1403,7 +1405,12 @@ function tallyCandidates(
     // coverage count and rawSuggestions: `conclusive` asks whether TMDB's half
     // of the graph answered, and co-watch edges must never let a shelf built
     // during a TMDB outage pass for a complete one.
+    // A target held only on servers this viewer has no grant for gets no
+    // co-watch credit (guardrail 35a): the edges are built from every server's
+    // plays, so the credit alone would tell the viewer what a restricted server
+    // holds. Skipped in place, so the positions behind it keep their factor.
     coWatched.get(seedKey)?.forEach((item, position) => {
+      if (coWatchHidden.has(candidateKey(item.id, toDbMediaType(item.mediaType)))) return;
       creditCandidate(tally, excluded, seed, item, seed.weight * COWATCH_WEIGHT * positionFactor(position));
     });
   }
@@ -1446,6 +1453,32 @@ async function readSeedSuggestions(seeds: Seed[]): Promise<{ graphed: Map<string
   return { graphed, coWatched };
 }
 
+// The co-watch targets hidden from this viewer (guardrail 35a), as
+// candidateKeys. The aggregate counts plays on every server, a restricted one
+// included, so its edges can name a title the viewer can't see anywhere. The
+// library is asked only when something IS hidden from this viewer (an
+// unrestricted deployment, an ADMIN or a fully granted user reads no library
+// row), and with no co-watch edges (the switch off) nothing is read at all.
+// A failed read fails CLOSED: every target is treated as hidden, so the shelf
+// ranks on TMDB suggestions alone.
+async function coWatchHiddenKeys(userId: string, coWatched: ReadonlyMap<string, TmdbMedia[]>): Promise<Set<string>> {
+  if (coWatched.size === 0) return new Set();
+  const targets = new Map<string, MediaTitleKey>();
+  for (const items of coWatched.values()) {
+    for (const item of items) {
+      const mediaType = toDbMediaType(item.mediaType);
+      targets.set(candidateKey(item.id, mediaType), { tmdbId: item.id, mediaType });
+    }
+  }
+  try {
+    const hidden = await titlesHiddenFromUserId(userId, [...targets.values()]);
+    return new Set(hidden.map((h) => candidateKey(h.tmdbId, h.mediaType)));
+  } catch (err) {
+    console.warn("[recommendations] co-watch visibility read failed; ranking on TMDB suggestions alone:", err instanceof Error ? err.message : err);
+    return new Set(targets.keys());
+  }
+}
+
 // Pure(ish) compute — no writes, and no upstream call of any kind. Returns no
 // candidates for a cold-start user (zero eligible seeds). Read `conclusive`
 // before acting on an empty `candidates`: the two empties mean different things.
@@ -1480,7 +1513,8 @@ export async function computeRecommendationsForUser(
     collectAbandonedTitleKeys(linkedServerUserIds, Date.now()),
   ]);
   const suggestions = await readSeedSuggestions(seeds);
-  const tally = tallyCandidates(seeds, suggestions.graphed, suggestions.coWatched, excluded);
+  const coWatchHidden = await coWatchHiddenKeys(userId, suggestions.coWatched);
+  const tally = tallyCandidates(seeds, suggestions.graphed, suggestions.coWatched, excluded, coWatchHidden);
 
   // The post-accumulation passes, in this order: the decay-sum sets each score,
   // and the two multipliers then scale the bounded score, not the raw sum.
