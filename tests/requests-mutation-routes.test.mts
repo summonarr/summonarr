@@ -651,8 +651,10 @@ test("a batch push with no definite answer (gateway 504) stays APPROVED: reporte
 
   for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
   const details = JSON.parse((opsOf("auditLog.create")[0].args as { data: { details: string } }).data.details);
-  assert.deepEqual(details.rolledBackIds, ["bad"]);
-  assert.deepEqual(details.outcomeUnknownIds, ["slow"]);
+  // Positions in `ids` (["ok", "slow", "bad"]).
+  assert.deepEqual(details.rolledBackAt, [2]);
+  assert.deepEqual(details.outcomeUnknownAt, [1]);
+  assert.deepEqual(details.unclaimedAt, []);
   assert.equal(details.transitioned, 2);
 });
 
@@ -1733,9 +1735,50 @@ test("the batch audit keeps every requested id and records what actually changed
   const details = JSON.parse(data.details);
   assert.deepEqual(details.ids, ["ok", "already", "bad"]);
   assert.equal(details.count, 3);
-  assert.deepEqual([...details.claimedIds].sort(), ["bad", "ok"]);
-  assert.deepEqual(details.rolledBackIds, ["bad"]);
+  // What changed is recorded as positions in `ids`: "already" was not claimed,
+  // so "ok" and "bad" were; "bad" rolled back.
+  assert.deepEqual(details.unclaimedAt, [1]);
+  assert.deepEqual(details.rolledBackAt, [2]);
   assert.equal(details.transitioned, 1);
+});
+
+test("a full 100-id batch, every push rolled back, with a 1000-character note, keeps its whole audit detail", async () => {
+  // Three full id lists of 100 cuids plus the note outgrew the details cap, and
+  // the row degraded to a keys-only marker that lost which requests were decided.
+  const { token } = await manager();
+  const owner = await mintSession();
+  const cuid = (n: number) => `c${String(n).padStart(3, "0")}${"k7q2m9x4z8w1v5b3n6r0t"}`;
+  reqRows = Array.from({ length: 100 }, (_, n) => reqRow({ id: cuid(n), requestedBy: owner.userId, tmdbId: 5000 + n }));
+  arrFailTmdbIds = new Set(reqRows.map((r) => r.tmdbId as number));
+  // A quote, a backslash and a newline each JSON-escape to two characters.
+  const note = '"\\\nq'.repeat(250);
+  assert.equal(note.length, 1000);
+  const ids = reqRows.map((r) => r.id as string);
+  const res = await doBatch(token, { ids, status: "APPROVED", adminNote: note });
+  assert.equal(res.status, 200);
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  const details = JSON.parse((opsOf("auditLog.create")[0].args as { data: { details: string } }).data.details);
+  assert.equal(details.truncated, undefined, "the row keeps its details, not the truncation marker");
+  assert.deepEqual(details.ids, ids);
+  assert.deepEqual(details.unclaimedAt, [], "every id was claimed");
+  assert.deepEqual(details.rolledBackAt, ids.map((_, i) => i), "every approval rolled back");
+  assert.equal(details.transitioned, 0);
+  assert.equal(details.adminNote, note);
+});
+
+test("the batch audit records an id that can't name a request as null, so junk ids can't push the row past its cap", async () => {
+  const { token } = await manager();
+  const owner = await mintSession();
+  reqRows = [reqRow({ id: "ok", requestedBy: owner.userId, tmdbId: 100 })];
+  const junk = Array.from({ length: 99 }, (_, n) => `${"x".repeat(5000)}${n}`);
+  const res = await doBatch(token, { ids: ["ok", ...junk], status: "DECLINED", adminNote: "no\ud800" });
+  assert.equal(res.status, 200);
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  const details = JSON.parse((opsOf("auditLog.create")[0].args as { data: { details: string } }).data.details);
+  assert.equal(details.truncated, undefined);
+  assert.deepEqual(details.ids, ["ok", ...junk.map(() => null)]);
+  assert.deepEqual(details.unclaimedAt, junk.map((_, i) => i + 1));
+  assert.equal(details.adminNote, "no\ufffd", "a lone surrogate is stored well-formed");
 });
 
 // ── the 90s download-check job is queued only for a push that LANDED ─────────

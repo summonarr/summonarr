@@ -285,9 +285,13 @@ async function replaceInstanceRows(instance: MediaInstanceKey, movieRows: PlexLi
 }
 
 // recentOnly is INSERT-ONLY (guardrail 13): never a delete of this server's
-// library — an empty window would nuke it. The one delete is the stale
+// library — an empty window would nuke it. The one clear is the stale
 // plexRatingKey → tmdbId mapping for a ratingKey about to be re-inserted under
-// another title (an item Plex re-identified), scoped to EXACTLY those keys.
+// another title (an item Plex re-identified), scoped to EXACTLY those keys: a
+// stored row whose canonical key arrives under another title loses the moved
+// keys, and is deleted only when EVERY key it holds (guardrail 37c) moved — a
+// row that keeps a copy the batch does not name is still that title on this
+// server (the twin of reidentifiedJellyfinRows).
 // Returns the shows it inserted: the only rows whose file path this run fills,
 // so a stored row stays as the run found it.
 async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexLibraryRow[], tvRows: PlexLibraryRow[]): Promise<Set<string>> {
@@ -311,16 +315,70 @@ async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexL
       // Scoped to the instance being written: the same small integer ratingKey
       // can legitimately exist on another server — only THIS server's mapping
       // is stale.
-      // One awaited statement per chunk (guardrail 23c): the window is bounded
-      // by time, not by count.
+      // One awaited statement at a time (guardrail 23c), every list in chunks:
+      // the window is bounded by time, not by count.
+      const holders: PlexKeyHolderRow[] = [];
       for (const keys of inListChunks(incomingRatingKeys)) {
-        await tx.plexLibraryItem.deleteMany({ where: { serverInstance: instance, plexRatingKey: { in: keys } } });
+        const found = await tx.plexLibraryItem.findMany({
+          where: { serverInstance: instance, plexRatingKey: { in: keys } },
+          select: { tmdbId: true, mediaType: true, plexRatingKey: true, plexRatingKeys: true },
+        });
+        for (const r of found) holders.push(r);
+      }
+      const { remove, narrow } = reidentifiedPlexRows(holders, new Set(incomingRatingKeys));
+      for (const rows of inListChunks(remove, STALE_ROW_CHUNK)) {
+        await tx.plexLibraryItem.deleteMany({
+          where: { serverInstance: instance, OR: rows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })) },
+        });
+      }
+      for (const n of narrow) {
+        await tx.plexLibraryItem.updateMany({
+          where: { serverInstance: instance, tmdbId: n.tmdbId, mediaType: n.mediaType },
+          // The canonical copy moved: the next copy takes its place, and its
+          // path is unknown until the next full sync (as fix-match's item move).
+          data: n.canonical === undefined
+            ? { plexRatingKeys: n.keys }
+            : { plexRatingKey: n.canonical, plexRatingKeys: n.keys, filePath: null },
+        });
       }
     }
     if (newMovieRows.length > 0) await batchCreateMany(tx.plexLibraryItem, newMovieRows);
     if (newTvRows.length    > 0) await batchCreateMany(tx.plexLibraryItem, newTvRows);
   }, { timeout: BATCH_TX_TIMEOUT });
   return showKeysOf(newTvRows);
+}
+
+// Two bind parameters per stale row.
+const STALE_ROW_CHUNK = 5_000;
+
+type PlexKeyHolderRow = { tmdbId: number; mediaType: "MOVIE" | "TV"; plexRatingKey: string | null; plexRatingKeys: string[] };
+
+// The stored rows an incoming batch re-identifies, split by what is left of
+// them. `remove`: every key the row holds (canonical plus `plexRatingKeys`,
+// guardrail 37c) now arrives under another title. `narrow`: the row keeps a
+// copy the batch does not name, so only the moved keys leave it, and a moved
+// canonical key falls back to the next remaining copy (`canonical` set).
+// Only keys arriving as another row's CANONICAL key count as moved, exactly as
+// before: a key that merely rides another title's array is a conflated item
+// (37c — never made exclusive on write). Pure.
+function reidentifiedPlexRows(holders: readonly PlexKeyHolderRow[], incoming: ReadonlySet<string>): {
+  remove: PlexKeyHolderRow[];
+  narrow: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; keys: string[]; canonical?: string }>;
+} {
+  const remove: PlexKeyHolderRow[] = [];
+  const narrow: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; keys: string[]; canonical?: string }> = [];
+  for (const h of holders) {
+    const keys = Array.from(new Set([...(h.plexRatingKey ? [h.plexRatingKey] : []), ...h.plexRatingKeys]));
+    const rest = keys.filter((k) => !incoming.has(k));
+    if (rest.length === keys.length) continue;
+    if (rest.length === 0) {
+      remove.push(h);
+      continue;
+    }
+    const canonicalMoved = h.plexRatingKey !== null && incoming.has(h.plexRatingKey);
+    narrow.push({ tmdbId: h.tmdbId, mediaType: h.mediaType, keys: rest, ...(canonicalMoved ? { canonical: rest[0] } : {}) });
+  }
+  return { remove, narrow };
 }
 
 // Which of `rows`' tmdbIds this server already stores for the type. The window

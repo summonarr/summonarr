@@ -30,8 +30,9 @@
 //   4. THE EXPORT IS A DOWNLOAD, NOT A PAGE: attachment disposition, nosniff, and
 //      no-store, so a browser can't be talked into rendering or caching a full
 //      database dump.
-//   5. Guardrail 26 on both: the audit write is post-commit/post-stream and must
-//      never turn a successful export into a 500.
+//   5. Guardrail 26: the export is a bulk viewer-PII export, so its paper-trail
+//      row is written BEFORE any row is read and a failed write refuses it (500,
+//      slot freed); the import's audit write is post-commit and never 500s it.
 //
 // stats is a read-only aggregate; its pins are the admin gate, force-dynamic (a
 // cached dashboard would show stale counts), and BigInt-safe serialization —
@@ -619,18 +620,23 @@ test("export audits the pull — an untracked database export would be invisible
   assert.equal(data.target, "backup:full-db");
 });
 
-test("a failing audit write does not turn a successful export into a 500", async () => {
+test("a failing paper-trail write refuses the export with 500 before any row is read, and frees the slot", async () => {
   shadowPrismaModel(prisma, "auditLog", {
     create: async () => { rec("auditLog.create"); throw new Error("audit down"); },
     update: async () => { rec("auditLog.update"); throw new Error("audit down"); },
   });
   const t = await mintSession();
   const res = await getExport(t);
-  assert.equal(res.status, 200, "the stream was already built; a failed audit must not 500 it");
-  await res.body?.cancel();
+  assert.equal(res.status, 500, "an export with no paper-trail row must not run");
+  assert.equal(typeof (await res.json()).error, "string");
   await settled();
+  assert.equal(opsOf("$transaction").length, 0, "no snapshot was opened");
+  assert.equal(opsOf("$queryRawUnsafe").length, 0, "no row was read");
   assert.equal(opsOf("auditLog.update").length, 0, "no row was written, so none is finalized");
   shadowPrismaModel(prisma, "auditLog", auditLogStub);
+  const next = await getExport(t);
+  assert.equal(next.status, 200, "the refused export released the one-at-a-time slot");
+  await next.body?.cancel();
 });
 
 // Waits for the export's producer to unwind after a cancel or a drain.

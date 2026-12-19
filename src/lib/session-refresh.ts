@@ -18,6 +18,7 @@ import {
   serializePermissions,
 } from "@/lib/permissions";
 import { coalesce } from "@/lib/concurrency";
+import { isPrismaErrorCode } from "@/lib/prisma-errors";
 
 // Verify-and-refresh for the Summonarr session JWT.
 //
@@ -295,12 +296,20 @@ function isRevokedForUser(claims: SessionClaims, dbUser: SessionUser): boolean {
 // coalesced plex.tv read at most). A server that cannot be re-read keeps
 // answering from its last-known set, except for a session that signed in after
 // that set was read and before the server was seen failing: that fails open.
+// The ADMIN role OR the ADMIN permission bit — the same rule as isAdminTarget
+// (account-lifecycle.ts). Restated rather than imported: that module is
+// server-only and pulls the purge/audit graph into the proxy bundle.
+function isAdminAccount(dbUser: Pick<SessionUser, "role" | "permissions">): boolean {
+  if (dbUser.role === "ADMIN") return true;
+  return typeof dbUser.permissions === "bigint" && (dbUser.permissions & Permission.ADMIN) !== 0n;
+}
+
 async function plexMembershipRevoked(
   claims: SessionClaims,
   dbUser: SessionUser,
   sessionCreatedAt: Date | null | undefined,
 ): Promise<boolean> {
-  if (claims.provider !== "plex" || dbUser.role === "ADMIN") return false;
+  if (claims.provider !== "plex" || isAdminAccount(dbUser)) return false;
   const allowlist = await getCachedPlexAllowlist();
   if (!allowlist) return false;
   const candidateEmails = [dbUser.notificationEmail, dbUser.email, claims.email]
@@ -327,7 +336,8 @@ async function plexMembershipRevoked(
 // The claims carrying the DB's current role and permissions (raw decimal;
 // effectivePermissions() is applied later when building the session for
 // handlers — claimsToSession / auth() — never to the stored value), with
-// dbCheckedAt = now. Null when a rotation was needed and failed.
+// dbCheckedAt = now. Null when a rotation was needed and the session row is
+// gone; a rotation that failed for any other reason throws.
 //
 // Privilege change (role OR permissions) → rotate sessionId so a leaked
 // pre-change token cannot be replayed. Renaming the AuthSession row is the
@@ -362,13 +372,21 @@ async function refreshPrivileges(
   if (!privilegeChanged) return fresh;
   if (!ctx.allowRotation) return { ...fresh, role: dbUser.role };
 
+  // Null ONLY when the row is really gone (revoked between the read and the
+  // rename — P2025 is the same answer from the update). Any other failure (a
+  // pool timeout, a dropped connection) PROPAGATES: the caller can't tell it
+  // from an outage, and the proxy answers a protected request 503 +
+  // Retry-After instead of signing the user out.
   const newSessionId = randomUUID();
   const rotated = await prisma.$transaction(async (tx) => {
     const existingRow = await tx.authSession.findUnique({ where: { sessionId }, select: { id: true } });
     if (!existingRow) return false;
     await tx.authSession.update({ where: { sessionId }, data: { sessionId: newSessionId } });
     return true;
-  }).catch(() => false);
+  }).catch((err: unknown) => {
+    if (isPrismaErrorCode(err, "P2025")) return false;
+    throw err;
+  });
   if (!rotated) return null;
   // After the rename committed (guardrail 27).
   markSessionForceRevoked(sessionId);

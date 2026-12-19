@@ -609,7 +609,16 @@ test("GUARDRAIL 21: the boot re-anchor updateMany runs before any ActiveSession 
   await reconcilePlexEventStream();
   await waitFor(() => sseFetches().length >= 1, "the first SSE subscribe (bootstrap completes before it)");
 
-  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession");
+  // The re-anchor first reads every row's pre-boot lastSeenAt (where-less,
+  // select-only) so an absence finalize can record the real stop time; that
+  // read feeds no grace check. Everything else must come after the write.
+  const isPreBootRead = (c: DbCall) =>
+    c.model === "activeSession" && c.op === "findMany"
+    && !(c.args as { where?: unknown } | undefined)?.where
+    && Boolean((c.args as { select?: { lastSeenAt?: boolean } } | undefined)?.select?.lastSeenAt);
+  const preBootIdx = dbCalls.findIndex(isPreBootRead);
+  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession" && !isPreBootRead(c));
+  assert.ok(preBootIdx !== -1 && preBootIdx < firstActiveIdx, "the pre-boot lastSeenAt read happens before the re-anchor write");
   assert.notEqual(firstActiveIdx, -1, "the first connect must touch ActiveSession");
   const first = dbCalls[firstActiveIdx];
   assert.equal(

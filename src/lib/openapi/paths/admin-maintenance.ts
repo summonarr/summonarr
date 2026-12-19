@@ -437,7 +437,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
     get: {
       tags: ["Admin – Backup"],
       summary: "Export encrypted database backup (ADMIN)",
-      description: "Streams the whole database as an AES-encrypted SQL dump (key from the BACKUP_DB_PASSWORD env var, at least 12 characters). Audited BACKUP_EXPORT (the row records how the export ended). 5 per hour per admin; one export at a time.",
+      description: "Streams the whole database as an AES-encrypted SQL dump (key from the BACKUP_DB_PASSWORD env var, at least 12 characters). Audited BACKUP_EXPORT before any row is read (refused with 500 when that row can't be written); the row records how the export ended. 5 per hour per admin; one export at a time.",
       responses: {
         "200": {
           description: "Encrypted dump, application/octet-stream, attachment `summonarr-full-backup-<date>.sql.enc`",
@@ -445,6 +445,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
         },
         "409": { description: "Another export is still streaming" },
         "429": { description: "More than 5 exports in an hour" },
+        "500": { description: "{ error } — the export's audit row could not be written; nothing was exported" },
         "503": { description: "BACKUP_DB_PASSWORD is unset or shorter than 12 characters" },
       },
     },

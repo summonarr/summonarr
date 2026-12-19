@@ -3,13 +3,18 @@
 //   404 — the release is no longer in the arr's search cache (results live 30
 //         minutes, and a restart drops them): search again;
 //   409 — the indexer fetch failed, or the download client refused it — the
-//         arr's own reason is in the body (masked before it is relayed).
+//         arr's own reason is in the body. Relayed to an ADMIN with credentials
+//         masked; relayed to anyone else (the request and issue routes are
+//         reachable by MANAGE_REQUESTS / MANAGE_ISSUES delegates) only through
+//         the delegate scrubber, so no URL, host, path, file name or the
+//         release's own title reaches them (guardrail 5g).
 // Only a refusal of the POST itself counts (ArrReleaseGrabError, thrown by
 // postReleaseGrab): a 404 from a lookup made before it is not an expired cache.
 // Anything else is an ordinary failure for the caller's own mapping.
 import { NextResponse } from "next/server";
 import { ArrItemNotFoundError, ArrReleaseGrabError, ArrResponseError } from "./arr";
 import { validationMessagesFromBody } from "./arr-system";
+import { scrubMessage } from "./request-arr-status";
 import type { Translator } from "./i18n/translate";
 
 export type GrabRefusal = { kind: "expired" } | { kind: "refused"; reason: string | null };
@@ -42,13 +47,23 @@ export function grabRefusal(err: unknown): GrabRefusal | null {
   return null;
 }
 
+/**
+ * Who reads the refusal: an ADMIN sees the arr's reason with credentials
+ * masked; a possible delegate sees it through `scrubMessage`, with the
+ * release's title (and any other value the caller names) removed too.
+ */
+export type GrabRefusalAudience =
+  | { audience: "admin" }
+  | { audience: "delegate"; privateValues: ReadonlyArray<string | null | undefined> };
+
 /** The response for a refused grab, or null when the error is something else. */
-export function grabRefusalResponse(err: unknown, service: string, t: Translator): NextResponse | null {
+export function grabRefusalResponse(err: unknown, service: string, t: Translator, who: GrabRefusalAudience): NextResponse | null {
   const refusal = grabRefusal(err);
   if (!refusal) return null;
   if (refusal.kind === "expired") {
     return NextResponse.json({ error: t("apiUser.requests.releases.cacheExpired", { service }) }, { status: 410 });
   }
-  const reason = refusal.reason ?? t("apiAdmin.arr.noReason");
+  const shown = who.audience === "admin" ? refusal.reason : scrubMessage(refusal.reason, who.privateValues);
+  const reason = shown ?? t("apiAdmin.arr.noReason");
   return NextResponse.json({ error: t("apiUser.requests.releases.grabRefused", { service, reason }) }, { status: 409 });
 }

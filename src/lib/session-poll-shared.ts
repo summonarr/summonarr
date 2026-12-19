@@ -141,7 +141,9 @@ export function selectStaleSessions(
  * unscoped read would let instance A's pass absence-finalize instance B's live
  * rows. No final tick and no stoppedAt: the session has been ABSENT for >= the
  * grace, so the interval since lastSeenAt is not playtime, and the stop happened
- * right after lastSeenAt, not now (cleanupStaleSessions' rule). skipSSE: the
+ * right after lastSeenAt, not now (cleanupStaleSessions' rule) — for a row not
+ * seen since the boot re-anchor, the pre-boot lastSeenAt (recordCompletedSession
+ * reads preBootLastSeenAt; the grace still runs off the re-anchor). skipSSE: the
  * route emits one batched activity:history-updated per run. Bounded (guardrail
  * 31): a media-server outage ages every active session into one sweep. A failed
  * finalize is warned and retried next tick. `afterFinalize` runs only once the

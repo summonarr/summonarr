@@ -25,9 +25,9 @@ import { invalidateMdblistPlanCache } from "@/lib/mdblist";
 import { getSyncableMediaInstances } from "@/lib/media-instance-registry";
 import { isOidcConfigured } from "@/lib/oidc";
 import { databaseKnowsTimeZone, invalidateStatsTimeZone } from "@/lib/stats-time-zone-data";
-import { invalidatePlayHistorySettings } from "@/lib/play-history";
+import { clearActivityCache, invalidatePlayHistorySettings } from "@/lib/play-history";
 import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
-import { storedKeyWouldMoveServers } from "@/lib/settings-key-rebind";
+import { storedKeyWouldMoveServers, storedSecretWouldMoveHosts } from "@/lib/settings-key-rebind";
 import {
   DISCORD_SNOWFLAKE_RE,
   MASKED_VALUE,
@@ -160,6 +160,9 @@ async function readStoredSettings(
     readKeys.add(p.urlKey);
     readKeys.add(p.keyKey);
   }
+  // The stored SMTP password is read with a submitted host: it must not follow
+  // the host to another server (settings-key-rebind).
+  if (readKeys.has("smtpHost")) readKeys.add("smtpPassword");
   if (readKeys.has("enableMachineSession") || readKeys.has("machineSessionAllowedIps")) {
     readKeys.add("enableMachineSession");
     readKeys.add("machineSessionAllowedIps");
@@ -393,8 +396,13 @@ function invalidateCaches(changedKeys: readonly SettingKey[]): void {
   // bucketed aggregate's cache key, so dropping the zone memo is enough.
   if (effects.has("statsTimeZone")) invalidateStatsTimeZone();
   // Thresholds, retention and the tracking switches apply at once instead of
-  // after play-history's 15s settings memo.
-  if (effects.has("playHistorySettings")) invalidatePlayHistorySettings();
+  // after play-history's 15s settings memo — and the memoized aggregates
+  // computed under the old values (the Statistics bundle, /popular's ranking)
+  // are dropped with it, through the generation bump (guardrail 19b).
+  if (effects.has("playHistorySettings")) {
+    invalidatePlayHistorySettings();
+    clearActivityCache();
+  }
   // The grade settings are held 15s (watch-grade-data.ts); a save grades with them at once.
   if (effects.has("watchGradeSettings")) invalidateWatchGradeSettings();
   if (effects.has("sessionDurations")) invalidateSessionDurationsCache();
@@ -482,6 +490,21 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
         { status: 400 },
       );
     }
+  }
+  // Same for the SMTP password and its host: the test email and every later
+  // send would AUTH with the stored credentials against the new server.
+  if (
+    storedSecretWouldMoveHosts(
+      stored.get("smtpHost"),
+      submitted.get("smtpHost"),
+      stored.get("smtpPassword"),
+      submitted.get("smtpPassword"),
+    )
+  ) {
+    return NextResponse.json(
+      { error: t("apiAdmin.settings.keyRequiredForNewServer"), smtpError: t("apiAdmin.settings.keyRequiredForNewServer") },
+      { status: 400 },
+    );
   }
   const entries = changedSettings(submitted, stored);
   const changedKeys = entries.map(([k]) => k);

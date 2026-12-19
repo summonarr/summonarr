@@ -157,32 +157,61 @@ async function notifyDeclined(claimedIds: string[], session: SummonarrSession): 
   void notifyDecided("DECLINED", declined, session.user.id, "requests/batch");
 }
 
-// Permanent declines get their own audit action so they're trivially queryable;
-// the (capped) id list is kept in full so the trail is reproducible, beside what
-// actually happened: `claimedIds` are the rows THIS call moved off PENDING (an id
-// already non-PENDING, or claimed by a concurrent batch, is not among them),
-// `rolledBackIds` the approvals whose push failed and went back to PENDING, and
-// `transitioned` the rows left in the batch's target status. Request ids only —
-// batch rows name no requester (guardrail 33). Post-commit: the swallowing
-// variant (guardrail 26).
+// The longest id the batch audit records verbatim. A request id is a cuid
+// (24-25 characters of [a-z0-9]); anything longer or of another shape can't name
+// a request, so the claim moved nothing for it, and it is recorded as null.
+const AUDIT_ID_SHAPE = /^[A-Za-z0-9_-]{1,40}$/;
+
+// Positions in `ids` of the listed ids (each id at its first position), so a
+// derived set costs a few characters per entry instead of a whole id.
+function positionsIn(ids: readonly string[], subset: readonly string[]): number[] {
+  const first = new Map<string, number>();
+  ids.forEach((id, i) => { if (!first.has(id)) first.set(id, i); });
+  const out: number[] = [];
+  for (const id of subset) {
+    const i = first.get(id);
+    if (i !== undefined) out.push(i);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+// Permanent declines get their own audit action so they're trivially queryable.
+// The (capped) id list is kept in full so the trail is reproducible, beside what
+// actually happened, as POSITIONS in `ids`: `unclaimedAt` the ids THIS call did
+// not move off PENDING (already decided, claimed by a concurrent batch, or no
+// such request) — every other id was claimed; `rolledBackAt` the approvals
+// whose push failed and went back to PENDING; `rollbackMissedAt` /
+// `outcomeUnknownAt` likewise; `transitioned` the rows left in the batch's
+// target status. Positions, not repeated ids, so a full 100-id batch with a
+// 1000-character note always fits auditDetailsJson's cap — three full id lists
+// did not, and the row degraded to a keys-only marker that lost which requests
+// were decided. Request ids only — batch rows name no requester (guardrail 33).
+// Post-commit: the swallowing variant (guardrail 26).
 function auditBatch(req: Request, session: SummonarrSession, decision: BatchDecision, claimedIds: string[], report: ApprovalReport): void {
   const action =
     decision.status === "APPROVED" ? "REQUEST_APPROVE" : decision.permanent ? "BATCH_REQUEST_DECLINE" : "REQUEST_DECLINE";
+  const { ids } = decision;
+  const claimed = new Set(claimedIds);
+  const unclaimedAt: number[] = [];
+  ids.forEach((id, i) => { if (!claimed.has(id)) unclaimedAt.push(i); });
   void logAudit({
     userId: session.user.id,
     userName: session.user.name ?? session.user.email,
     action,
-    target: `batch:${decision.ids.length}`,
+    target: `batch:${ids.length}`,
     details: {
       batch: true,
-      count: decision.ids.length,
-      ids: decision.ids,
-      claimedIds,
-      rolledBackIds: report.rolledBackIds,
-      ...(report.rollbackMissedIds.length > 0 ? { rollbackMissedIds: report.rollbackMissedIds } : {}),
-      ...(report.outcomeUnknownIds.length > 0 ? { outcomeUnknownIds: report.outcomeUnknownIds } : {}),
+      count: ids.length,
+      ids: ids.map((id) => (AUDIT_ID_SHAPE.test(id) ? id : null)),
+      unclaimedAt,
+      rolledBackAt: positionsIn(ids, report.rolledBackIds),
+      ...(report.rollbackMissedIds.length > 0 ? { rollbackMissedAt: positionsIn(ids, report.rollbackMissedIds) } : {}),
+      ...(report.outcomeUnknownIds.length > 0 ? { outcomeUnknownAt: positionsIn(ids, report.outcomeUnknownIds) } : {}),
       transitioned: claimedIds.length - report.rolledBackIds.length,
-      adminNote: decision.adminNote ?? null,
+      // Well-formed: JSON escapes a lone surrogate as six characters, which
+      // would let a 1000-character note outgrow the cap (Postgres can't store
+      // one anyway).
+      adminNote: decision.adminNote?.toWellFormed() ?? null,
       permanent: decision.permanent,
     },
     ...auditContext(req, session),

@@ -130,6 +130,7 @@ let settingReads = 0;
 let throwOnDb = false; // fast-path proof: any model read throws
 let txRowMissing = false; // rotation tx: the AuthSession row vanished mid-flight
 let txThrows = false; // rotation tx: the whole transaction rejects
+let txUpdateGone = false; // rotation tx: the rename finds no row (Prisma P2025)
 // Sibling-race harness: when set, the AuthSession read parks on this promise so
 // two verifies of ONE token can be in flight at the same time (the coalescing
 // pins below release it once both have started).
@@ -195,6 +196,14 @@ const txStub = {
         ? { id: `row-${args.where.sessionId}` }
         : null,
     update: async (args: { where: { sessionId: string }; data: { sessionId: string } }) => {
+      if (txUpdateGone) {
+        // The shape Prisma throws for "record to update not found" — read
+        // structurally by isPrismaErrorCode (guardrail 23b).
+        throw Object.assign(new Error("unit-test: record to update not found"), {
+          name: "PrismaClientKnownRequestError",
+          code: "P2025",
+        });
+      }
       txRenames++;
       // sessionId rotation preserves session identity → carry createdAt forward.
       const born = sessionCreatedAt.get(args.where.sessionId);
@@ -301,6 +310,7 @@ beforeEach(() => {
   throwOnDb = false;
   txRowMissing = false;
   txThrows = false;
+  txUpdateGone = false;
   holdAuthSessionRead = null;
   heldReads = 0;
   txRenames = 0;
@@ -837,9 +847,9 @@ test("after a rotation, a copy of the OLD token riding a fresh dbCheckedAt is se
   assert.equal(await verifyAndRefreshSession(staleCopy, COOKIE), null);
 });
 
-test("a rotation that cannot complete fails CLOSED: missing row mid-transaction and a throwing transaction both yield null", async () => {
-  // The rotation is the security response to a privilege change — if it can't
-  // land, the request must NOT proceed with stale privileges.
+test("a rotation whose session row is gone fails CLOSED: missing row mid-transaction and a P2025 rename both yield null", async () => {
+  // The rotation is the security response to a privilege change — if the row
+  // it renames is gone, the session was revoked and the request is refused.
   txRowMissing = true;
   const lostRow = await mint({ role: "USER", permissions: "0", dbPermissions: 8n });
   assert.equal(
@@ -849,13 +859,34 @@ test("a rotation that cannot complete fails CLOSED: missing row mid-transaction 
   );
 
   txRowMissing = false;
+  txUpdateGone = true;
+  const raced = await mint({ role: "USER", permissions: "0", dbPermissions: 8n });
+  assert.equal(
+    await verifyAndRefreshSession(raced.token, COOKIE),
+    null,
+    "a row deleted between the read and the rename (P2025) is the same answer: gone",
+  );
+});
+
+test("a rotation transaction that FAILS (not a missing row) throws — never a sign-out, never a stale session", async () => {
+  // A pool timeout during the rotation is an outage, not a revocation: the
+  // throw reaches the proxy, which answers 503 + Retry-After instead of a
+  // 401 / redirect to /login. Swallowed into null, it signed the user out.
   txThrows = true;
   const txFail = await mint({ role: "USER", permissions: "0", dbPermissions: 8n });
-  assert.equal(
-    await verifyAndRefreshSession(txFail.token, COOKIE),
-    null,
-    "a thrown transaction must be swallowed into a rejection, not a stale session",
+  await assert.rejects(
+    verifyAndRefreshSession(txFail.token, COOKIE),
+    /unit-test: transaction failure/,
+    "a thrown transaction must propagate to the caller",
   );
+  assert.equal(txRenames, 0, "nothing was renamed");
+
+  // The session itself is untouched: once the DB answers, the same token
+  // rotates normally (the coalesced failure is not cached).
+  txThrows = false;
+  const recovered = await verifyAndRefreshSession(txFail.token, COOKIE);
+  assert.ok(recovered, "the session must survive the outage");
+  assert.notEqual(recovered.claims.sessionId, txFail.sessionId, "and rotate once the DB is back");
 });
 
 // ── the sibling race: N in-flight verifies of ONE stale token ───────────────
@@ -1037,6 +1068,29 @@ test("membership TEETH: a plex USER shared on NO instance is revoked on the slow
     usersById.get(userId)?.sessionsRevokedAt instanceof Date,
     "the recheck must revoke ALL the user's sessions by advancing sessionsRevokedAt",
   );
+});
+
+test("a plex account holding the ADMIN permission BIT (role USER) is exempt from the membership recheck", async (t) => {
+  // Admin is "the ADMIN role OR the ADMIN bit" everywhere (isAdminTarget); a
+  // role-only exemption revoked every device of a bit-holding operator whose
+  // email didn't match the server's share list. Same fixture as the TEETH
+  // test above, which revokes a plain USER on it.
+  const throwingFetch = globalThis.fetch;
+  membershipSettings = {
+    plexInstances: JSON.stringify([{ slug: "away", name: "Away" }]),
+    plexAwayServerUrl: AWAY_URL,
+    plexAwayAdminToken: "away-admin-token",
+  };
+  globalThis.fetch = plexFixtureFetch(AWAY_URL, "machine-away", ["other@example.com"]);
+  t.after(() => {
+    globalThis.fetch = throwingFetch;
+    membershipSettings = {};
+  });
+
+  const { userId, token } = await mint({ provider: "plex", role: "USER", permissions: "1" });
+  const result = await verifyAndRefreshSession(token, COOKIE);
+  assert.ok(result, "an ADMIN-bit holder must not be revoked by the membership recheck");
+  assert.equal(usersById.get(userId)?.sessionsRevokedAt, null, "no revocation may be written");
 });
 
 test("ACCEPTED TRADE-OFF: membership on ANY instance keeps a plex session — even when the sign-in-era server dropped the user", async (t) => {

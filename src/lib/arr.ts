@@ -349,9 +349,10 @@ export async function isMovieWantedInRadarr(tmdbId: number, variant: ArrVariant 
 //   true  — Radarr has the movie WITH a file
 //   false — Radarr is reachable and reports the movie absent / without a file
 //   null  — could not verify (variant not configured, or the call errored).
-//           The caller proceeds on null: an attacker can't induce it without
-//           also breaking the operator's Radarr connectivity, and the periodic
-//           sync reconciles availability independently.
+//           The webhook DEFERS on null (guardrail 14a's rule): an instance
+//           that holds a webhook secret but no connection settings answers
+//           null for every tmdbId, so null never transitions a request; the
+//           periodic sync reconciles availability independently.
 export async function isMovieDownloadedInRadarr(
   tmdbId: number,
   variant: ArrVariant = "",

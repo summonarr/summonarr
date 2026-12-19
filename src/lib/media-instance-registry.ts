@@ -92,8 +92,13 @@ function normalizeEntry(raw: unknown): MediaInstanceConfig | null {
 // admin saves the list again. Said once per distinct bad value (guardrail 7b).
 // A save over it is the recovery path, not a hazard: the "dropped slugs" diff
 // is against an empty list, so nothing is cleaned up.
-function parseRegistryValue(service: MediaServerService, value: string | null | undefined): MediaInstanceConfig[] {
-  if (!value) return [];
+//
+// `readable: false` marks that case for a caller that DELETES or DEMOTES from
+// the list (the sync orchestrator's de-registered sweep): an unreadable
+// registry is UNKNOWN, never "no named servers". A missing or blank Setting is
+// a legitimate empty list and reads as readable.
+function parseRegistry(service: MediaServerService, value: string | null | undefined): { instances: MediaInstanceConfig[]; readable: boolean } {
+  if (!value) return { instances: [], readable: true };
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
@@ -103,7 +108,7 @@ function parseRegistryValue(service: MediaServerService, value: string | null | 
   const warnKey = `media-instances:registry:${service}`;
   if (!Array.isArray(parsed)) {
     warnOnChange(warnKey, value, `[media-instances] the ${REGISTRY_KEY[service]} setting is not a JSON array; named ${service} servers are ignored until the list is saved again`);
-    return [];
+    return { instances: [], readable: false };
   }
   forgetWarnOnChange(warnKey);
   const out: MediaInstanceConfig[] = [];
@@ -115,12 +120,20 @@ function parseRegistryValue(service: MediaServerService, value: string | null | 
       seen.add(norm.slug);
     }
   }
-  return out;
+  return { instances: out, readable: true };
+}
+
+function parseRegistryValue(service: MediaServerService, value: string | null | undefined): MediaInstanceConfig[] {
+  return parseRegistry(service, value).instances;
+}
+
+async function readRegistryChecked(service: MediaServerService): Promise<{ instances: MediaInstanceConfig[]; readable: boolean }> {
+  const row = await prisma.setting.findUnique({ where: { key: REGISTRY_KEY[service] } });
+  return parseRegistry(service, row?.value);
 }
 
 async function readRegistryJson(service: MediaServerService): Promise<MediaInstanceConfig[]> {
-  const row = await prisma.setting.findUnique({ where: { key: REGISTRY_KEY[service] } });
-  return parseRegistryValue(service, row?.value);
+  return (await readRegistryChecked(service)).instances;
 }
 
 // The registry as a SAVE must see it: inside the caller's transaction, after
@@ -185,6 +198,18 @@ export async function isMediaInstanceConfigured(service: MediaServerService, slu
 export async function getMediaInstances(service: MediaServerService): Promise<MediaInstanceConfig[]> {
   const registry = await readRegistryJson(service);
   return [defaultInstanceConfig(), ...registry];
+}
+
+// getMediaInstances plus whether the registry Setting could be read. Only for a
+// caller that deletes or demotes from the REGISTERED set: with `readable`
+// false the named list is unknown (a corrupt Setting), so nothing may be
+// treated as de-registered. Every other reader keeps getMediaInstances, where
+// an unreadable registry simply lists no named server.
+export async function getMediaInstancesChecked(
+  service: MediaServerService,
+): Promise<{ instances: MediaInstanceConfig[]; readable: boolean }> {
+  const { instances, readable } = await readRegistryChecked(service);
+  return { instances: [defaultInstanceConfig(), ...instances], readable };
 }
 
 // Only the instances whose connection is actually configured — the set the

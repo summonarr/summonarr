@@ -2,13 +2,13 @@
 // writes — the de-registered sweep, coverage, per-requester visibility, the
 // AVAILABLE revert, library marking and the pending-notify fallback.
 import { prisma } from "./prisma";
-import { getMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
+import { getMediaInstancesChecked, type MediaInstanceConfig } from "./media-instance-registry";
 import { DEFAULT_MEDIA_INSTANCE } from "./media-instances";
 import { sonarrIncompleteKeys } from "./arr-availability";
 import { claimAvailableNotifications, clearDeletionVotesForTmdbs } from "./notify-available";
 import { fanOutAvailableWinners } from "./request-notifications";
 import { PENDING_REQUEST_SELECT, createRequesterCache, fallbackShouldNotify, inLibrary, markAvailableFromLibrary, readPendingRequests, requesterPermissions, withoutSonarrHeld, type LibrarySource, type PendingRequest } from "./available-marking";
-import { getArrInstances } from "./arr-instance-registry";
+import { getArrInstancesChecked } from "./arr-instance-registry";
 import { FOURK_ARR_INSTANCE } from "./arr-instances";
 import { parseMediaServerGrants } from "./permissions";
 import { visibleInstancesFor, type VisibleServerInstances } from "./media-visibility";
@@ -17,9 +17,22 @@ import { vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-sha
 import { type ArrRefresh, arrInstanceRefreshed, type ArrPresence } from "./sync-orchestrator-arr";
 import { type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
 
-// Returns the REGISTERED media servers, read once after the library writes and
-// shared with the demote guard.
-export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstanceConfig[]; registeredJellyfin: MediaInstanceConfig[] }> {
+// The REGISTERED media servers, read once after the library writes and shared
+// with the demote guard. `*Readable` is false when that service's registry
+// Setting is present but unreadable: its named list is UNKNOWN, so nothing of
+// that service is swept and the demote guard treats its named rows as unseen.
+export interface RegisteredMediaServers {
+  registeredPlex: MediaInstanceConfig[];
+  registeredJellyfin: MediaInstanceConfig[];
+  plexRegistryReadable: boolean;
+  jellyfinRegistryReadable: boolean;
+}
+
+// The sweep's skip is a standing condition until an admin re-saves the list,
+// re-derived on every run: logged once per change (guardrail 7b).
+const SWEEP_SKIP_KEY = "sync:deregistered-sweep-skip";
+
+export async function sweepDeregistered(): Promise<RegisteredMediaServers> {
   // Sweep library rows belonging to servers that are no longer REGISTERED.
   //
   // Availability readers are an unscoped union across every row, and no sync
@@ -39,14 +52,30 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   //
   // Read ONCE here, after the library writes, and shared with the demote guard
   // below (which needs the same REGISTERED set, for the same reason).
-  const [registeredPlex, registeredJellyfin] = await Promise.all([
-    getMediaInstances("plex"),
-    getMediaInstances("jellyfin"),
+  //
+  // A registry Setting that is present but unreadable lists no named server,
+  // and sweeping from that list would delete every named server's rows on
+  // every run until an admin re-saves it. Unreadable is UNKNOWN, never empty:
+  // that service is not swept at all (a missing Setting is a real empty list
+  // and is swept as before).
+  const [plexReg, jellyfinReg] = await Promise.all([
+    getMediaInstancesChecked("plex"),
+    getMediaInstancesChecked("jellyfin"),
   ]);
+  const registeredPlex = plexReg.instances;
+  const registeredJellyfin = jellyfinReg.instances;
+  const skipped: string[] = [];
+  if (!plexReg.readable) skipped.push("plex");
+  if (!jellyfinReg.readable) skipped.push("jellyfin");
   try {
+    const none = { count: 0 };
     const [orphanedPlex, orphanedJellyfin] = await Promise.all([
-      prisma.plexLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredPlex.map((i) => i.slug) } } }),
-      prisma.jellyfinLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredJellyfin.map((i) => i.slug) } } }),
+      plexReg.readable
+        ? prisma.plexLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredPlex.map((i) => i.slug) } } })
+        : none,
+      jellyfinReg.readable
+        ? prisma.jellyfinLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredJellyfin.map((i) => i.slug) } } })
+        : none,
     ]);
     if (orphanedPlex.count > 0 || orphanedJellyfin.count > 0) {
       console.warn(
@@ -76,22 +105,27 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   // this list and the sweep would delete every 4K row — a badge hole for every
   // title until the key is re-entered and the following sync rebuilds the cache.
   // It can never be DE-REGISTERED, only unconfigured, so it is always spared.
+  //
+  // An unreadable registry is skipped exactly as for the media servers above.
   try {
-    const [registeredRadarr, registeredSonarr] = await Promise.all([
-      getArrInstances("radarr"),
-      getArrInstances("sonarr"),
+    const [radarrReg, sonarrReg] = await Promise.all([
+      getArrInstancesChecked("radarr"),
+      getArrInstancesChecked("sonarr"),
     ]);
+    if (!radarrReg.readable) skipped.push("radarr");
+    if (!sonarrReg.readable) skipped.push("sonarr");
     const spared = (registered: { slug: string }[]): string[] => {
       const slugs = registered.map((i) => i.slug);
       return slugs.includes(FOURK_ARR_INSTANCE) ? slugs : [...slugs, FOURK_ARR_INSTANCE];
     };
-    const radarrSlugs = spared(registeredRadarr);
-    const sonarrSlugs = spared(registeredSonarr);
+    const radarrSlugs = spared(radarrReg.instances);
+    const sonarrSlugs = spared(sonarrReg.instances);
+    const none = { count: 0 };
     const swept = await Promise.all([
-      prisma.radarrWantedItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }),
-      prisma.radarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }),
-      prisma.sonarrWantedItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }),
-      prisma.sonarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }),
+      radarrReg.readable ? prisma.radarrWantedItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }) : none,
+      radarrReg.readable ? prisma.radarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }) : none,
+      sonarrReg.readable ? prisma.sonarrWantedItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }) : none,
+      sonarrReg.readable ? prisma.sonarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }) : none,
     ]);
     const sweptTotal = swept.reduce((n, r) => n + r.count, 0);
     if (sweptTotal > 0) {
@@ -100,7 +134,22 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   } catch (err) {
     console.error("[sync] De-registered *arr sweep failed:", err);
   }
-  return { registeredPlex, registeredJellyfin };
+  if (skipped.length > 0) {
+    warnOnChange(
+      SWEEP_SKIP_KEY,
+      skipped.join(","),
+      `[sync] not sweeping de-registered server rows for ${skipped.join(", ")}: the instance registry setting is unreadable, ` +
+      "so which named servers are registered is unknown. Save the instance list again in Settings to recover.",
+    );
+  } else {
+    forgetWarnOnChange(SWEEP_SKIP_KEY);
+  }
+  return {
+    registeredPlex,
+    registeredJellyfin,
+    plexRegistryReadable: plexReg.readable,
+    jellyfinRegistryReadable: jellyfinReg.readable,
+  };
 }
 
 // Whether this run can prove ABSENCE from each media-server type: configured and
@@ -109,7 +158,7 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
 export async function libraryCoverage(
   flags: SyncFlags,
   { plexInstances, jellyfinInstances }: LibraryTargets,
-  { registeredPlex, registeredJellyfin }: { registeredPlex: MediaInstanceConfig[]; registeredJellyfin: MediaInstanceConfig[] },
+  { registeredPlex, registeredJellyfin, plexRegistryReadable, jellyfinRegistryReadable }: RegisteredMediaServers,
 ): Promise<{ plexConfiguredEnabled: boolean; jellyfinConfiguredEnabled: boolean; plexUnionIncomplete: boolean; jellyfinUnionIncomplete: boolean }> {
   const { plexEnabled, jellyfinEnabled } = flags;
   // A configured+enabled source that failed to refresh has an empty map that is NOT
@@ -155,12 +204,28 @@ export async function libraryCoverage(
   const missingPlex = registeredPlex.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !syncablePlexSlugs.has(i.slug)).map((i) => i.slug);
   const syncableJellyfinSlugs = new Set(jellyfinInstances.map((i) => i.slug));
   const missingJellyfin = registeredJellyfin.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !syncableJellyfinSlugs.has(i.slug)).map((i) => i.slug);
+  // An UNREADABLE registry lists no named server, so this run synced none and
+  // the sweep kept their rows: any named row the run did not sync is unseen
+  // data, exactly like a registered-but-unconfigured server's. The probe asks
+  // for a row outside the synced slugs and the default, and the veto names the
+  // service ("*") rather than slugs it cannot know. It applies even when no
+  // server of the service synced: the probe never matches the default's rows,
+  // so the reason for the `plexInstances.length > 0` term does not hold, and a
+  // deployment using ONLY named servers has nothing syncable at all here.
+  const unseenPlex = plexRegistryReadable
+    ? { in: missingPlex }
+    : { notIn: [DEFAULT_MEDIA_INSTANCE, ...syncablePlexSlugs] };
+  const unseenJellyfin = jellyfinRegistryReadable
+    ? { in: missingJellyfin }
+    : { notIn: [DEFAULT_MEDIA_INSTANCE, ...syncableJellyfinSlugs] };
+  if (!plexRegistryReadable) missingPlex.push("*");
+  if (!jellyfinRegistryReadable) missingJellyfin.push("*");
   const plexUnionIncomplete =
-    plexInstances.length > 0 && missingPlex.length > 0 &&
-    !!(await prisma.plexLibraryItem.findFirst({ where: { serverInstance: { in: missingPlex } }, select: { tmdbId: true } }));
+    (plexInstances.length > 0 || (!plexRegistryReadable && plexEnabled)) && missingPlex.length > 0 &&
+    !!(await prisma.plexLibraryItem.findFirst({ where: { serverInstance: unseenPlex }, select: { tmdbId: true } }));
   const jellyfinUnionIncomplete =
-    jellyfinInstances.length > 0 && missingJellyfin.length > 0 &&
-    !!(await prisma.jellyfinLibraryItem.findFirst({ where: { serverInstance: { in: missingJellyfin } }, select: { tmdbId: true } }));
+    (jellyfinInstances.length > 0 || (!jellyfinRegistryReadable && jellyfinEnabled)) && missingJellyfin.length > 0 &&
+    !!(await prisma.jellyfinLibraryItem.findFirst({ where: { serverInstance: unseenJellyfin }, select: { tmdbId: true } }));
   // A registered-but-unconfigured server that still holds rows is a STANDING
   // state until the admin acts, re-derived identically on every run — hourly,
   // and once per SSE-triggered run during a Plex scan. Guardrail 7b: log the

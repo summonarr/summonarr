@@ -776,7 +776,16 @@ test("GUARDRAIL 21: Bearer authorizes and the boot re-anchor runs (where-less up
   assert.equal(res.status, 200, "Bearer CRON_SECRET must authorize the poller");
   await settle();
 
-  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession");
+  // The re-anchor first reads every row's pre-boot lastSeenAt (where-less,
+  // select-only) so an absence finalize can record the real stop time; that
+  // read feeds no grace check. Everything else must come after the write.
+  const isPreBootRead = (c: DbCall) =>
+    c.model === "activeSession" && c.op === "findMany"
+    && !(c.args as { where?: unknown } | undefined)?.where
+    && Boolean((c.args as { select?: { lastSeenAt?: boolean } } | undefined)?.select?.lastSeenAt);
+  const preBootIdx = dbCalls.findIndex(isPreBootRead);
+  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession" && !isPreBootRead(c));
+  assert.ok(preBootIdx !== -1 && preBootIdx < firstActiveIdx, "the pre-boot lastSeenAt read happens before the re-anchor write");
   assert.notEqual(firstActiveIdx, -1, "a full run must touch ActiveSession");
   const first = dbCalls[firstActiveIdx];
   assert.equal(

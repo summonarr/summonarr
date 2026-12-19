@@ -666,6 +666,56 @@ test("tv-episodes rebuilds from the UNION of every configured Plex server", asyn
   assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"], "still exactly one whole-namespace replace");
 });
 
+// A registered named server with no connection settings (an admin mid-edit, a
+// blanked token) is skipped by the read, but its library rows are kept
+// (guardrail 35), and the namespace rewrite would wipe the episodes of the shows
+// only it holds. The same hold as the orchestrator's.
+async function withPlexLibraryFindFirst<T>(findFirst: () => Promise<unknown>, fn: () => Promise<T>): Promise<T> {
+  shadowPrismaModel(prisma, "plexLibraryItem", { ...cacheModel("plexLibraryItem"), findFirst });
+  try {
+    return await fn();
+  } finally {
+    shadowPrismaModel(prisma, "plexLibraryItem", cacheModel("plexLibraryItem"));
+  }
+}
+function configureDefaultPlexWithUnconfiguredNamed(): void {
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "plex-token");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+}
+
+test("tv-episodes holds the rewrite while an unconfigured registered named server still holds library rows", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const asked: unknown[] = [];
+  const res = await withPlexLibraryFindFirst(async (...args: unknown[]) => { asked.push(args[0]); return { tmdbId: 1 }; }, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), [], "the unread server's episodes must not be wiped");
+  const body = await res.json();
+  assert.ok((body.skipped as string[]).includes("plex"), "the hold must be reported as a skip");
+  assert.ok((body.errors as string[]).some((e) => e.startsWith("Plex:")), `the hold must be explained: ${JSON.stringify(body.errors)}`);
+  assert.equal(res.headers.get("x-cron-degraded") !== null, true, "a held source is a degraded run");
+  assert.deepEqual(
+    (asked[0] as { where: unknown }).where,
+    { serverInstance: { in: ["remote"] } },
+    "only the registered named server that was not read is checked",
+  );
+});
+
+test("tv-episodes rewrites when the unconfigured registered named server holds no library rows", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const res = await withPlexLibraryFindFirst(async () => null, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"]);
+});
+
+test("tv-episodes holds the rewrite when the library-row check fails", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const res = await withPlexLibraryFindFirst(async () => { throw new Error("db down (unit test)"); }, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), [], "a failed check must never rewrite on a guess");
+  assert.ok(((await res.json()).skipped as string[]).includes("plex"));
+});
+
 test("tv-episodes leaves the cache UNTOUCHED when any configured server fails — never a partial union", async () => {
   // A partial union is worse than doing nothing: the rewrite would delete the
   // whole namespace and repopulate without the down server's episodes, so its

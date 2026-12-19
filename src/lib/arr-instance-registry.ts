@@ -141,24 +141,32 @@ function warnCorruptRegistry(service: ArrService, why: "not a JSON array" | "unp
   );
 }
 
-function parseRegistryValue(service: ArrService, value: string | null | undefined): ArrInstanceConfig[] {
+// `readable: false` marks a registry Setting that is present but not a JSON
+// array: the named list is UNKNOWN, never empty, for a caller that deletes
+// from it (the sync orchestrator's de-registered sweep). A missing or blank
+// Setting is a legitimate empty list.
+function parseRegistry(service: ArrService, value: string | null | undefined): { instances: ArrInstanceConfig[]; readable: boolean } {
   if (!value) {
     forgetWarnOnChange(`arr-registry-corrupt:${service}`);
-    return [];
+    return { instances: [], readable: true };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
   } catch {
     warnCorruptRegistry(service, "unparseable JSON");
-    return [];
+    return { instances: [], readable: false };
   }
   if (!Array.isArray(parsed)) {
     warnCorruptRegistry(service, "not a JSON array");
-    return [];
+    return { instances: [], readable: false };
   }
   forgetWarnOnChange(`arr-registry-corrupt:${service}`);
-  return normalizeRegistryEntries(service, parsed);
+  return { instances: normalizeRegistryEntries(service, parsed), readable: true };
+}
+
+function parseRegistryValue(service: ArrService, value: string | null | undefined): ArrInstanceConfig[] {
+  return parseRegistry(service, value).instances;
 }
 
 function normalizeRegistryEntries(service: ArrService, parsed: readonly unknown[]): ArrInstanceConfig[] {
@@ -188,9 +196,9 @@ function normalizeRegistryEntries(service: ArrService, parsed: readonly unknown[
   return out;
 }
 
-async function readRegistryJson(service: ArrService): Promise<ArrInstanceConfig[]> {
+async function readRegistryChecked(service: ArrService): Promise<{ instances: ArrInstanceConfig[]; readable: boolean }> {
   const row = await prisma.setting.findUnique({ where: { key: REGISTRY_KEY[service] } });
-  return parseRegistryValue(service, row?.value);
+  return parseRegistry(service, row?.value);
 }
 
 // The registry as a SAVE must see it: inside the caller's transaction, after
@@ -276,8 +284,8 @@ export async function isInstanceConfigured(service: ArrService, slug: string): P
 // chosen slug a third time.
 export async function getArrInstancesWithConfigured(
   service: ArrService,
-): Promise<{ all: ArrInstanceConfig[]; configured: ReadonlySet<string> }> {
-  const registry = await readRegistryJson(service);
+): Promise<{ all: ArrInstanceConfig[]; configured: ReadonlySet<string>; registryReadable: boolean }> {
+  const { instances: registry, readable: registryReadable } = await readRegistryChecked(service);
   const configured = await readConfiguredSlugs(service, [
     DEFAULT_ARR_INSTANCE,
     FOURK_ARR_INSTANCE,
@@ -286,7 +294,7 @@ export async function getArrInstancesWithConfigured(
   const all: ArrInstanceConfig[] = [defaultInstanceConfig()];
   if (configured.has(FOURK_ARR_INSTANCE)) all.push(legacyFourKConfig());
   all.push(...registry);
-  return { all, configured };
+  return { all, configured, registryReadable };
 }
 
 // All registered instances for a service, default first, then registry entries in
@@ -295,6 +303,15 @@ export async function getArrInstancesWithConfigured(
 // that had a 4K instance before the registry existed.
 export async function getArrInstances(service: ArrService): Promise<ArrInstanceConfig[]> {
   return (await getArrInstancesWithConfigured(service)).all;
+}
+
+// getArrInstances plus whether the registry Setting could be read. Only for a
+// caller that deletes from the REGISTERED set: with `readable` false the named
+// list is unknown (a corrupt Setting), so no named instance may be treated as
+// de-registered. Every other reader keeps getArrInstances.
+export async function getArrInstancesChecked(service: ArrService): Promise<{ instances: ArrInstanceConfig[]; readable: boolean }> {
+  const { all, registryReadable } = await getArrInstancesWithConfigured(service);
+  return { instances: all, readable: registryReadable };
 }
 
 // Only the instances whose connection is actually configured — the set the sync

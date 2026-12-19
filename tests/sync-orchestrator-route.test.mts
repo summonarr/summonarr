@@ -3874,7 +3874,9 @@ test("GUARDRAIL 14f: the outbox drain runs in a finally around every phase, not 
 test("GUARDRAIL 41: the download-policy pass observes the run's lock and the episode-cache rewrite holds for an unconfigured named server", async () => {
   const libs = readFileSync(new URL("../src/lib/sync-orchestrator-libraries.ts", import.meta.url), "utf8");
   assert.match(libs, /syncDownloadPolicies\(signal \? AbortSignal\.any\(\[lockSignal, signal\]\) : lockSignal\)/);
-  assert.equal((libs.match(/unconfiguredNamedServerHoldsRows\(/g) ?? []).length, 3, "the helper plus one call per source");
+  assert.equal((libs.match(/await unconfiguredNamedServerHoldsRows\(/g) ?? []).length, 2, "one call per source");
+  assert.match(libs, /from "\.\/episode-cache-hold"/, "the orchestrator uses the shared hold, never a private copy");
+  assert.ok(!libs.includes("async function unconfiguredNamedServerHoldsRows"), "one implementation, in episode-cache-hold.ts");
   const policy = readFileSync(new URL("../src/lib/download-policy.ts", import.meta.url), "utf8");
   assert.match(policy, /if \(signal\?\.aborted\) return results;\s*\n\s*const cfg = await getJellyfinConfig/);
   assert.match(policy, /if \(signal\?\.aborted\) return results;\s*\n\s*\n?\s*\/\/ After EVERY instance/);

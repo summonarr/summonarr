@@ -8,6 +8,7 @@ import { buildPlexShowKeyMap } from "@/lib/plex-legacy-resolve";
 import { getJellyfinTVEpisodes } from "@/lib/jellyfin";
 import { getJellyfinConfig } from "@/lib/jellyfin-config";
 import { earliestAddedPerEpisode, replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache";
+import { unconfiguredNamedServerHoldsRows } from "@/lib/episode-cache-hold";
 import { parseLibrarySelection } from "@/lib/library-resync";
 import { getCronActor } from "@/lib/cron-auth";
 import { readJsonCappedOr } from "@/lib/body-size";
@@ -119,6 +120,7 @@ async function rebuildEpisodeSource(
   }
 
   const episodes: EpisodeCacheRow[] = [];
+  const readSlugs: string[] = [];
   let configured = 0;
   let complete = true;
   for (const inst of instances) {
@@ -126,6 +128,7 @@ async function rebuildEpisodeSource(
       const fetched = await instanceEpisodes(inst);
       if (fetched === null) continue; // unconfigured contributes nothing and is not a failure
       configured++;
+      readSlugs.push(inst.slug);
       // Element-wise, never `push(...array)`: this accumulator unions every
       // configured instance's episodes, so spreading it as call arguments hits
       // V8's argument ceiling on a large library and the catch below would
@@ -145,6 +148,15 @@ async function rebuildEpisodeSource(
   if (!complete) {
     // Deliberately NOT a partial write — see the all-or-nothing note above.
     console.warn(`[sync/tv-episodes] ${service} episode cache left untouched — at least one server failed, and a partial union would wipe it.`);
+    return "skipped";
+  }
+  // A registered named server that was not read (unconfigured: an admin
+  // mid-edit, a blanked token) keeps its library rows (guardrail 35), but its
+  // episodes are absent from the union, so the whole-namespace rewrite would
+  // wipe the shows only it holds. Hold, exactly as the orchestrator does; a
+  // failed check holds too.
+  if (await unconfiguredNamedServerHoldsRows(source, readSlugs, "sync/tv-episodes")) {
+    errors.push(`${service}: a registered server that is not configured still holds library rows; episode cache kept`);
     return "skipped";
   }
 

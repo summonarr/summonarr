@@ -36,7 +36,9 @@ export const cronPaths: OpenApiPaths = {
         "Authenticated by the instance's webhook secret, as `?token=` or a Bearer header. `Health` / `HealthRestored` " +
         "deliveries are forwarded to the outbound notification channels as `arr.health` / `arr.health_restored` and answer " +
         "{ ok: true, health: true, forwarded } — `forwarded` is false when held back (a repeat of the same state for the same check within 10 minutes, or a delivery with no message). " +
-        "`ManualInteractionRequired` alerts admins. A byte-identical repeat of any other delivery is refused as a replay.",
+        "`ManualInteractionRequired` alerts admins. A `Download` flips the movie's APPROVED requests to AVAILABLE only once Radarr confirms the file; " +
+        "an unverifiable delivery (the instance has no connection settings, or Radarr is unreachable) writes nothing, answers { deferred: true, reason: \"unverified\" } " +
+        "and is re-checked after the library scan settles. A byte-identical repeat of any other delivery is refused as a replay.",
       security: [],
       parameters: [{ name: "token", in: "query", schema: { type: "string" } }],
       requestBody: { content: { "application/json": { schema: { type: "object" } } } },
@@ -50,6 +52,7 @@ export const cronPaths: OpenApiPaths = {
                 required: ["ok"],
                 properties: {
                   ...ARR_WEBHOOK_ACK_FIELDS,
+                  deferred: { type: "boolean", enum: [true], description: "Radarr could not be asked; re-checked after the library scan settles" },
                   reason: { type: "string", enum: ["unverified", "not_deleted", "not_downloaded"], description: "Why nothing was evicted or marked" },
                 },
               },

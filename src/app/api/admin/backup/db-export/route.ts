@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { withAdmin } from "@/lib/api-auth";
-import { auditActor, finalizeAuditRow, logAuditReturningId } from "@/lib/audit";
+import { auditActor, finalizeAuditRow, logAuditOrFailReturningId } from "@/lib/audit";
 import { wrapEncryptStream, BackupCryptoError } from "@/lib/backup-crypto";
 import { buildSqlStream, type ExportOutcome } from "@/lib/backup-export";
 import { BACKUP_TABLES } from "@/lib/backup-schema";
@@ -48,22 +48,28 @@ export const GET = withAdmin(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiAdmin.backup.exportInProgress") }, { status: 409 });
   }
 
-  // Written BEFORE the stream, so an export the client abandons at once is still
-  // on record, then finalized with how it ended (the audit-log export's shape).
-  // A failed audit write must not 500 the export (guardrail 26): it is swallowed,
-  // and the row is then simply not finalized.
+  // The paper-trail row is written BEFORE any row is read, then finalized with
+  // how the export ended (the audit-log export's shape). A bulk export of every
+  // account's data must never run unrecorded (guardrail 26): a failed write
+  // refuses the export with a 500 and frees the slot.
   const details = { format: "sql", tables: BACKUP_TABLES.length, encrypted: true };
-  const auditId = logAuditReturningId({
-    ...auditActor(req, session),
-    action: "BACKUP_EXPORT",
-    target: "backup:full-db",
-    details: { ...details, status: "started" },
-  });
+  let auditId: string;
+  try {
+    auditId = await logAuditOrFailReturningId({
+      ...auditActor(req, session),
+      action: "BACKUP_EXPORT",
+      target: "backup:full-db",
+      details: { ...details, status: "started" },
+    });
+  } catch (err) {
+    release();
+    console.error("[db-export] paper-trail audit write failed; export refused:", err);
+    return NextResponse.json({ error: t("apiAdmin.auditLog.exportFailed") }, { status: 500 });
+  }
 
   const onSettled = async ({ status, rows }: ExportOutcome) => {
     release();
-    const id = await auditId;
-    if (id) await finalizeAuditRow(id, { ...details, status, totalRows: rows }, "[db-export]");
+    await finalizeAuditRow(auditId, { ...details, status, totalRows: rows }, "[db-export]");
   };
 
   let body: ReadableStream<Uint8Array>;
@@ -72,9 +78,7 @@ export const GET = withAdmin(async (req, _ctx, session) => {
   } catch (err) {
     release();
     // The "started" row must not stay open when the stream never began.
-    void auditId
-      .then((id) => (id ? finalizeAuditRow(id, { ...details, status: "failed", totalRows: 0 }, "[db-export]") : undefined))
-      .catch(() => {});
+    void finalizeAuditRow(auditId, { ...details, status: "failed", totalRows: 0 }, "[db-export]").catch(() => {});
     if (err instanceof BackupCryptoError) {
       return NextResponse.json({ error: localizeBackupMessage(err.message, t) }, { status: err.status });
     }

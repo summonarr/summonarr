@@ -271,7 +271,11 @@ export async function recordCompletedSession(
 ): Promise<void> {
   // Take `now` once so every downstream timestamp/elapsed calc agrees on the same reference.
   const now = new Date();
-  const play = measurePlay(session, now, opts.stoppedAt);
+  // No explicit stop time is the absence/stale rule: the stop happened right
+  // after lastSeenAt. For a row the boot re-anchor stamped and nothing has seen
+  // since, lastSeenAt is boot time, not the last live sighting — use the one
+  // remembered from before the restart (preBootLastSeenAt).
+  const play = measurePlay(session, now, opts.stoppedAt ?? preBootLastSeenAt(session));
 
   // The short-circuit uses the same lastSeenAt CAS as the delete after a write.
   if (play.playDurationS < MIN_PLAY_DURATION_S) {
@@ -430,6 +434,60 @@ const reanchorMemo = processSingleton<{ promise: Promise<void> | null }>(
   () => ({ promise: null }),
 );
 
+// Each row's lastSeenAt as it stood BEFORE the boot re-anchor, keyed by row id.
+// The re-anchor must move lastSeenAt to boot time so the absence grace is
+// measured from boot (guardrail 21), but lastSeenAt is also what an absence
+// finalize records as the stop time. A stream playing when the server went
+// down for six hours would otherwise be recorded as stopping at boot: six hours
+// of pause and a live session across the whole outage. Only the RECORDED stop
+// time reads this; the grace still measures from the re-anchored value.
+// Process-wide (guardrail 27a): the re-anchor runs in one chunk and the
+// finalize in another.
+const preBootAnchors = processSingleton<{
+  // The lastSeenAt the re-anchor wrote, or null before it succeeded.
+  anchorMs: number | null;
+  rows: Map<string, { startedAtMs: number; lastSeenAt: Date }>;
+}>("play-history:preBootLastSeen", () => ({ anchorMs: null, rows: new Map() }));
+
+async function reanchorAndRemember(): Promise<void> {
+  // Read before the write: the pre-boot values are gone once it lands. A failed
+  // read costs only the remembered stop times, never the re-anchor itself.
+  const before = await prisma.activeSession
+    .findMany({ select: { id: true, startedAt: true, lastSeenAt: true } })
+    .catch((err: unknown) => {
+      console.warn("[play-history] could not read pre-boot ActiveSession.lastSeenAt:", err);
+      return [];
+    });
+  const anchor = new Date();
+  await prisma.activeSession.updateMany({ data: { lastSeenAt: anchor } });
+  preBootAnchors.anchorMs = anchor.getTime();
+  preBootAnchors.rows.clear();
+  for (const row of before) {
+    preBootAnchors.rows.set(row.id, { startedAtMs: row.startedAt.getTime(), lastSeenAt: row.lastSeenAt });
+  }
+}
+
+/**
+ * The stop time an absence finalize should record for a row the boot re-anchor
+ * stamped and nothing has seen live since: its pre-boot lastSeenAt. Undefined
+ * (normal timing) once the row has been seen after boot — the poller or SSE
+ * re-stamped lastSeenAt away from the anchor — or when it is a different
+ * playback under the same id (another startedAt); the entry is then forgotten.
+ */
+export function preBootLastSeenAt(session: Pick<ActiveSession, "id" | "startedAt" | "lastSeenAt">): Date | undefined {
+  const entry = preBootAnchors.rows.get(session.id);
+  if (!entry) return undefined;
+  if (
+    preBootAnchors.anchorMs === null
+    || session.lastSeenAt.getTime() !== preBootAnchors.anchorMs
+    || session.startedAt.getTime() !== entry.startedAtMs
+  ) {
+    preBootAnchors.rows.delete(session.id);
+    return undefined;
+  }
+  return entry.lastSeenAt;
+}
+
 // On the FIRST reconcile after this process started, bump lastSeenAt = now for
 // every ActiveSession row so the absence grace (SESSION_ABSENCE_GRACE_MS) and
 // cleanupStaleSessions are measured from boot, not from the last poll before
@@ -468,9 +526,7 @@ const reanchorMemo = processSingleton<{ promise: Promise<void> | null }>(
  * bootstrap would abort the connect so the stream never opened at all.
  */
 export async function reanchorActiveSessionsOnBoot(): Promise<boolean> {
-  const inFlight = (reanchorMemo.promise ??= prisma.activeSession
-    .updateMany({ data: { lastSeenAt: new Date() } })
-    .then(() => undefined));
+  const inFlight = (reanchorMemo.promise ??= reanchorAndRemember());
   try {
     await inFlight;
     return true;
@@ -489,7 +545,8 @@ export const STALE_BATCH_MAX = 500;
 
 // Safety net beneath the absence grace: finalize any ActiveSession whose
 // lastSeenAt is older than maxAgeMinutes (no final tick — a stale row has no
-// signal it was still playing).
+// signal it was still playing). A row not seen since the boot re-anchor records
+// its pre-boot lastSeenAt as the stop (recordCompletedSession, preBootLastSeenAt).
 export async function cleanupStaleSessions(maxAgeMinutes: number): Promise<void> {
   const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000);
   // At most STALE_BATCH_MAX a call: a backlog finishes on the next run (finalized rows leave the set).

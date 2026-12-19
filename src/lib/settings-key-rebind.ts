@@ -31,3 +31,29 @@ export function storedKeyWouldMoveServers(
   if (before === null || after === null) return true;
   return before !== after;
 }
+
+// The SMTP twin: `smtpHost` is a bare host name, not a URL, and the stored
+// password (with the stored username) would AUTH against whatever host is
+// saved next — the test email included. Host names compare case-insensitively
+// and without a trailing root dot; a port change keeps the password.
+function normalizeHost(host: string): string {
+  let h = host.trim().toLowerCase();
+  while (h.endsWith(".")) h = h.slice(0, -1);
+  return h;
+}
+
+/**
+ * True when the submitted host is a different server than the stored one, a
+ * password is stored, and no new password was submitted, so the stored
+ * password would follow the host to the new server.
+ */
+export function storedSecretWouldMoveHosts(
+  storedHost: string | undefined,
+  submittedHost: string | undefined,
+  storedSecret: string | undefined,
+  submittedSecret: string | undefined,
+): boolean {
+  if (!submittedHost || submittedSecret || !storedSecret) return false;
+  if (!storedHost) return true;
+  return normalizeHost(storedHost) !== normalizeHost(submittedHost);
+}

@@ -341,7 +341,9 @@ export async function readSseFrames(
 
 // The bootstrap absence sweep's finalize: absent past the grace, so no final
 // tick and stoppedAt = lastSeenAt (see the poller's absence sweep) — the gap
-// since lastSeenAt is not playtime. Each ledger mark goes AFTER its
+// since lastSeenAt is not playtime (a row not seen since the boot re-anchor
+// records its pre-boot lastSeenAt — recordCompletedSession's preBootLastSeenAt
+// — so an outage isn't counted as pause). Each ledger mark goes AFTER its
 // PlayHistory write commits (guardrail 27): a failed record must not
 // ledger-lock the sessionKey for an hour with no history row — it stays
 // un-finalized so the next poll re-creates the row and retries.

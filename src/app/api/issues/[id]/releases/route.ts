@@ -208,8 +208,8 @@ async function grabPickedRelease(
     else forgetReleaseHandle(handle);
     // The arr's own refusals say what to do: search again (its 30-minute
     // search cache no longer has the release) or why the indexer or client
-    // refused it (masked).
-    const refused = grabRefusalResponse(err, service === "radarr" ? "Radarr" : "Sonarr", t);
+    // refused it (scrubbed for a delegate reader: guardrail 5g).
+    const refused = grabRefusalResponse(err, service === "radarr" ? "Radarr" : "Sonarr", t, { audience: "delegate", privateValues: [picked.title] });
     if (refused) return refused;
     // Detail to the log, translated generic to the client (see the GET catch).
     console.error("[releases] Grab failed:", arrErrorMessage(err));

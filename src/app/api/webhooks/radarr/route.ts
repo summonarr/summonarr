@@ -137,21 +137,79 @@ async function handleMovieDownload(tmdbId: number, arrInstance: string): Promise
   // the request but does NOT prove the named title was actually downloaded: anyone
   // who learns the secret (or any process that can replay a captured request) could
   // POST a forged Download event for an arbitrary tmdbId and flip an APPROVED
-  // request straight to AVAILABLE for a movie Radarr never grabbed. To close that,
-  // verify the title against Radarr's own authoritative API before changing any
-  // status. Tri-state result: `false` = Radarr is reachable and confirms there is
-  // NO file, so we SKIP the flip (this is the forgery case we reject); `true` =
-  // confirmed downloaded, proceed; `null` = we couldn't determine it (the firing
-  // instance isn't configured, or Radarr is unreachable) so we proceed optimistically
-  // and let the periodic library sync reconcile availability later. Proceeding on
-  // null is safe against forgery because an attacker cannot force a null result
-  // without first breaking the operator's own Radarr connectivity.
+  // request straight to AVAILABLE for a movie Radarr never grabbed. So Radarr's
+  // own API is asked before any status changes. Tri-state, as on the Sonarr twin:
+  //   • true  → confirmed downloaded: flip now.
+  //   • false → Radarr answers and reports no file: the forgery shape, refused.
+  //   • null  → unverifiable (the firing instance isn't configured, or Radarr is
+  //             unreachable). This used to flip OPTIMISTICALLY, and a null CAN be
+  //             induced: a secret is all an instance needs to accept a delivery,
+  //             so one that holds a secret but has no connection settings answers
+  //             null for every tmdbId. Now it DEFERS (guardrail 14a's rule for the
+  //             webhook): nothing is written here, the after() task re-asks
+  //             Radarr once the library scan has settled and flips only on a
+  //             confirmed file, and failing that the periodic sync reconciles.
+  // The manual-interaction marker and the issue-grab claim still run on null
+  // (only the refused shape returns first): the claim asks Radarr itself for a
+  // file newer than the grab, so an unanswered check claims nothing.
   const downloaded = await isMovieDownloadedInRadarr(tmdbId, arrInstance);
   if (downloaded === false) {
     console.warn("[webhook/radarr] Download event for tmdbId=%s not confirmed downloaded in Radarr; skipping status flip.", sanitizeForLog(tmdbId));
     return NextResponse.json({ ok: true, skipped: true, reason: "not_downloaded" });
   }
 
+  const marked = downloaded === true ? await flipConfirmedMovie(tmdbId, arrInstance) : 0;
+
+  // Placed after the downloaded===false early return so a refuted forgery never
+  // clears the manual-interaction marker.
+  clearManualInteractionMarkers([manualInteractionMarkerKey("radarr", arrInstance, tmdbId)]);
+
+  // arrInstance-scoped: one instance's Download must not claim (and notify off)
+  // a grab that was fired at a sibling instance. A RESOLVED issue's grab is never
+  // claimed: a replacement that found nothing would otherwise be announced by an
+  // unrelated import months later (CLAIMABLE_GRAB_ISSUE). The claim itself (and
+  // the push it queues) is shared with the Sonarr twin, and it asks Radarr for a
+  // file newer than the grab first — on the unverifiable verdict too: an
+  // unanswered check claims nothing, and those grabs are tried once more after
+  // the library scan.
+  const candidateGrabs = await prisma.issueGrab.findMany({
+    where: { tmdbId, mediaType: "MOVIE", arrInstance, issue: CLAIMABLE_GRAB_ISSUE },
+  });
+  const unverifiedGrabs = await claimCompletedGrabs(candidateGrabs, "radarr", { arrInstance });
+
+  // Deferred work runs after the response is sent; library scan and notification can be slow
+  after(async () => {
+    await scheduleLibraryScan("movie", tmdbId, arrInstance);
+    await retryUnverifiedGrabs(unverifiedGrabs, "radarr", { arrInstance });
+    if (downloaded === null) {
+      // The scan above already waited for Radarr's queue to drain (or gave up
+      // after its retries), so a transient failure has had a real window to
+      // clear. One re-check; still unconfirmed → the periodic sync reconciles.
+      try {
+        if ((await isMovieDownloadedInRadarr(tmdbId, arrInstance)) !== true) return;
+        await flipConfirmedMovie(tmdbId, arrInstance);
+      } catch (err) {
+        console.warn("[webhook/radarr] deferred verification failed:", err instanceof Error ? err.message : err);
+        return;
+      }
+    }
+    await notifyAvailableAfterImport({
+      where: { tmdbId, mediaType: "MOVIE", arrInstance },
+      kind: "movie",
+      tmdbIdForCheck: tmdbId,
+      logScope: "webhook/radarr",
+    });
+  });
+
+  if (downloaded === null) return NextResponse.json({ ok: true, deferred: true, reason: "unverified" });
+  return NextResponse.json({ ok: true, marked });
+}
+
+// Radarr CONFIRMED the file: flip the instance's APPROVED requests for the movie
+// and move it from wanted to available in the cache. Never called on an
+// unverifiable verdict — a forged payload would otherwise make re-requests of
+// the title read "already available". Returns how many requests flipped.
+async function flipConfirmedMovie(tmdbId: number, arrInstance: string): Promise<number> {
   // Advisory lock 1001,1 prevents a concurrent Radarr sync from overwriting the wanted table mid-transaction
   const marked = await prisma.$transaction(async (tx) => {
     await lockArrCacheInTx(tx, "radarr");
@@ -167,48 +225,14 @@ async function handleMovieDownload(tmdbId: number, arrInstance: string): Promise
       data: { status: "AVAILABLE", availableAt: new Date(), pendingNotifyAt: null },
     });
     await tx.radarrWantedItem.deleteMany({ where: { tmdbId, arrInstance } });
-    // Radarr CONFIRMED the file (never on the unverifiable null path — a forged
-    // payload would otherwise make re-requests of the title read "already
-    // available"): the movie is available on this instance now, not absent from
-    // both caches until the next sync.
-    if (downloaded === true) {
-      await tx.radarrAvailableItem.createMany({ data: [{ tmdbId, arrInstance }], skipDuplicates: true });
-    }
+    // The movie is available on this instance now, not absent from both caches
+    // until the next sync.
+    await tx.radarrAvailableItem.createMany({ data: [{ tmdbId, arrInstance }], skipDuplicates: true });
     return updated.count;
   }, { timeout: BATCH_TX_TIMEOUT });
 
   if (marked > 0) {
     void clearDeletionVotesForTmdbs([{ tmdbId, mediaType: "MOVIE" }]);
   }
-
-  // Placed after the downloaded===false early return so a refuted forgery never
-  // clears the manual-interaction marker.
-  clearManualInteractionMarkers([manualInteractionMarkerKey("radarr", arrInstance, tmdbId)]);
-
-  // arrInstance-scoped: one instance's Download must not claim (and notify off)
-  // a grab that was fired at a sibling instance. A RESOLVED issue's grab is never
-  // claimed: a replacement that found nothing would otherwise be announced by an
-  // unrelated import months later (CLAIMABLE_GRAB_ISSUE). The claim itself (and
-  // the push it queues) is shared with the Sonarr twin, and it asks Radarr for a
-  // file newer than the grab first — on the unverifiable verdict too, where
-  // the flip above went ahead: an unanswered check claims nothing, and those
-  // grabs are tried once more after the library scan.
-  const candidateGrabs = await prisma.issueGrab.findMany({
-    where: { tmdbId, mediaType: "MOVIE", arrInstance, issue: CLAIMABLE_GRAB_ISSUE },
-  });
-  const unverifiedGrabs = await claimCompletedGrabs(candidateGrabs, "radarr", { arrInstance });
-
-  // Deferred work runs after the response is sent; library scan and notification can be slow
-  after(async () => {
-    await scheduleLibraryScan("movie", tmdbId, arrInstance);
-    await retryUnverifiedGrabs(unverifiedGrabs, "radarr", { arrInstance });
-    await notifyAvailableAfterImport({
-      where: { tmdbId, mediaType: "MOVIE", arrInstance },
-      kind: "movie",
-      tmdbIdForCheck: tmdbId,
-      logScope: "webhook/radarr",
-    });
-  });
-
-  return NextResponse.json({ ok: true, marked });
+  return marked;
 }

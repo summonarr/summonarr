@@ -235,7 +235,8 @@ export const POST = withPermission(Permission.MANAGE_REQUESTS)(async (req, { par
     if (!progress.sent) releaseReleaseHandle(handle);
     else if (grabDefinitelyRefused(err)) releaseReleaseHandle(handle);
     else forgetReleaseHandle(handle);
-    const refused = grabRefusalResponse(err, service === "radarr" ? "Radarr" : "Sonarr", t);
+    // MANAGE_REQUESTS delegates read this: the arr's reason is scrubbed (guardrail 5g).
+    const refused = grabRefusalResponse(err, service === "radarr" ? "Radarr" : "Sonarr", t, { audience: "delegate", privateValues: [picked.title] });
     if (refused) return refused;
     return arrFailure(err, t, service, "grab");
   }

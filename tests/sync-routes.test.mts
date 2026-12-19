@@ -169,11 +169,21 @@ function existingRowsFor(store: Map<string, number[]>, args: FindManyByTmdbArgs)
 // Empty by default: no stored row holds an incoming copy.
 type StoredJellyfinRow = { tmdbId: number; mediaType: string; serverInstance: string; jellyfinItemId: string | null; jellyfinItemIds: string[] };
 const storedJellyfinRows: StoredJellyfinRow[] = [];
+// The Plex twin: rows the recentOnly write reads inside its transaction (the
+// rows whose canonical ratingKey an incoming row carries). Empty by default.
+type StoredPlexRow = { tmdbId: number; mediaType: string; serverInstance: string; plexRatingKey: string | null; plexRatingKeys: string[] };
+const storedPlexRows: StoredPlexRow[] = [];
 
 function recordingDelegate(rec: TxRecord, model: string) {
   return {
-    findMany: async (args: { where: { serverInstance?: string; jellyfinItemId?: { in: string[] } } }) => {
+    findMany: async (args: { where: { serverInstance?: string; jellyfinItemId?: { in: string[] }; plexRatingKey?: { in: string[] } } }) => {
       rec.ops.push({ model, method: "findMany", args });
+      if (model === "plexLibraryItem") {
+        const keys = args.where.plexRatingKey?.in ?? [];
+        return storedPlexRows
+          .filter((r) => r.serverInstance === args.where.serverInstance && r.plexRatingKey !== null && keys.includes(r.plexRatingKey))
+          .map(({ tmdbId, mediaType, plexRatingKey, plexRatingKeys }) => ({ tmdbId, mediaType, plexRatingKey, plexRatingKeys }));
+      }
       if (model !== "jellyfinLibraryItem") return [];
       const ids = args.where.jellyfinItemId?.in ?? [];
       return storedJellyfinRows
@@ -183,6 +193,10 @@ function recordingDelegate(rec: TxRecord, model: string) {
     deleteMany: async (args?: unknown) => {
       rec.ops.push({ model, method: "deleteMany", args: args ?? null });
       return { count: 0 };
+    },
+    updateMany: async (args: unknown) => {
+      rec.ops.push({ model, method: "updateMany", args });
+      return { count: 1 };
     },
     createMany: async (args: { data: unknown[]; skipDuplicates?: boolean }) => {
       rec.ops.push({ model, method: "createMany", args });
@@ -618,6 +632,7 @@ beforeEach(() => {
   plexRowsUnderLegacyKeys = 0;
   existingJellyfinByType.clear();
   storedJellyfinRows.length = 0;
+  storedPlexRows.length = 0;
   plexFindManyWheres.length = 0;
   failCreateManyOn = null;
   failSwapOnTables.clear();
@@ -795,12 +810,59 @@ test("plex bodyless POST is recentOnly: /recentlyAdded fetch, insert-only of NEW
   // integers, so a named instance can legitimately hold the same key for a
   // different title). Any wholesale (mediaType-scoped or unscoped) deleteMany
   // here is the library-nuking bug the guardrail exists to prevent.
-  const deletes = opsFor("plexLibraryItem", "deleteMany");
+  // With no stored row holding an incoming key, there is nothing to clear: the
+  // holders read is the only statement, scoped to the batch's keys and instance.
   assert.deepEqual(
-    deletes.map((d) => d.args),
-    [{ where: { serverInstance: "", plexRatingKey: { in: ["rk604"] } } }],
+    opsFor("plexLibraryItem", "findMany").filter((o) => (o.args as { select?: { plexRatingKeys?: boolean } }).select?.plexRatingKeys).map((o) => o.args),
+    [{
+      where: { serverInstance: "", plexRatingKey: { in: ["rk604"] } },
+      select: { tmdbId: true, mediaType: true, plexRatingKey: true, plexRatingKeys: true },
+    }],
+  );
+  assert.deepEqual(
+    opsFor("plexLibraryItem", "deleteMany"),
+    [],
     "guardrail 13 violated: the Plex recentOnly path may only clear stale mappings for the " +
       "incoming batch's ratingKeys (default instance only) — any other deleteMany nukes the library when the window is empty",
+  );
+});
+
+test("plex recentOnly clears a RE-IDENTIFIED mapping by every copy (guardrail 37c): a row keeping another copy is narrowed, never deleted", async () => {
+  configurePlex();
+  respond = plexMovieResponder([PLEX_ITEM_FULL, PLEX_ITEM_MIN]); // rk603 → 603, rk604 → 604
+  storedPlexRows.push(
+    // Its only copy now arrives as 604: the old title is gone from this server.
+    { tmdbId: 900, mediaType: "MOVIE", serverInstance: "", plexRatingKey: "rk604", plexRatingKeys: ["rk604"] },
+    // A legacy row (no copies recorded): its canonical key is its only key.
+    { tmdbId: 903, mediaType: "MOVIE", serverInstance: "", plexRatingKey: "rk603", plexRatingKeys: [] },
+    // Its canonical copy moved, but a second copy (another section) is still 901.
+    { tmdbId: 901, mediaType: "MOVIE", serverInstance: "", plexRatingKey: "rk603", plexRatingKeys: ["rk603", "rk-901-4k"] },
+    // Another server's row is never read (ratingKeys are server-local).
+    { tmdbId: 902, mediaType: "MOVIE", serverInstance: "remote", plexRatingKey: "rk604", plexRatingKeys: ["rk604"] },
+  );
+
+  const res = await postPlexSync(plexReq({ headers: AS_CRON })); // no body ⇒ recentOnly
+  assert.equal(res.status, 200);
+  await settleFireAndForget();
+
+  const tx = libraryTx("plexLibraryItem");
+  assert.deepEqual(
+    tx.ops.map((o) => `${o.model}.${o.method}`),
+    ["$executeRaw.raw", "plexLibraryItem.findMany", "plexLibraryItem.deleteMany", "plexLibraryItem.updateMany", "plexLibraryItem.createMany"],
+    "lock first, then the read, the clear, the narrowing and the insert — one statement at a time in ONE transaction",
+  );
+  assert.deepEqual(
+    opsFor("plexLibraryItem", "deleteMany").map((o) => o.args),
+    [{ where: { serverInstance: "", OR: [{ tmdbId: 900, mediaType: "MOVIE" }, { tmdbId: 903, mediaType: "MOVIE" }] } }],
+    "only the rows whose every copy was re-identified, scoped to this server",
+  );
+  assert.deepEqual(
+    opsFor("plexLibraryItem", "updateMany").map((o) => o.args),
+    [{
+      where: { serverInstance: "", tmdbId: 901, mediaType: "MOVIE" },
+      data: { plexRatingKey: "rk-901-4k", plexRatingKeys: ["rk-901-4k"], filePath: null },
+    }],
+    "the row keeping a copy loses only the moved key and falls back to its next copy",
   );
 });
 

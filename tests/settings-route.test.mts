@@ -1469,6 +1469,53 @@ test("PATCH: the email test runs against the SUBMITTED settings, not the stored 
   assert.equal(upsertCalls.length, 0);
 });
 
+test("PATCH: a stored SMTP password never follows the host to another server", async () => {
+  settings.set("smtpHost", "smtp.old.example");
+  settings.set("smtpUser", "mailer");
+  settings.set("smtpPassword", "stored-smtp-password");
+  settings.set("smtpPort", "587");
+  const admin = await mintSession("ADMIN", "admin@example.com");
+
+  // A new host alone is refused before any test email or write.
+  const moved = await patchLater({ emailBackend: "smtp", smtpHost: "169.254.169.254" }, admin.header);
+  assert.equal(moved.status, 400);
+  const body = (await moved.json()) as { error: string; smtpError: string };
+  assert.equal(body.error, "Enter the API key again when you change the server address.");
+  assert.equal(body.smtpError, body.error, "the email form reads smtpError");
+  assert.equal(settings.get("smtpHost"), "smtp.old.example");
+  assert.equal(upsertCalls.length, 0);
+
+  // The same host resent is no move: the request reaches the email test
+  // (refused by email.ts's link-local policy, so 422, never 400).
+  settings.set("smtpHost", "169.254.1.1");
+  const same = await patchLater({ emailBackend: "smtp", smtpHost: "169.254.1.1" }, admin.header);
+  assert.equal(same.status, 422);
+
+  // A new host WITH a new password goes on to the test email.
+  const withPassword = await patchLater(
+    { emailBackend: "smtp", smtpHost: "169.254.169.254", smtpPassword: "new-password" },
+    admin.header,
+  );
+  assert.equal(withPassword.status, 422);
+  assert.match(((await withPassword.json()) as { smtpError: string }).smtpError, /169\.254\.169\.254/);
+
+  // No stored password: a host change has nothing to carry.
+  settings.delete("smtpPassword");
+  const noSecret = await patchLater({ emailBackend: "smtp", smtpHost: "169.254.169.254" }, admin.header);
+  assert.equal(noSecret.status, 422);
+  assert.equal(upsertCalls.length, 0);
+});
+
+test("storedSecretWouldMoveHosts: host names compare without case or a root dot", async () => {
+  const { storedSecretWouldMoveHosts } = await import("../src/lib/settings-key-rebind.ts");
+  assert.equal(storedSecretWouldMoveHosts("smtp.example.com", "SMTP.Example.com.", "pw", undefined), false);
+  assert.equal(storedSecretWouldMoveHosts("smtp.example.com", "smtp.other.com", "pw", undefined), true);
+  assert.equal(storedSecretWouldMoveHosts("smtp.example.com", "smtp.other.com", "pw", "new"), false);
+  assert.equal(storedSecretWouldMoveHosts("smtp.example.com", "smtp.other.com", undefined, undefined), false);
+  assert.equal(storedSecretWouldMoveHosts(undefined, "smtp.other.com", "pw", undefined), true);
+  assert.equal(storedSecretWouldMoveHosts("smtp.example.com", undefined, "pw", undefined), false);
+});
+
 // ════════════════════════════════════════════════════════════════════════════
 // PATCH — the statistics time zone (stats-time-zone.ts)
 // ════════════════════════════════════════════════════════════════════════════
@@ -1532,6 +1579,26 @@ test("PATCH: a play-history setting save applies at once (no 15s stale settings 
   settings.set("playHistoryArcGapDays", "30"); // written behind the memo's back
   assert.equal((await patchLater({ siteTitle: "Elsewhere" }, admin.header)).status, 200);
   assert.equal(await getArcGapDays(), 14, "an unrelated save keeps the memo");
+});
+
+test("PATCH: a play-history setting save drops the memoized statistics and /popular rankings (guardrail 19b)", async () => {
+  const { currentActivityGeneration, popularCache } = await import("../src/lib/play-history-cache.ts");
+  const admin = await mintSession("ADMIN");
+  // A ranking computed under the old threshold, still inside its 5-minute TTL.
+  popularCache.set("movie:plays", { data: [] as never, expiresAt: Date.now() + 5 * 60_000 });
+  const before = currentActivityGeneration();
+
+  assert.equal((await patchLater({ playHistoryWatchedThreshold: "65" }, admin.header)).status, 200);
+  assert.ok(currentActivityGeneration() > before, "the generation moves, so in-flight aggregates are not stored");
+  assert.equal(popularCache.size, 0, "/popular's ranking under the old threshold is gone");
+
+  // An unrelated save leaves the aggregates alone.
+  popularCache.set("movie:plays", { data: [] as never, expiresAt: Date.now() + 5 * 60_000 });
+  const after = currentActivityGeneration();
+  assert.equal((await patchLater({ siteTitle: "Unrelated" }, admin.header)).status, 200);
+  assert.equal(currentActivityGeneration(), after);
+  assert.equal(popularCache.size, 1);
+  popularCache.clear();
 });
 
 test("PATCH: a failed connection test is logged with its cause; the answer keeps the fixed message", async () => {

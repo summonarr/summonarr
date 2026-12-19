@@ -26,8 +26,8 @@
 //  - Event handling: Download flips APPROVED→AVAILABLE (one UPDATE covers both
 //    availableAt branches, pendingNotifyAt cleared, PENDING/DECLINED untouched) under the
 //    per-service advisory lock; the payload's id is verified against the arr's
-//    own API first. Radarr is tri-state (false → flip refused, true/null →
-//    proceed). Sonarr (guardrail 14a) flips ONLY on a confirmed-COMPLETE series
+//    own API first. Radarr is tri-state (false → flip refused, true → flip,
+//    null → DEFER: nothing written, re-verified after the scan). Sonarr (guardrail 14a) flips ONLY on a confirmed-COMPLETE series
 //    — every aired regular-season episode on disk, specials excluded — answers
 //    an in-progress import with {skipped, reason:"incomplete"} while still
 //    scheduling the library scan, refuses the forgery shapes (absent /
@@ -91,8 +91,8 @@ delete process.env.TMDB_READ_TOKEN;
   AsyncLocalStorage;
 
 // Scripted fetch: by default every call fails. The arr verify helpers catch
-// that, warn, and return null ("can't tell"). Radarr then goes ahead with the
-// flip; Sonarr defers it (guardrail 14a). Tests that need a real verify
+// that, warn, and return null ("can't tell"). Both Radarr and Sonarr then
+// defer the flip (guardrail 14a). Tests that need a real verify
 // answer install their own handler.
 type FetchCall = { url: string; init: RequestInit | undefined };
 const fetchCalls: FetchCall[] = [];
@@ -579,7 +579,7 @@ const SONARR_SECRET = "sonarr-default-secret";
 const SONARR_ANIME_SECRET = "sonarr-anime-secret";
 
 // Radarr: default (secret only — connection unconfigured, so the Download
-// verify is indeterminate → optimistic), a CONFIGURED legacy 4K instance
+// verify is indeterminate → deferred, nothing written), a CONFIGURED legacy 4K instance
 // (loopback IP literal: admin-mode SSRF allows it with no DNS), and a
 // registry-defined named instance "anime" (secret only). Sonarr: default +
 // "anime" via the registry, neither connection configured (named registry
@@ -837,6 +837,7 @@ test("radarr: legacy shared webhookSecret authenticates the DEFAULT instance onl
   settings.set("webhookSecret", "legacy-shared-secret");
   const defaultRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "anime" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { res, body } = await post(
     radarrPOST,
@@ -855,6 +856,7 @@ test("radarr: equal-secret collision (misconfig) resolves to the default instanc
   settings.set(arrSettingKey("radarr", "anime", "WebhookSecret"), RADARR_SECRET);
   const defaultRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "anime" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { body } = await post(
     radarrPOST,
@@ -964,22 +966,77 @@ test("radarr 4k Download → deferred poll → fan-out: the outbound request.ava
   );
 });
 
-test("radarr anime Download (connection unconfigured): optimistic flip, still scoped to anime, no network", async () => {
+test("radarr anime Download (connection unconfigured, secret held): DEFERS — no flip, no wanted delete, no network", async () => {
+  // A secret is all an instance needs to accept a delivery, so an instance
+  // with no connection settings answers "can't tell" for EVERY tmdbId. Flipping
+  // on that let anyone holding its secret mark any APPROVED request available.
   const defaultRow = seedRequest({ tmdbId: 550, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 550, mediaType: "MOVIE", arrInstance: "anime" });
 
-  const { body } = await post(
+  const { res, body, tasks } = await post(
     radarrPOST,
     webhookReq("radarr", {
       token: RADARR_ANIME_SECRET,
       body: { eventType: "Download", movie: { tmdbId: 550, title: "Redline" } },
     }),
   );
-  assert.deepEqual(body, { ok: true, marked: 1 });
-  assert.equal(animeRow.status, "AVAILABLE");
+  assert.equal(res.status, 200);
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(animeRow.status, "APPROVED", "an unverifiable verdict never transitions a request");
   assert.equal(defaultRow.status, "APPROVED");
-  assert.deepEqual(radarrWantedDeletes, [{ tmdbId: 550, arrInstance: "anime" }]);
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, [], "the wanted cache is left to the next sync");
   assert.equal(fetchCalls.length, 0, "an unconfigured instance is indeterminate — no live check possible");
+  assert.equal(tasks.length, 1, "the library scan + deferred re-check is still scheduled");
+
+  // The deferred re-check is still unverifiable → still nothing written.
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const running = runTasks(tasks);
+    await drainMicrotasks();
+    mock.timers.tick(15_000);
+    await running;
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(animeRow.status, "APPROVED");
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, []);
+});
+
+test("radarr unverifiable Download: the deferred re-check flips once Radarr confirms the file", async () => {
+  settings.set(arrSettingKey("radarr", "", "Url"), "http://127.0.0.1:7880");
+  settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
+  const row = seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  // fetchHandler default: throws → unverifiable at delivery time.
+  const { body, tasks } = await post(
+    radarrPOST,
+    webhookReq("radarr", { token: RADARR_SECRET, body: { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } } }),
+  );
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(row.status, "APPROVED");
+
+  // Radarr answers by the time the scan settles.
+  fetchHandler = (raw) => {
+    const url = new URL(raw);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/v3/movie") return json([{ id: 31, tmdbId: 603, hasFile: true }]);
+    if (url.pathname === "/api/v3/queue") return json({ records: [], totalRecords: 0 });
+    throw new Error(`unexpected fetch ${raw}`);
+  };
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const running = runTasks(tasks);
+    await drainMicrotasks();
+    mock.timers.tick(15_000);
+    await running;
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(row.status, "AVAILABLE", "a CONFIRMED re-check flips");
+  assert.deepEqual(radarrWantedDeletes, [{ tmdbId: 603, arrInstance: "" }]);
 });
 
 test("radarr: the same body delivered to two instances is NOT a replay — the digest is keyed on the matched secret", async () => {
@@ -1000,6 +1057,7 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   const rePush = seedRequest({ tmdbId: 603, mediaType: "MOVIE", availableAt: new Date(1), pendingNotifyAt: new Date(2) });
   const pending = seedRequest({ tmdbId: 603, mediaType: "MOVIE", status: "PENDING" });
   const declined = seedRequest({ tmdbId: 603, mediaType: "MOVIE", status: "DECLINED" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { res, body, tasks } = await post(
     radarrPOST,
@@ -1071,7 +1129,7 @@ test("radarr forgery rejection: Radarr reports the movie has NO file → status 
   assert.ok(warns.some((w) => w.includes("not confirmed downloaded in Radarr")));
 });
 
-test("radarr verification indeterminate (Radarr unreachable) → proceeds optimistically", async () => {
+test("radarr verification indeterminate (Radarr unreachable) → deferred, nothing written", async () => {
   settings.set(arrSettingKey("radarr", "", "Url"), "http://127.0.0.1:7880");
   settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
   const row = seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
@@ -1084,8 +1142,10 @@ test("radarr verification indeterminate (Radarr unreachable) → proceeds optimi
       body: { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } },
     }),
   );
-  assert.deepEqual(body, { ok: true, marked: 1 });
-  assert.equal(row.status, "AVAILABLE", "null (unverifiable) proceeds; the periodic sync reconciles");
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(row.status, "APPROVED", "null (unverifiable) never transitions; the re-check or the periodic sync reconciles");
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, []);
   assert.ok(warns.some((w) => w.includes("[arr] isMovieDownloadedInRadarr failed:")));
 });
 
@@ -1209,6 +1269,7 @@ test("Health / HealthRestored reach the outbound channels as arr.health / arr.he
 
 test("radarr replay: an identical Download delivered twice → 409 with no double processing", async () => {
   seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
   const payload = { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } };
 
   const first = await post(radarrPOST, webhookReq("radarr", { token: RADARR_SECRET, body: payload }));
@@ -1225,6 +1286,7 @@ test("radarr replay: an identical Download delivered twice → 409 with no doubl
 
 test("radarr rollback: a handler failure clears the replay digest so the source-side retry can land", async () => {
   seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
   const payload = { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } };
 
   txError = new Error("db down");

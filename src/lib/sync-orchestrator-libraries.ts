@@ -6,11 +6,12 @@ import { resolvePlexLegacyGuidsDetailed, mergeResolvedLegacyItems, storedRowsLos
 import { getPlexConfig } from "./plex-config";
 import { buildSeriesItemIdIndex, getJellyfinSyncFolders, getJellyfinTmdbIds, getJellyfinTVEpisodes, type JellyfinLibraryItemData, type JellyfinTVEpisodeData } from "./jellyfin";
 import { getJellyfinConfig } from "./jellyfin-config";
-import { getSyncableMediaInstances, getMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
-import { plexSettingKey, jellyfinSettingKey, DEFAULT_MEDIA_INSTANCE } from "./media-instances";
+import { getSyncableMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
+import { plexSettingKey, jellyfinSettingKey } from "./media-instances";
 import { syncDownloadPolicies } from "./download-policy";
 import { patchPlexShowFilePaths, replacePlexLibraryForInstances, replaceJellyfinLibraryForInstances, type PlexLibraryRow, type JellyfinLibraryRow } from "./library-staging";
 import { replaceEpisodeCacheForSource } from "./episode-cache";
+import { unconfiguredNamedServerHoldsRows } from "./episode-cache-hold";
 import { withAdvisoryLock, DOWNLOAD_POLICIES_LOCK_ID } from "./advisory-lock";
 import { parseLibrarySelection, stampLibrarySyncSuccess } from "./library-resync";
 import { deduplicatePlexRowsByRatingKey } from "./plex-dedupe";
@@ -421,38 +422,6 @@ async function writePlexEpisodeCache(
 // episode fetch did too. Pure.
 function episodesCoverEveryServer(allEpisodesFetched: boolean, writableCount: number, fetchedCount: number): boolean {
   return allEpisodesFetched && writableCount === fetchedCount && writableCount > 0;
-}
-
-// TVEpisodeCache has no serverInstance column, so the whole-table rewrite also
-// replaces the episodes a REGISTERED-but-unconfigured named server contributed
-// (an admin mid-edit, a blanked token) — while its library rows are deliberately
-// kept (guardrail 35). Hold the rewrite while such a server still holds library
-// rows: its episodes stay until it is reconfigured or de-registered. The same
-// predicate as the demote veto (libraryCoverage); the synthesized default ("")
-// is excluded for the same reason. A failed read holds too — never rewrite on a
-// guess.
-async function unconfiguredNamedServerHoldsRows(source: "plex" | "jellyfin", writtenSlugs: readonly string[]): Promise<boolean> {
-  try {
-    const written = new Set(writtenSlugs);
-    const registered = await getMediaInstances(source);
-    const missing = registered.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !written.has(i.slug)).map((i) => i.slug);
-    if (missing.length === 0) return false;
-    const where = { serverInstance: { in: missing } };
-    const held = source === "plex"
-      ? await prisma.plexLibraryItem.findFirst({ where, select: { tmdbId: true } })
-      : await prisma.jellyfinLibraryItem.findFirst({ where, select: { tmdbId: true } });
-    if (!held) return false;
-    warnOnChange(
-      `episode-cache-held:${source}`,
-      missing.join(","),
-      `[sync] ${source} episode cache not rewritten: ${missing.length} registered server(s) are not configured but still hold library rows, ` +
-        "so their episodes would be wiped. Reconfigure or remove them to resume.",
-    );
-    return true;
-  } catch (err) {
-    console.warn(`[sync] ${source} episode cache held: could not read the registered servers:`, err instanceof Error ? err.message : String(err));
-    return true;
-  }
 }
 
 type JellyfinFetched = {
