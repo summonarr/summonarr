@@ -3327,3 +3327,107 @@ test("a Jellyfin fix-match run drops the cached Plex lists of the titles it move
   assert.equal((await open("111")).status, 200);
   assert.ok(fetchCalls.length > before, "the moved title's list is fetched fresh — it shows that title's Jellyfin path");
 });
+
+// ════════════════════════════════════════════════════════════════════════════
+// Episode re-cache after a TV title fix: ONE item's listing is the whole title's
+// only when the corrected row holds exactly that one copy (guardrails 37/37c).
+// TVEpisodeCache is keyed by (source, tmdbId) with no item key, so re-caching
+// one copy's episodes over a title that already had another copy wiped that
+// copy's seasons until the next full sync.
+// ════════════════════════════════════════════════════════════════════════════
+
+const episodeReads = (path: string) => fetchCalls.filter((c) => c.url.pathname === path).length;
+
+test("POST (plex, TV): a sole moved copy onto a new row re-caches that show's episodes", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001" });
+  respond = (url) => {
+    if (url.pathname === "/library/metadata/1001/allLeaves") return okJson({ MediaContainer: { Metadata: [] } });
+    return plexRemapResponder(PLEX_DEFAULT, "1001", 222)(url);
+  };
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  await flush();
+  assert.equal(episodeReads("/library/metadata/1001/allLeaves"), 1, "the one copy's episodes are the title's");
+});
+
+test("POST (plex, TV): a target row that already holds another copy is NOT re-cached from the moved copy alone", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001" });
+  // A correctly matched 5-season copy already holds the corrected title.
+  existingTargetRow = { plexRatingKey: "7777", plexRatingKeys: ["7777"], filePath: "/d/right-show" };
+  respond = (url) => {
+    if (url.pathname.endsWith("/allLeaves")) return okJson({ MediaContainer: { Metadata: [] } });
+    return plexRemapResponder(PLEX_DEFAULT, "1001", 222)(url);
+  };
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  await flush();
+  assert.equal(fetchCalls.filter((c) => c.url.pathname.endsWith("/allLeaves")).length, 0, "the episode cache is left to the next full sync");
+  assert.equal(opsOf("tVEpisodeCache.deleteMany").filter((o) => (o.args as { where: { tmdbId: number } }).where.tmdbId === 222).length, 0);
+});
+
+test("POST (plex, TV): two copies moved in one run are NOT re-cached from the canonical copy alone", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] });
+  const copies = plexCopiesResponder(PLEX_DEFAULT, ["1001", "1002"], 111, 222);
+  respond = (url, method) => {
+    if (url.pathname.endsWith("/allLeaves")) return okJson({ MediaContainer: { Metadata: [] } });
+    return copies(url, method);
+  };
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  await flush();
+  assert.equal(fetchCalls.filter((c) => c.url.pathname.endsWith("/allLeaves")).length, 0);
+});
+
+for (const existing of [false, true]) {
+  test(`POST (jellyfin, TV): ${existing ? "a target row holding another copy is NOT re-cached" : "a sole moved copy is re-cached"}`, async () => {
+    const a = await admin();
+    configureServers();
+    jellyfinRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", jellyfinItemId: "aaaaaaaa", jellyfinItemIds: ["aaaaaaaa"] });
+    if (existing) existingTargetRow = { jellyfinItemId: "cccccccc", jellyfinItemIds: ["cccccccc"], filePath: "/d/right-show" };
+    respond = (url) => {
+      if (url.pathname === "/Items" && url.searchParams.has("ParentId")) return okJson({ Items: [], TotalRecordCount: 0 });
+      return jellyfinRemapResponder(JF_DEFAULT, "aaaaaaaa", 222)(url);
+    };
+    const res = await fixMatch(postBody({ server: "jellyfin", tmdbId: 111, mediaType: "TV", correctTmdbId: 222 }, a.header), undefined);
+    assert.equal(res.status, 200);
+    await flush();
+    const listings = fetchCalls.filter((c) => c.url.pathname === "/Items" && c.url.searchParams.has("ParentId")).length;
+    assert.equal(listings, existing ? 0 : 1);
+  });
+}
+
+// A copy a legacy agent matched (com.plexapp.agents.imdb / thetvdb) carries no
+// TMDB id of its own; the sync resolved it to the old id. It is not shown to be
+// another title, so it must stay on the old row and count as not re-matched.
+test("POST (plex): a legacy-agent copy with no TMDB id stays on the OLD row and the result carries the partial warning", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] });
+  removedRow = { plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] };
+  const copies = plexCopiesResponder(PLEX_DEFAULT, ["1001", "1002"], 111, 222);
+  respond = (url, method) => {
+    if (url.pathname === "/library/metadata/1002") {
+      return okJson({ MediaContainer: { Metadata: [{ guid: "com.plexapp.agents.imdb://tt0111161?lang=en" }] } });
+    }
+    return copies(url, method);
+  };
+
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, canonicalGuid: "plex://movie/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  const body = await res.json() as { ok: boolean; warning?: string };
+  assert.ok(body.warning?.includes("1 of 2 copies"), `the legacy copy must be reported, got: ${JSON.stringify(body)}`);
+  assert.ok(!fetchCalls.some((c) => c.url.pathname.startsWith("/library/metadata/1002/")), "the legacy copy is never unmatched or rematched");
+  assert.equal(opsOf("plexLibraryItem.deleteMany").length, 0, "the old row survives while the legacy copy holds it");
+  assert.deepEqual(opsOf("plexLibraryItem.updateMany")[0]?.args, {
+    where: { tmdbId: 111, mediaType: "MOVIE", serverInstance: "" },
+    data: { plexRatingKey: "1002", plexRatingKeys: ["1002"], filePath: null },
+  });
+  const up = opsOf("plexLibraryItem.upsert")[0].args as { create: { plexRatingKeys: string[] } };
+  assert.deepEqual(up.create.plexRatingKeys, ["1001"]);
+});

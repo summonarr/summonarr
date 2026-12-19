@@ -154,6 +154,7 @@ const {
   apnsAlertsFor,
 } = await import("../src/lib/push.ts");
 const { translatorFor } = await import("../src/lib/i18n/server-locale.ts");
+const { Permission } = await import("../src/lib/permissions.ts");
 const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
 const { LOCALES } = await import("../src/lib/i18n/locales.ts");
 
@@ -1411,6 +1412,24 @@ test("sendAppUpdateNoticeToAllIos: every iOS device across users, {sent, failed}
   assert.equal(relayCalls[0].body.collapseId, "app_update");
 });
 
+// The admin who pressed Replace: an issue admin (MANAGE_ISSUES via the role
+// preset). notifyOnIssue is deliberately off — the grab push is theirs alone
+// and is not an opt-in issue notice.
+const GRAB_ADMIN: UserMeta = { role: "ISSUE_ADMIN", permissions: 0n, notifyOnIssue: false };
+
+test("grab-completed reaches only a MANAGE_ISSUES holder: a demoted admin's devices are skipped with an outcome that settles the row", async () => {
+  const data = { userId: "u-grab", title: "Dune", scope: "MOVIE", issueId: "iss-9" };
+  // Lost MANAGE_ISSUES (now a plain USER) but still has a device.
+  subRows = [iosSub("u-grab", "grab-demoted", { user: { role: "USER", permissions: 0n, notifyOnIssue: true } })];
+  const before = relayCalls.length;
+  assert.equal(await notifyAdminGrabCompletedPush(data), "skipped-no-subs");
+  assert.equal(relayCalls.length, before, "nothing is sent to an admin who lost MANAGE_ISSUES");
+
+  // A raw MANAGE_ISSUES grant on a USER role still qualifies.
+  subRows = [iosSub("u-grab", "grab-granted", { user: { role: "USER", permissions: Permission.MANAGE_ISSUES, notifyOnIssue: false } })];
+  assert.equal(await notifyAdminGrabCompletedPush(data), "delivered");
+});
+
 test("grab-completed outcome mapping: skipped-no-subs / delivered / rejected (a token-less iOS row is refused with zero network)", async () => {
   const data = { userId: "u-grab", title: "Dune Part Two", scope: "SEASON", seasonNumber: 2, issueId: "iss-7" };
 
@@ -1420,7 +1439,7 @@ test("grab-completed outcome mapping: skipped-no-subs / delivered / rejected (a 
   // One healthy device → delivered (any success wins), with the season-scoped
   // rich body observable through the E2E envelope.
   const device = makeDevice();
-  subRows = [iosSub("u-grab", "grab-ok", { e2e: device })];
+  subRows = [iosSub("u-grab", "grab-ok", { e2e: device, user: GRAB_ADMIN })];
   assert.equal(await notifyAdminGrabCompletedPush(data), "delivered");
   assert.equal(relayCalls.at(-1)?.body.collapseId, "grab_complete");
   // No u key: grab pushes carry no media deep link — the tap target is the
@@ -1432,7 +1451,7 @@ test("grab-completed outcome mapping: skipped-no-subs / delivered / rejected (a 
 
   // An iOS row with no deviceToken can never deliver: sendApns refuses before
   // any network call, and a refusal is not worth repeating (guardrail 14f).
-  const broken = iosSub("u-grab", "grab-broken");
+  const broken = iosSub("u-grab", "grab-broken", { user: GRAB_ADMIN });
   broken.deviceToken = null;
   subRows = [broken];
   const fetchesBefore = fetchUrls.length;
@@ -1444,7 +1463,7 @@ test("grab-completed: only a send worth repeating reads as failed — every devi
   const data = { userId: "u-grab", title: "Dune", scope: "MOVIE", issueId: "iss-8" };
 
   // The relay refuses the payload (400): the verdict repeats forever.
-  subRows = [iosSub("u-grab", "grab-400")];
+  subRows = [iosSub("u-grab", "grab-400", { user: GRAB_ADMIN })];
   relayRespond = () => jsonResponse({ ok: false, error: "bad payload" }, 400);
   assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
 
@@ -1456,13 +1475,13 @@ test("grab-completed: only a send worth repeating reads as failed — every devi
 
   // One refused device beside one that got no answer: still worth repeating.
   let n = 0;
-  subRows = [iosSub("u-grab", "grab-a"), iosSub("u-grab", "grab-b")];
+  subRows = [iosSub("u-grab", "grab-a", { user: GRAB_ADMIN }), iosSub("u-grab", "grab-b", { user: GRAB_ADMIN })];
   relayRespond = () => (n++ === 0 ? jsonResponse({ ok: false }, 400) : jsonResponse({ ok: false }, 502));
   assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
 
   // A device token that will not decrypt fails the same way every time.
   relayRespond = () => jsonResponse({ ok: true });
-  const corrupt = iosSub("u-grab", "grab-corrupt");
+  const corrupt = iosSub("u-grab", "grab-corrupt", { user: GRAB_ADMIN });
   corrupt.deviceToken = "enc:v1:not-a-real-ciphertext";
   subRows = [corrupt];
   const before = relayCalls.length;
@@ -1471,7 +1490,7 @@ test("grab-completed: only a send worth repeating reads as failed — every devi
 
   // Likewise a web subscription whose key material won't decrypt.
   seedWebPushKeys();
-  const web = webSub("u-grab", "grab-web-corrupt");
+  const web = webSub("u-grab", "grab-web-corrupt", { user: GRAB_ADMIN });
   web.auth = "enc:v1:not-a-real-ciphertext";
   subRows = [web];
   assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");

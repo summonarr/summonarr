@@ -2053,3 +2053,68 @@ test("a reply to a DEACTIVATED reporter still reaches the admin side and is sett
   assert.equal(opsOf("notification.create").length, 0, "the disabled reporter gets nothing");
   assert.equal(opsOf("outbox.deleteMany").length, 1, "nobody to wait for: settled");
 });
+
+// A claimed issue narrows the admin side to the claimer, but only while the
+// claimer can still hear it: nothing clears `claimedBy`, so a claimer since
+// disabled or stripped of MANAGE_ISSUES would leave every admin unaware. The
+// admin side's recipient read (user.findMany) carries the narrowing as its id
+// filter.
+function adminSideIdFilters(): unknown[] {
+  return opsOf("user.findMany").map((o) => (o.args as { where?: { id?: unknown } }).where?.id);
+}
+
+async function replyOnClaimedIssue(claimer: Partial<DbUser> | null, issueId: string): Promise<{ status: number; reporterId: string }> {
+  const reporter = await mintSession();
+  if (claimer) {
+    usersById.set(`claimer-${issueId}`, {
+      role: "ISSUE_ADMIN", permissions: 0n, mediaServer: null, sessionsRevokedAt: null,
+      passwordChangedAt: null, deactivatedAt: null, email: null, notificationEmail: null,
+      ...claimer,
+    });
+  }
+  issueRow = { id: issueId, status: "IN_PROGRESS", reportedBy: reporter.userId, title: "Prisoners", mediaType: "MOVIE", tmdbId: 146233, posterPath: null, issueType: "BAD_VIDEO", claimedBy: `claimer-${issueId}` };
+  ops.length = 0;
+  const res = await postMessage(reporter.token, issueId, { body: "still broken" });
+  for (let i = 0; i < 30; i++) await flushMicrotasks();
+  return { status: res.status, reporterId: reporter.userId };
+}
+
+test("a reply on an issue claimed by an active issue admin goes to the claimer alone", async () => {
+  const { status } = await replyOnClaimedIssue({}, "issue-cl-ok");
+  assert.equal(status, 201);
+  const filters = adminSideIdFilters();
+  assert.ok(filters.length > 0, "fixture sanity: an admin-side channel reads its recipients");
+  assert.ok(filters.every((f) => f === "claimer-issue-cl-ok"), JSON.stringify(filters));
+  assert.equal(opsOf("outbox.deleteMany").length, 1);
+});
+
+test("a reply on an issue whose claimer is DISABLED, DEMOTED or gone reaches every issue admin but the author", async () => {
+  for (const [claimer, id] of [
+    [{ deactivatedAt: new Date() }, "issue-cl-off"],
+    [{ role: "USER", permissions: 0n }, "issue-cl-demoted"],
+    [null, "issue-cl-gone"],
+  ] as const) {
+    const { status, reporterId } = await replyOnClaimedIssue(claimer, id);
+    assert.equal(status, 201);
+    const filters = adminSideIdFilters();
+    assert.ok(filters.length > 0, `${id}: an admin-side channel reads its recipients`);
+    assert.ok(filters.every((f) => JSON.stringify(f) === JSON.stringify({ not: reporterId })), `${id}: ${JSON.stringify(filters)}`);
+    assert.equal(opsOf("outbox.deleteMany").length, 1, `${id}: settled`);
+  }
+});
+
+test("a raw MANAGE_ISSUES grant keeps the claimer's restriction, and a failed claimer read sends nothing and stays owed", async () => {
+  const { status } = await replyOnClaimedIssue({ role: "USER", permissions: 1n << 3n }, "issue-cl-grant");
+  assert.equal(status, 201);
+  assert.ok(adminSideIdFilters().every((f) => f === "claimer-issue-cl-grant"));
+
+  userReadThrows.add("claimer-issue-cl-fail");
+  try {
+    const failed = await replyOnClaimedIssue({}, "issue-cl-fail");
+    assert.equal(failed.status, 201);
+    assert.equal(opsOf("user.findMany").length, 0, "no admin-side channel started");
+    assert.equal(opsOf("outbox.deleteMany").length, 0, "owed: the drain announces it again");
+  } finally {
+    userReadThrows.delete("claimer-issue-cl-fail");
+  }
+});

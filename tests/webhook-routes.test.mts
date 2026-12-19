@@ -533,8 +533,18 @@ shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => pushSubRow
 // notifiedAvailable CAS, replayed against the request store with the same
 // predicate the real statement carries (notifiedAvailable=false, and status =
 // AVAILABLE when the SQL asks for it) so only a genuine winner comes back.
+// The grab push's recipient read (push.ts permissionHolderSubscriptions: one
+// active user by id) answers the admin who pressed Replace as an ADMIN while
+// they have a seeded device, so a grab push is still sent.
 shadowPrismaModel(prisma, "user", {
-  findMany: async () => [],
+  findMany: async (args?: { where?: Record<string, unknown> }) => {
+    const where = args?.where ?? {};
+    const id = where.id;
+    if (typeof id === "string" && where.deactivatedAt === null && Object.keys(where).length === 2) {
+      return pushSubRows.some((s) => s.userId === id) ? [{ id, role: "ADMIN", permissions: 0n }] : [];
+    }
+    return [];
+  },
   findUnique: async () => null,
 });
 const notificationRows: Array<{ userId: string; type: string; tmdbId: number | null }> = [];

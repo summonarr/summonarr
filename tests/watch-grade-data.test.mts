@@ -385,14 +385,27 @@ shadowPrismaModel(prisma, "mediaRequest", {
 });
 
 shadowPrismaModel(prisma, "playHistory", {
-  // The earliest play per (source, server instance), as SQL GROUP BY.
-  groupBy: async (args: { by: string[]; where: { source: { in: string[] } }; _min: { startedAt: true } }) => {
+  // Two grouped reads, as SQL GROUP BY: the earliest play per (source, server
+  // instance), and which identities have any play at all.
+  groupBy: async (args: {
+    by: string[];
+    where: { source?: { in: string[] }; mediaServerUserId?: { in: string[] } };
+    _min?: { startedAt: true };
+  }) => {
+    if (args.by.length === 1 && args.by[0] === "mediaServerUserId") {
+      ops.push({ op: "playHistory.groupBy.identities", args });
+      assert.equal(args._min, undefined);
+      const ids = args.where.mediaServerUserId!.in;
+      return [...new Set(plays.map((p) => p.mediaServerUserId).filter((id) => ids.includes(id)))].map((id) => ({
+        mediaServerUserId: id,
+      }));
+    }
     ops.push({ op: "playHistory.groupBy", args });
     assert.deepEqual(args.by, ["source", "serverInstance"]);
     assert.deepEqual(args._min, { startedAt: true });
     const groups = new Map<string, { source: string; serverInstance: string; _min: { startedAt: Date | null } }>();
     for (const p of plays) {
-      if (!args.where.source.in.includes(p.source)) continue;
+      if (!args.where.source!.in.includes(p.source)) continue;
       const key = `${p.source}|${p.serverInstance}`;
       const g = groups.get(key);
       if (!g) groups.set(key, { source: p.source, serverInstance: p.serverInstance, _min: { startedAt: p.startedAt } });
@@ -720,29 +733,69 @@ test("coverage is per SERVER: a login only on a recently registered Plex server 
   assert.equal(opsOf("playHistory.groupBy").length, 1);
 });
 
-test("coverage per server: logins on an old AND a new server of one source start at the newer one; the tracking clamp still applies", async () => {
+test("coverage per server: within a source, the EARLIEST of the servers the user plays on; the tracking clamp still applies", async () => {
   historySince("plex", 400, "");
   historySince("plex", 50, "second");
   user("u", { plexUserId: "p-u" });
   msu("m-old", { source: "plex", serverInstance: "", sourceUserId: "p-u" });
   msu("m-new", { source: "plex", serverInstance: "second", sourceUserId: "p-u" });
+  play("m-old", { tmdbId: 2, mediaType: "MOVIE" }, 300);
+  play("m-new", { tmdbId: 3, mediaType: "MOVIE" }, 20);
   const beforeNew = request("u", 100);
   const afterNew = request("u", 40);
   let g = (await computeWatchGrades(["u"])).grades.get("u")!;
-  assert.equal(g.verdicts.find((v) => v.requestId === beforeNew.id)!.scoring, "untracked");
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeNew.id)!.scoring, "scored", "the old server was recording");
   assert.equal(g.verdicts.find((v) => v.requestId === afterNew.id)!.scoring, "scored");
 
-  // A login only on the OLD server is covered from the old server's start.
-  user("oldOnly", { plexUserId: "p-o" });
-  msu("m-o", { source: "plex", serverInstance: "", sourceUserId: "p-o" });
-  const oldReq = request("oldOnly", 100);
-  g = (await computeWatchGrades(["oldOnly"])).grades.get("oldOnly")!;
-  assert.equal(g.verdicts.find((v) => v.requestId === oldReq.id)!.scoring, "scored");
+  // A login the user never plays on doesn't stretch coverage back: plays only on
+  // the new server start at the new server, though a login on the old one exists.
+  user("newPlayer", { plexUserId: "p-n" });
+  msu("m-n-old", { source: "plex", serverInstance: "", sourceUserId: "p-n" });
+  msu("m-n-new", { source: "plex", serverInstance: "second", sourceUserId: "p-n" });
+  play("m-n-new", { tmdbId: 4, mediaType: "MOVIE" }, 20);
+  const newPlayerOld = request("newPlayer", 100);
+  g = (await computeWatchGrades(["newPlayer"])).grades.get("newPlayer")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === newPlayerOld.id)!.scoring, "untracked");
+
+  // With no play of their own anywhere, the user's linked servers decide — the
+  // earliest of them.
+  user("idle", { plexUserId: "p-i" });
+  msu("m-i-new", { source: "plex", serverInstance: "second", sourceUserId: "p-i" });
+  const idleOld = request("idle", 100);
+  g = (await computeWatchGrades(["idle"])).grades.get("idle")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === idleOld.id)!.scoring, "untracked", "only on the new server");
+  msu("m-i-old", { source: "plex", serverInstance: "", sourceUserId: "p-i" });
+  g = (await computeWatchGrades(["idle"])).grades.get("idle")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === idleOld.id)!.scoring, "scored", "also on the old server");
 
   // A Plex switch-on 10 days ago clamps every Plex server's start.
   setSettings({ ...TRACKING_ON, playHistoryPlexTrackedSince: daysAgo(10).toISOString() });
-  g = (await computeWatchGrades(["oldOnly"])).grades.get("oldOnly")!;
-  assert.equal(g.verdicts.find((v) => v.requestId === oldReq.id)!.scoring, "untracked");
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeNew.id)!.scoring, "untracked");
+});
+
+test("adding a second server doesn't wipe a user's graded history when they start playing there", async () => {
+  historySince("plex", 400, "");
+  user("u", { plexUserId: "p-u" });
+  msu("m-old", { source: "plex", serverInstance: "", sourceUserId: "p-u" });
+  play("m-old", { tmdbId: 2, mediaType: "MOVIE" }, 350);
+  const history = [request("u", 300), request("u", 200), request("u", 100)];
+  play("m-old", history[0], 290);
+  const graded = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of history) assert.equal(graded.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored");
+
+  // A second Plex server is registered; the user is linked there and plays on it.
+  msu("m-new", { source: "plex", serverInstance: "second", sourceUserId: "p-u" });
+  play("m-new", { tmdbId: 3, mediaType: "MOVIE" }, 10);
+  const after = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of history) {
+    assert.equal(after.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored", `${r.id} stays graded`);
+  }
+  assert.equal(after.summary.graded, graded.summary.graded);
+  assert.equal(after.summary.letter, graded.summary.letter);
+  // The played-identity read is one grouped query, alongside the one per-server read.
+  assert.equal(opsOf("playHistory.groupBy.identities").length, 2);
+  assert.equal(opsOf("playHistory.groupBy").length, 2);
 });
 
 test("coverage per server: an account known only by a subject (no row yet) falls back to the source's earliest start", async () => {

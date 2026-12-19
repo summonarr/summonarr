@@ -19,6 +19,7 @@ import {
 } from "@/lib/permissions";
 import { getMediaInstanceAccessLists, visibleInstancesFor } from "@/lib/media-visibility";
 import { mapLimit } from "@/lib/concurrency";
+import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclinedMany, restoreThread } from "@/lib/request-comment-carry";
 import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict, requesterLabel } from "@/lib/request-policy";
@@ -730,22 +731,29 @@ async function bulkQuotas(ctx: BulkContext, prepared: PreparedItem[]): Promise<Q
  * Clears delete-votes for the titles just requested — a request and a deletion
  * vote are contradictory, and the vote route already blocks the reverse
  * direction. On behalf, that includes the filer: they requested it too
- * (filedBy), so their vote must go with the target's. Detached; its own catch.
+ * (filedBy), so their vote must go with the target's. A title the delete takes
+ * back under the deletion threshold gets its threshold marker re-armed in the
+ * same transaction (rearmVoteAlertsBelowThreshold, the un-vote route's rule),
+ * so its next crossing alerts again. Detached; its own catch.
  */
 export function clearRequestedDeletionVotes(ctx: BulkContext, prepared: PreparedItem[]): void {
   const { session, isOnBehalf, targetUserId } = ctx;
   const pairs = prepared.map((p) => ({ tmdbId: p.tmdbId, mediaType: p.mediaType }));
+  if (pairs.length === 0) return;
   // .catch is required, not decorative: this is detached after the response is
   // sent, so an unhandled rejection (pool timeout under a concurrent sync) has no
   // request context to surface in and escapes as a process-level unhandledRejection.
-  void prisma.deletionVote
-    .deleteMany({
-      where: {
-        userId: { in: isOnBehalf ? [targetUserId, session.user.id] : [targetUserId] },
-        OR: pairs,
-      },
+  void prisma
+    .$transaction(async (tx) => {
+      const removed = await tx.deletionVote.deleteMany({
+        where: {
+          userId: { in: isOnBehalf ? [targetUserId, session.user.id] : [targetUserId] },
+          OR: pairs,
+        },
+      });
+      if (removed.count > 0) await rearmVoteAlertsBelowThreshold(tx, pairs);
     })
-    .catch((err) =>
+    .catch((err: unknown) =>
       console.error(
         `[requests/bulk] deletionVote cleanup failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       ),

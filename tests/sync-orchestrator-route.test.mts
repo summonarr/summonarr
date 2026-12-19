@@ -155,15 +155,18 @@ type ReqRow = {
   status: ReqStatus; notifiedAvailable: boolean;
   pendingNotifyAt: Date | null; availableAt: Date | null;
   qualityProfileId: number | null; createdAt: Date; lastArrPushAt: Date | null; tvdbId: number | null;
-  cleanedUpAt: Date | null;
+  cleanedUpAt: Date | null; approvedAt: Date | null;
 };
 const requests = new Map<string, ReqRow>();
+// An approval decision on a request (MediaRequest.approvedAt). A demoted
+// AVAILABLE row goes back to APPROVED only when its title carries one.
+const APPROVED_AT = new Date("2026-01-02T00:00:00.000Z");
 function seedRequest(r: Partial<ReqRow> & { id: string; tmdbId: number; mediaType: MediaType; requestedBy: string; status: ReqStatus }): void {
   requests.set(r.id, {
     arrInstance: "", title: `title-${r.id}`, posterPath: null, notifiedAvailable: false,
     pendingNotifyAt: null, availableAt: null, qualityProfileId: null,
     createdAt: new Date("2026-01-01T00:00:00.000Z"), lastArrPushAt: null, tvdbId: null,
-    cleanedUpAt: null,
+    cleanedUpAt: null, approvedAt: null,
     ...r,
   });
 }
@@ -174,6 +177,8 @@ type ReqWhere = {
   notifiedAvailable?: boolean;
   OR?: Array<{ lastArrPushAt?: null | { lte?: Date } }>;
   cleanedUpAt?: null;
+  tmdbId?: { in: number[] };
+  approvedAt?: { not: null };
 };
 function reqMatches(row: ReqRow, where: ReqWhere | undefined): boolean {
   if (!where) return true;
@@ -188,6 +193,8 @@ function reqMatches(row: ReqRow, where: ReqWhere | undefined): boolean {
   }
   if (where.notifiedAvailable !== undefined && row.notifiedAvailable !== where.notifiedAvailable) return false;
   if (where.cleanedUpAt === null && row.cleanedUpAt !== null) return false;
+  if (where.tmdbId?.in && !where.tmdbId.in.includes(row.tmdbId)) return false;
+  if (where.approvedAt && row.approvedAt === null) return false;
   if (where.OR) {
     const any = where.OR.some((c) => {
       if (c.lastArrPushAt === null) return row.lastArrPushAt === null;
@@ -2697,7 +2704,7 @@ test("demote: an AVAILABLE request reverts when its only holder is a restricted 
         : defaultResponder(url);
 
   seedUser("u-ungranted", {});
-  seedRequest({ id: "req-ungranted", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-ungranted", status: "AVAILABLE" });
+  seedRequest({ id: "req-ungranted", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-ungranted", status: "AVAILABLE", approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -2723,7 +2730,7 @@ test("demote: the SAME title stays AVAILABLE for a requester who holds the grant
         : defaultResponder(url);
 
   seedUser("u-granted", GRANT_PLEX_REMOTE);
-  seedRequest({ id: "req-granted", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-granted", status: "AVAILABLE" });
+  seedRequest({ id: "req-granted", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-granted", status: "AVAILABLE", approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -2748,7 +2755,7 @@ test("demote: a service with NOTHING configured must not look like an incomplete
         : defaultResponder(url);
 
   seedUser("u-nojf", {});
-  seedRequest({ id: "req-nojf", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-nojf", status: "AVAILABLE" });
+  seedRequest({ id: "req-nojf", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-nojf", status: "AVAILABLE", approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -2771,7 +2778,7 @@ test("demote: a NAMED-only Plex deployment still demotes — the synthesized def
   const remoteResponder = plexResponder([]); // the remote no longer holds it either
   respond = (url) => (url.origin === RADARR_ORIGIN ? radarr(url) : remoteResponder(url));
 
-  seedRequest({ id: "req-named-only", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-named", status: "AVAILABLE" });
+  seedRequest({ id: "req-named-only", tmdbId: 900, mediaType: "MOVIE", requestedBy: "u-named", status: "AVAILABLE", approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -3572,7 +3579,7 @@ test("cleanup counterpart: the SAME title without the stamp is demoted and then 
   // Without this the test above would also pass against a sync that never
   // demotes anything at all.
   cleanupScenario();
-  seedRequest({ id: "req-lost", tmdbId: 950, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true });
+  seedRequest({ id: "req-lost", tmdbId: 950, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -3584,7 +3591,7 @@ test("cleanup counterpart: the SAME title without the stamp is demoted and then 
 
 test("cleanup: the stamp is checked in the demote's CAS WHERE, so a stamp landing mid-run still wins", async () => {
   cleanupScenario();
-  seedRequest({ id: "req-race", tmdbId: 951, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true });
+  seedRequest({ id: "req-race", tmdbId: 951, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, approvedAt: APPROVED_AT });
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -3592,6 +3599,42 @@ test("cleanup: the stamp is checked in the demote's CAS WHERE, so a stamp landin
   const demote = mediaRequestUpdateManyCalls.find((c) => c.data.status === "APPROVED");
   assert.ok(demote, "the demote ran");
   assert.equal(demote.where?.cleanedUpAt, null, "the demote's where must carry cleanedUpAt: null");
+});
+
+// ── a never-approved request is demoted to PENDING, never APPROVED ──────────
+// The library passes flip PENDING rows to AVAILABLE too. Demoting such a row to
+// APPROVED when its file vanishes would let the next run's re-push download a
+// title no admin ever approved.
+
+test("demote: a request that was never approved goes back to PENDING and is never pushed to Radarr", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-unreviewed", tmdbId: 952, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, pendingNotifyAt: new Date() });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-unreviewed")?.status, "PENDING", "no approval ⇒ back to the review queue");
+  assert.equal(requests.get("req-unreviewed")?.pendingNotifyAt, null);
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(radarrAddAttempts().map((c) => c.url.pathname), [], "an unapproved title must never be pushed");
+  const pendingDemote = mediaRequestUpdateManyCalls.find((c) => c.data.status === "PENDING");
+  assert.equal(pendingDemote?.where?.cleanedUpAt, null, "the PENDING demote keeps the cleanup CAS");
+  assert.equal(pendingDemote?.where?.status, "AVAILABLE", "the PENDING demote keeps the status CAS");
+});
+
+test("demote: a mirror copy with no approval of its own follows its approved peer back to APPROVED", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-original", tmdbId: 953, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, approvedAt: APPROVED_AT });
+  seedRequest({ id: "req-mirror", tmdbId: 953, mediaType: "MOVIE", requestedBy: "u-other", status: "AVAILABLE", notifiedAvailable: true });
+  // An approval of the same tmdbId on ANOTHER instance does not cover this one.
+  seedRequest({ id: "req-4k-approved", tmdbId: 954, mediaType: "MOVIE", arrInstance: "4k", requestedBy: "u-other", status: "PENDING", approvedAt: APPROVED_AT });
+  seedRequest({ id: "req-hd-unreviewed", tmdbId: 954, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-original")?.status, "APPROVED");
+  assert.equal(requests.get("req-mirror")?.status, "APPROVED", "the peer's approval covers the title");
+  assert.equal(requests.get("req-hd-unreviewed")?.status, "PENDING", "another instance's approval is not this title's");
 });
 
 // ── the Sonarr hold when the Sonarr refresh THROWS ──────────────────────────

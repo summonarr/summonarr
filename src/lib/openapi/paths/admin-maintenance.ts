@@ -53,6 +53,36 @@ const LIBRARY_WARM_RESULT = {
   properties: LIBRARY_PREWARM_COUNTS,
 } satisfies OpenApiSchema;
 
+// What the MDBList prewarm answers (prewarmMdblistCache, src/lib/mdblist-prewarm.ts)
+// — POST /admin/mdblist-warm's 200 and, replayed, its background job's.
+const MDBLIST_WARM_RESULT = {
+  type: "object",
+  required: ["total", "fetched", "skipped", "failed", "purged"],
+  properties: {
+    total: { type: "integer" },
+    fetched: { type: "integer" },
+    skipped: { type: "integer" },
+    failed: { type: "integer" },
+    purged: { type: "integer" },
+    quotaExhausted: { type: "boolean", description: "Present when MDBList's limit (or the background reserve) stopped the run" },
+  },
+} satisfies OpenApiSchema;
+
+// What the OMDb prewarm answers (OmdbPrewarmResult, src/lib/omdb-prewarm.ts)
+// — POST /admin/omdb-warm's 200 and, replayed, its background job's.
+const OMDB_WARM_RESULT = {
+  type: "object",
+  required: ["total", "fetched", "notFound", "skipped", "failed"],
+  properties: {
+    total: { type: "integer" },
+    fetched: { type: "integer" },
+    notFound: { type: "integer", description: "Authoritative misses only (negative-cached); a transient failure counts in `failed`" },
+    skipped: { type: "integer" },
+    failed: { type: "integer" },
+    quotaExhausted: { type: "boolean", description: "Present when the OMDb quota lockout cut the run short" },
+  },
+} satisfies OpenApiSchema;
+
 // GET /admin/stats pieces (src/app/api/admin/stats/route.ts and
 // src/lib/admin-stats-data.ts / arr-stats.ts).
 const ADMIN_STATS_SERVER_BREAKDOWN = {
@@ -258,6 +288,75 @@ export const adminMaintenancePaths: OpenApiPaths = {
         "200": { description: "The prewarm result (counts and durations)", content: { "application/json": { schema: LIBRARY_WARM_RESULT } } },
         "202": jobAnswer("{ job } — `async: true`: the warm runs in the background", JOB_STARTED),
         "409": { description: "{ ok: false, error, retryAfter: 30 } — a library warm is already running (Retry-After: 30)" },
+        "413": tooLargeAnswer(1024),
+        "429": { description: "{ error, retryAfter } — within 5 minutes of the last warm (seconds until the next is allowed)" },
+        "500": { description: "{ error } — the warm failed; its cooldown claim is released" },
+      },
+    },
+  },
+  "/admin/mdblist-warm": {
+    get: {
+      tags: ["Admin – Stats"],
+      summary: "Poll a background MDBList warm (ADMIN)",
+      description: "The answer of a warm started with `async: true`, for the admin who started it.",
+      parameters: [
+        { name: "job", in: "query", required: true, schema: { type: "string", pattern: "^[0-9a-f]{32}$" }, description: "The job id from the POST's 202" },
+      ],
+      responses: {
+        "200": {
+          description: "The finished warm's own answer (any of the POST's statuses and bodies)",
+          content: { "application/json": { schema: MDBLIST_WARM_RESULT } },
+        },
+        "202": jobAnswer("Still running: { job, running: true }", JOB_RUNNING),
+        "404": { description: "{ error } — the job is unknown: expired, another admin's, or dropped by a restart" },
+      },
+    },
+    post: {
+      tags: ["Admin – Stats"],
+      summary: "Pre-warm the MDBList ratings cache (ADMIN)",
+      description: "Admin session only (a bare CRON_SECRET bearer is rejected; the cron twin is POST /cron/warm-mdblist). Takes the same advisory lock as that cron, and a 5-minute cooldown claimed inside the lock; `force: true` skips the cooldown check (and re-fetches fresh rows) but still starts a new 5-minute window. Audited CACHE_WARM. No body is the synchronous run; `{ async: true }` answers 202 `{ job }` at once — poll GET `?job=`. A forced and a plain warm are separate jobs.",
+      requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {
+        force: { type: "boolean", description: "Re-fetch every title and skip the cooldown check. Default: false" },
+        async: { type: "boolean", description: "Run as a background job: 202 { job }, poll GET ?job=. Default: synchronous" },
+      } } } } },
+      responses: {
+        "200": { description: "The prewarm result (counts)", content: { "application/json": { schema: MDBLIST_WARM_RESULT } } },
+        "202": jobAnswer("{ job } — `async: true`: the warm runs in the background", JOB_STARTED),
+        "409": { description: "{ ok: false, error, retryAfter: 30 } — an MDBList warm is already running (Retry-After: 30)" },
+        "413": tooLargeAnswer(8192),
+        "429": { description: "{ error, retryAfter } — within 5 minutes of the last warm (seconds until the next is allowed); never for `force: true`" },
+        "500": { description: "{ error } — the warm failed; its cooldown claim is released" },
+      },
+    },
+  },
+  "/admin/omdb-warm": {
+    get: {
+      tags: ["Admin – Stats"],
+      summary: "Poll a background OMDb warm (ADMIN)",
+      description: "The answer of a warm started with `async: true`, for the admin who started it.",
+      parameters: [
+        { name: "job", in: "query", required: true, schema: { type: "string", pattern: "^[0-9a-f]{32}$" }, description: "The job id from the POST's 202" },
+      ],
+      responses: {
+        "200": {
+          description: "The finished warm's own answer (any of the POST's statuses and bodies)",
+          content: { "application/json": { schema: OMDB_WARM_RESULT } },
+        },
+        "202": jobAnswer("Still running: { job, running: true }", JOB_RUNNING),
+        "404": { description: "{ error } — the job is unknown: expired, another admin's, or dropped by a restart" },
+      },
+    },
+    post: {
+      tags: ["Admin – Stats"],
+      summary: "Pre-warm the OMDb ratings cache (ADMIN)",
+      description: "Admin session only (a bare CRON_SECRET bearer is rejected; the cron twin is POST /cron/warm-omdb). Takes the same advisory lock as that cron, and a 5-minute cooldown claimed inside the lock. Audited CACHE_WARM. No body is the synchronous run; `{ async: true }` answers 202 `{ job }` at once — poll GET `?job=`.",
+      requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {
+        async: { type: "boolean", description: "Run as a background job: 202 { job }, poll GET ?job=. Default: synchronous" },
+      } } } } },
+      responses: {
+        "200": { description: "The prewarm result (counts)", content: { "application/json": { schema: OMDB_WARM_RESULT } } },
+        "202": jobAnswer("{ job } — `async: true`: the warm runs in the background", JOB_STARTED),
+        "409": { description: "{ ok: false, error, retryAfter: 30 } — an OMDb warm is already running (Retry-After: 30)" },
         "413": tooLargeAnswer(1024),
         "429": { description: "{ error, retryAfter } — within 5 minutes of the last warm (seconds until the next is allowed)" },
         "500": { description: "{ error } — the warm failed; its cooldown claim is released" },

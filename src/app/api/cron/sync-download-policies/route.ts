@@ -5,8 +5,11 @@ import { syncDownloadPolicies } from "@/lib/download-policy";
 export const POST = defineCronRoute({
   target: "download-policies",
   lockId: DOWNLOAD_POLICIES_LOCK_ID,
-  async run({ elapsedMs }) {
-    const results = await syncDownloadPolicies();
+  async run({ elapsedMs, signal }) {
+    // The lock's signal (guardrail 41): a lost lock connection stops the pass
+    // between users instead of letting it run on unlocked beside the
+    // orchestrator's own pass.
+    const results = await syncDownloadPolicies(signal);
     const durationMs = elapsedMs();
     const totals = results.reduce(
       (acc, r) => ({

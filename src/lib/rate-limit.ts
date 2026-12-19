@@ -338,6 +338,17 @@ function untrustedBucket(headers: Headers): string {
   return "unknown:" + createHash("sha256").update(ua).digest("hex").slice(0, 12);
 }
 
+// Some proxies (Azure App Service, IIS ARR) append the peer as `ip:port` /
+// `[v6]:port`. Strip that suffix so the entry still validates as an address. A
+// bare IPv6 address (several colons, no brackets) is returned unchanged.
+function withoutPort(entry: string): string {
+  const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(entry);
+  if (bracketed) return bracketed[1];
+  const v4 = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(entry);
+  if (v4) return v4[1];
+  return entry;
+}
+
 export function getClientIp(headers: Headers): string {
   if (process.env.TRUST_PROXY !== "true") return untrustedBucket(headers);
 
@@ -351,17 +362,22 @@ export function getClientIp(headers: Headers): string {
   // proxies in front of the app (default 1).
   const hops = parseTrustedHops(process.env.TRUSTED_PROXY_HOPS);
   const xff = headers.get("x-forwarded-for");
-  if (xff) {
+  if (xff !== null) {
     const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
     if (parts.length > 0) {
       // Clamp to the leftmost entry we actually have when the chain is shorter
       // than the configured hop count — never index before the start.
-      const candidate = parts[Math.max(0, parts.length - hops)];
+      const candidate = withoutPort(parts[Math.max(0, parts.length - hops)]);
       if (candidate && isValidIp(candidate)) return candidate;
     }
+    // A forwarded chain we can't read is NOT a reason to believe X-Real-IP:
+    // when the proxy appends XFF but passes X-Real-IP through, that header is
+    // the client's own. Treat it like a missing address.
+    return untrustedBucket(headers);
   }
   // X-Real-IP is a single value set by the immediate upstream proxy (not a
-  // chain); trustworthy only when that proxy overwrites it, same TRUST_PROXY gate.
+  // chain); trustworthy only when that proxy overwrites it, same TRUST_PROXY
+  // gate, and read only when no X-Forwarded-For was sent at all.
   const realIp = headers.get("x-real-ip")?.trim();
   if (realIp && isValidIp(realIp)) return realIp;
 

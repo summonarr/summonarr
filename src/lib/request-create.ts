@@ -22,6 +22,7 @@ import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclined, restoreThread } from "@/lib/request-comment-carry";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
 import { pushApproval } from "@/lib/request-transition";
+import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import {
   QuotaExceededError,
   alertAdminsNewRequest,
@@ -617,15 +618,21 @@ async function commitRequest(args: {
 // A request and a deletion vote for the same title are contradictory. The vote route
 // already blocks voting when you've requested; mirror it here by clearing the caller's
 // own delete-vote on request, so a vote-then-request can't leave both rows persisting.
-// .catch is required, not decorative: a Prisma model method returns a LAZY
-// PrismaPromise that only dispatches once a continuation is attached, so a bare
-// `void deleteMany(...)` never ran at all. It also handles the rejection, which —
-// detached after the response — would otherwise escape as a process-level
+// A removed vote can take the title back under the deletion threshold, so the
+// threshold marker is re-armed in the SAME transaction as the delete (the un-vote
+// route's rule, rearmVoteAlertsBelowThreshold): a marker left behind would block
+// the alert the next time the title crosses the threshold.
+// .catch is required, not decorative: it handles the rejection, which — detached
+// after the response — would otherwise escape as a process-level
 // unhandledRejection with no request context (same shape as requests/bulk).
-function clearOwnDeletionVote(userId: string, tmdbId: number, mediaType: "MOVIE" | "TV"): void {
-  void prisma.deletionVote
-    .deleteMany({ where: { userId, tmdbId, mediaType } })
-    .catch((err) =>
+// Exported for its test only.
+export function clearOwnDeletionVote(userId: string, tmdbId: number, mediaType: "MOVIE" | "TV"): void {
+  void prisma
+    .$transaction(async (tx) => {
+      const removed = await tx.deletionVote.deleteMany({ where: { userId, tmdbId, mediaType } });
+      if (removed.count > 0) await rearmVoteAlertsBelowThreshold(tx, [{ tmdbId, mediaType }]);
+    })
+    .catch((err: unknown) =>
       console.error(
         `[requests] deletionVote cleanup failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       ),

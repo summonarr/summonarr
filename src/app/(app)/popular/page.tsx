@@ -9,7 +9,7 @@ import { attachAllAvailability } from "@/lib/attach-all";
 import { resolvePopularTitles, type PopularItem, type PopularTitle } from "@/lib/popular-titles";
 import { requireAppSession } from "@/lib/require-app-session";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { LiveRefresh } from "@/components/live-refresh";
 import { isFeatureEnabled, requireFeature } from "@/lib/features";
 import { Suspense, type CSSProperties } from "react";
@@ -105,7 +105,9 @@ export default async function PopularOnServerPage({
   });
   const canRequestMovie = canRequest(session.user.permissions, "MOVIE", false);
   const canRequestTv = canRequest(session.user.permissions, "TV", false);
-  const show4k = await getShow4kVisibility(session);
+  // Per type: the movie and TV sections are enriched apart, each with its own
+  // backend's answer (a 4K-TV-only viewer sees no 4K state on movies).
+  const show4k = await getShow4kVisibilityByType(session);
 
   // Only the two real types filter; anything else (a hand-edited ?mediaType=)
   // is "all" — otherwise it showed both sections with no tab marked and was
@@ -142,8 +144,8 @@ export default async function PopularOnServerPage({
     resolveRanked(moviesResult.items, "movie", rankOffset),
     resolveRanked(tvResult.items, "tv", rankOffset),
   ]);
-  const enrich = (items: EnrichedMedia[]) => attachAllAvailability(items, session.user.id, { show4k });
-  const [movies, tv] = await Promise.all([enrich(movieRanked.titles), enrich(tvRanked.titles)]);
+  const enrich = (items: EnrichedMedia[], fourK: boolean) => attachAllAvailability(items, session.user.id, { show4k: fourK });
+  const [movies, tv] = await Promise.all([enrich(movieRanked.titles, show4k.movie), enrich(tvRanked.titles, show4k.tv)]);
   // Every ranked title failed to resolve (TMDB down with the core rows
   // expired): the plays exist, so "no plays" would be false.
   const resolveFailed = movieRanked.allFailed || tvRanked.allFailed;

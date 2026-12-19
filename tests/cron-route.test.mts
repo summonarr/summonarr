@@ -31,7 +31,12 @@ const pgProto = Client.prototype as unknown as {
   end: () => Promise<void>;
 };
 pgProto.connect = async () => { lockCalls.push("connect"); };
-pgProto.query = async (text) => {
+// The last client a lock query ran on, so a test can drop its connection.
+let lastLockClient: (Client & { emit(event: string): boolean }) | null = null;
+pgProto.query = async function (this: Client & { emit(event: string): boolean }, text: string) {
+  // The stub runs as the lock's own Client, the only handle a test has on it.
+  // eslint-disable-next-line @typescript-eslint/no-this-alias
+  lastLockClient = this;
   if (text.includes("pg_try_advisory_lock")) {
     lockCalls.push("try");
     return { rows: [{ acquired: lockFree }] };
@@ -256,4 +261,41 @@ test("the run gets the lock's signal and the job's own work timeout", async () =
   );
   assert.equal((seen as AbortSignal | null)?.aborted, true);
   assert.equal(ledgerEntry("unit-test-job")?.ok, false);
+});
+
+test("a lost lock connection records the run degraded, unless the route already counted a problem", async () => {
+  // withAdvisoryLock aborts the signal on a lost connection but lets the work
+  // return normally; a route that stops early without counting it must still
+  // not be recorded as a success.
+  const stopsQuietly = config({
+    run: async ({ signal }) => {
+      lastLockClient?.emit("end");
+      assert.equal(signal.aborted, true);
+      return { body: { done: 1 } };
+    },
+  });
+  const res = await runCronRoute(stopsQuietly, CRON_SYSTEM_ACTOR);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get(CRON_DEGRADED_HEADER), "1");
+  const body = await res.json() as Record<string, unknown>;
+  assert.equal(body.ok, false);
+  assert.equal(body.done, 1);
+  assert.equal(body.error, "the run lost its lock before it finished and may have stopped early");
+  assert.equal(ledgerEntry("unit-test-job")?.ok, false);
+
+  // A route that counts its own stop keeps its count and its error.
+  const countsItself = config({
+    run: async () => {
+      lastLockClient?.emit("end");
+      return { body: {}, problems: 2, error: "own error" };
+    },
+  });
+  const res2 = await runCronRoute(countsItself, CRON_SYSTEM_ACTOR);
+  assert.equal(res2.headers.get(CRON_DEGRADED_HEADER), "2");
+  assert.equal(((await res2.json()) as Record<string, unknown>).error, "own error");
+
+  // No abort: a clean run stays ok.
+  const res3 = await runCronRoute(config(), CRON_SYSTEM_ACTOR);
+  assert.equal(res3.headers.get(CRON_DEGRADED_HEADER), null);
+  assert.equal(((await res3.json()) as Record<string, unknown>).ok, true);
 });

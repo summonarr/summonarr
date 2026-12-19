@@ -56,7 +56,12 @@ export const POST = withAdmin(async (req, _ctx, session) => {
         // picker); filtering on `i.spec` alone would push the ENTIRE TRaSH catalog
         // to Radarr/Sonarr and overwrite the operator's existing custom profiles.
         const curated = items.filter((i) => i.item.recommended);
-        const specIds = curated.flatMap((i) => (i.spec ? [i.spec.id] : []));
+        // A curated spec the admin paused on the default instance (or that was
+        // withdrawn upstream, which disables its application) is left alone:
+        // pushing it would overwrite the arr and recordSuccess would erase its
+        // lastError — the same rule the nightly sync follows.
+        const paused = curated.filter((i) => i.spec && i.application?.enabled === false).map((i) => i.item.label);
+        const specIds = curated.flatMap((i) => (i.spec && i.application?.enabled !== false ? [i.spec.id] : []));
         const missing = curated.filter((i) => !i.spec).map((i) => i.item.label);
 
         const startTime = Date.now();
@@ -75,6 +80,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
             failures: results.filter((r) => !r.ok).length,
             ...(recreated > 0 ? { recreated } : {}),
             missing,
+            ...(paused.length > 0 ? { paused } : {}),
             durationMs,
           },
         });
@@ -83,6 +89,8 @@ export const POST = withAdmin(async (req, _ctx, session) => {
           ok: results.every((r) => r.ok) && missing.length === 0,
           results,
           missing,
+          // Left out because their application is paused; not a failure.
+          paused,
           durationMs,
         });
       } catch (err) {

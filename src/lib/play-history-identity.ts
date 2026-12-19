@@ -249,6 +249,9 @@ export async function resolveMediaServerUser(params: {
     // An admin corrected (or deliberately cleared) this row's account binding.
     // Automatic resolution must not overwrite it — this poll runs every 5s, so
     // without the guard a manual fix would survive for seconds at most.
+    // This read is only the fast path: the admin's PATCH takes no lock of ours,
+    // so a pin can commit between it and the write. The binding is therefore
+    // written by the conditional update below, never by the upsert.
     if (existing?.manualUserLink) userId = null;
 
     const record = await tx.mediaServerUser.upsert({
@@ -268,7 +271,6 @@ export async function resolveMediaServerUser(params: {
         username,
         ...(email ? { email } : {}),
         ...(thumbUrl ? { thumbUrl } : {}),
-        ...(userId ? { userId } : {}),
         ...(serverMachineId ? { serverMachineId } : {}),
         // Set-only on existing rows: a transient mismatch between the admin
         // token's plex user id and the row we're upserting (e.g. token
@@ -279,6 +281,18 @@ export async function resolveMediaServerUser(params: {
       },
       select: { id: true },
     });
+
+    // The automatic binding, written only while the row is still unpinned AT
+    // WRITE TIME: Postgres re-checks `manualUserLink = false` against the latest
+    // committed row, so an admin's pin that landed after the read above is never
+    // overwritten (guardrail 34). Awaited after the upsert, never beside it (23c).
+    // A row this upsert just created already carries the binding.
+    if (userId && existing) {
+      await tx.mediaServerUser.updateMany({
+        where: { source, serverInstance, sourceUserId, manualUserLink: false },
+        data: { userId },
+      });
+    }
 
     return record.id;
     // maxWait is explicit because the default (2s) is short against a pool of 5:

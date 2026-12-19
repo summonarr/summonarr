@@ -136,9 +136,18 @@ test("firstPlexMetadata and classifyPlexCopy tolerate a malformed answer", () =>
   assert.equal(firstPlexMetadata({ MediaContainer: { Metadata: "x" } }), null);
   assert.equal(firstPlexMetadata({ MediaContainer: "x" }), null);
   assert.deepEqual(firstPlexMetadata({ MediaContainer: { Metadata: [{ title: "T" }] } }), { title: "T" });
-  assert.equal(classifyPlexCopy({ Guid: { id: "tmdb://111" } }, 111, 222), "other", "a Guid that is not a list names nothing");
+  assert.equal(classifyPlexCopy({ Guid: { id: "tmdb://111" } }, 111, 222), "unclaimed", "a Guid that is not a list names nothing");
   assert.equal(classifyPlexCopy({ Guid: [{ id: "tmdb://111" }] }, 111, 222), "old");
   assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://222?lang=en" }, 111, 222), "correct");
+});
+
+test("classifyPlexCopy: only a copy naming ANOTHER TMDB id is 'other'; a legacy-agent copy with no TMDB id is 'unclaimed'", () => {
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://999" }] }, 111, 222), "other");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://999?lang=en" }, 111, 222), "other");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.imdb://tt0111161?lang=en" }, 111, 222), "unclaimed",
+    "a legacy IMDb-agent item says nothing about which TMDB title it is");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.thetvdb://81189?lang=en" }, 111, 222), "unclaimed");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "imdb://tt0111161" }] }, 111, 222), "unclaimed");
 });
 
 test("the cached TMDB title is read field by field: a malformed row is blank, an IMDb id must look like one", () => {

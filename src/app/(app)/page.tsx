@@ -21,7 +21,7 @@ import { getFeatureFlags } from "@/lib/features";
 import { getUserRecommendations } from "@/lib/recommendations";
 import { getRecentlyAddedForViewer, RECENTLY_ADDED_SIZE } from "@/lib/recently-added";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { LiveRefresh } from "@/components/live-refresh";
 import { PageHeader, EmptyState } from "@/components/ui/design";
 import { AlertTriangle } from "@/components/icons";
@@ -117,8 +117,8 @@ export default async function DiscoverPage({
   // Start the 4K-visibility read concurrently with the TMDB fan-out; awaited
   // just before attachAllAvailability consumes it. The no-op catch only marks
   // the promise handled if something throws first — the await below still
-  // rethrows a getShow4kVisibility failure.
-  const show4kPromise = getShow4kVisibility(session);
+  // rethrows a getShow4kVisibilityByType failure.
+  const show4kPromise = getShow4kVisibilityByType(session);
   show4kPromise.catch(() => {});
 
   // A rail whose source rejected degrades to an empty rail; settleSources logs

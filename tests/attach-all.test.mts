@@ -322,6 +322,31 @@ test("arrPending stays default-instance scoped through the composition; show4k g
   ]);
 });
 
+test("a per-type show4k shows 4K state only on the items of a type the viewer may request in 4K", async () => {
+  radarrWanted.state.rows = [{ tmdbId: 603, arrInstance: "4k" }];
+  sonarrWanted.state.rows = [{ tmdbId: 1399, arrInstance: "4k" }];
+  const items = [media(603, "movie"), media(1399, "tv")];
+
+  const tvOnly = await attachAllAvailability(items, undefined, { ...SKIP, show4k: { movie: false, tv: true } });
+  assert.deepEqual(tvOnly.map((i) => [i.mediaType, i.arr4kPending, i.arr4kAvailable]), [
+    ["movie", undefined, undefined], // the 4K-TV-only viewer sees nothing on the movie
+    ["tv", true, false],
+  ]);
+
+  const movieOnly = await attachAllAvailability(items, undefined, { ...SKIP, show4k: { movie: true, tv: false } });
+  assert.deepEqual(movieOnly.map((i) => [i.mediaType, i.arr4kPending, i.arr4kAvailable]), [
+    ["movie", true, false],
+    ["tv", undefined, undefined],
+  ]);
+
+  const neither = await attachAllAvailability(items, undefined, { ...SKIP, show4k: { movie: false, tv: false } });
+  assert.deepEqual(neither.map((i) => [i.arr4kPending, i.arr4kAvailable]), [[undefined, undefined], [undefined, undefined]]);
+
+  // A boolean still applies to every item.
+  const both = await attachAllAvailability(items, undefined, { ...SKIP, show4k: true });
+  assert.deepEqual(both.map((i) => [i.arr4kPending, i.arr4kAvailable]), [[true, false], [true, false]]);
+});
+
 test("requested/requestedByMe flow through per item from the global and per-user queries", async () => {
   requests.globalRows = [{ tmdbId: 603, mediaType: "MOVIE" }];
   requests.mineRows = [{ tmdbId: 1399, mediaType: "TV" }];

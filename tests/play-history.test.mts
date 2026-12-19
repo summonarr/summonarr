@@ -866,11 +866,12 @@ test("resolveMediaServerUser: emails are normalized once and used for BOTH the U
     userId: "user-7",
     serverMachineId: null,
   });
+  // The binding is never in the upsert's update: an existing row is bound by
+  // a conditional update that re-checks manualUserLink at write time.
   assert.deepEqual(msuUpserts[0].update, {
     username: "Bob",
     email: "bob@example.com",
     thumbUrl: "https://plex.tv/thumb.png",
-    userId: "user-7",
   });
 });
 
@@ -886,7 +887,6 @@ test("resolveMediaServerUser: a DISABLED account still gets linked — its watch
   userRow = { id: "user-8", mediaServer: null, deactivatedAt: new Date("2026-01-01T00:00:00.000Z") };
   await resolveMediaServerUser({ source: "plex", serverInstance: "", sourceUserId: "u-3", username: "carol", email: "carol@example.com" });
   assert.equal(msuUpserts[0].create.userId, "user-8");
-  assert.equal(msuUpserts[0].update.userId, "user-8");
 });
 
 // A MANAGE_USERS delegate chooses the email and password of an account it
@@ -931,7 +931,6 @@ test("resolveMediaServerUser: the provider SUBJECT id links a user with no email
   assert.deepEqual(userFindCalls[0].where, { jellyfinUserId: "jf-uuid-1" });
   assert.equal(userFindCalls.length, 1, "a subject hit must short-circuit the email fallback");
   assert.equal(msuUpserts[0].create.userId, "user-sub");
-  assert.equal(msuUpserts[0].update.userId, "user-sub");
 });
 
 test("resolveMediaServerUser: the subject id WINS over a conflicting email match", async () => {

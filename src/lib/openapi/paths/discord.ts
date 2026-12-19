@@ -102,7 +102,7 @@ export const discordPaths: OpenApiPaths = {
           },
         },
         "400": { description: "No pending code, expired, or incorrect code" },
-        "403": { description: "The Discord integration is switched off (feature.integration.discord)" },
+        "403": { description: "{ error } — the Discord integration is switched off (feature.integration.discord), or the Discord account's own Discord-only user was deactivated by an admin (linking would lift that; nothing changed)" },
         "409": { description: "The Discord account is already linked to another user" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "{ error: \"rate_limit\", message } — more than 5 attempts in 10 minutes; the pending code is deleted" },

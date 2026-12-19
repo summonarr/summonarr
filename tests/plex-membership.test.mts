@@ -280,6 +280,20 @@ test("plex.tv /api/users failure (non-2xx throw) is swallowed → null, not a cr
   assert.equal(usersCalls.length, 1);
 });
 
+test("plex.tv answering 200 with a body that is not a user list is a failed read → null, never an empty member set", async () => {
+  fakeNow += 6 * MIN;
+  identityResponder = identityOk;
+  for (const body of ["<html><body>Bad gateway</body></html>", ""]) {
+    fakeNow += 6 * MIN;
+    usersResponder = () => new Response(body, { status: 200, headers: { "content-type": "text/html" } });
+    assert.equal(await getCachedPlexAllowlist(), null);
+    assert.ok(
+      warns.some((w) => w.includes("[plex-membership] allowlist fetch failed") && w.includes("without a user list")),
+      "a body with no <MediaContainer> must be warned as a failed fetch",
+    );
+  }
+});
+
 test("an EMPTY scoped friend set is 'no opinion' → null; the admin email must not mask it", async () => {
   fakeNow += 6 * MIN;
   // One shared user exists, but on a DIFFERENT server — scoped set is empty.

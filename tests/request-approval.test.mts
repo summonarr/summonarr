@@ -216,6 +216,10 @@ const READERS = [
   "src/app/(app)/admin/stats/page.tsx",
   // The request "Why?" status counts download failures since the approval.
   "src/app/api/requests/[id]/arr-status/route.ts",
+  // The sync's demote of a vanished AVAILABLE row sends it back to APPROVED
+  // only when the title was approved, else to PENDING, so a never-approved
+  // request is never re-pushed to Radarr/Sonarr.
+  "src/lib/sync-orchestrator-marking.ts",
 ];
 // Readers that name the column inside raw SQL. The AST write scan below can't
 // see into SQL text, so each one is held to read-only SQL instead: no

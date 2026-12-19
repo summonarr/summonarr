@@ -206,6 +206,13 @@ function makeClient(txId: number | null) {
       onLock?.();
       return 0;
     },
+    // lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`.
+    $queryRaw: async (query: { sql?: string; values?: unknown[] }) => {
+      const key = String(query.values?.[0]);
+      record("setting", "lockRow", { key });
+      const value = settings.get(key);
+      return value === undefined ? [] : [{ value }];
+    },
     setting: {
       findMany: async (args?: { where?: { key?: { in?: string[] } } }) => {
         const only = args?.where?.key?.in;
@@ -1363,23 +1370,89 @@ test("GUARDRAIL 34e: removing a Jellyfin server records its stamped server Id un
   assert.deepEqual(record.map((r) => r.serverId), ["server-a"]);
 });
 
-test("GUARDRAIL 34e: pointing a Jellyfin slug at a different address retires its server Id and drops the stamp; the same address does neither", async () => {
-  const admin = await mintSession("ADMIN");
-  respond = () => okJson({}, 503); // connection test + re-stamp read: both unusable
+const JF_ID_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const JF_ID_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+// Each host's /System/Info/Public answer (null = no usable answer); anything
+// else (the connection test) is unusable.
+function jellyfinIds(ids: Record<string, string | null>): void {
+  respond = (url) => {
+    if (url.pathname === "/System/Info/Public" && ids[url.hostname]) return okJson({ Id: ids[url.hostname] });
+    return okJson({}, 503);
+  };
+}
+
+function seedJellyfinRemote(stamp: string | null): void {
   settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
   settings.set("jellyfinRemoteUrl", "http://10.0.0.9:8096");
   settings.set("jellyfinRemoteApiKey", "jf-key");
-  settings.set("jellyfinRemoteServerId", "server-a");
+  if (stamp) settings.set("jellyfinRemoteServerId", stamp);
+}
+
+const retiredOf = (slug: string) =>
+  (JSON.parse(settings.get(jellyfinRetiredServersKey(slug)) ?? "[]") as Array<{ serverId: string | null }>).map((r) => r.serverId);
+
+test("GUARDRAIL 34e: a Jellyfin slug re-addressed to ANOTHER server retires its Id and stamps the new one in the save's transaction; the same server or the same address does neither", async () => {
+  const admin = await mintSession("ADMIN");
+  seedJellyfinRemote(JF_ID_A);
   const save = (url: string, apiKey = MASK) =>
     POST(postReq({ service: "jellyfin", instances: [{ slug: "remote", name: "Remote", url, apiKey }] }, admin.header), undefined);
 
+  jellyfinIds({});
   assert.equal((await save("http://10.0.0.9:8096/")).status, 200);
   assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
-  assert.equal(settings.get("jellyfinRemoteServerId"), "server-a");
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_A);
+  assert.ok(!fetchUrls.some((u) => u.endsWith("/System/Info/Public")), "an unchanged address reads nothing");
 
-  assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
-  const record = JSON.parse(settings.get(jellyfinRetiredServersKey("remote")) ?? "[]") as Array<{ serverId: string | null }>;
-  assert.deepEqual(record.map((r) => r.serverId), ["server-a"]);
-  assert.equal(settings.has("jellyfinRemoteServerId"), false, "the new address's Id is read afresh");
-  assert.ok(fetchUrls.includes("http://10.0.0.77:8096/System/Info/Public"), "the new server's Id is read right after the save");
+  // Another address, the same server (an IP alias): nothing retired.
+  jellyfinIds({ "10.0.0.19": JF_ID_A });
+  assert.equal((await save("http://10.0.0.19:8096", "new-key")).status, 200);
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false, "the Ids match: no retirement");
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_A);
+
+  // Another server.
+  jellyfinIds({ "10.0.0.77": JF_ID_B });
+  assert.equal((await save("http://10.0.0.77:8096", "newer-key")).status, 200);
+  assert.deepEqual(retiredOf("remote"), [JF_ID_A]);
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_B);
+  const lock = ops.findLastIndex((o) => o.op === "lockRow" && (o.where as { key?: string }).key === "jellyfinRemoteUrl");
+  const stampWrite = ops.findLastIndex((o) => o.op === "upsert" && (o.where as { key?: string }).key === "jellyfinRemoteServerId");
+  assert.ok(lock >= 0 && lock < stampWrite && ops[lock].txId !== null && ops[lock].txId === ops[stampWrite].txId, "address row locked, then the stamp written, in one transaction");
 });
+
+test("GUARDRAIL 34e: a re-addressed Jellyfin slug whose new server can't be read keeps its stamp; one whose old Id is unknown retires nothing", async () => {
+  const admin = await mintSession("ADMIN");
+  seedJellyfinRemote(JF_ID_A);
+  const save = (url: string, apiKey: string) =>
+    POST(postReq({ service: "jellyfin", instances: [{ slug: "remote", name: "Remote", url, apiKey }] }, admin.header), undefined);
+
+  jellyfinIds({});
+  assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_A, "never deleted before a successful re-read");
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
+  assert.equal(fetchUrls.filter((u) => u === "http://10.0.0.77:8096/System/Info/Public").length, 2, "read before the save and again after it");
+
+  settings.clear();
+  fetchUrls.length = 0;
+  seedJellyfinRemote(null);
+  jellyfinIds({ "10.0.0.77": JF_ID_B });
+  assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
+  assert.ok(fetchUrls.includes("http://10.0.0.9:8096/System/Info/Public"), "an unstamped old server is read live");
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false, "no Id-less retirement is ever written");
+  assert.equal(settings.get("jellyfinRemoteServerId"), JF_ID_B);
+});
+
+test("GUARDRAIL 34e: removing a Jellyfin server whose Id was never stamped retires the Id read live at its address, or nothing when that read fails", async () => {
+  const admin = await mintSession("ADMIN");
+  seedJellyfinRemote(null);
+  jellyfinIds({ "10.0.0.9": JF_ID_A });
+  assert.equal((await POST(postReq({ service: "jellyfin", instances: [] }, admin.header), undefined)).status, 200);
+  assert.deepEqual(retiredOf("remote"), [JF_ID_A]);
+
+  settings.clear();
+  seedJellyfinRemote(null);
+  jellyfinIds({});
+  assert.equal((await POST(postReq({ service: "jellyfin", instances: [] }, admin.header), undefined)).status, 200);
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
+});
+

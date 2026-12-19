@@ -322,11 +322,26 @@ test("reused slug (34e): the old server's evidence alone blocks a new account on
   assert.equal(userCreates, 1);
 });
 
-test("reused slug (34e): a retired server whose Id was never stamped can't be vouched for, and an unreadable record fails closed", async () => {
+test("reused slug (34e): an Id-less retirement (written by an earlier version) names no server and refuses no one; an unreadable record fails closed", async () => {
   boundAdmin();
   settings.set("jellyfinRemoteServerId", "server-a");
   retire("remote", null);
+  // Nothing could ever match it: refusing on it locked every older identity,
+  // admins included, out for good.
+  const ok = await findOrCreateJellyfinUser("jf-admin", "Admin", "remote");
+  assert.equal(refusalReason(ok), null);
+  // With no Id stamped yet, too.
+  settings.delete("jellyfinRemoteServerId");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), null);
+  // A later retirement WITH an Id still judges the identity.
+  settings.set("jellyfinRetiredServers:remote", JSON.stringify([
+    { serverId: null, at: RETIRED_AT },
+    { serverId: "server-a", at: "2026-08-01T00:00:00.000Z" },
+  ]));
+  settings.set("jellyfinRemoteServerId", "server-b");
   assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
+  settings.set("jellyfinRemoteServerId", "server-a");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), null);
   settings.set("jellyfinRetiredServers:remote", "{not json");
   assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
 });

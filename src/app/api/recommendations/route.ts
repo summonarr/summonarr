@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
 import { attachAllAvailability } from "@/lib/attach-all";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { getUserRecommendations } from "@/lib/recommendations";
 import { isFeatureEnabled } from "@/lib/features";
@@ -47,7 +47,7 @@ export const GET = withAuth(async (request, _ctx, session) => {
       // list included (additive — `recommendedBecause.seeds`). The /api/home
       // rail takes the default and carries only seedCount.
       getUserRecommendations(session.user.id, { includeSeeds: true }),
-      getShow4kVisibility(session),
+      getShow4kVisibilityByType(session),
       isFeatureEnabled("feature.integration.plex"),
       isFeatureEnabled("feature.integration.jellyfin"),
     ]);

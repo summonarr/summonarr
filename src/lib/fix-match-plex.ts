@@ -93,11 +93,22 @@ export function guidCarriesTmdb(item: unknown, tmdbId: number): boolean {
 // keys that merely ride along (a conflated item, guardrail 37c).
 //   "old"     — still the id being replaced; safe to remap
 //   "correct" — already the destination id; join that row, don't remap again
-//   "other"   — a different title; leave that item alone
-export function classifyPlexCopy(item: unknown, oldTmdbId: number, correctTmdbId: number): "old" | "correct" | "other" {
+//   "other"   — a different title (it names another TMDB id); leave that item alone
+//   "unclaimed" — no TMDB id at all, in its Guid list or a legacy themoviedb://
+//                 guid. A legacy-agent item (imdb://, thetvdb://) the sync
+//                 resolved to the old id reads this way: it is NOT shown to be
+//                 another title, so it stays on the old row as a copy that
+//                 could not be re-matched, never dropped.
+export type PlexCopyClaim = "old" | "correct" | "other" | "unclaimed";
+export function classifyPlexCopy(item: unknown, oldTmdbId: number, correctTmdbId: number): PlexCopyClaim {
   if (guidCarriesTmdb(item, oldTmdbId)) return "old";
   if (guidCarriesTmdb(item, correctTmdbId)) return "correct";
-  return "other";
+  return carriesAnyTmdb(item) ? "other" : "unclaimed";
+}
+
+function carriesAnyTmdb(item: unknown): boolean {
+  const guid = isRecord(item) ? stringOr(item.guid) : "";
+  return plexGuidIds(item).some((id) => /^tmdb:\/\/\d+/.test(id)) || /themoviedb:\/\/\d+/.test(guid);
 }
 
 export type PlexConfirmation = {
@@ -494,7 +505,7 @@ export async function plexCopyClaim(
   ratingKey: string,
   oldTmdbId: number,
   correctTmdbId: number,
-): Promise<"old" | "correct" | "other" | null> {
+): Promise<PlexCopyClaim | null> {
   const cfg = await getPlexConfig(instance);
   if (!cfg.url || !cfg.token) return null;
   const safeKey = String(parseInt(ratingKey, 10) || 0);

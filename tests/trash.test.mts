@@ -2013,6 +2013,42 @@ test("applySpecs runs kinds in dependency order and dedups member CFs already ca
   );
 });
 
+test("applySpecs applies a requested CF directly when its group skips it as paused on this instance", async () => {
+  // The group never pushes a member paused here, so treating the CF as
+  // "cascaded" left it with no result and no push while the answer said ok.
+  // Requested by name, it is applied exactly as it is when requested alone.
+  configureRadarr();
+  const paused = seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-p", name: "P", payload: { trash_id: "cf-p", name: "P" } });
+  seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-m", name: "M", payload: { trash_id: "cf-m", name: "M" } });
+  seedApp(paused.id, "", { enabled: false, remoteId: 7 });
+  const group = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-p", name: "G",
+    payload: {
+      trash_id: "grp-p", name: "G",
+      custom_formats: [
+        { name: "M", trash_id: "cf-m", required: true },
+        { name: "P", trash_id: "cf-p", required: false },
+      ],
+    },
+  });
+  let nextId = 300;
+  respond = router({
+    [`GET ${RADARR}/api/v3/customformat`]: () => json([]),
+    [`POST ${RADARR}/api/v3/customformat`]: () => json({ id: ++nextId }),
+    [`PUT ${RADARR}/api/v3/customformat/7`]: () => json({ id: 7 }),
+  });
+
+  const results = await applySpecs([group.id, paused.id]);
+  assert.deepEqual(
+    results.map((r) => [r.trashId, r.ok]),
+    [["grp-p", true], ["cf-m", true], ["cf-p", true]],
+  );
+  const written = fetchCalls
+    .filter((c) => c.method !== "GET")
+    .map((c) => (JSON.parse(c.body!) as { name: string }).name);
+  assert.deepEqual(written, ["M", "P"], "the group pushed M; P was pushed on its own");
+});
+
 test("applySpecs contains a service that isn't configured: its specs fail without a row, and every other kind still applies", async () => {
   configureRadarr(); // Sonarr deliberately not configured
   const cf = seedSpec({

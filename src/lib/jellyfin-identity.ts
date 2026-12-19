@@ -1,7 +1,8 @@
-import type { Prisma } from "@/generated/prisma";
+import { Prisma } from "@/generated/prisma";
 import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import { jellyfinSettingKey } from "@/lib/media-instances";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { sameServerUrl } from "@/lib/server-url";
 
 // Which Jellyfin server a Summonarr account's Jellyfin identity belongs to
 // (guardrail 34e), and the boot backfill that moves pre-34e rows onto the
@@ -175,9 +176,12 @@ async function backfillFirstSeenInstances(): Promise<number> {
 // mint a user carrying a bound account's id (an ADMIN's) and sign in as it.
 //
 // So each time a slug stops pointing at a server — the server is de-registered
-// (media-instances route), or its address is changed to another one — the
-// server Id it had (`jellyfin<Slug>ServerId`, stamped by the library sync) is
-// appended here with the time. An identity whose evidence on the slug PREDATES
+// (media-instances route), or the server Id read at its address changes (an
+// address saved that reaches another server, or the sync reading a new Id) —
+// the server Id it had (`jellyfin<Slug>ServerId`, stamped by the library sync)
+// is appended here with the time. An address edit alone retires nothing: the
+// address is compared by string (http→https, a typo fixed, an IP for a
+// hostname all differ), so the Ids decide. An identity whose evidence on the slug PREDATES
 // such a retirement belongs to the server retired then, and signs in through
 // the slug only while the slug's current server Id is that same Id. Re-adding
 // the SAME server (or moving it to a new address) therefore keeps working once
@@ -189,6 +193,14 @@ async function backfillFirstSeenInstances(): Promise<number> {
 // it rides every Swiftfin link), so a hostile server that knows the old Id can
 // report it. This stops a different server inheriting the bindings by default;
 // it is not a cryptographic identity.
+//
+// An UNKNOWN Id fails OPEN, on purpose. A retirement is written only with the
+// retired server's Id (the stamp, else a live read of its address); when
+// neither is known nothing is recorded. An entry without an Id — written by an
+// earlier version — names no server, so nothing could ever match it: it
+// refused every identity older than it, admins included, forever. Such entries
+// are ignored on read. The cost is bounded by the note above: the only server
+// that gains from it is one whose operator could report the old Id anyway.
 
 /** The Setting row listing the servers a Jellyfin slug has pointed at before. */
 export function jellyfinRetiredServersKey(slug: string): string {
@@ -221,29 +233,104 @@ function parseRetiredServers(value: string): RetiredServer[] | null {
 }
 
 /**
- * Records that `slug` no longer points at the server whose Id is stamped for it
- * (null when none was ever stamped), in the caller's transaction, one query at
- * a time (guardrail 23c). Call it BEFORE the stamp is deleted or replaced.
+ * Records that `slug` no longer points at the server `serverId`, in the
+ * caller's transaction, one query at a time (guardrail 23c). A null Id records
+ * nothing (see above: an unknown server fails open).
  */
-export async function recordJellyfinServerRetiredInTx(tx: PrismaTxClient, slug: string, now: Date = new Date()): Promise<void> {
-  const stamp = await tx.setting.findUnique({ where: { key: jellyfinSettingKey(slug, "ServerId") }, select: { value: true } });
+export async function recordJellyfinServerRetiredInTx(tx: PrismaTxClient, slug: string, serverId: string | null, now: Date = new Date()): Promise<void> {
+  if (!serverId) return;
   const key = jellyfinRetiredServersKey(slug);
   const stored = await tx.setting.findUnique({ where: { key }, select: { value: true } });
   // An unreadable list is replaced by the new entry rather than kept: its
   // entries can't be judged, and the new one is at least true. Identities older
-  // than it are then judged by it (refused unless the Id matches).
-  const list = (stored ? parseRetiredServers(stored.value) : null) ?? [];
-  list.push({ serverId: stamp?.value ? stamp.value : null, at: now.toISOString() });
+  // than it are then judged by it (refused unless the Id matches). Id-less
+  // entries are dropped on the way: they are ignored on read anyway.
+  const list = ((stored ? parseRetiredServers(stored.value) : null) ?? []).filter((r) => r.serverId !== null);
+  list.push({ serverId, at: now.toISOString() });
   const value = JSON.stringify(list.slice(-MAX_RETIRED_SERVERS));
   await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+}
+
+/**
+ * Locks the slug's Jellyfin address row for the rest of the transaction and
+ * answers its value ("" when there is none). Every writer of the slug's server
+ * Id stamp takes it first — the saves that change the address and the
+ * stamper — so a stamp read from one address can never land after a save that
+ * moved the slug elsewhere (or the save decide on a stamp about to change).
+ */
+export async function lockJellyfinUrlInTx(tx: PrismaTxClient, slug: string): Promise<string> {
+  const rows = await tx.$queryRaw<Array<{ value: string }>>(
+    Prisma.sql`SELECT "value" FROM "Setting" WHERE "key" = ${jellyfinSettingKey(slug, "Url")} FOR UPDATE`,
+  );
+  return rows[0]?.value ?? "";
+}
+
+/**
+ * The server Ids read, before the transaction, at a slug's stored address and
+ * at the address being saved (null = no usable answer). `from`/`to` are the
+ * addresses read; the transaction uses an Id only while they still match.
+ */
+export type JellyfinAddressProbe = { from: string; to: string; fromId: string | null; toId: string | null };
+
+/**
+ * A save changes a slug's Jellyfin address from `storedUrl` (read under
+ * lockJellyfinUrlInTx) to `nextUrl`. Settles the server Id stamp in the
+ * caller's transaction, BEFORE the address row is written, and answers whether
+ * the address needs stamping after the commit:
+ *  - the new address's Id is known: a different Id from the old server's
+ *    (stamp, else a live read of the old address) retires the old one; the new
+ *    Id is stamped in the same transaction. The same Id retires nothing.
+ *  - the new address could not be read: the old server's Id is KEPT (never
+ *    deleted before a successful re-read), and the stamp after the commit or
+ *    the next sync retires it if the address turns out to be another server.
+ *  - the old server's Id is unknown: nothing is retired (fail open, see above).
+ *  - the address cleared: the stamp is kept for the address that comes next.
+ */
+export async function settleJellyfinAddressChangeInTx(
+  tx: PrismaTxClient,
+  slug: string,
+  storedUrl: string,
+  nextUrl: string,
+  probe: JellyfinAddressProbe | undefined,
+  now: Date = new Date(),
+): Promise<boolean> {
+  if (nextUrl === "") return false;
+  if (storedUrl === "") return true;
+  if (sameServerUrl(storedUrl, nextUrl)) return false;
+  const stampKey = jellyfinSettingKey(slug, "ServerId");
+  const stamp = (await tx.setting.findUnique({ where: { key: stampKey }, select: { value: true } }))?.value || null;
+  const fits = probe !== undefined && sameServerUrl(probe.from, storedUrl) && sameServerUrl(probe.to, nextUrl);
+  const oldId = stamp ?? (fits ? probe.fromId : null);
+  const newId = fits ? probe.toId : null;
+  if (newId === null) {
+    // Kept (or, when only a live read knew it, written) so the re-read after
+    // the commit can tell a different server from the same one.
+    if (stamp === null && oldId !== null) await tx.setting.upsert({ where: { key: stampKey }, create: { key: stampKey, value: oldId }, update: { value: oldId } });
+    return true;
+  }
+  if (oldId !== null && oldId !== newId) await recordJellyfinServerRetiredInTx(tx, slug, oldId, now);
+  if (stamp !== newId) await tx.setting.upsert({ where: { key: stampKey }, create: { key: stampKey, value: newId }, update: { value: newId } });
+  return false;
+}
+
+/**
+ * A de-registered slug: retires the server it pointed at (its stamp, else the
+ * Id read live at `storedUrl` before the transaction), BEFORE the stamp is
+ * deleted with the slug's other keys.
+ */
+export async function retireRemovedJellyfinInTx(tx: PrismaTxClient, slug: string, storedUrl: string, probe: JellyfinAddressProbe | undefined): Promise<void> {
+  const stamp = (await tx.setting.findUnique({ where: { key: jellyfinSettingKey(slug, "ServerId") }, select: { value: true } }))?.value || null;
+  const live = probe !== undefined && storedUrl !== "" && sameServerUrl(probe.from, storedUrl) ? probe.fromId : null;
+  await recordJellyfinServerRetiredInTx(tx, slug, stamp ?? live);
 }
 
 /**
  * True when a sign-in of `jellyfinUserId` through `instance` rests on evidence
  * or a binding from a server that slug no longer points at (see above): the
  * identity's oldest trace on the slug predates a retirement whose server Id is
- * not the slug's current one, or either Id is unknown (fail closed; the next
- * library sync stamps the current Id). False with no retirement on record.
+ * not the slug's current one, or the current Id is unknown (fail closed; the
+ * next library sync stamps it). False with no retirement on record, and for an
+ * identity whose only later retirements carry no Id (see above).
  */
 export async function jellyfinIdentityFromRetiredServer(
   jellyfinUserId: string,
@@ -267,9 +354,9 @@ export async function jellyfinIdentityFromRetiredServer(
   const retired = parseRetiredServers(record.value);
   if (retired === null) return true;
   const since = traces.length > 0 ? Math.min(...traces) : Number.NEGATIVE_INFINITY;
-  const era = retired.find((r) => Date.parse(r.at) > since);
+  // Id-less entries are skipped: they name no server (see above).
+  const era = retired.find((r) => r.serverId !== null && Date.parse(r.at) > since);
   if (!era) return false;
-  if (era.serverId === null) return true;
   const current = await prisma.setting.findUnique({ where: { key: jellyfinSettingKey(instance, "ServerId") }, select: { value: true } });
   return !current?.value || current.value !== era.serverId;
 }

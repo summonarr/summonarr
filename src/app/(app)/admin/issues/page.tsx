@@ -1,4 +1,5 @@
 import { authActive } from "@/lib/auth";
+import { enforceMaintenance } from "@/lib/require-app-session";
 import { hasPermission, Permission } from "@/lib/permissions";
 import { prisma } from "@/lib/prisma";
 import { posterUrl } from "@/lib/tmdb";
@@ -235,6 +236,8 @@ export default async function AdminIssuesPage({
   await requireFeature("feature.page.issues");
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_ISSUES)) redirect("/");
+  // A MANAGE_ISSUES delegate is no admin: the maintenance wall applies here too.
+  await enforceMaintenance(session);
   const currentUserId = session.user.id;
   // Fix file's read-and-delete of the files on disk is ADMIN-only (its route
   // is withAdmin, a role check — mirrored here); MANAGE_ISSUES alone keeps the

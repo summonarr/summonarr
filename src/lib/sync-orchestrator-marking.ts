@@ -333,7 +333,7 @@ export async function revertAvailable(
     arrPresence: ArrPresence;
     vis: RequesterVisibility;
   },
-): Promise<{ reverted: number; revertedIds: Set<string> }> {
+): Promise<{ reverted: number; revertedToPending: number; revertedIds: Set<string> }> {
   // Demote AVAILABLE requests that have dropped out of *both* the *arr caches and the
   // Plex/Jellyfin library caches. Consulting the library caches here — not just *arr — is
   // what stops a request present in Plex but absent from Radarr from being reverted to
@@ -342,7 +342,7 @@ export async function revertAvailable(
   // Runs after the library sync so the maps are populated; library presence is only trusted
   // when that source synced successfully (an empty map from a failed/disabled source falls
   // back to the *arr-only decision).
-  const none = { reverted: 0, revertedIds: new Set<string>() };
+  const none = { reverted: 0, revertedToPending: 0, revertedIds: new Set<string>() };
   const { plexConfiguredEnabled, jellyfinConfiguredEnabled, plexUnionIncomplete, jellyfinUnionIncomplete } = coverage;
   const { inRadarrSet, inSonarrSet } = arrPresence;
   // Don't demote while a configured library source is down — we can't prove absence
@@ -377,23 +377,78 @@ export async function revertAvailable(
   );
   if (toRevert.length === 0) return none;
 
-  const result = await prisma.mediaRequest.updateMany({
-    // CAS on status: only demote rows still AVAILABLE. toRevert is built from the
-    // run-start `available` snapshot, so a row that a concurrent path moved out of
-    // AVAILABLE must not be blind-written back to APPROVED.
-    // `cleanedUpAt: null`: an admin deleted a stamped row's title on purpose
-    // through Library cleanup, so its absence from every cache and library is
-    // the INTENDED state, not a lost file. Demoting it would make the next
-    // run's re-push send it straight back to Radarr/Sonarr and re-download what
-    // was just removed. It stays AVAILABLE. Kept in the WHERE (not a JS filter
-    // over the run-start snapshot) so a stamp landing mid-run still wins (guardrail 14b).
-    where: { id: { in: toRevert.map((r) => r.id) }, status: "AVAILABLE", cleanedUpAt: null },
-    // Clear pendingNotifyAt on demote: a stale overdue timestamp left from the
-    // original approve would otherwise fire a false "download pending" notify
-    // once the row is back to APPROVED.
+  // WHERE a demoted row goes depends on whether its title was ever APPROVED.
+  // The library passes flip PENDING rows to AVAILABLE too (a title that turned
+  // up in Plex/Jellyfin before anyone reviewed it), and an APPROVED row is
+  // re-pushed to Radarr/Sonarr by the next run (repushStranded). Demoting a
+  // never-approved row to APPROVED would therefore download a title no admin
+  // ever approved. Such a row goes back to PENDING — the review queue.
+  //
+  // "Approved" is per TITLE on the instance (the watch grade's rule, guardrail
+  // 34a): the row's own approvedAt, or any un-cleaned-up request for the same
+  // (tmdbId, mediaType, arrInstance) carrying one. A mirror copy made beside a
+  // greenlit peer has no approvedAt of its own (request-create.ts), but the
+  // peer's approval covers it — that peer is demoted to APPROVED and re-pushed
+  // anyway, so sending the copy to review would only ask an admin to re-decide
+  // a title already approved. Rows from before the column existed were stamped
+  // once at boot (backfillRequestApprovals), so they read as approved.
+  const approvedTitles = await approvedTitleKeys(toRevert);
+  const isApproved = (r: AvailableRow) => approvedTitles.has(titleKey(r));
+  const toApproved = toRevert.filter(isApproved).map((r) => r.id);
+  const toPending = toRevert.filter((r) => !isApproved(r)).map((r) => r.id);
+
+  // CAS on status: only demote rows still AVAILABLE. toRevert is built from the
+  // run-start `available` snapshot, so a row that a concurrent path moved out of
+  // AVAILABLE must not be blind-written back.
+  // `cleanedUpAt: null`: an admin deleted a stamped row's title on purpose
+  // through Library cleanup, so its absence from every cache and library is
+  // the INTENDED state, not a lost file. Demoting it would make the next
+  // run's re-push send it straight back to Radarr/Sonarr and re-download what
+  // was just removed. It stays AVAILABLE. Kept in the WHERE (not a JS filter
+  // over the run-start snapshot) so a stamp landing mid-run still wins (guardrail 14b).
+  // Clear pendingNotifyAt on demote: a stale overdue timestamp left from the
+  // original approve would otherwise fire a false "download pending" notify.
+  // Two literal writes, not one with a computed status: tests/request-approval
+  // checks every status write in src/ by its literal value, and neither of
+  // these may touch approvedAt.
+  const toApprovedCount = toApproved.length === 0 ? 0 : (await prisma.mediaRequest.updateMany({
+    where: { id: { in: toApproved }, status: "AVAILABLE", cleanedUpAt: null },
     data: { status: "APPROVED", pendingNotifyAt: null },
-  });
-  return { reverted: result.count, revertedIds: new Set(toRevert.map((r) => r.id)) };
+  })).count;
+  const toPendingCount = toPending.length === 0 ? 0 : (await prisma.mediaRequest.updateMany({
+    where: { id: { in: toPending }, status: "AVAILABLE", cleanedUpAt: null },
+    data: { status: "PENDING", pendingNotifyAt: null },
+  })).count;
+  return {
+    reverted: toApprovedCount + toPendingCount,
+    revertedToPending: toPendingCount,
+    revertedIds: new Set(toRevert.map((r) => r.id)),
+  };
+}
+
+const titleKey = (r: { tmdbId: number; mediaType: string; arrInstance: string }) =>
+  `${r.mediaType}:${r.tmdbId}:${r.arrInstance}`;
+
+// Bounds one read's `tmdbId IN (…)` list well under Postgres's bind-parameter limit.
+const APPROVED_TITLE_CHUNK = 1000;
+
+// The (mediaType, tmdbId, arrInstance) keys among `rows` whose title carries an
+// approval: some un-cleaned-up request for it has approvedAt set.
+async function approvedTitleKeys(rows: AvailableRow[]): Promise<Set<string>> {
+  const wanted = new Set(rows.map(titleKey));
+  const tmdbIds = [...new Set(rows.map((r) => r.tmdbId))];
+  const out = new Set<string>();
+  for (let i = 0; i < tmdbIds.length; i += APPROVED_TITLE_CHUNK) {
+    const approved = await prisma.mediaRequest.findMany({
+      where: { tmdbId: { in: tmdbIds.slice(i, i + APPROVED_TITLE_CHUNK) }, approvedAt: { not: null }, cleanedUpAt: null },
+      select: { tmdbId: true, mediaType: true, arrInstance: true },
+    });
+    for (const a of approved) {
+      const key = titleKey(a);
+      if (wanted.has(key)) out.add(key);
+    }
+  }
+  return out;
 }
 
 // The two library marking passes. Returns how many requests each source's pass

@@ -1,6 +1,8 @@
 import { defineCronRoute } from "@/lib/cron-route";
 import { PLEX_WATCHLIST_LOCK_ID } from "@/lib/advisory-lock";
 import { syncPlexWatchlists, plexWatchlistRunProblems } from "@/lib/plex-watchlist";
+import { isFeatureEnabled } from "@/lib/features";
+import { WATCHLIST_AUTO_REQUEST_FEATURE_KEY } from "@/lib/auto-request";
 
 // Watchlist auto-request, Plex half: read every opted-in, permitted user's
 // plex.tv watchlist and file new titles as requests (src/lib/plex-watchlist.ts,
@@ -12,6 +14,10 @@ import { syncPlexWatchlists, plexWatchlistRunProblems } from "@/lib/plex-watchli
 export const POST = defineCronRoute({
   target: "plex-watchlist",
   lockId: PLEX_WATCHLIST_LOCK_ID,
+  // No run, no lock, no ledger row while the feature is off — the same check
+  // syncPlexWatchlists makes first (guardrail 7b).
+  skipReason: async () =>
+    ((await isFeatureEnabled(WATCHLIST_AUTO_REQUEST_FEATURE_KEY)) ? null : "feature disabled"),
   async run({ signal, actor, elapsedMs }) {
     // Observes the lock's AbortSignal at every user and title boundary and
     // returns early on abort (guardrail 41).

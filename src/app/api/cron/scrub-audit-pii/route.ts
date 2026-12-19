@@ -8,7 +8,10 @@ export const POST = defineCronRoute({
   lockId: SCRUB_AUDIT_PII_LOCK_ID,
   // Not signal-aware, and needn't be: every pass is idempotent and bounded by
   // the cutoff, and a run past its lock timeout keeps the lock until it
-  // settles (withAdvisoryLock), so a second run never starts beside it.
+  // settles (withAdvisoryLock), so a second run never starts beside it. A lock
+  // connection lost mid-run lets the passes finish unlocked; runCronRoute then
+  // records the run degraded (the signal aborted), and the next run's passes
+  // simply find less to do.
   async run() {
     const retentionDays = await getAuditPiiRetentionDays();
     const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);

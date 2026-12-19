@@ -328,6 +328,28 @@ test("the library warm documents prewarmLibraryCache's counts, and its job poll 
   assert.deepEqual(await responseSchema("/admin/library-warm", "get", "200"), post);
 });
 
+test("the MDBList and OMDb warms document their prewarm results, async job and body cap", async () => {
+  const cases: Array<[string, string]> = [
+    ["/admin/mdblist-warm", /export async function prewarmMdblistCache\([^)]*\)[^:]*: Promise<\{([^}]*)\}>/.exec(libSource("mdblist-prewarm.ts"))?.[1] ?? ""],
+    ["/admin/omdb-warm", /export interface OmdbPrewarmResult \{([\s\S]*?)\n\}/.exec(libSource("omdb-prewarm.ts"))?.[1] ?? ""],
+  ];
+  for (const [path, sig] of cases) {
+    const fields = [...sig.matchAll(/^\s*(\w+)\??: (?:number|boolean);/gm)].map((m) => m[1]).sort();
+    assert.ok(fields.length >= 5, `${path}: ${sig}`);
+    const post = await responseSchema(path, "post", "200");
+    assert.deepEqual(keysOf(post), fields, path);
+    assert.deepEqual(await responseSchema(path, "get", "200"), post, path);
+    const src = routeSource(path);
+    assert.match(src, /return NextResponse\.json\(result\);/);
+    assert.match(src, /startLibraryJob\(/);
+    const op = await specOp(path, "post");
+    for (const status of ["202", "409", "413", "429", "500"]) assert.ok(op.responses[status], `${path} ${status}`);
+    const cap = /readJsonCappedOr<[^>]*>\(req, (\d+),/.exec(src)?.[1];
+    assert.ok(cap, path);
+    assert.equal(op.responses["413"].description, `Request body over the ${Number(cap) / 1024} KB cap`, path);
+  }
+});
+
 test("the library path samples, schema check and cache clear document the bodies their handlers build", async () => {
   const samples = await responseSchema("/admin/library-sample-paths", "get", "200");
   const sampleSrc = routeSource("/admin/library-sample-paths");

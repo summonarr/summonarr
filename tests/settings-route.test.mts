@@ -101,6 +101,10 @@ type DbUser = {
   sessionsRevokedAt: Date | null; passwordChangedAt: Date | null; deactivatedAt: Date | null;
 };
 const usersById = new Map<string, DbUser>();
+// Setting rows locked with FOR UPDATE (lockJellyfinUrlInTx), and a hook run at
+// the lock — a test commits a "concurrent" save there.
+const lockedRows: string[] = [];
+let onRowLock: ((key: string) => void) | null = null;
 const authSessionsById = new Map<string, { userId: string }>();
 
 function makeTx() {
@@ -122,6 +126,14 @@ function makeTx() {
         settings.delete(args.where.key);
         return { count: 1 };
       },
+    },
+    // lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`.
+    $queryRaw: async (query: { sql?: string; values?: unknown[] }) => {
+      const key = String(query.values?.[0]);
+      lockedRows.push(key);
+      onRowLock?.(key);
+      const value = settings.get(key);
+      return value === undefined ? [] : [{ value }];
     },
     auditLog: {
       create: async (args: { data: Record<string, unknown> }) => {
@@ -239,6 +251,8 @@ beforeEach(() => {
   auditRows.length = 0;
   fetchCalls.length = 0;
   findManyKeys.length = 0;
+  lockedRows.length = 0;
+  onRowLock = null;
   warns.length = 0;
   errors.length = 0;
   respond = (url) => { throw new Error(`unexpected fetch ${url}`); };
@@ -788,24 +802,31 @@ test("machine-session: enabling alongside a non-empty allowlist in the SAME patc
 });
 
 // ════════════════════════════════════════════════════════════════════════════
-// PATCH — the default Jellyfin server re-addressed (guardrail 34e). Identities
-// first seen on the old server keep ITS server Id: the move retires that Id for
-// sign-in and drops the stamp, then the new address is stamped after the commit
-// — the /api/admin/media-instances rule for named slugs, applied to the default.
+// PATCH — the default Jellyfin server re-addressed (guardrail 34e). Whether the
+// address now reaches ANOTHER server is decided by the server Ids read before
+// the save, never by the address string: a different Id retires the old one
+// and stamps the new one in the save's transaction; the same Id retires
+// nothing; an unknown old Id retires nothing (fail open); an unreadable new
+// address keeps the old stamp, and the re-read after the commit decides.
 // ════════════════════════════════════════════════════════════════════════════
 
 const NEW_JELLYFIN_SERVER_ID = "0123456789abcdef0123456789abcdef";
+const OLD_JELLYFIN_SERVER_ID = "fedcba9876543210fedcba9876543210";
 
-async function patchDefaultJellyfinUrl(url: string) {
+// `ids`: each host's /System/Info/Public answer (null = no usable answer). Every
+// host answers the connection test's library read.
+async function patchDefaultJellyfinUrl(url: string, ids: Record<string, string | null> = { [new URL(url).hostname]: NEW_JELLYFIN_SERVER_ID }) {
   // Each case writes the same key; the cooldown it arms is released after, so
   // the Jellyfin probe tests below still reach their probe.
   const { processSingleton } = await import("../src/lib/process-singleton.ts");
   const cooldowns = processSingleton("settings:lastKeyWriteAt", () => new Map<string, number>());
   cooldowns.delete("jellyfinUrl");
-  const host = new URL(url).hostname;
   respond = (u) => {
-    if (u.hostname === host && u.pathname === "/Library/MediaFolders") return okJson({ Items: [{ Id: "lib-1", Name: "Movies", CollectionType: "movies" }] });
-    if (u.hostname === host && u.pathname === "/System/Info/Public") return okJson({ Id: NEW_JELLYFIN_SERVER_ID });
+    if (u.pathname === "/Library/MediaFolders") return okJson({ Items: [{ Id: "lib-1", Name: "Movies", CollectionType: "movies" }] });
+    if (u.pathname === "/System/Info/Public") {
+      const id = ids[u.hostname];
+      return id ? okJson({ Id: id }) : new Response("unavailable", { status: 503 });
+    }
     throw new Error(`unexpected fetch ${u}`);
   };
   const admin = await mintSession("ADMIN");
@@ -816,22 +837,106 @@ async function patchDefaultJellyfinUrl(url: string) {
   }
 }
 
-test("PATCH: moving the default Jellyfin URL to another server retires the old server Id, drops its stamp in the save's transaction, and stamps the new server", async () => {
+const retiredIds = () =>
+  (JSON.parse(settings.get("jellyfinRetiredServers:") ?? "[]") as Array<{ serverId: string | null }>).map((r) => r.serverId);
+const idReads = (host: string) => fetchCalls.filter((c) => c.url.hostname === host && c.url.pathname === "/System/Info/Public").length;
+
+test("PATCH: moving the default Jellyfin URL to another server retires the old server Id and stamps the new one, in the save's transaction", async () => {
   settings.set("jellyfinUrl", "http://10.0.0.9:8096");
   settings.set("jellyfinApiKey", "working-key");
-  settings.set("jellyfinServerId", "old-server-id");
+  settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
   const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096");
   assert.equal(res.status, 200);
-  const retired = JSON.parse(settings.get("jellyfinRetiredServers:") ?? "null") as Array<{ serverId: string | null }> | null;
-  assert.deepEqual(retired?.map((r) => r.serverId), ["old-server-id"], "the old server's Id is on the default slug's retired list");
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID], "the old server's Id is on the default slug's retired list");
   assert.ok(upsertFor("jellyfinRetiredServers:").length === 1, "recorded inside the save's transaction");
-  assert.ok(deleteManyCalls.some((c) => c.where.key === "jellyfinServerId"), "the old stamp is deleted in the transaction");
-  assert.ok(fetchCalls.some((c) => c.url.hostname === "10.0.0.5" && c.url.pathname === "/System/Info/Public"), "the new address is identified after the commit");
+  assert.ok(upsertFor("jellyfinServerId").length === 1, "the new Id is stamped inside the save's transaction");
+  assert.ok(lockedRows.includes("jellyfinUrl"), "the address row is locked first");
+  assert.equal(deleteManyCalls.length, 0, "the stamp is replaced, never deleted");
+  assert.equal(idReads("10.0.0.9"), 0, "a stamped old Id needs no read of the old address");
   assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID, "the new server's Id is stamped");
   assert.equal(settings.get("jellyfinUrl"), "http://10.0.0.5:8096");
 });
 
-test("PATCH: an edit of the default Jellyfin URL that stays on the same server retires nothing and keeps the stamp", async () => {
+test("PATCH: a new address that reaches the SAME server (another IP, http→https) retires nothing and keeps the stamp", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.19:8096", { "10.0.0.19": OLD_JELLYFIN_SERVER_ID });
+  assert.equal(res.status, 200);
+  assert.equal(settings.get("jellyfinUrl"), "http://10.0.0.19:8096");
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined, "no retirement: the Ids match");
+  assert.equal(settings.get("jellyfinServerId"), OLD_JELLYFIN_SERVER_ID);
+  assert.equal(deleteManyCalls.length, 0);
+});
+
+test("PATCH: an old server whose Id was never stamped is read live; when it can't be read either, nothing is retired (fail open, never a lockout)", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096", { "10.0.0.9": OLD_JELLYFIN_SERVER_ID, "10.0.0.5": NEW_JELLYFIN_SERVER_ID });
+  assert.equal(res.status, 200);
+  assert.equal(idReads("10.0.0.9"), 1, "the old address is read for its Id");
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID]);
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
+
+  settings.clear();
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  const unknown = await patchDefaultJellyfinUrl("http://10.0.0.5:8096", { "10.0.0.9": null, "10.0.0.5": NEW_JELLYFIN_SERVER_ID });
+  assert.equal(unknown.status, 200);
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined, "no Id-less retirement is ever written");
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
+});
+
+test("PATCH: a new address that can't be read keeps the old stamp; the re-read that finds another server retires it then", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096", { "10.0.0.5": null });
+  assert.equal(res.status, 200);
+  assert.equal(settings.get("jellyfinUrl"), "http://10.0.0.5:8096");
+  assert.equal(settings.get("jellyfinServerId"), OLD_JELLYFIN_SERVER_ID, "never deleted before a successful re-read");
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined);
+  assert.equal(deleteManyCalls.length, 0);
+  assert.equal(idReads("10.0.0.5"), 2, "read before the save, and again after the commit");
+
+  // The next stamp (library sync) reads the new address: another server.
+  const { stampMediaServerIdentities } = await import("../src/lib/media-server-identity.ts");
+  respond = (u) => (u.hostname === "10.0.0.5" && u.pathname === "/System/Info/Public" ? okJson({ Id: NEW_JELLYFIN_SERVER_ID }) : new Response("no", { status: 503 }));
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID], "the replaced Id is retired by the stamp itself");
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
+
+  // The same Id read again changes nothing.
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
+  assert.deepEqual(retiredIds(), [OLD_JELLYFIN_SERVER_ID]);
+});
+
+test("stamp: an Id read from an address a save moved away from meanwhile is never written", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinServerId", NEW_JELLYFIN_SERVER_ID);
+  const { stampMediaServerIdentities } = await import("../src/lib/media-server-identity.ts");
+  respond = (u) => {
+    if (u.hostname === "10.0.0.9" && u.pathname === "/System/Info/Public") {
+      // A save commits while the read is in flight: the slug now points at the
+      // new server, whose Id it stamped.
+      settings.set("jellyfinUrl", "http://10.0.0.5:8096");
+      return okJson({ Id: OLD_JELLYFIN_SERVER_ID });
+    }
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
+  assert.ok(lockedRows.includes("jellyfinUrl"), "the address is re-read under its row lock");
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID, "the old server's Id is not written back");
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined);
+
+  // A first stamp (nothing stored yet) compares the address the same way.
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.delete("jellyfinServerId");
+  await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: "" }] });
+  assert.equal(settings.get("jellyfinServerId"), undefined, "no Id from the address the slug left");
+});
+
+test("PATCH: an edit of the default Jellyfin URL to the same address retires nothing, keeps the stamp and reads nothing", async () => {
   settings.set("jellyfinUrl", "http://10.0.0.6:8096");
   settings.set("jellyfinApiKey", "working-key");
   settings.set("jellyfinServerId", "same-server-id");
@@ -1779,12 +1884,16 @@ test("PATCH: a new Plex address is saved only when it is one of the owner token'
       assert.equal(upsertCalls.length, 0);
       const toNewHost = tokens.filter((t) => t.where.startsWith("192.168.1.66"));
       assert.ok(toNewHost.length > 0, "the new address was identified");
-      assert.ok(toNewHost.every((t) => !t.token), "the stored owner token is never sent to the new address");
+      assert.ok(toNewHost.every((t) => t.token === null), "no X-Plex-Token header at all — not the owner token, not an empty one");
 
-      // An address that doesn't answer is refused the same way.
+      // An address that doesn't answer is NOT "another account's server": it is
+      // refused as unreachable (502), and plex.tv is never asked.
       respond = plexRespond({}, [OWNED_SERVER("machine-home", "http://192.168.1.10:32400")]);
+      const resourcesBefore = fetchCalls.filter((c) => c.url.hostname === "plex.tv").length;
       const dead = await patchLater({ plexServerUrl: "http://192.168.1.77:32400" }, admin.header);
-      assert.equal(dead.status, 400);
+      assert.equal(dead.status, 502);
+      assert.match(((await dead.json()) as { error: string }).error, /didn't answer/);
+      assert.equal(fetchCalls.filter((c) => c.url.hostname === "plex.tv").length, resourcesBefore);
       assert.equal(upsertCalls.length, 0);
 
       // The account's own (other) server: saved.

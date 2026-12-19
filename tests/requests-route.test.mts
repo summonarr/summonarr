@@ -452,10 +452,10 @@ shadowPrismaModel(prisma, "sonarrAvailableItem", {
   findUnique: async () => null,
 });
 // LAZY thenable, mirroring a real PrismaPromise: the query is dispatched only once
-// a continuation is attached. An eager `async` stub cannot tell a detached
-// `void deleteMany(...)` (which never runs in production) from one terminating in
-// `.catch` — this shape pins that the route's `.catch` is load-bearing.
-shadowPrismaModel(prisma, "deletionVote", {
+// a continuation is attached, so a detached delete that nothing awaits (which
+// never runs in production) records nothing here. The vote clear runs in its own
+// small transaction with the threshold re-arm (request-create.ts).
+const deletionVoteModel = {
   deleteMany: (args: unknown) => {
     const run = async (): Promise<{ count: number }> => {
       rec("deletionVote.deleteMany", args);
@@ -467,7 +467,8 @@ shadowPrismaModel(prisma, "deletionVote", {
       finally: (onDone?: unknown) => run().finally(onDone as never),
     };
   },
-});
+};
+shadowPrismaModel(prisma, "deletionVote", deletionVoteModel);
 // The pending-branch notify fan-out reads push subscriptions; empty ⇒ the push
 // channel short-circuits (channel internals are owned by tests/push.test.mts).
 shadowPrismaModel(prisma, "pushSubscription", {
@@ -477,7 +478,7 @@ shadowPrismaModel(prisma, "pushSubscription", {
 // $transaction stub: callback form (the request insert) tags ops inTx and
 // PROPAGATES the callback's rejection — the abort semantics the route's outer
 // catch depends on. Array form covers any batched shape.
-const txObj = { mediaRequest: mediaRequestModel, requestComment: requestCommentModel };
+const txObj = { mediaRequest: mediaRequestModel, requestComment: requestCommentModel, deletionVote: deletionVoteModel };
 // Serializable aborts at COMMIT for this many transactions (Postgres SSI often
 // reports the read/write cycle there, after the callback has run to the end).
 let commitFailures = 0;
@@ -485,11 +486,16 @@ shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   txCalls++;
   if (Array.isArray(arg)) return Promise.all(arg);
   txDepth++;
+  const firstOp = ops.length;
   let result: unknown;
   try {
     result = await (arg as (tx: typeof txObj) => Promise<unknown>)(txObj);
   } finally {
     txDepth--;
+    // The detached deletion-vote clear is its own transaction; `txCalls`
+    // counts the request insert's attempts only.
+    const own = ops.slice(firstOp);
+    if (own.length > 0 && own.every((o) => o.op.startsWith("deletionVote."))) txCalls--;
   }
   if (commitFailures > 0) {
     commitFailures--;

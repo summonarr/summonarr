@@ -86,6 +86,8 @@ interface MsuRow {
 
 const settings = new Map<string, string>();
 const msuStore = new Map<string, MsuRow>();
+let beforeUpsert: ((sourceUserId: string) => void) | null = null;
+let upsertCount = 0;
 
 // ── offboarding state (jellyfin-offboarding.ts) ─────────────────────────────
 // The Summonarr accounts a departed identity can sign in as, their AuthSession
@@ -228,7 +230,12 @@ shadowPrismaModel(prisma, "mediaServerUser", {
     create: Omit<MsuRow, "id" | "active" | "manualUserLink"> & Partial<Pick<MsuRow, "active" | "manualUserLink">>;
     update: Partial<MsuRow>;
   }) => {
+    upsertCount++;
     const key = args.where.source_serverInstance_sourceUserId;
+    // A write committed by someone else just before this statement (an admin's pin).
+    const hook = beforeUpsert;
+    beforeUpsert = null;
+    hook?.(key.sourceUserId);
     const existing = [...msuStore.values()].find((r) => compoundKeyOf(r) === compoundKeyOf(key));
     if (existing) {
       Object.assign(existing, args.update);
@@ -244,9 +251,21 @@ shadowPrismaModel(prisma, "mediaServerUser", {
     return created;
   },
   updateMany: async (args: {
-    where: { source: string; serverInstance?: string; sourceUserId: { notIn: string[] } | string; active?: boolean; offboardPending?: boolean };
-    data: { active?: boolean; offboardPending?: boolean };
+    where: { source: string; serverInstance?: string; sourceUserId: { notIn: string[] } | string; active?: boolean; offboardPending?: boolean; manualUserLink?: boolean };
+    data: { active?: boolean; offboardPending?: boolean; userId?: string };
   }) => {
+    // The automatic account binding: one row by its key, only while unpinned.
+    if (args.where.manualUserLink !== undefined) {
+      let bound = 0;
+      for (const r of msuStore.values()) {
+        if (r.source === args.where.source && r.serverInstance === args.where.serverInstance
+          && r.sourceUserId === args.where.sourceUserId && r.manualUserLink === args.where.manualUserLink) {
+          Object.assign(r, args.data);
+          bound++;
+        }
+      }
+      return { count: bound };
+    }
     // The offboarding pass clearing a decided identity (by exact id, every server).
     if (typeof args.where.sourceUserId === "string") {
       if (clearThrows > 0) {
@@ -846,4 +865,85 @@ test("the Jellyfin user sync never links a delegate-created account by email; an
   assert.equal(bySource("e1").userId ?? null, null, "delegate-created account: no email link");
   assert.equal(bySource("e2").userId, "u-ordinary");
   assert.equal(bySource("e3").userId, "u-subject", "the provider subject still links");
+});
+
+// An admin's manual link (guardrail 34) can commit while the hourly run is
+// going: the run read `manualUserLink` at its start, so the binding must be
+// written by a statement that re-checks the pin at write time.
+test("an admin's pin landing mid-run is kept: the hourly sync never overwrites it with the automatic binding", async () => {
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinUrl", DEFAULT_URL);
+  settings.set("jellyfinApiKey", "key-default");
+  seedMsu({ id: "row-p1", source: "jellyfin", serverInstance: "", sourceUserId: "p1", username: "old-name", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false, userId: null });
+  seedMsu({ id: "row-p2", source: "jellyfin", serverInstance: "", sourceUserId: "p2", username: "old-name", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false, userId: null });
+  respond = (url) => {
+    if (url === `${DEFAULT_URL}/Users`) {
+      return okJson([
+        { Id: "p1", Name: "pinned", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "p2", Name: "unpinned", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+      ]);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const delegate = (prisma as unknown as { user: { findMany: () => Promise<unknown[]> } }).user;
+  const original = delegate.findMany;
+  delegate.findMany = async () => [
+    { id: "u-auto-1", email: "a1@example.com", mediaServer: null, jellyfinUserId: "p1", createdByDelegate: false },
+    { id: "u-auto-2", email: "a2@example.com", mediaServer: null, jellyfinUserId: "p2", createdByDelegate: false },
+  ];
+  beforeUpsert = (id) => {
+    if (id !== "p1") return;
+    const row = msuStore.get("row-p1")!;
+    row.manualUserLink = true;
+    row.userId = "u-admin-choice";
+  };
+  try {
+    await syncDownloadPolicies();
+  } finally {
+    delegate.findMany = original;
+    beforeUpsert = null;
+  }
+  assert.equal(msuStore.get("row-p1")!.userId, "u-admin-choice", "the admin's pin was overwritten");
+  assert.equal(msuStore.get("row-p1")!.username, "pinned", "the rest of the row is still synced");
+  assert.equal(msuStore.get("row-p2")!.userId, "u-auto-2", "an unpinned row is still bound");
+});
+
+// guardrail 41: the cron route hands the lock's signal in; a lost lock stops
+// the pass between users, and nothing that needs the lock (the reconcile, the
+// offboarding pass) runs after it.
+test("a lost lock stops the pass between users: no further writes, no reconcile, no offboarding", async () => {
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinUrl", DEFAULT_URL);
+  settings.set("jellyfinApiKey", "key-default");
+  seedMsu({ id: "row-gone", source: "jellyfin", serverInstance: "", sourceUserId: "gone", username: "gone", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false });
+  respond = (url) => {
+    if (url === `${DEFAULT_URL}/Users`) {
+      return okJson([
+        { Id: "s1", Name: "one", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "s2", Name: "two", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "s3", Name: "three", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+      ]);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const lock = new AbortController();
+  upsertCount = 0;
+  beforeUpsert = () => lock.abort(); // the lock is lost during the first user's write
+  try {
+    const results = await syncDownloadPolicies(lock.signal);
+    assert.ok(Array.isArray(results), "the pass returns, never throws");
+  } finally {
+    beforeUpsert = null;
+  }
+  assert.equal(upsertCount, 1, "no user after the abort is written");
+  assert.equal(msuStore.get("row-gone")!.active, true, "the reconcile never ran without the lock");
+});
+
+test("the download-policies cron route passes the lock's signal to the sync", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../src/app/api/cron/sync-download-policies/route.ts", import.meta.url), "utf8");
+  assert.match(src, /async run\(\{[^}]*\bsignal\b[^}]*\}\)/);
+  assert.match(src, /syncDownloadPolicies\(signal\)/);
 });

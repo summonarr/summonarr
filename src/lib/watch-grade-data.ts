@@ -44,7 +44,8 @@ import {
 //   1 MediaRequest read (the fulfilled requests in the window) + 1 approval
 //   lookup per APPROVAL_TITLE_CHUNK titles among them with no approval of their own
 //   2 identity reads (resolveAccountMediaIdentities — the shared linkage rule)
-//   1 grouped read for when each tracked server's history begins
+//   1 grouped read for when each tracked server's history begins + 1 grouped
+//   read per REQUEST_CHUNK linked identities for which of them have any play
 //   1 play aggregate + 1 episode-count aggregate per REQUEST_CHUNK requests
 //   other viewers (unless turned off): 1 audience aggregate per REQUEST_CHUNK
 //   requests that are scored and short of full credit + 2 owner reads
@@ -171,28 +172,36 @@ function chunk<T>(items: T[], size: number): T[][] {
 
 // Which identity the grader sees for an account. Sources come from the linked
 // rows AND the provider subjects; only currently-tracked sources count.
-// Coverage starts when recording began on the LATEST of the user's servers
-// (loadHistoryStart: a server's first play, or a later tracking switch-on) — a
-// request fulfilled before every server the user watches on was being recorded
-// may have been watched where nothing was looking, so it stays unscored.
 //
-// Per SERVER, not per source: a user whose only Plex login is on a server
-// registered last week must not borrow another Plex server's year-old first
-// play. And the LATEST server, even within one source: with logins on an old
-// and a new Plex server, a request from before the new one was registered may
-// have been watched on it (the server can predate its registration here), so
-// taking the earliest would score that watch as missing. The cost is only that
-// such a request goes unscored.
+// Coverage starts, per source, when the FIRST of the user's places to watch on
+// it was being recorded (loadHistoryStart: a server's first play by anyone, or a
+// later tracking switch-on), and across sources at the LATEST of those — a
+// request fulfilled before the user had a recorded place on every source they
+// use may have been watched where nothing was looking, so it stays unscored.
 //
-// A source the user is known on only by a provider subject (no row on any of
-// its servers yet — the Plex row is created at the first recorded play), or
-// whose servers of theirs have no recorded play at all, falls back to that
-// source's earliest start. A source with no history anywhere doesn't hold
-// coverage back: nobody has watched anything there yet.
+// Within a source, the user's places are, in order of preference:
+//   1. their linked servers on which they have at least one recorded play;
+//   2. else every linked server of theirs with any history;
+//   3. else (known only by a provider subject — the Plex row is created at the
+//      first recorded play — or none of their servers has history) the source's
+//      earliest server start.
+// The EARLIEST of the chosen servers, not the latest: once any of them was
+// recording, the user had a recorded place to watch. Taking the latest meant a
+// newly added server reset coverage for everyone who later played there (or was
+// email-linked there), turning a year of graded requests into "unscored".
+//
+// The trade-off: with plays on an old and a new server of one source, a request
+// fulfilled before the new server was recorded and watched only on it (before it
+// was registered here) reads as unwatched. Preferring servers they actually play
+// on keeps a login they never use from stretching coverage back, and a login
+// only on a recently registered server never borrows another server's year-old
+// first play. A source with no history anywhere doesn't hold coverage back:
+// nobody has watched anything there yet.
 function identityFor(
   identity: AccountMediaIdentity | undefined,
   trackedSources: MediaSource[],
   historyStart: HistoryStart,
+  playedIdentities: Set<string>,
 ): WatchGradeIdentity {
   if (!identity || (identity.linked.length === 0 && identity.subjects.length === 0)) {
     return { kind: "unlinked" };
@@ -202,14 +211,37 @@ function identityFor(
   if (inUse.length === 0) return { kind: "untracked" };
   const starts: (Date | null)[] = [];
   for (const source of inUse) {
-    const serverStarts = identity.linked
-      .filter((l) => l.source === source)
-      .map((l) => historyStart.byServer.get(serverKey(source, l.serverInstance)) ?? null)
-      .filter((d): d is Date => d !== null);
-    if (serverStarts.length > 0) starts.push(...serverStarts);
-    else starts.push(historyStart.bySource.get(source) ?? null);
+    const linked = identity.linked.filter((l) => l.source === source);
+    const startsOf = (rows: typeof linked) =>
+      rows
+        .map((l) => historyStart.byServer.get(serverKey(source, l.serverInstance)) ?? null)
+        .filter((d): d is Date => d !== null);
+    const played = startsOf(linked.filter((l) => playedIdentities.has(l.id)));
+    const any = played.length > 0 ? played : startsOf(linked);
+    starts.push(any.length > 0 ? earliestDate(any) : (historyStart.bySource.get(source) ?? null));
   }
   return { kind: "tracked", coverageStart: latestDate(...starts) };
+}
+
+function earliestDate(dates: Date[]): Date {
+  let out = dates[0];
+  for (const d of dates) if (d < out) out = d;
+  return out;
+}
+
+// Which of these identities have at least one recorded play, on any server.
+// Served by the (mediaServerUserId, startedAt) index; chunked to keep the bound
+// parameters well under Postgres' limit (23c).
+async function loadPlayedIdentities(msuIds: string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const ids of chunk([...new Set(msuIds)], REQUEST_CHUNK)) {
+    const rows = await prisma.playHistory.groupBy({
+      by: ["mediaServerUserId"],
+      where: { mediaServerUserId: { in: ids } },
+    });
+    for (const r of rows) if (r.mediaServerUserId) out.add(r.mediaServerUserId);
+  }
+  return out;
 }
 
 interface PlayUnitRow {
@@ -503,14 +535,21 @@ async function resolveGradingIdentities(
       }
     }
   }
-  const historyStart = await loadHistoryStart([...sourcesInUse]);
+  const trackedIds: string[] = [];
+  for (const identity of identities.values()) {
+    for (const l of identity.linked) if (sourcesInUse.has(l.source as MediaSource)) trackedIds.push(l.id);
+  }
+  const [historyStart, playedIdentities] = await Promise.all([
+    loadHistoryStart([...sourcesInUse]),
+    loadPlayedIdentities(trackedIds),
+  ]);
 
   // Plays are read through EVERY linked identity, tracked source or not: an old
   // watch on a server that is no longer tracked still happened.
   const links: { userId: string; msuId: string }[] = [];
   const identityByUser = new Map<string, WatchGradeIdentity>();
   for (const userId of userIds) {
-    const identity = identityFor(identities.get(userId), trackedSources, historyStart);
+    const identity = identityFor(identities.get(userId), trackedSources, historyStart, playedIdentities);
     identityByUser.set(userId, identity);
     if (identity.kind !== "tracked") continue;
     for (const l of identities.get(userId)?.linked ?? []) links.push({ userId, msuId: l.id });

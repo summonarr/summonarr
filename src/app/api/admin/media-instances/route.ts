@@ -18,8 +18,8 @@ import { upstreamStatusKey } from "@/lib/never-watched-data";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { revokeMediaServerGrantsInTx } from "@/lib/instance-grant-prune";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
-import { recordJellyfinServerRetiredInTx } from "@/lib/jellyfin-identity";
-import { stampMediaServerIdentities } from "@/lib/media-server-identity";
+import { lockJellyfinUrlInTx, retireRemovedJellyfinInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
+import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
 import { deleteWatchSyncPairsInTx } from "@/lib/watch-sync-data";
 
 // Admin management surface for the full Plex/Jellyfin instance list (multi-
@@ -282,6 +282,10 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   // was read from the old one), and Jellyfin slugs pointed at a new address
   // (their server Id is stamped again after the commit, guardrail 34e).
   const changes: InstanceChanges = { plexMembership: new Set(), jellyfinRestamp: new Set() };
+  // The server Ids at the addresses a Jellyfin save moves or removes, read
+  // before the transaction (network I/O never holds one open). The transaction
+  // uses each only while the stored address is still the one read (34e).
+  const jellyfinProbes = service === "jellyfin" ? await probeJellyfinSave(instances, nextNamed) : new Map<string, JellyfinAddressProbe>();
   const outcome = await prisma.$transaction(async (tx) => {
     // Which named slugs existed before — so removing one from the list cleans
     // up its rows. The set difference is the only signal that a removal
@@ -329,8 +333,8 @@ export const POST = withAdmin(async (req, _ctx, session) => {
       update: { value: registryWrite.value },
     });
 
-    for (const inst of instances) await writeInstanceSettings(tx, service, inst, changes);
-    for (const slug of removed) removedCounts[slug] = await cleanUpRemovedInstance(tx, service, slug);
+    for (const inst of instances) await writeInstanceSettings(tx, service, inst, changes, jellyfinProbes);
+    for (const slug of removed) removedCounts[slug] = await cleanUpRemovedInstance(tx, service, slug, jellyfinProbes);
     return "saved" as const;
   }, { timeout: BATCH_TX_TIMEOUT });
   if (outcome === "reserved") {
@@ -351,10 +355,10 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   if (service === "plex") {
     for (const slug of [...changes.plexMembership, ...removed]) expirePlexMembershipCache(slug);
   }
-  // A re-addressed Jellyfin server's Id is read now rather than at the next
-  // library sync: until it is known, identities from the slug's previous server
-  // are refused (guardrail 34e), and re-adding the same server should not wait
-  // an hour to let them back in. Best-effort and never throws.
+  // A re-addressed Jellyfin server whose Id the save could not read is read
+  // again now rather than at the next library sync: a different Id then
+  // retires the slug's previous server (guardrail 34e). Best-effort and never
+  // throws.
   if (service === "jellyfin" && changes.jellyfinRestamp.size > 0) {
     await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [...changes.jellyfinRestamp].map((slug) => ({ slug })) });
   }
@@ -480,7 +484,29 @@ async function storedValue(tx: TxClient, key: string): Promise<string> {
   return (await tx.setting.findUnique({ where: { key }, select: { value: true } }))?.value ?? "";
 }
 
-async function writeInstanceSettings(tx: TxClient, service: MediaServerService, inst: InstancePayload, changes: InstanceChanges): Promise<void> {
+// The Jellyfin slugs this save re-addresses or removes, and the server Ids at
+// their old and new addresses (probeJellyfinAddressChanges reads only what
+// changes, and the old address only when no Id is stamped for it).
+async function probeJellyfinSave(instances: readonly InstancePayload[], nextNamed: ReadonlySet<string>): Promise<Map<string, JellyfinAddressProbe>> {
+  const registered = await getMediaInstances("jellyfin");
+  const targets: Array<{ slug: string; next: string | null }> = [];
+  for (const inst of instances) {
+    const next = trimmedString(inst.url);
+    if (next !== undefined) targets.push({ slug: inst.slug, next });
+  }
+  for (const { slug } of registered) {
+    if (slug !== DEFAULT_MEDIA_INSTANCE && !nextNamed.has(slug)) targets.push({ slug, next: null });
+  }
+  return targets.length > 0 ? probeJellyfinAddressChanges(targets) : new Map();
+}
+
+async function writeInstanceSettings(
+  tx: TxClient,
+  service: MediaServerService,
+  inst: InstancePayload,
+  changes: InstanceChanges,
+  jellyfinProbes: ReadonlyMap<string, JellyfinAddressProbe>,
+): Promise<void> {
   const set = async (key: string, value: string | undefined, isSecret: boolean) => {
     if (value === undefined) return;
     if (isSecret && value === SECRET_MASK_SENTINEL) return;
@@ -524,15 +550,14 @@ async function writeInstanceSettings(tx: TxClient, service: MediaServerService, 
   } else {
     const nextUrl = trimmedString(inst.url);
     if (nextUrl !== undefined) {
-      const storedUrl = await storedValue(tx, jellyfinSettingKey(inst.slug, "Url"));
-      if (storedUrl !== "" && !sameServerUrl(storedUrl, nextUrl)) {
-        // The slug now points somewhere else: the server it pointed at is
-        // retired for sign-in (guardrail 34e — its bindings stay with ITS
-        // server Id), and the stamp goes so the new address is read afresh.
-        await recordJellyfinServerRetiredInTx(tx, inst.slug);
-        await tx.setting.deleteMany({ where: { key: { in: [jellyfinSettingKey(inst.slug, "ServerId")] } } });
+      // The address row is locked before the stamp is read, so the stamper
+      // can't write the old address's Id meanwhile. Whether the slug now
+      // reaches ANOTHER server is decided by the server Ids, never by the
+      // address string (guardrail 34e — its bindings stay with ITS server Id).
+      const storedUrl = await lockJellyfinUrlInTx(tx, inst.slug);
+      if (await settleJellyfinAddressChangeInTx(tx, inst.slug, storedUrl, nextUrl, jellyfinProbes.get(inst.slug))) {
+        changes.jellyfinRestamp.add(inst.slug);
       }
-      if (nextUrl !== "" && (storedUrl === "" || !sameServerUrl(storedUrl, nextUrl))) changes.jellyfinRestamp.add(inst.slug);
     }
     await set(jellyfinSettingKey(inst.slug, "Url"), nextUrl, false);
     await set(jellyfinSettingKey(inst.slug, "ApiKey"), inst.apiKey, true);
@@ -547,12 +572,19 @@ async function writeInstanceSettings(tx: TxClient, service: MediaServerService, 
 type RemovedCounts = { libraryItems: number; activeSessions: number; serverUsersDisabled: number; watchSyncPairs: number; grantsRevoked: number };
 
 // Clean up everything a removed named instance owned, in the save's transaction.
-async function cleanUpRemovedInstance(tx: TxClient, service: MediaServerService, slug: string): Promise<RemovedCounts> {
+async function cleanUpRemovedInstance(
+  tx: TxClient,
+  service: MediaServerService,
+  slug: string,
+  jellyfinProbes: ReadonlyMap<string, JellyfinAddressProbe>,
+): Promise<RemovedCounts> {
   // Accounts bound to this slug, and its users' first-seen evidence, outlive
   // it (guardrails 28, 34e). Record which server they belong to BEFORE its
   // stamped Id is deleted below, so a different server later registered under
-  // this slug can't sign in as them; re-adding this same server still can.
-  if (service === "jellyfin") await recordJellyfinServerRetiredInTx(tx, slug);
+  // this slug can't sign in as them; re-adding this same server still can. An
+  // Id that was never stamped is the one read live at its address before the
+  // transaction; unknown either way, nothing is recorded (fail open, 34e).
+  if (service === "jellyfin") await retireRemovedJellyfinInTx(tx, slug, await storedValue(tx, jellyfinSettingKey(slug, "Url")), jellyfinProbes.get(slug));
   // The connection/ancillary keys AND the upstream watch-record status
   // (guardrail 14d). A status left behind is inherited by a server later
   // registered under the same slug: it reads "ok" for up to 7 days before

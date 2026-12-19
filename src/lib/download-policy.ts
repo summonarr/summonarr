@@ -74,8 +74,10 @@ const refusedReconciles = processSingleton(
  *   account it signs in as is signed out (jellyfin-offboarding.ts).
  */
 // `signal` is the caller's lock (guardrail 41): a lost lock stops the pass
-// between instances and skips the offboarding pass, which would otherwise sign
-// accounts out on a run no lock covers any more. Never checked mid-instance.
+// between users and between instances, and skips the reconcile and the
+// offboarding pass, which would otherwise mark users departed and sign
+// accounts out on a run no lock covers any more. The pass RETURNS what it did,
+// never throws.
 export async function syncDownloadPolicies(signal?: AbortSignal): Promise<PolicySyncResult[]> {
   const results: PolicySyncResult[] = [];
 
@@ -99,7 +101,7 @@ export async function syncDownloadPolicies(signal?: AbortSignal): Promise<Policy
     const cfg = await getJellyfinConfig(instance.slug);
     if (!cfg.url || !cfg.apiKey) continue; // defensive; getSyncableMediaInstances already filters to configured ones
     try {
-      const outcome = await syncJellyfinPolicies(instance.slug, cfg.url, cfg.apiKey, autoDisableNew);
+      const outcome = await syncJellyfinPolicies(instance.slug, cfg.url, cfg.apiKey, autoDisableNew, signal);
       results.push(outcome.result);
       if (outcome.noOpinion) noOpinion.push(instance.slug);
     } catch (err) {
@@ -222,7 +224,9 @@ async function syncJellyfinUser(
 ): Promise<void> {
   const { instance, result } = ctx;
   // An admin set this row's account binding by hand — automatic resolution
-  // must not overwrite it on the next hourly run.
+  // must not overwrite it on the next hourly run. This run-start read is only
+  // the fast path: a pin can commit while the run is going, so the binding is
+  // written by the conditional update below, never by the upsert.
   const userId = existing?.manualUserLink ? null : resolveLinkedAccount(u, ctx.links);
 
   // For new/unsynced users: auto-disable if the setting is on, otherwise seed from server.
@@ -267,11 +271,21 @@ async function syncJellyfinUser(
         // returning user is decided "still a member" by the offboarding pass,
         // which clears it.
         ...(newlyInactive ? { offboardPending: true } : {}),
-        ...(userId ? { userId } : {}),
         // Write server value only when we have no admin-set value yet (null).
         ...(existing === null || existing.downloadsEnabled === null ? { downloadsEnabled } : {}),
       },
     });
+    // The automatic binding, written only while the row is still unpinned AT
+    // WRITE TIME (guardrail 34): Postgres re-checks `manualUserLink = false`
+    // against the latest committed row, so an admin's pin that landed after
+    // this run read the rows is never overwritten. A row the upsert just
+    // created already carries it.
+    if (userId && existing && existing.userId !== userId) {
+      await prisma.mediaServerUser.updateMany({
+        where: { source: "jellyfin", serverInstance: instance, sourceUserId: u.id, manualUserLink: false },
+        data: { userId },
+      });
+    }
   }
   result.upserted++;
 
@@ -354,7 +368,13 @@ async function reconcileDepartedJellyfinUsers(
   refusedReconciles.delete(instance);
 }
 
-async function syncJellyfinPolicies(instance: MediaInstanceKey, baseUrl: string, apiKey: string, autoDisableNew: boolean): Promise<InstanceSyncOutcome> {
+async function syncJellyfinPolicies(
+  instance: MediaInstanceKey,
+  baseUrl: string,
+  apiKey: string,
+  autoDisableNew: boolean,
+  signal?: AbortSignal,
+): Promise<InstanceSyncOutcome> {
   const result: PolicySyncResult = { source: mediaInstanceLabel("jellyfin", instance), upserted: 0, enforced: 0, errors: 0 };
 
   let users: JellyfinUser[];
@@ -372,6 +392,11 @@ async function syncJellyfinPolicies(instance: MediaInstanceKey, baseUrl: string,
   const existingMap = new Map(existingRows.map((r) => [r.sourceUserId, r]));
   const ctx = { instance, baseUrl, apiKey, autoDisableNew, links, result };
   for (const u of users) {
+    // A lost lock stops the pass between users (guardrail 41): nothing more is
+    // written, the reconcile is skipped, and the server counts as having given
+    // no opinion this run. Each user's write is whole on its own, and the next
+    // run picks up where this one stopped.
+    if (signal?.aborted) return { result, noOpinion: true };
     try {
       await syncJellyfinUser(ctx, u, existingMap.get(u.id) ?? null);
     } catch (err) {
@@ -380,6 +405,7 @@ async function syncJellyfinPolicies(instance: MediaInstanceKey, baseUrl: string,
     }
   }
 
+  if (signal?.aborted) return { result, noOpinion: true };
   await reconcileDepartedJellyfinUsers(instance, users, existingRows);
   return { result, noOpinion: users.length === 0 };
 }

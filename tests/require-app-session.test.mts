@@ -65,7 +65,7 @@ const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { extractUaFingerprint, serializeFingerprint } = await import("../src/lib/ua-fingerprint.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
-const { requireAppSession } = await import("../src/lib/require-app-session.ts");
+const { requireAppSession, enforceMaintenance, MAINTENANCE_PATH } = await import("../src/lib/require-app-session.ts");
 
 // ── in-memory DB ─────────────────────────────────────────────────────────────
 type DbUser = {
@@ -109,6 +109,16 @@ shadowPrismaModel(prisma, "user", {
     const u = usersById.get(args.where.id);
     if (u && args.data.sessionsRevokedAt) u.sessionsRevokedAt = args.data.sessionsRevokedAt;
     return {};
+  },
+});
+// Maintenance mode's two Setting rows. Empty by default (maintenance off);
+// `settingReadFails` models a DB hiccup on that read.
+const settings = new Map<string, string>();
+let settingReadFails = false;
+shadowPrismaModel(prisma, "setting", {
+  findMany: async (args: { where: { key: { in: string[] } } }) => {
+    if (settingReadFails) throw new Error("settings read failed");
+    return args.where.key.in.filter((k) => settings.has(k)).map((key) => ({ key, value: settings.get(key)! }));
   },
 });
 // The rotation's interactive transaction — run the callback against the same
@@ -210,6 +220,8 @@ async function outcome(token?: string, ua?: string): Promise<Outcome> {
 beforeEach(() => {
   usersById.clear();
   sessionRows.clear();
+  settings.clear();
+  settingReadFails = false;
 });
 
 // ── the happy path ───────────────────────────────────────────────────────────
@@ -362,4 +374,83 @@ test("a machine: fingerprint skips the UA binding by design", async () => {
   const { token } = await mint({ uaFingerprint: "machine:ci-runner" });
   const res = await outcome(token, OTHER_UA);
   assert.equal(res.kind, "session");
+});
+
+// ── maintenance mode ─────────────────────────────────────────────────────────
+// (app)/layout.tsx shows the maintenance wall on a full load, but Next skips a
+// layout on client navigation, so the page-level gate must apply it too.
+
+test("maintenance ON redirects a non-admin to the maintenance page", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint();
+  const res = await outcome(token);
+  assert.equal(res.kind, "redirect");
+  assert.equal(res.kind === "redirect" && res.to, MAINTENANCE_PATH);
+});
+
+test("maintenance ON redirects a delegate (management bits, no ADMIN bit) too", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint({ permissions: Permission.MANAGE_REQUESTS | Permission.MANAGE_ISSUES | Permission.MANAGE_USERS });
+  const res = await outcome(token);
+  assert.equal(res.kind === "redirect" && res.to, MAINTENANCE_PATH);
+});
+
+test("an admin bypasses maintenance, as in the layout", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint({ role: "ADMIN", permissions: Permission.ADMIN });
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("maintenance OFF (or any value but \"true\") renders the page", async () => {
+  const { token } = await mint();
+  assert.equal((await outcome(token)).kind, "session");
+  settings.set("maintenanceEnabled", "false");
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("a failed maintenance read fails OPEN, like the layout — a DB hiccup does not wall off every page", async () => {
+  settingReadFails = true;
+  const { token } = await mint();
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("signed-out still goes to /login, not the maintenance page", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const res = await outcome(undefined);
+  assert.equal(res.kind === "redirect" && res.to, "/login");
+});
+
+test("enforceMaintenance alone (the pages that read authActive themselves) throws the same redirect", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const user = { user: { id: "u", role: "USER", permissions: Permission.MANAGE_ISSUES } } as unknown as Parameters<typeof enforceMaintenance>[0];
+  await assert.rejects(enforceMaintenance(user), (err: { digest?: string }) => String(err.digest).split(";")[2] === MAINTENANCE_PATH);
+  const admin = { user: { id: "a", role: "ADMIN", permissions: Permission.ADMIN } } as unknown as Parameters<typeof enforceMaintenance>[0];
+  await enforceMaintenance(admin);
+});
+
+// Structural: every (app) page a non-admin can reach applies the wall. A page
+// does so through requireAppSession or enforceMaintenance; a page gated on the
+// ADMIN bit needs neither, since admins bypass maintenance.
+test("every (app) page either applies the maintenance wall or is ADMIN-only", async () => {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const { join, relative } = await import("node:path");
+  const root = join(process.cwd(), "src", "app", "(app)");
+  const pages: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name === "page.tsx") pages.push(full);
+    }
+  };
+  walk(root);
+  assert.ok(pages.length >= 40, "the page walk found too few pages");
+  const offenders = pages.filter((f) => {
+    const src = readFileSync(f, "utf8");
+    if (/\b(requireAppSession|enforceMaintenance)\(/.test(src)) return false;
+    if (/hasPermission\([^)]*Permission\.ADMIN\)\)\s*redirect\(/.test(src)) return false;
+    if (/\bloadTrashPageContext\(/.test(src)) return false; // ADMIN-gated loader
+    return true;
+  }).map((f) => relative(process.cwd(), f));
+  assert.deepEqual(offenders, [], "a non-admin-reachable page skips the maintenance wall");
 });

@@ -198,6 +198,7 @@
   "apiAdmin.settings.keyRequiredForNewServer": "Vuelve a introducir la clave de API al cambiar la dirección del servidor.",
   "apiAdmin.settings.relayKeyRequiredForNewRelay": "Vuelve a introducir la clave del relé (o quítala) al cambiar la dirección del relé.",
   "apiAdmin.settings.plexServerNotOnAccount": "Esa dirección no es uno de los servidores de la cuenta de Plex conectada. Usa Conectar Plex para elegir un servidor o vuelve a conectar Plex con la cuenta propietaria.",
+  "apiAdmin.settings.plexServerUnreachable": "El servidor de Plex en esa dirección no respondió. Comprueba la dirección y que el servidor esté en marcha, y vuelve a intentarlo.",
   "apiAdmin.settings.test.radarr4k": "Falló la conexión con Radarr 4K",
   "apiAdmin.settings.test.sonarr": "Falló la conexión con Sonarr",
   "apiAdmin.settings.test.sonarr4k": "Falló la conexión con Sonarr 4K",

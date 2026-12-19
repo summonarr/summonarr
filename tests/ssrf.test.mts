@@ -294,3 +294,20 @@ test("link-local is blocked across the whole fe80::/10, not just the fe80: hexte
   // Just below the range is a normal global address and must still pass.
   assert.equal(isSafeAddrForAdmin("fe7f::1"), true);
 });
+
+test("isSafeAddrForAdmin: cloud metadata the private carve-out would let through stays blocked", () => {
+  // Alibaba Cloud metadata lives inside CGNAT, which admins may otherwise reach.
+  assert.equal(isSafeAddrForAdmin("100.100.100.200"), false);
+  assert.equal(isSafeAddrForAdmin("::ffff:100.100.100.200"), false);
+  assert.equal(isSafeAddrForAdmin("100.100.100.201"), true);
+  assert.equal(isSafeAddrForAdmin("100.64.0.1"), true);
+  // Local-use NAT64 (64:ff9b:1::/96 layout) is judged by the IPv4 it carries.
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1::a9fe:a9fe"), false); // 169.254.169.254
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1:0:0:0:a9fe:a9fe"), false);
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1::6464:64c8"), false); // 100.100.100.200
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1::0:0"), false); // 0.0.0.0
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1::a00:1"), true); // 10.0.0.1 — a LAN server
+  // Any other layout of the range can't be unwrapped reliably: blocked.
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1:a9fe:a9:fe00::"), false);
+  assert.equal(isSafeAddrForAdmin("64:ff9b:1:a9fe:a9:fe00:808:808"), false); // /48 layout of 169.254.169.254, low 32 bits public-looking
+});

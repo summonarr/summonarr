@@ -290,6 +290,11 @@ beforeEach(async () => {
   // arr-watch short-circuits before its lock unless a Radarr/Sonarr instance is
   // configured. An RFC1918 literal: admin-configured SSRF mode, no DNS; every
   // read answers the stub's 503.
+  // sync-plex-watchlists and sync-trakt short-circuit before their lock while
+  // watchlist auto-request is off (and, for Trakt, without both app credentials).
+  settings.set("feature.behavior.watchlistAutoRequest", "true");
+  settings.set("traktClientId", "cron-routes-trakt-id");
+  settings.set("traktClientSecret", "cron-routes-trakt-secret");
   settings.set("radarrUrl", "http://10.0.0.5:7878");
   settings.set("radarrApiKey", "cron-routes-radarr-key");
   invalidateFeatureFlagCache();
@@ -420,9 +425,8 @@ for (const route of LOCKING) {
 // The withCronRunRecording-wrapped routes mark their busy answer X-Cron-Skipped
 // so NO ledger row is written for a run that never happened — otherwise the
 // System tab's runs/h (guardrail 7b's cadence readout) over-counts whenever a
-// run outlasts its tick. sync-plex-watchlists still answers a plain 200 skip
-// and is recorded — not changed here.
-for (const name of ["trash-sync", "sync-download-policies", "sync-trakt", "refresh-upstream-watch", "arr-watch", "refresh-arr-snapshots", "watch-sync"]) {
+// run outlasts its tick.
+for (const name of ["trash-sync", "sync-download-policies", "sync-trakt", "sync-plex-watchlists", "refresh-upstream-watch", "arr-watch", "refresh-arr-snapshots", "watch-sync"]) {
   test(`${name}: a BUSY lock writes NO cron:lastRun ledger row`, async () => {
     const route = ROUTES.find((r) => r.name === name)!;
     lockAcquire = () => false;
@@ -463,6 +467,40 @@ test("trash-sync: TRaSH Guides OFF (the default) is a 200 skip — no 500, no au
   assert.equal(res.headers.get("x-cron-skipped"), "1");
   assert.equal(ops.filter(isBookkeeping).length, 0, "a disabled run must not be recorded");
   assert.deepEqual(pgLockCalls, []);
+});
+
+// sync-plex-watchlists and sync-trakt decide "nothing to do" before the lock,
+// so a disabled or unconfigured job neither takes a lock nor records an "ok"
+// run every tick, and an admin's "Run now" shows a skip (guardrail 7b).
+for (const [name, steer, reason] of [
+  ["sync-plex-watchlists", () => { settings.delete("feature.behavior.watchlistAutoRequest"); }, "feature disabled"],
+  ["sync-trakt", () => { settings.delete("traktClientSecret"); }, "Trakt not configured"],
+  ["sync-trakt", () => {
+    settings.set("feature.behavior.watchlistAutoRequest", "false");
+    settings.set("feature.page.forYou", "false");
+  }, "feature disabled"],
+] as const) {
+  test(`${name}: "${reason}" is a pre-lock skip that records no run`, async () => {
+    steer();
+    invalidateFeatureFlagCache();
+    const route = ROUTES.find((r) => r.name === name)!;
+    const res = await route.POST(authed(route));
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { skipped: true, reason });
+    assert.equal(res.headers.get("x-cron-skipped"), "1");
+    assert.equal(ops.filter(isBookkeeping).length, 0, `${name} recorded a run it skipped`);
+    assert.deepEqual(pgLockCalls, []);
+  });
+}
+
+test("sync-trakt: For You alone is enough to run", async () => {
+  settings.set("feature.behavior.watchlistAutoRequest", "false");
+  settings.set("feature.page.forYou", "true");
+  invalidateFeatureFlagCache();
+  const route = ROUTES.find((r) => r.name === "sync-trakt")!;
+  const res = await route.POST(authed(route));
+  assert.equal(res.headers.get("x-cron-skipped"), null);
+  assert.ok(pgLockCalls.some((c) => c.op === "try"), "sync-trakt must take its lock");
 });
 
 test("trash-diagnostic: a starter-pack probe that throws reads as NOT resolvable", async () => {

@@ -31,10 +31,9 @@ import { storedKeyWouldMoveServers, storedRelayKeyWouldMoveServers, storedSecret
 import { getPlexMachineId, getPlexResources } from "@/lib/plex";
 import { parsePlexResources } from "@/lib/plex-resources";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
-import { DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey } from "@/lib/media-instances";
-import { sameServerUrl } from "@/lib/server-url";
-import { recordJellyfinServerRetiredInTx } from "@/lib/jellyfin-identity";
-import { stampMediaServerIdentities } from "@/lib/media-server-identity";
+import { DEFAULT_MEDIA_INSTANCE } from "@/lib/media-instances";
+import { lockJellyfinUrlInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
+import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
 import {
   DISCORD_SNOWFLAKE_RE,
   MASKED_VALUE,
@@ -334,22 +333,17 @@ async function runProbes(
   return { testResults, failed };
 }
 
-// The default Jellyfin server's address moved (or was cleared): the server it
-// pointed at is retired for sign-in (guardrail 34e — identities first seen
-// there keep ITS server Id), and its stamped Id goes so the new address is read
-// afresh. The /api/admin/media-instances rule for a named slug, applied to the
-// default one, whose URL is saved here. The stored URL is re-read inside the
-// transaction, one query at a time (23c). True when the new address needs its
-// Id stamped after the commit.
-async function retireMovedDefaultJellyfinInTx(tx: PrismaTxClient, nextUrl: string | undefined): Promise<boolean> {
+// The default Jellyfin server's address changed: whether it now reaches ANOTHER
+// server is decided by the server Ids (guardrail 34e — identities first seen on
+// the old server keep ITS Id), never by the address string, through the shared
+// rule (settleJellyfinAddressChangeInTx). The address row is locked first, so
+// the stamper can't write the old address's Id meanwhile, and re-read inside
+// the transaction (23c, one query at a time). True when the new address needs
+// its Id stamped after the commit.
+async function settleDefaultJellyfinAddressInTx(tx: PrismaTxClient, nextUrl: string | undefined, probe: JellyfinAddressProbe | undefined): Promise<boolean> {
   if (nextUrl === undefined) return false;
-  const storedUrl = (await tx.setting.findUnique({ where: { key: "jellyfinUrl" }, select: { value: true } }))?.value ?? "";
-  const moved = storedUrl !== "" && !sameServerUrl(storedUrl, nextUrl);
-  if (moved) {
-    await recordJellyfinServerRetiredInTx(tx, DEFAULT_MEDIA_INSTANCE);
-    await tx.setting.deleteMany({ where: { key: jellyfinSettingKey(DEFAULT_MEDIA_INSTANCE, "ServerId") } });
-  }
-  return nextUrl !== "" && (storedUrl === "" || moved);
+  const storedUrl = await lockJellyfinUrlInTx(tx, DEFAULT_MEDIA_INSTANCE);
+  return settleJellyfinAddressChangeInTx(tx, DEFAULT_MEDIA_INSTANCE, storedUrl, nextUrl, probe);
 }
 
 /**
@@ -376,9 +370,13 @@ async function persistSettings(
   // came back on (guardrail 14d). Stamped in the same transaction as the flip.
   const stampEntries = trackingStampsFor(entries, stored, new Date());
   const nextJellyfinUrl = entries.find(([key]) => key === "jellyfinUrl")?.[1];
+  // Network reads before the transaction: the Ids at the old and new address.
+  const jellyfinProbe = nextJellyfinUrl === undefined
+    ? undefined
+    : (await probeJellyfinAddressChanges([{ slug: DEFAULT_MEDIA_INSTANCE, next: nextJellyfinUrl }])).get(DEFAULT_MEDIA_INSTANCE);
   return prisma.$transaction(async (tx) => {
-    // Before the URL row is written: the retirement compares the stored URL.
-    const jellyfinRestamp = await retireMovedDefaultJellyfinInTx(tx, nextJellyfinUrl);
+    // Before the URL row is written: the settle compares the stored URL.
+    const jellyfinRestamp = await settleDefaultJellyfinAddressInTx(tx, nextJellyfinUrl, jellyfinProbe);
     // Sequential, not Promise.all: an interactive tx runs on one pinned
     // connection (guardrail 23c). Entries are bounded by the registry.
     for (const [key, value] of entries) {
@@ -456,9 +454,14 @@ function invalidateCaches(changedKeys: readonly SettingKey[]): void {
 // plex.tv — the list Connect Plex's server picker offers.
 const PLEX_REBIND_IDENTITY_TIMEOUT_MS = 5_000;
 
-async function plexAddressOnTokenAccount(url: string, token: string): Promise<"ok" | "notOnAccount" | "accountUnreadable"> {
+// "unreachable": the address gave no Plex identity (no answer, an error, or not
+// a Plex server) — nothing is known about whose server it is, so it is not
+// reported as another account's. "notOnAccount": a Plex server answered, and
+// its machineIdentifier is not one of the account's servers.
+async function plexAddressOnTokenAccount(url: string, token: string): Promise<"ok" | "notOnAccount" | "unreachable" | "accountUnreadable"> {
+  // An empty token: getPlexMachineId then sends no X-Plex-Token at all.
   const machineId = await getPlexMachineId(url, "", PLEX_REBIND_IDENTITY_TIMEOUT_MS);
-  if (!machineId) return "notOnAccount";
+  if (!machineId) return "unreachable";
   let servers;
   try {
     servers = parsePlexResources(await getPlexResources(token));
@@ -586,6 +589,9 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
     if (verdict === "accountUnreadable") {
       return NextResponse.json({ error: t("apiAdmin.plexServers.loadFailed") }, { status: 502 });
     }
+    if (verdict === "unreachable") {
+      return NextResponse.json({ error: t("apiAdmin.settings.plexServerUnreachable") }, { status: 502 });
+    }
     if (verdict === "notOnAccount") {
       return NextResponse.json({ error: t("apiAdmin.settings.plexServerNotOnAccount") }, { status: 400 });
     }
@@ -632,9 +638,9 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiAdmin.settings.auditFailed") }, { status: 500 });
   }
   invalidateCaches(changedKeys);
-  // A re-addressed default Jellyfin server's Id is read now rather than at the
-  // next library sync: until it is known, identities from its previous server
-  // are refused (34e). Best-effort and never throws.
+  // A re-addressed default Jellyfin server whose Id the save could not read is
+  // read again now rather than at the next library sync: a different Id then
+  // retires the previous server (34e). Best-effort and never throws.
   if (persisted.jellyfinRestamp) {
     await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: DEFAULT_MEDIA_INSTANCE }] });
   }

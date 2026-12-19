@@ -339,6 +339,27 @@ test("a person's filmography waits for at most the per-request share of cold loo
   assert.match(attachAll, /maxBlockingMisses:\s*options\.maxBlockingRatingMisses/);
 });
 
+test("a rating-filtered /movies or /tv window waits for at most the per-request share of cold lookups", async () => {
+  // runBrowseQuery needs live TMDB pages; the wiring is pinned at the source,
+  // the behaviour of the option by the batch-route test above.
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/lib/browse-query.ts", import.meta.url), "utf8");
+  const call = src.match(/attachAllAvailability\(rawItems,[\s\S]*?\}\)/)?.[0] ?? "";
+  assert.match(call, /blockRatings:\s*!!ratingFilter/);
+  assert.match(call, /maxBlockingRatingMisses:\s*USER_MAX_BLOCKING_MISSES/);
+  // And the filter that turns blocking on must be one the window can apply.
+  assert.match(src, /isRatingFilter\(input\.ratingFilter\)/);
+});
+
+test("only a rating filter the browse window can apply turns blocking on: junk parses as not set", async () => {
+  const { parseBrowseFilters } = await import("../src/lib/browse-filters.ts");
+  const parse = (v: string) => parseBrowseFilters((k) => (k === "ratingFilter" ? v : null)).ratingFilter;
+  for (const ok of ["imdb:7", "imdb:6.5", "rt:80", "rta:70"]) assert.equal(parse(ok), ok);
+  for (const junk of ["x", "imdb", "imdb:", "imdb:abc", "tmdb:7", "metacritic:60", "imdb:7;", " imdb:7", "imdb:-1", "imdb:1e9", "imdb:12345"]) {
+    assert.equal(parse(junk), undefined, `${JSON.stringify(junk)} was kept`);
+  }
+});
+
 // ── concurrent deferred passes ──────────────────────────────────────────────
 
 test("two concurrent deferred passes over the same cold titles send ONE MDBList batch, and only its sender chases them through OMDb", async () => {

@@ -68,7 +68,9 @@ test("hasActiveFilters is true for every filter key on its own", () => {
   ];
   for (const key of filterKeys) {
     assert.ok((BROWSE_FILTER_KEYS as readonly string[]).includes(key), `${key} is not a parsed key`);
-    assert.equal(hasActiveFilters(parse(`${key}=1`)), true, `${key} alone must count as a filter`);
+    // ratingFilter takes only a "<source>:<number>" the window can apply.
+    const value = key === "ratingFilter" ? "imdb:7" : "1";
+    assert.equal(hasActiveFilters(parse(`${key}=${value}`)), true, `${key} alone must count as a filter`);
   }
   assert.equal(hasActiveFilters(parse("hideAvailable=1")), true, "the UI predicate counts hideAvailable");
 });
@@ -209,4 +211,12 @@ test("a param the other list owns is not a filter: certification on TV, a networ
   assert.equal(read("networkId=49&networkName=HBO", "tv").networkId, "49");
   // Everything else is untouched.
   assert.equal(read("certification=PG-13&genreId=18", "tv").genreId, "18");
+});
+
+test("ratingFilter: only a source the window applies (imdb, rt, rta) with a number; anything else is not set", () => {
+  for (const ok of ["imdb:7", "imdb:6.5", "rt:80", "rta:70"]) assert.equal(parse(`ratingFilter=${ok}`).ratingFilter, ok);
+  for (const junk of ["1", "imdb", "imdb:", "imdb:x", "tmdb:7", "mc:60", "imdb:7x", "imdb:-1"]) {
+    assert.equal(parse(`ratingFilter=${encodeURIComponent(junk)}`).ratingFilter, undefined, junk);
+    assert.equal(hasActiveFilters(parse(`ratingFilter=${encodeURIComponent(junk)}`)), false, junk);
+  }
 });

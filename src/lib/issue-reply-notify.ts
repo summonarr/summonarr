@@ -7,6 +7,7 @@ import { notifyUserIssueMessagePush, notifyAdminsIssueMessagePush } from "./push
 import { notifyUserIssueMessageEmail, notifyAdminsIssueMessageEmail } from "./email";
 import { resolveUserNotificationEmail } from "./notification-email";
 import { translatorForUser } from "./i18n/server-locale";
+import { effectivePermissions, hasPermission, parsePermissions, Permission } from "./permissions";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, settleOutbox } from "./outbox";
 
 // A channel that fails must not stop the others, but it should leave a line.
@@ -55,8 +56,9 @@ export function reporterFacingAuthor(authorDisplayName: string | null, reporter:
  * Fans a new issue message out after it was written: the outbound agents hear
  * every reply; an issue admin's reply reaches the reporter (Discord, push,
  * inbox, email); and every issue admin but the author hears it — only the
- * claimer while the issue is claimed. Best-effort and never throws: the message
- * is already committed, and each channel swallows its own failure.
+ * claimer while the issue is claimed and the claimer is still an active issue
+ * admin. Best-effort and never throws: the message is already committed, and
+ * each channel swallows its own failure.
  *
  * The reporter is read ONCE (guardrail 33: gate in one place, not per channel),
  * and the read fails CLOSED: a missing row, a failed read or a deactivated
@@ -102,6 +104,25 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
     if (read.row && read.row.deactivatedAt == null) reporter = read.row;
   }
 
+  // A claimed issue narrows the admin side to the claimer — while the claimer
+  // can still hear it. Nothing clears `claimedBy`, so a claimer since disabled
+  // (guardrail 33) or stripped of MANAGE_ISSUES would leave every admin
+  // unaware of the reply; then it goes to every issue admin but the author.
+  // A claimer who switched issue notifications off chose silence for their
+  // own issues: the restriction stands and nobody else is told. Read before
+  // any channel starts, like the reporter: a failed read keeps it owed.
+  let restrictToUserId: string | undefined;
+  if (issue.claimedBy) {
+    if (issue.claimedBy === a.authorId) {
+      // The claimer's own reply: the other admins stay out, as before.
+      restrictToUserId = issue.claimedBy;
+    } else {
+      const claimer = await readClaimer(issue.claimedBy);
+      if (!claimer) return true;
+      if (claimer.row && claimerCanHear(claimer.row)) restrictToUserId = issue.claimedBy;
+    }
+  }
+
   emitNotificationEvent({
     event: "issue.reply",
     media: { type: issue.mediaType === "MOVIE" ? "MOVIE" : "TV", tmdbId: issue.tmdbId, title: issue.title, posterPath: issue.posterPath ?? null },
@@ -118,7 +139,7 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
   const adminOpts = {
     excludeUserId: a.authorId,
     fromAdmin: a.fromIssueAdmin,
-    ...(issue.claimedBy ? { restrictToUserId: issue.claimedBy } : {}),
+    ...(restrictToUserId ? { restrictToUserId } : {}),
   };
   // Discord posts this one to the SHARED channel, so it gets the display name
   // only; the push and email below go to each admin and keep the email fallback.
@@ -150,6 +171,27 @@ function readReporter(id: string): Promise<{ row: ReporterRow | null } | null> {
       warnChannel("reporter lookup")(err);
       return null;
     });
+}
+
+type ClaimerRow = { deactivatedAt: Date | null; role: string; permissions: bigint | number | string | null };
+
+// Null ⇒ the claimer could not be READ (the announcement stays owed); `row`
+// null ⇒ the account no longer exists.
+function readClaimer(id: string): Promise<{ row: ClaimerRow | null } | null> {
+  return prisma.user
+    .findUnique({ where: { id }, select: { deactivatedAt: true, role: true, permissions: true } })
+    .then((row) => ({ row }))
+    .catch((err: unknown) => {
+      warnChannel("claimer lookup")(err);
+      return null;
+    });
+}
+
+// The recipient helpers' own permission rule (active + effective MANAGE_ISSUES),
+// without their notifyOnIssue opt-in — see the claimer note in announceReply.
+function claimerCanHear(row: ClaimerRow): boolean {
+  if (row.deactivatedAt != null) return false;
+  return hasPermission(effectivePermissions(row.role, parsePermissions(String(row.permissions ?? 0))), Permission.MANAGE_ISSUES);
 }
 
 function notifyReporter(a: IssueReplyAnnouncement, reporter: ReporterRow, sends: Array<Promise<unknown>>): void {

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
 import { attachAllAvailability } from "@/lib/attach-all";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { loadUpcomingTitles } from "@/lib/upcoming-list";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { isFeatureEnabled } from "@/lib/features";
@@ -42,7 +42,8 @@ export const GET = withAuth(async (request, _ctx, session) => {
   // A throw while enriching answers the JSON { error } every sibling list
   // route does, not a bare 500 with no body.
   try {
-    const show4k = await getShow4kVisibility(session);
+    // Per type, applied by each title's own type: the list mixes movies and TV.
+    const show4k = await getShow4kVisibilityByType(session);
     let items = await attachAllAvailability(raw, session.user.id, { show4k });
     if (hideAvailable) {
       items = items.filter((m) => !((showPlex && m.plexAvailable) || (showJellyfin && m.jellyfinAvailable)));

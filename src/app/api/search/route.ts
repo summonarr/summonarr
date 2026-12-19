@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { searchMulti } from "@/lib/tmdb";
 import { attachAllAvailability } from "@/lib/attach-all";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -37,7 +37,8 @@ export const GET = withAuth(async (req, _ctx, session) => {
     // exact name with "No matches", and left an admin unable to find a title
     // they had hidden for themselves in the blacklist manager and the
     // fix-match search, which read this route too.
-    const show4k = await getShow4kVisibility(session);
+    // Per type, applied by each result's own type: search mixes movies and TV.
+    const show4k = await getShow4kVisibilityByType(session);
     const enriched = await attachAllAvailability(results, session.user.id, { skipRatings: true, show4k, includeHidden: true });
 
     return NextResponse.json(enriched);

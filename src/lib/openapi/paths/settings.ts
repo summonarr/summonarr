@@ -62,7 +62,7 @@ export const settingsPaths: OpenApiPaths = {
         "400": { description: "Validation error (a non-string or over-long value, a new value failing its per-key rule, or a cross-field rule), or a stored secret that would follow a changed server address: an API key, the SMTP password or the APNs relay key not resent, or a new plexServerUrl that is not one of the connected Plex account's own servers (the stored owner token can only be replaced by Connect Plex); nothing was written" },
         "413": { description: "Request body over the 64 KB cap" },
         "422": { description: "A connectivity test failed — nothing was written ({ ok: false, ...test results, ignored? })" },
-        "502": { description: "A new plexServerUrl could not be checked: plex.tv did not list the connected account's servers — nothing was written" },
+        "502": { description: "A new plexServerUrl could not be checked: the address gave no Plex server identity (no answer), or plex.tv did not list the connected account's servers — nothing was written" },
         "429": { description: "Rate limited, or a key was changed within its 10s cooldown ({ error, retryAfterMs })" },
         "500": { description: "The settings and audit transaction failed — nothing was written" },
       },

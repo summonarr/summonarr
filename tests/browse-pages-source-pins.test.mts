@@ -74,7 +74,7 @@ test("/popular logs a dropped title and validates its media type", () => {
 test("/popular and /api/popular take attachAllAvailability's typed result without a cast", () => {
   for (const file of [join(APP, "popular/page.tsx"), join(process.cwd(), "src/app/api/popular/route.ts")]) {
     const src = readFileSync(file, "utf-8");
-    assert.match(src, /attachAllAvailability\(items, session\.user\.id, \{ show4k \}\)/);
+    assert.match(src, /attachAllAvailability\(items, session\.user\.id, \{ show4k: fourK \}\)/);
     assert.doesNotMatch(src, /as EnrichedMedia\[\]/, `${file}: the enrichment result is cast`);
   }
 });

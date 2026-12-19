@@ -1,4 +1,5 @@
 import { authActive } from "@/lib/auth";
+import { enforceMaintenance } from "@/lib/require-app-session";
 import { prisma } from "@/lib/prisma";
 import { type RequestStatus, type MediaType, Prisma } from "@/generated/prisma";
 import { posterUrl, getMovieDetails, getTVDetails } from "@/lib/tmdb";
@@ -238,6 +239,8 @@ export default async function AdminPage({
 }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_REQUESTS)) redirect("/");
+  // A MANAGE_REQUESTS delegate is no admin: the maintenance wall applies here too.
+  await enforceMaintenance(session);
 
   const { page: pageParam, status: statusParam, sort: sortParam, type: typeParam, comments: commentsRaw } = await searchParams;
   // ?comments=<requestId> (from a comment notification) opens that request's thread.

@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { prisma } from "../src/lib/prisma.ts";
 import { Permission, PRESETS } from "../src/lib/permissions.ts";
 import type { SummonarrSession } from "../src/lib/api-auth.ts";
-import { getShow4kVisibility, invalidateShow4kVisibilityCache } from "../src/lib/four-k-visibility.ts";
+import { getShow4kVisibility, getShow4kVisibilityByType, invalidateShow4kVisibilityCache, show4kForItem, show4kAny } from "../src/lib/four-k-visibility.ts";
 import { shadowPrismaModel } from "./_helpers.mts";
 
 let settings: Record<string, string> = {};
@@ -71,7 +71,7 @@ test("mediaType scopes to the configured backend: Radarr-4K only", async () => {
   assert.equal(await getShow4kVisibility(makeSession(perms), "movie"), true);
   // No Sonarr 4K instance → a TV-only page must not surface 4K state.
   assert.equal(await getShow4kVisibility(makeSession(perms), "tv"), false);
-  // Mixed lists use the OR.
+  // The unscoped answer is the OR (mixed lists take getShow4kVisibilityByType).
   assert.equal(await getShow4kVisibility(makeSession(perms)), true);
 });
 
@@ -121,5 +121,63 @@ test("both settings save paths drop the held 4K settings, so a saved 4K instance
   for (const rel of ["../src/app/api/settings/route.ts", "../src/app/api/admin/arr-instances/route.ts"]) {
     const src = readFileSync(new URL(rel, import.meta.url), "utf8");
     assert.match(src, /^\s+invalidateShow4kVisibilityCache\(\);$/m, rel);
+  }
+});
+
+// ── mixed lists: the per-type answer ────────────────────────────────────────
+
+test("per type: a viewer who may request 4K TV only gets { movie: false, tv: true }, not the OR", async () => {
+  settings = { ...RADARR_4K, ...SONARR_4K };
+  const tvOnly = makeSession(Permission.REQUEST | Permission.REQUEST_4K_TV);
+  assert.deepEqual(await getShow4kVisibilityByType(tvOnly), { movie: false, tv: true });
+  assert.equal(await getShow4kVisibility(tvOnly), true, "the unscoped answer is still the OR");
+  const movieOnly = makeSession(Permission.REQUEST | Permission.REQUEST_4K_MOVIE);
+  assert.deepEqual(await getShow4kVisibilityByType(movieOnly), { movie: true, tv: false });
+});
+
+test("per type: a backend with no 4K instance is false for its type, whatever the permissions", async () => {
+  settings = { ...SONARR_4K };
+  assert.deepEqual(await getShow4kVisibilityByType(makeSession(Permission.ADMIN, "ADMIN")), { movie: false, tv: true });
+  settings = {};
+  invalidateShow4kVisibilityCache();
+  assert.deepEqual(await getShow4kVisibilityByType(makeSession(Permission.ADMIN, "ADMIN")), { movie: false, tv: false });
+  assert.deepEqual(await getShow4kVisibilityByType(null), { movie: false, tv: false });
+});
+
+test("show4kForItem applies a per-type answer by the item's own type, and a boolean to every item", () => {
+  const tvOnly = { movie: false, tv: true };
+  assert.equal(show4kForItem(tvOnly, "movie"), false);
+  assert.equal(show4kForItem(tvOnly, "tv"), true);
+  assert.equal(show4kForItem({ movie: true, tv: false }, "movie"), true);
+  assert.equal(show4kForItem({ movie: true, tv: false }, "tv"), false);
+  assert.equal(show4kForItem({ movie: true, tv: true }, "person"), false, "an unknown type never shows 4K");
+  assert.equal(show4kForItem(true, "movie"), true);
+  assert.equal(show4kForItem(true, "tv"), true);
+  assert.equal(show4kForItem(false, "tv"), false);
+  assert.equal(show4kForItem(undefined, "tv"), false);
+  assert.equal(show4kAny(tvOnly), true);
+  assert.equal(show4kAny({ movie: false, tv: false }), false);
+  assert.equal(show4kAny(undefined), false);
+});
+
+test("every mixed list takes the per-type answer, and the popular sections each take their own type's", async () => {
+  const { readFileSync } = await import("node:fs");
+  const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+  for (const p of [
+    "src/app/api/search/route.ts",
+    "src/app/api/upcoming/route.ts",
+    "src/app/(app)/upcoming/page.tsx",
+    "src/lib/top-rated.ts",
+    "src/app/(app)/popular/page.tsx",
+    "src/app/api/popular/route.ts",
+  ]) {
+    const src = read(p);
+    assert.match(src, /getShow4kVisibilityByType\(session\)/, `${p} reads the per-type answer`);
+    assert.doesNotMatch(src, /getShow4kVisibility\(session\)/, `${p} still reads the movie-or-TV OR`);
+  }
+  for (const p of ["src/app/(app)/popular/page.tsx", "src/app/api/popular/route.ts"]) {
+    const src = read(p);
+    assert.match(src, /enrich\(movie[\w.]*, show4k\.movie\)/, `${p}: movies take the movie answer`);
+    assert.match(src, /enrich\(tv[\w.]*, show4k\.tv\)/, `${p}: TV takes the TV answer`);
   }
 });

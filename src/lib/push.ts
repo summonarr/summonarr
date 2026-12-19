@@ -909,6 +909,7 @@ export async function notifyAdminsIssueMessagePush(data: {
 // - "delivered": at least one device got it.
 // - "skipped-disabled": push notifications are switched off. Retrying won't help.
 // - "skipped-no-subs" / "skipped-no-keys": nothing could be sent (no devices,
+//   the admin is disabled or no longer holds MANAGE_ISSUES,
 //   or only web devices and no VAPID keys). Retrying won't help.
 // - "rejected": no device got it and every send was refused for good (a relay
 //   4xx, a revoked subscription, missing or undecryptable key material — see
@@ -948,14 +949,12 @@ export async function notifyAdminGrabCompletedPush(data: {
     const ctx = await pushContext();
     if (!ctx) return "skipped-disabled";
 
-    // deactivatedAt gate like getAdminSubscriptions/getIssueAdminSubscriptions
-    // (guardrail 33): the triggering issue-admin may have been removed between
-    // pressing Replace and the arr Download webhook firing — a disabled
-    // account's surviving subscriptions must not be pinged.
-    const subs = await prisma.pushSubscription.findMany({
-      where: { userId: data.userId, user: { deactivatedAt: null } },
-      include: WITH_LOCALE,
-    });
+    // The same recipient rule as getIssueAdminSubscriptions, read fresh: the
+    // admin who pressed Replace may have been disabled (guardrail 33) or lost
+    // MANAGE_ISSUES before the arr Download webhook fired, and an issue-admin
+    // notice must not reach them. Nothing a retry would change, so it answers
+    // "skipped-no-subs" and the queued row is settled, never retried.
+    const subs = await permissionHolderSubscriptions(Permission.MANAGE_ISSUES, { id: data.userId });
     if (!subs.length) return "skipped-no-subs";
     // Web devices need VAPID keys; iOS devices do not. With no keys and no iOS
     // device nothing can be sent, and reporting "failed" would make the webhook

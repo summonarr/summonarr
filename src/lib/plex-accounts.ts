@@ -150,7 +150,15 @@ function readStartTagAttrs(xml: string, from: number): Map<string, string> {
   return attrs;
 }
 
-function parsePlexTvUsers(xml: string): PlexTvUser[] {
+// null when the body is not a plex.tv user list: no <MediaContainer> start tag
+// (an HTML error page, a captive portal, an empty body — all served as 200), or
+// fewer <User> blocks than the container's own `size` says (a cut-off body).
+// Read as "no friends", such an answer shrank Plex membership and stamped the
+// one-shot user backfill's marker over a list it never saw.
+function parsePlexTvUsers(xml: string): PlexTvUser[] | null {
+  const container = /<MediaContainer\b/.exec(xml);
+  if (!container) return null;
+  const size = readStartTagAttrs(xml, container.index + "<MediaContainer".length).get("size");
   const starts: number[] = [];
   const userTag = /<User\b/g;
   for (let m = userTag.exec(xml); m !== null; m = userTag.exec(xml)) starts.push(m.index);
@@ -165,6 +173,7 @@ function parsePlexTvUsers(xml: string): PlexTvUser[] {
     }
     users.push({ attrs: readStartTagAttrs(block, "<User".length), serverIds });
   }
+  if (size !== undefined && /^\d{1,9}$/.test(size) && users.length < Number(size)) return null;
   return users;
 }
 
@@ -175,7 +184,8 @@ function plexTvUserId(u: PlexTvUser): string | null {
   return id && /^\d{1,20}$/.test(id) ? id : null;
 }
 
-// Throws on a network failure; a non-2xx answer is returned as its status.
+// Throws on a network failure and on a 2xx body that is not a user list (a
+// failed read, never an empty one); a non-2xx answer is returned as its status.
 async function fetchPlexTvUsers(adminToken: string): Promise<{ users: PlexTvUser[] } | { status: number }> {
   const res = await safeFetchTrusted("https://plex.tv/api/users", {
     allowedHosts: PLEX_TV_HOSTS,
@@ -186,7 +196,9 @@ async function fetchPlexTvUsers(adminToken: string): Promise<{ users: PlexTvUser
     await res.body?.cancel().catch(() => {});
     return { status: res.status };
   }
-  return { users: parsePlexTvUsers(await res.text()) };
+  const users = parsePlexTvUsers(await res.text());
+  if (users === null) throw new Error(`plex.tv answered ${res.status} without a user list`);
+  return { users };
 }
 
 /**

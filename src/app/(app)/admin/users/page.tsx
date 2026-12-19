@@ -1,4 +1,5 @@
 import { authActive } from "@/lib/auth";
+import { enforceMaintenance } from "@/lib/require-app-session";
 import { prisma } from "@/lib/prisma";
 import { redirect } from "next/navigation";
 import { hasPermission, mergeNamedInstanceAccess, Permission, parseInstanceGrants, parseMediaServerGrants } from "@/lib/permissions";
@@ -116,6 +117,8 @@ const userPage = (page: number) =>
 export default async function UsersPage({ searchParams }: { searchParams: Promise<PageSearchParams> }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_USERS)) redirect("/");
+  // A MANAGE_USERS delegate is no admin: the maintenance wall applies here too.
+  await enforceMaintenance(session);
   const sp = await searchParams;
   const requestedPage = parsePageNumber(first(sp.page));
   // Linking a media-server identity to an account is ADMIN-only (guardrail 34d);

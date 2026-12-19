@@ -120,7 +120,11 @@ async function purgeOldEpisodeCacheInTx(
 // server we just re-matched DELETES any other server's rows for this show. Only
 // safe to own when this is the sole registered server of its source; otherwise
 // leave the show to the sync orchestrator, which rebuilds from the union of all
-// of them.
+// of them. The same holds for several COPIES on this one server (guardrail
+// 37/37c): the load reads ONE item's episodes, so the caller re-caches only
+// when the corrected row holds exactly the one copy this run moved
+// (`soleCopyRecache`) — a target that already had a copy (a correct 5-season
+// one) would otherwise lose that copy's seasons until the next full sync.
 function recacheEpisodesInBackground(source: Source, load: () => Promise<EpisodeCacheRow[]>, correctTmdbId: number): void {
   load()
     .then(async (episodes) => {
@@ -133,6 +137,13 @@ function recacheEpisodesInBackground(source: Source, load: () => Promise<Episode
       }, { timeout: BATCH_TX_TIMEOUT });
     })
     .catch((err) => console.error("[fix-match]", `${source === "plex" ? "Plex" : "Jellyfin"} episode re-cache failed:`, err));
+}
+
+// Whether the corrected row, as written, holds exactly one copy — the one this
+// run moved (every moved key is in the row's set, so two moved copies are two
+// keys). Only then is one item's episode listing the whole title's.
+export function soleCopyRecache(targetKeys: readonly string[]): boolean {
+  return targetKeys.length === 1;
 }
 
 const rowKey = (tmdbId: number, mediaType: "MOVIE" | "TV", serverInstance: string) =>
@@ -234,7 +245,10 @@ async function remapPlexCopies(
   for (const [idx, key] of extraKeys.entries()) {
     try {
       const claim = await plexCopyClaim(serverInstance, key, tmdbId, correctTmdbId);
-      if (claim === null) { failed.push(key); continue; }
+      // Unreadable, or no TMDB claim at all (a legacy-agent item the sync
+      // resolved to the old id): not shown to be another title, so it stays
+      // on the old row and counts toward the partial warning.
+      if (claim === null || claim === "unclaimed") { failed.push(key); continue; }
       // A different title: drop it from this row and leave its own row, its
       // Plex item, and its plays untouched.
       if (claim === "other") { dropped.add(key); continue; }
@@ -254,7 +268,7 @@ async function writePlexRemapInTx(
   input: FixMatchInput,
   copies: PlexCopies,
   item: { plexRatingKey: string; filePath: string | null },
-): Promise<void> {
+): Promise<boolean> {
   const { tmdbId, mediaType, correctTmdbId, serverInstance } = input;
   // The same locks the sync orchestrator takes (library, then episode cache —
   // one global order, so no deadlock): a concurrent sync can't clobber or
@@ -304,6 +318,7 @@ async function writePlexRemapInTx(
   const everyCopyMoved = remainder.delete && copies.dropped.size === copies.moved.size;
   await reattributePlaysInTx(tx, playReattributionWhere("plex", serverInstance, mediaType, tmdbId, movedList, everyCopyMoved), correctTmdbId);
   await purgeOldEpisodeCacheInTx(tx, "plex", tmdbId, mediaType, serverInstance, remainder.delete);
+  return soleCopyRecache(mergedKeys);
 }
 
 export async function runPlexTitleMode(
@@ -327,13 +342,13 @@ export async function runPlexTitleMode(
     })
     : null;
 
-  await prisma.$transaction(
+  const recache = await prisma.$transaction(
     (tx) => writePlexRemapInTx(tx, input, copies, { plexRatingKey: canonicalKey, filePath: item.filePath }),
     { timeout: BATCH_TX_TIMEOUT },
   );
   auditFixMatch(actor, `tmdb:${tmdbId}`, { type: "fix-match", source: "plex", fromTmdbId: tmdbId, toTmdbId: correctTmdbId, mediaType, serverInstance });
 
-  if (mediaType === "TV") {
+  if (mediaType === "TV" && recache) {
     const { serverUrl, token } = copies.result;
     recacheEpisodesInBackground("plex", () => getPlexEpisodesForShow(serverUrl, token, canonicalKey, correctTmdbId), correctTmdbId);
   }
@@ -389,7 +404,7 @@ async function writeJellyfinRemapInTx(
   input: FixMatchInput,
   applied: JellyfinApplied[],
   movedFilePath: string | null,
-): Promise<void> {
+): Promise<boolean> {
   const { tmdbId, mediaType, correctTmdbId, serverInstance } = input;
   const resolvedItemId = applied[0].newItemId;
   const resolvedItemIds = unionKeys(applied.map((r) => r.newItemId));
@@ -450,6 +465,7 @@ async function writeJellyfinRemapInTx(
   const movedIds = unionKeys([...movedOriginalIds], resolvedItemIds);
   await reattributePlaysInTx(tx, playReattributionWhere("jellyfin", serverInstance, mediaType, tmdbId, movedIds, remainder.delete), correctTmdbId);
   await purgeOldEpisodeCacheInTx(tx, "jellyfin", tmdbId, mediaType, serverInstance, remainder.delete);
+  return soleCopyRecache(mergedItemIds);
 }
 
 export async function runJellyfinTitleMode(
@@ -485,13 +501,13 @@ export async function runJellyfinTitleMode(
   const canonicalMoved = !!canonical.id && applied.some((r) => r.originalId === canonical.id);
   const movedFilePath = canonicalMoved ? canonical.filePath : null;
 
-  await prisma.$transaction(
+  const recache = await prisma.$transaction(
     (tx) => writeJellyfinRemapInTx(tx, input, applied, movedFilePath),
     { timeout: BATCH_TX_TIMEOUT },
   );
   auditFixMatch(actor, `tmdb:${tmdbId}`, { type: "fix-match", source: "jellyfin", fromTmdbId: tmdbId, toTmdbId: correctTmdbId, mediaType, serverInstance });
 
-  if (mediaType === "TV") {
+  if (mediaType === "TV" && recache) {
     const { baseUrl, apiKey, newItemId } = applied[0];
     recacheEpisodesInBackground("jellyfin", () => getJellyfinEpisodesForShow(baseUrl, apiKey, newItemId, correctTmdbId), correctTmdbId);
   }

@@ -198,6 +198,7 @@
   "apiAdmin.settings.keyRequiredForNewServer": "更改服务器地址时，请重新输入 API 密钥。",
   "apiAdmin.settings.relayKeyRequiredForNewRelay": "更改中继地址时，请重新输入中继密钥（或将其删除）。",
   "apiAdmin.settings.plexServerNotOnAccount": "该地址不是已连接 Plex 账户的服务器。请使用“连接 Plex”选择服务器，或使用拥有该服务器的账户重新连接 Plex。",
+  "apiAdmin.settings.plexServerUnreachable": "该地址上的 Plex 服务器没有响应。请检查地址并确认服务器正在运行，然后重试。",
   "apiAdmin.settings.test.radarr4k": "Radarr 4K 连接失败",
   "apiAdmin.settings.test.sonarr": "Sonarr 连接失败",
   "apiAdmin.settings.test.sonarr4k": "Sonarr 4K 连接失败",
