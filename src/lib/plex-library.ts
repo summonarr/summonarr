@@ -233,6 +233,18 @@ export interface PlexSectionWalkOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * A Plex `addedAt` (epoch seconds) as a Date, or null when it can't be one: a
+ * value past the Date range (or not finite) made an Invalid Date, which the
+ * library write rejects — failing the whole Plex arm over one item's field.
+ * An unusable value is treated as missing, for that item only.
+ */
+export function plexAddedAtDate(sec: number | undefined | null): Date | null {
+  if (typeof sec !== "number" || !Number.isFinite(sec)) return null;
+  const d = new Date(sec * 1000);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function libraryItemData(item: PlexMetadataItem): PlexLibraryItemData {
   return {
     filePath:      firstPartFile(item),
@@ -241,7 +253,7 @@ function libraryItemData(item: PlexMetadataItem): PlexLibraryItemData {
     year:          item.year !== undefined ? String(item.year) : null,
     overview:      item.summary ?? null,
     contentRating: item.contentRating ?? null,
-    addedAt:       item.addedAt !== undefined ? new Date(item.addedAt * 1000) : null,
+    addedAt:       plexAddedAtDate(item.addedAt),
   };
 }
 

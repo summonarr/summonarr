@@ -7,7 +7,7 @@ import { posterUrl } from "@/lib/tmdb-types";
 import { mediaInstanceLabel } from "@/lib/media-instances";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { rich } from "@/components/settings/forms/rich";
-import { badMatchSideKey, fixAllEligible, suggestWrongSide, type DiffSource } from "@/lib/library-diff";
+import { badMatchFixRequest, badMatchSideKey, fixAllEligible, suggestWrongSide, type DiffSource } from "@/lib/library-diff";
 import type { FixAllEntry } from "@/lib/client/fix-all-sequence";
 import { REQUEST_STATUS_LABEL_KEY } from "@/lib/status-labels";
 import { arrServiceName } from "@/lib/arr-service-name";
@@ -460,22 +460,15 @@ function badMatchFixKey(side: Server, item: BadMatchSideData): string {
 }
 
 // The Fix all entry for a match it may run (fixAllEligible: a verdict, the
-// id, and the wrong side's item key): remap the wrong side on the server it
-// actually lives on, like the card's own button does.
+// id, and the wrong side's item key): remap the wrong side's one conflicting
+// copy on the server it actually lives on.
 function badMatchFixEntry(match: ClientBadMatch & { arrVerdict: Server; arrTmdbId: number }): FixAllEntry {
   const wrongItem = match[match.arrVerdict];
   return {
     key: badMatchFixKey(match.arrVerdict, wrongItem),
     title: wrongItem.title ?? `TMDB #${wrongItem.tmdbId}`,
-    request: {
-      server: match.arrVerdict,
-      tmdbId: wrongItem.tmdbId,
-      mediaType: wrongItem.mediaType,
-      correctTmdbId: match.arrTmdbId,
-      // Without it the route would use the default server and remap the wrong
-      // library. Omitted for the default server so that request body stays unchanged.
-      ...(wrongItem.serverInstance ? { serverInstance: wrongItem.serverInstance } : {}),
-    },
+    // Only the copy the conflict names (onlyKeys), on the server it lives on.
+    request: badMatchFixRequest(match),
   };
 }
 
@@ -501,8 +494,10 @@ function BadMatchColumn({ match, side, locked }: { match: ClientBadMatch; side: 
     // run report it as failed ("not found") when it got there.
     fix = <span className="ds-mono" style={NOTE_STYLE}>{t("adminManage.library.fixAllQueued")}</span>;
   } else if (badMatchSideKey(match, side)) {
+    const wrongKey = badMatchSideKey(match, side);
     fix = (
       <FixMatchButton
+        onlyKeys={wrongKey ? [wrongKey] : undefined}
         server={side}
         serverInstance={item.serverInstance}
         tmdbId={item.tmdbId}

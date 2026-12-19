@@ -21,6 +21,7 @@ const { resolveMediaServerUser } = await import("../src/lib/play-history-identit
 type Row = {
   id: string; source: string; serverInstance: string; sourceUserId: string;
   username: string; userId: string | null; manualUserLink: boolean; serverMachineId: string | null;
+  active?: boolean;
 };
 let row: Row | null = null;
 // Runs right after the resolver's read of the row — an admin's pin committing
@@ -32,8 +33,19 @@ function keyMatches(r: Row, k: { source: string; serverInstance: string; sourceU
   return r.source === k.source && r.serverInstance === k.serverInstance && r.sourceUserId === k.sourceUserId;
 }
 
+// Read through a function so a reassignment in a test doesn't narrow `row`.
+const currentRow = (): Row | null => row;
+// The media-server registry rows, read under lock by registeredSlugsForUpdateInTx.
+const registry = new Map<string, string>();
+let registryReads = 0;
 const tx = {
   $executeRawUnsafe: async () => 0,
+  $queryRaw: async (sql: { values?: unknown[] }) => {
+    registryReads++;
+    const key = String(sql.values?.[0]);
+    const value = registry.get(key);
+    return value !== undefined ? [{ value }] : [];
+  },
   user: {
     findUnique: async (args: { where: { plexUserId?: string; jellyfinUserId?: string; email?: string } }) =>
       (args.where.plexUserId !== undefined || args.where.jellyfinUserId !== undefined) && accountBySubject
@@ -76,6 +88,8 @@ beforeEach(() => {
   row = null;
   afterRead = null;
   accountBySubject = null;
+  registry.clear();
+  registryReads = 0;
 });
 
 const seedRow = (r: Partial<Row>) => {
@@ -126,4 +140,23 @@ test("a row pinned before the read is never rebound", async () => {
   accountBySubject = "user-auto";
   await resolveMediaServerUser({ source: "plex", serverInstance: "", sourceUserId: "acct-1", username: "alice" });
   assert.equal(row!.userId, "user-admin-choice");
+});
+
+test("guardrails 28/35: a NEW identity on a named server removed meanwhile is created inactive; a registered one active", async () => {
+  // The removal committed: the registry no longer lists "remote".
+  registry.set("jellyfinInstances", JSON.stringify([]));
+  await resolveMediaServerUser({ source: "jellyfin", serverInstance: "remote", sourceUserId: "j-1", username: "jo" });
+  assert.equal(currentRow()?.active, false, "no active row outlives the removed server — the play still lands on it");
+
+  row = null;
+  registry.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  await resolveMediaServerUser({ source: "jellyfin", serverInstance: "remote", sourceUserId: "j-1", username: "jo" });
+  assert.notEqual(currentRow()?.active, false, "a registered server's new identity is active");
+});
+
+test("the registry lock is taken only to CREATE a row on a named server, never on the default one or an update", async () => {
+  await resolveMediaServerUser({ source: "plex", serverInstance: "", sourceUserId: "acct-1", username: "alice" });
+  seedRow({ source: "jellyfin", serverInstance: "remote", sourceUserId: "j-1" });
+  await resolveMediaServerUser({ source: "jellyfin", serverInstance: "remote", sourceUserId: "j-1", username: "jo" });
+  assert.equal(registryReads, 0);
 });

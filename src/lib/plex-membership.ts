@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import { getPlexFriendEmails, getPlexMachineId, PLEX_IDENTITY_TIMEOUT_MS, type PlexServerMembers } from "@/lib/plex";
+import { getPlexFriendEmails, getPlexMachineId, getPlexUser, PLEX_IDENTITY_TIMEOUT_MS, type PlexServerMembers } from "@/lib/plex";
 import { normalizeEmail } from "@/lib/email-normalize";
 import { getMediaInstances, type MediaInstanceConfig } from "@/lib/media-instance-registry";
 import { getPlexConfig } from "@/lib/plex-config";
@@ -139,6 +140,15 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
     if (adminEmailRow?.value) emails.add(normalizeEmail(adminEmailRow.value));
     return emails;
   };
+  // The owner is also admitted by their immutable plex.tv account id, read from
+  // the admin token itself: the stored AdminEmail goes stale the moment the
+  // owner changes their plex.tv address. Best-effort — null leaves the email.
+  const adminIds = async (): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    const ownerId = await getPlexOwnerAccountId(adminToken);
+    if (ownerId) ids.add(ownerId);
+    return ids;
+  };
 
   // getPlexFriendEmails throws on a non-2xx plex.tv response or when it can't
   // resolve the server's machineId (startSlugRefresh's catch reads either as
@@ -154,9 +164,10 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
     if (!hasPriorSet || !(await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS))) {
       return { outcome: "indeterminate" };
     }
-    return { outcome: "indeterminate", confirmedEmpty: { ids: new Set(), emails: adminEmails(), fetchedAt: Date.now() } };
+    return { outcome: "indeterminate", confirmedEmpty: { ids: await adminIds(), emails: adminEmails(), fetchedAt: Date.now() } };
   }
   for (const email of adminEmails()) members.emails.add(email);
+  for (const id of await adminIds()) members.ids.add(id);
   return { outcome: "ok", entry: { ids: members.ids, emails: members.emails, fetchedAt: Date.now() } };
 }
 
@@ -438,4 +449,64 @@ export function expirePlexMembershipCache(slug: MediaInstanceKey): void {
   // A fetch already in flight read the OLD token: its answer is discarded.
   state.generation += 1;
   state.emptyStreak = 0;
+}
+
+// ── The server owner's plex.tv account id ───────────────────────────────────
+//
+// An instance's admin token IS its owner's plex.tv account token, so plex.tv's
+// /api/v2/user for that token names the owner by their immutable account id —
+// the id sign-in pins to User.plexUserId. Both membership gates (sign-in in
+// auth-plex.ts and the session re-check here) admit the owner by it beside the
+// stored AdminEmail, which an owner's plex.tv email change makes stale.
+//
+// Cached per token (keyed by a SHA-256 of it — the token itself is never a key,
+// a log line or an error string), process-wide (27a): the id of a token's
+// account never changes, so a hit is good for OWNER_ID_TTL_MS. A failed read is
+// remembered for OWNER_ID_RETRY_MS, so plex.tv being down costs one request per
+// window, and concurrent callers share one read. Null when plex.tv can't say:
+// the callers then fall back to the email alone.
+const OWNER_ID_TTL_MS = 24 * 60 * 60 * 1000;
+const OWNER_ID_RETRY_MS = 5 * 60 * 1000;
+const OWNER_ID_MAX_ENTRIES = 64;
+
+type OwnerIdEntry = { id: string | null; at: number; inflight: Promise<string | null> | null };
+
+const ownerIds = processSingleton("plex-membership:ownerIds", () => new Map<string, OwnerIdEntry>());
+
+export async function getPlexOwnerAccountId(adminToken: string): Promise<string | null> {
+  const token = adminToken.trim();
+  if (!token) return null;
+  const key = createHash("sha256").update(token).digest("hex");
+  const now = Date.now();
+  const entry = ownerIds.get(key);
+  if (entry?.inflight) return entry.inflight;
+  if (entry && now - entry.at < (entry.id ? OWNER_ID_TTL_MS : OWNER_ID_RETRY_MS)) return entry.id;
+
+  const next: OwnerIdEntry = { id: entry?.id ?? null, at: now, inflight: null };
+  next.inflight = getPlexUser(token)
+    .then((user) => (/^\d{1,20}$/.test(user.id) && user.id !== "0" ? user.id : null))
+    .catch((err: unknown) => {
+      console.warn(
+        "[plex-membership] the server owner's plex.tv account could not be read:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    })
+    .then((id) => {
+      // A failed read keeps the last good id: the account behind a token never
+      // changes, so a known id stays right through a plex.tv outage.
+      next.id = id ?? next.id;
+      next.at = Date.now();
+      if (id === null && next.id !== null) next.at = Date.now() - OWNER_ID_TTL_MS + OWNER_ID_RETRY_MS;
+      next.inflight = null;
+      return next.id;
+    });
+  ownerIds.delete(key);
+  ownerIds.set(key, next);
+  while (ownerIds.size > OWNER_ID_MAX_ENTRIES) {
+    const oldest = ownerIds.keys().next().value;
+    if (oldest === undefined) break;
+    ownerIds.delete(oldest);
+  }
+  return next.inflight;
 }

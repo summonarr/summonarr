@@ -727,6 +727,40 @@ test("getPlexTVEpisodes maps episodes through the show ratingKey→tmdb table, f
   ]);
 });
 
+test("an addedAt past the Date range reads as missing for that item only — never an Invalid Date that fails the library or episode write", async () => {
+  const S = "http://plex-addedat-range.test:32400";
+  respond = () =>
+    mediaContainer(
+      [
+        { type: "movie", ratingKey: "1", title: "Far Future", addedAt: 1e16, Guid: [{ id: "tmdb://1" }] },
+        { type: "movie", ratingKey: "2", title: "Normal", addedAt: 1_700_000_000, Guid: [{ id: "tmdb://2" }] },
+      ],
+      { totalSize: 2 },
+    );
+  const items = await getPlexSectionTmdbIds(S, "t", "5", "movie");
+  assert.equal(items.get(1)?.addedAt, null);
+  assert.deepEqual(items.get(2)?.addedAt, new Date(1_700_000_000_000));
+
+  const S2 = "http://plex-addedat-range-eps.test:32400";
+  respond = (url) => {
+    if (url.searchParams.get("type") === "2") {
+      return mediaContainer([{ ratingKey: "301", title: "Show", Guid: [{ id: "tmdb://1399" }] }], { totalSize: 1 });
+    }
+    return mediaContainer(
+      [
+        { grandparentRatingKey: "301", parentIndex: 1, index: 1, addedAt: 1e16 },
+        { grandparentRatingKey: "301", parentIndex: 1, index: 2, addedAt: 1_700_000_000 },
+      ],
+      { totalSize: 2 },
+    );
+  };
+  const episodes = await getPlexTVEpisodes(S2, "t", undefined, [{ key: "7", title: "Shows", type: "show" as const }]);
+  assert.deepEqual(episodes, [
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null },
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 2, addedAt: new Date(1_700_000_000_000) },
+  ]);
+});
+
 test("getPlexTVEpisodes returns [] without fetching the episode page when no show resolves to a tmdb id", async () => {
   const S = "http://plex-eps2.test:32400";
   respond = (url) => {

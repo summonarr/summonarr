@@ -80,6 +80,30 @@ function emptyLibraryArm<D>(): LibraryArm<D> {
   return { movieIds: new Map(), tvIds: new Map(), movieSlugs: new Map(), tvSlugs: new Map(), succeeded: false };
 }
 
+/**
+ * Drop from `arm` every server slug not in `registered`, and any title only
+ * those servers held. The arms capture the instance list before their
+ * multi-minute walk, so a server removed meanwhile still contributes presence
+ * here after the sweep deleted its rows; marking off that presence would claim
+ * and announce titles no registered server holds. Returns the slugs dropped,
+ * sorted. Mutates the arm.
+ */
+export function dropDeregisteredPresence<D>(arm: LibraryArm<D>, registered: ReadonlySet<string>): string[] {
+  const dropped = new Set<string>();
+  const prune = (slugs: Map<number, Set<string>>, ids: Map<number, D>) => {
+    for (const [tmdbId, holders] of [...slugs]) {
+      for (const slug of [...holders]) {
+        if (registered.has(slug)) continue;
+        dropped.add(slug);
+        removePresence(slugs, ids, tmdbId, slug);
+      }
+    }
+  };
+  prune(arm.movieSlugs, arm.movieIds);
+  prune(arm.tvSlugs, arm.tvIds);
+  return [...dropped].sort();
+}
+
 // Union each fetched server into the arm's shared maps — downstream only asks
 // "is this tmdbId in the map", so a plain per-key merge is correct whichever
 // instance's value wins a collision. The parallel `*Slugs` maps record WHICH

@@ -162,6 +162,10 @@ function makeClient(client: "db" | "tx") {
     discordMergeCode: { deleteMany: del("discordMergeCode") },
     // The notification-email route's row lock before its pending-link replace.
     $queryRaw: async () => [],
+    // The foothold wipe's per-user push-registration lock (4620).
+    $executeRaw: client === "db"
+      ? (..._args: unknown[]): Marker => { ops.push({ op: "lock", client }); return { marker: "lock", args: null }; }
+      : async () => { ops.push({ op: "lock", client }); return 0; },
     verificationToken: {
       // The notification-email route runs these in its own transaction (the
       // "tx" client); a password change / sign-out runs them on "db" in its array.
@@ -186,6 +190,7 @@ const txObj = makeClient("tx");
 for (const model of ["user", "authSession", "pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"] as const) {
   shadowPrismaModel(prisma, model, db[model]);
 }
+shadowPrismaClientMethod(prisma, "$executeRaw", db.$executeRaw);
 shadowPrismaModel(prisma, "userTotp", { findUnique: async () => null });
 shadowPrismaModel(prisma, "webAuthnCredential", { findMany: async () => [] });
 shadowPrismaModel(prisma, "mfaRecoveryCode", { count: async () => 0 });
@@ -352,12 +357,15 @@ function pendingWhere(op: Op): string | undefined {
 
 test("both foothold helpers delete exactly the user's pending notification-email verifications", async () => {
   const seen: Array<{ model: string; args: unknown }> = [];
-  const client = Object.fromEntries(
-    ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
-      model,
-      { deleteMany: async (args: unknown) => { seen.push({ model, args }); return { count: 0 }; } },
-    ]),
-  ) as unknown as Parameters<typeof footholdDeletes>[0];
+  const client = {
+    ...Object.fromEntries(
+      ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
+        model,
+        { deleteMany: async (args: unknown) => { seen.push({ model, args }); return { count: 0 }; } },
+      ]),
+    ),
+    $executeRaw: async () => 0,
+  } as unknown as Parameters<typeof footholdDeletes>[0];
 
   await Promise.all(footholdDeletes(client, "u-1"));
   await clearSessionFootholdsInTx(client, "u-2");
@@ -376,27 +384,35 @@ test("the two foothold helpers clear the SAME tables with the same filters, and 
   type Seen = { model: string; args: unknown; startedWhileBusy: boolean };
   const seen: Seen[] = [];
   let inFlight = 0;
-  const client = Object.fromEntries(
-    ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
-      model,
-      {
-        deleteMany: async (args: unknown) => {
-          seen.push({ model, args, startedWhileBusy: inFlight > 0 });
-          inFlight++;
-          await new Promise((r) => setImmediate(r));
-          inFlight--;
-          return { count: 0 };
-        },
-      },
-    ]),
-  ) as unknown as Parameters<typeof footholdDeletes>[0];
+  const record = async (model: string, args: unknown) => {
+    seen.push({ model, args, startedWhileBusy: inFlight > 0 });
+    inFlight++;
+    await new Promise((r) => setImmediate(r));
+    inFlight--;
+    return { count: 0 };
+  };
+  const client = {
+    ...Object.fromEntries(
+      ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
+        model,
+        { deleteMany: (args: unknown) => record(model, args) },
+      ]),
+    ),
+    // The per-user push-registration lock (4620), recorded with its key.
+    $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) =>
+      record("lock", `${strings.join("?")}|${values.map(String).join(",")}`),
+  } as unknown as Parameters<typeof footholdDeletes>[0];
 
   await Promise.all(footholdDeletes(client, "u-same"));
   const batch = seen.splice(0).map(({ model, args }) => ({ model, args }));
   await clearSessionFootholdsInTx(client, "u-same");
   const inTx = seen.splice(0);
   assert.deepEqual(inTx.map(({ model, args }) => ({ model, args })), batch, "one list: a table added to one form is in the other");
-  assert.equal(batch.length, 4);
+  assert.equal(batch.length, 5);
+  // The push delete runs under the per-user registration lock, taken first, so
+  // a registration in flight can't land after the wipe.
+  assert.deepEqual(batch.slice(0, 2).map((b) => b.model), ["lock", "pushSubscription"]);
+  assert.equal(batch[0].args, "SELECT pg_advisory_xact_lock(4620, hashtext(?))|u-same");
   // Guardrail 23c: a transaction is one connection; never two queries in flight on it.
   assert.ok(inTx.every((s) => !s.startedWhileBusy), "each tx delete starts only after the previous one resolved");
 });

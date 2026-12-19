@@ -968,7 +968,10 @@ export async function notifyAdminGrabCompletedPush(data: {
         title: resolve(data, locale),
         scope: grabScopeLabel(t, data.scope, data.seasonNumber, data.episodeNumber),
       }),
-      url: `/issues?selected=${data.issueId}`,
+      // The admin issue view, like the other admin issue pushes: the push
+      // goes to the MANAGE_ISSUES holder who pressed Replace, and the iOS app
+      // routes both /issues and /admin/issues to its Issues tab.
+      url: `/admin/issues?selected=${data.issueId}`,
       category: "grab_complete",
     }));
 

@@ -253,6 +253,9 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
       },
       [issueId, liveReload],
     ),
+    // The stream has no replay: a reply posted while it was down never
+    // announces itself, so re-read the thread once it is back.
+    { onReconnect: liveReload },
   );
 
   useEffect(() => {

@@ -9,37 +9,46 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isSafeToReconcileJellyfinUsers, PRUNE_MAX_SHRINK } from "../src/lib/download-policy.ts";
 
+// Arguments: (fetched users, active rows before the run, active rows whose user
+// is missing from the fetch — exactly what the reconcile would turn inactive).
 test("an empty fetch is never safe — even with no prior active users", () => {
-  assert.equal(isSafeToReconcileJellyfinUsers(0, 0), false);
-  assert.equal(isSafeToReconcileJellyfinUsers(0, 10), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(0, 0, 0), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(0, 10, 10), false);
 });
 
 test("first sync (no prior active rows) is safe for any non-empty fetch", () => {
-  assert.equal(isSafeToReconcileJellyfinUsers(1, 0), true);
-  assert.equal(isSafeToReconcileJellyfinUsers(500, 0), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(1, 0, 0), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(500, 0, 0), true);
 });
 
 test("steady state and growth are safe", () => {
-  assert.equal(isSafeToReconcileJellyfinUsers(10, 10), true);
-  assert.equal(isSafeToReconcileJellyfinUsers(12, 10), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(10, 10, 0), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(12, 10, 0), true);
 });
 
 test("shrink tolerance boundary: exactly PRUNE_MAX_SHRINK departures pass, one more refuses", () => {
   const prior = 10;
-  assert.equal(isSafeToReconcileJellyfinUsers(prior - PRUNE_MAX_SHRINK, prior), true);
-  assert.equal(isSafeToReconcileJellyfinUsers(prior - PRUNE_MAX_SHRINK - 1, prior), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(prior - PRUNE_MAX_SHRINK, prior, PRUNE_MAX_SHRINK), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(prior - PRUNE_MAX_SHRINK - 1, prior, PRUNE_MAX_SHRINK + 1), false);
 });
 
 test("a truncated response (large shrink) refuses to reconcile", () => {
-  assert.equal(isSafeToReconcileJellyfinUsers(3, 50), false);
-  assert.equal(isSafeToReconcileJellyfinUsers(1, 4), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(3, 50, 47), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(1, 4, 3), false);
 });
 
 test("small servers: shrink-to-one passes only within tolerance", () => {
   // 3 active → 1 fetched is exactly PRUNE_MAX_SHRINK (2) departures: allowed.
-  assert.equal(isSafeToReconcileJellyfinUsers(1, 3), true);
+  assert.equal(isSafeToReconcileJellyfinUsers(1, 3, 2), true);
   // 4 active → 1 fetched exceeds it: refused.
-  assert.equal(isSafeToReconcileJellyfinUsers(1, 4), false);
+  assert.equal(isSafeToReconcileJellyfinUsers(1, 4, 3), false);
+});
+
+test("the guard counts the departures, not the fetch size: a truncated list padded with new or disabled users still refuses", () => {
+  // 10 active rows; the fetch holds 2 of them plus 8 users with no active row
+  // (new users, or users disabled on the server). Its size matches the active
+  // count, but the reconcile would deactivate 8 rows.
+  assert.equal(isSafeToReconcileJellyfinUsers(10, 10, 8), false);
 });
 
 // ═══ syncDownloadPolicies: guardrail 28 — the per-instance prune scope ══════
@@ -183,17 +192,34 @@ shadowPrismaModel(prisma, "auditLog", {
   },
 });
 
-// Interactive transactions only (revokeAllUserSessions). Writes land in the
-// stores directly; a forced throw happens before any of them.
+// Interactive transactions: revokeAllUserSessions, and the sync's per-user
+// write (which reads the registry row under lock first). Writes land in the
+// stores directly. A forced revoke failure fires on the session read, before
+// any revoke write; the sync's own transactions never touch authSession.
+let onRegistryRead: (() => void) | null = null;
+let msuDelegate: unknown = null;
 shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>) => {
-  if (txThrows > 0) {
-    txThrows--;
-    throw new Error("transaction exploded (unit test)");
-  }
   return fn({
     $executeRawUnsafe: async () => 0,
+    // registeredSlugsForUpdateInTx: SELECT "value" FROM "Setting" WHERE key = 'jellyfinInstances' FOR UPDATE.
+    $queryRaw: async () => {
+      const hook = onRegistryRead;
+      onRegistryRead = null;
+      hook?.();
+      const value = settings.get("jellyfinInstances");
+      return value !== undefined ? [{ value }] : [];
+    },
     user: userDelegate,
-    authSession: authSessionDelegate,
+    get authSession() {
+      if (txThrows > 0) {
+        txThrows--;
+        throw new Error("transaction exploded (unit test)");
+      }
+      return authSessionDelegate;
+    },
+    get mediaServerUser() {
+      return msuDelegate;
+    },
   });
 });
 
@@ -212,7 +238,7 @@ function msuMatches(r: MsuRow, where: MsuWhere): boolean {
       || (c.userId !== undefined && r.userId === c.userId)));
 }
 
-shadowPrismaModel(prisma, "mediaServerUser", {
+msuDelegate = {
   findFirst: async (args: { where: MsuWhere }) => {
     const row = [...msuStore.values()].find((r) => msuMatches(r, args.where));
     return row ? { id: row.id } : null;
@@ -305,7 +331,8 @@ shadowPrismaModel(prisma, "mediaServerUser", {
     }
     return { count };
   },
-});
+};
+shadowPrismaModel(prisma, "mediaServerUser", msuDelegate);
 
 let respond: (url: string) => Response | Promise<Response> = (url) => {
   throw new Error(`unexpected fetch ${url} — script a responder for this test`);
@@ -317,7 +344,7 @@ const okJson = (data: unknown) =>
 
 // Dynamic import so the prisma-shadow/fetch stubs above precede the module
 // graph (the established pattern — see jellyfin.test.mts).
-const { syncDownloadPolicies, RECONCILE_CONFIRM_RUNS } = await import("../src/lib/download-policy.ts");
+const { syncDownloadPolicies, RECONCILE_CONFIRM_RUNS, RECONCILE_CONFIRM_MIN_MS } = await import("../src/lib/download-policy.ts");
 
 test("guardrail 28: a user existing ONLY on a second Jellyfin instance survives the FIRST instance's prune untouched, while a genuine same-instance departure is still pruned", async () => {
   settings.clear();
@@ -373,7 +400,8 @@ test("reconcile wedge escape: an over-tolerance shrink refuses, then the SAME fe
   // it skips the only writer of active=false, so priorActiveCount never shrank
   // and the warn fired every run forever with no remediation path. The
   // confirmation counter accepts the shrink once the IDENTICAL fetched set has
-  // been observed RECONCILE_CONFIRM_RUNS consecutive runs.
+  // been observed RECONCILE_CONFIRM_RUNS consecutive runs over at least
+  // RECONCILE_CONFIRM_MIN_MS.
   for (let i = 1; i <= 5; i++) {
     seedMsu({ id: `w-${i}`, source: "jellyfin", serverInstance: "", sourceUserId: `w${i}`, username: `w${i}`, email: null, isServerAdmin: false, downloadsEnabled: null, active: true, manualUserLink: false });
   }
@@ -384,17 +412,118 @@ test("reconcile wedge escape: an over-tolerance shrink refuses, then the SAME fe
     throw new Error(`unexpected fetch ${url}`);
   };
 
-  for (let run = 1; run < RECONCILE_CONFIRM_RUNS; run++) {
+  const realNow = Date.now;
+  let clock = realNow.call(Date);
+  Date.now = () => clock;
+  try {
+    // Runs minutes apart (cron plus an admin's manual sync) never confirm on
+    // their own: the count is reached, the time is not.
+    for (let run = 1; run <= RECONCILE_CONFIRM_RUNS + 1; run++) {
+      await syncDownloadPolicies();
+      assert.equal(
+        [...msuStore.values()].filter((r) => r.active).length,
+        5,
+        `run ${run}: an unconfirmed shrink must not prune (runs alone are not a confirmation)`,
+      );
+      clock += 5 * 60 * 1000;
+    }
+    // Hours later the IDENTICAL set is still what the server reports — accepted.
+    clock += RECONCILE_CONFIRM_MIN_MS;
     await syncDownloadPolicies();
-    assert.equal(
-      [...msuStore.values()].filter((r) => r.active).length,
-      5,
-      `run ${run}: an unconfirmed shrink must not prune (first-observation refusal preserved)`,
-    );
+  } finally {
+    Date.now = realNow;
   }
-  await syncDownloadPolicies(); // the Nth identical observation — accepted
   const active = [...msuStore.values()].filter((r) => r.active).map((r) => r.sourceUserId);
   assert.deepEqual(active, ["w1"], "the persistent identical set is finally accepted and the departures pruned");
+});
+
+test("a confirmation needs the runs too: one refused run followed by a long wait does not prune", async () => {
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinUrl", DEFAULT_URL);
+  settings.set("jellyfinApiKey", "key-default");
+  for (let i = 1; i <= 5; i++) {
+    seedMsu({ id: `t-${i}`, source: "jellyfin", serverInstance: "", sourceUserId: `t${i}`, username: `t${i}`, email: null, isServerAdmin: false, downloadsEnabled: null, active: true, manualUserLink: false });
+  }
+  respond = (url) => {
+    if (url === `${DEFAULT_URL}/Users`) return okJson([{ Id: "t1", Name: "t1", Policy: { IsAdministrator: false, EnableContentDownloading: true } }]);
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const realNow = Date.now;
+  let clock = realNow.call(Date);
+  Date.now = () => clock;
+  try {
+    await syncDownloadPolicies();
+    clock += RECONCILE_CONFIRM_MIN_MS * 2;
+    await syncDownloadPolicies();
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal([...msuStore.values()].filter((r) => r.active).length, 5, "two runs are fewer than the confirmation needs");
+});
+
+test("a truncated fetch padded with disabled and brand-new users does not mass-deactivate the absent active users", async () => {
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinUrl", DEFAULT_URL);
+  settings.set("jellyfinApiKey", "key-default");
+  // 6 active members, 4 rows already inactive (disabled on the server).
+  for (let i = 1; i <= 6; i++) {
+    seedMsu({ id: `p-${i}`, source: "jellyfin", serverInstance: "", sourceUserId: `p${i}`, username: `p${i}`, email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false });
+  }
+  for (let i = 1; i <= 4; i++) {
+    seedMsu({ id: `d-${i}`, source: "jellyfin", serverInstance: "", sourceUserId: `d${i}`, username: `d${i}`, email: null, isServerAdmin: false, downloadsEnabled: true, active: false, manualUserLink: false, offboardPending: false });
+  }
+  // A truncated answer: 2 of the 6 members, the 4 disabled users and 2 new
+  // ones — 8 users against 6 active rows, yet 4 members are missing.
+  respond = (url) => {
+    if (url === `${DEFAULT_URL}/Users`) {
+      return okJson([
+        { Id: "p1", Name: "p1", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "p2", Name: "p2", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        ...[1, 2, 3, 4].map((i) => ({ Id: `d${i}`, Name: `d${i}`, Policy: { IsAdministrator: false, EnableContentDownloading: true, IsDisabled: true } })),
+        { Id: "n1", Name: "n1", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "n2", Name: "n2", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+      ]);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  await syncDownloadPolicies();
+  for (let i = 1; i <= 6; i++) {
+    assert.equal(msuStore.get(`p-${i}`)!.active, true, `member p${i} must not be deactivated on a truncated fetch`);
+  }
+});
+
+test("guardrails 28/35: a named server removed while its user sync runs gets no active row back, and its pass stops", async () => {
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinRemoteUrl", REMOTE_URL);
+  settings.set("jellyfinRemoteApiKey", "key-remote");
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  seedMsu({ id: "rm-1", source: "jellyfin", serverInstance: "remote", sourceUserId: "r1", username: "r1-old", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false });
+  seedMsu({ id: "rm-2", source: "jellyfin", serverInstance: "remote", sourceUserId: "r2", username: "r2-old", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false });
+  respond = (url) => {
+    if (url === `${REMOTE_URL}/Users`) {
+      return okJson([
+        { Id: "r1", Name: "r1", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "r2", Name: "r2", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+        { Id: "r3", Name: "r3", Policy: { IsAdministrator: false, EnableContentDownloading: true } },
+      ]);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  // The removal commits just before the first write takes the registry lock:
+  // the registry drops the slug and every row of the server is soft-deleted.
+  onRegistryRead = () => {
+    settings.set("jellyfinInstances", JSON.stringify([]));
+    for (const r of msuStore.values()) if (r.serverInstance === "remote") r.active = false;
+  };
+  const writesBefore = upsertCount;
+  await syncDownloadPolicies();
+  onRegistryRead = null;
+  assert.equal(upsertCount, writesBefore, "nothing is written once the server is gone");
+  assert.equal([...msuStore.values()].filter((r) => r.serverInstance === "remote" && r.active).length, 0, "no active row on the removed server");
+  assert.equal([...msuStore.values()].some((r) => r.sourceUserId === "r3"), false, "no row created for the removed server");
 });
 
 // ═══ Jellyfin offboarding (jellyfin-offboarding.ts) ════════════════════════

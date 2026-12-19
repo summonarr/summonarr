@@ -28,7 +28,7 @@ const {
   cleanupStaleSessions,
   preBootLastSeenAt,
 } = await import("../src/lib/play-history-record.ts");
-const { finalizeAbsentSessions } = await import("../src/lib/session-poll-shared.ts");
+const { finalizeAbsentSessions, forceFinalizeSession } = await import("../src/lib/session-poll-shared.ts");
 const { SESSION_ABSENCE_GRACE_MS } = await import("../src/lib/play-history.ts");
 
 const HOUR = 3_600_000;
@@ -95,6 +95,8 @@ const preBootRows = [
   makeSession({ id: "plex:back", sessionKey: "back" }),
   makeSession({ id: "plex:stale", sessionKey: "stale" }),
   makeSession({ id: "plex:reused", sessionKey: "reused" }),
+  makeSession({ id: "plex:itemchg", sessionKey: "itemchg" }),
+  makeSession({ id: "plex:itemlive", sessionKey: "itemlive" }),
 ];
 
 let anchor: Date | null = null;
@@ -187,7 +189,27 @@ test("a NEW playback under a remembered id (another startedAt) is never given th
   assert.equal(preBootLastSeenAt(fresh), undefined);
 });
 
-test("an explicit stop time (SSE stop, stall finalize) still wins", async () => {
+test("a force finalize (item change, stall) of a row never seen since boot records the PRE-BOOT stop, with no final tick", async () => {
+  // One hour played over the two-hour span, so a final tick would show.
+  const row = reanchored(preBootRows[4], { playtimeMs: BigInt(HOUR), progressMs: BigInt(HOUR) });
+  const now = new Date(anchor!.getTime() + 5_000);
+  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), true);
+  const h = recorded(row.id);
+  assert.equal((h.stoppedAt as Date).getTime(), PRE_BOOT_SEEN.getTime(), "the previous item ended during the outage, not now");
+  assert.equal(h.playDuration, 3600, "the gap since the re-anchor is not playtime");
+});
+
+test("a force finalize of a row seen live after boot still stops now, with its final tick", async () => {
+  const seenAt = new Date(anchor!.getTime() + 30_000);
+  const row = reanchored(preBootRows[5], { lastSeenAt: seenAt });
+  const now = new Date(seenAt.getTime() + 5_000);
+  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), true);
+  const h = recorded(row.id);
+  assert.equal((h.stoppedAt as Date).getTime(), now.getTime());
+  assert.equal(h.playDuration, 2 * 3600 + 5, "the 5 s since the last sighting is playtime");
+});
+
+test("an explicit stop time (SSE stop) still wins", async () => {
   const stop = new Date(NOW - 7 * HOUR);
   const row = reanchored(makeSession({ id: "plex:gone", sessionKey: "gone" }));
   await recordCompletedSession(row, { skipSSE: true, stoppedAt: stop });

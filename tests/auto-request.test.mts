@@ -1473,3 +1473,37 @@ for (const [what, change] of [
     assert.equal(result.errors, 0);
   });
 }
+
+test("fileAutoRequestTitles: the per-run cap takes never-tried titles first, then the OLDEST retries — a movies-first list can't starve its shows", async () => {
+  settings.set(FLAG, "true");
+  const u = addUser();
+  const cap = autoRequest.MAX_AUTO_REQUESTS_PER_USER_PER_RUN;
+  const hour = 60 * 60 * 1000;
+  // More due retries than the cap, listed first (Trakt lists every movie, then
+  // every show). Ages differ so the oldest attempts are known.
+  const movies = Array.from({ length: cap + 2 }, (_, i) => 9000 + i);
+  movies.forEach((tmdbId, i) => {
+    ledger.set(lkey(u.id, tmdbId, "MOVIE"), {
+      userId: u.id, tmdbId, mediaType: "MOVIE", source: "trakt-watchlist", outcome: "forbidden", requestId: null, attempts: 1,
+      // The first movie was tried most recently; the last one longest ago.
+      updatedAt: new Date(Date.now() - (7 + i) * hour),
+    });
+  });
+  const items = [
+    ...movies.map((tmdbId) => ({ tmdbId, mediaType: "MOVIE" as const })),
+    { tmdbId: 8001, mediaType: "TV" as const },
+    { tmdbId: 8002, mediaType: "TV" as const },
+  ];
+  const tally = { requested: 0, refused: 0, alreadyHandled: 0, outcomes: {} } as Parameters<typeof autoRequest.fileAutoRequestTitles>[3];
+  await inScope(() => autoRequest.fileAutoRequestTitles(u, items, "trakt-watchlist", tally, undefined));
+  const filed = opsOf("autoRequestLedger.upsert").map((o) => {
+    const w = (o.args as { where: { userId_tmdbId_mediaType: { tmdbId: number; mediaType: string } } }).where.userId_tmdbId_mediaType;
+    return `${w.mediaType}:${w.tmdbId}`;
+  });
+  assert.equal(filed.length, cap);
+  assert.deepEqual(filed.slice(0, 2), ["TV:8001", "TV:8002"], "never-tried titles go first, in list order");
+  // Then the retries, oldest attempt first: the last-listed movies.
+  const expectedMovies = [...movies].reverse().slice(0, cap - 2).map((id) => `MOVIE:${id}`);
+  assert.deepEqual(filed.slice(2), expectedMovies);
+  assert.equal(tally.deferred, 4, "the four most recently tried movies wait");
+});

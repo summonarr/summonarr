@@ -691,6 +691,19 @@ test("a numeric qualityProfileId is stringified", async () => {
   assert.equal(settings.get(arrSettingKey("radarr", "anime", "QualityProfileId")), "9");
 });
 
+
+// The cleanup's Radarr/Sonarr library listing's invalidation counter (a
+// processSingleton, so it is read through the process-wide registry).
+const arrIndexGen = () =>
+  ((globalThis as unknown as Record<symbol, Map<string, { gen: number }> | undefined>)[Symbol.for("summonarr.processSingletons")]?.get("library-cleanup:arr-index")?.gen ?? 0);
+
+test("a save drops the cleanup's cached Radarr/Sonarr library listing", async () => {
+  const t = await mintSession();
+  const before = arrIndexGen();
+  await saveInstances(t, { service: "radarr", instances: [{ slug: "anime" }] });
+  assert.ok(arrIndexGen() > before, "the listing was read from the old instance set");
+});
+
 test("a save is audited with the slug list", async () => {
   const t = await mintSession();
   await saveInstances(t, { service: "radarr", instances: [{ slug: "anime" }] });

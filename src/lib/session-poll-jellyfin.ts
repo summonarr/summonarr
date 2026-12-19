@@ -12,6 +12,7 @@ import {
   continuingUpdateFields,
   capPolledSessions,
   finalizeAbsentSessions,
+  afterItemChangeFinalize,
   forceFinalizeSession,
   hasStoredPoster,
   lookupSessionPosters,
@@ -275,6 +276,7 @@ async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSessi
       // it (same id) or opens a second row beside it. The next tick sees the
       // item change again and retries the finalize.
       if (!(await forceFinalizeSession(existing, tick.now, "itemId-change finalize", sessionId))) return "skipped";
+      return afterItemChangeFinalize(sessionId, () => createJellyfinSession(tick, r, sessionId));
     } else {
       return updateContinuing(tick, r, existing);
     }

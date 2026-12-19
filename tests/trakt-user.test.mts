@@ -245,9 +245,11 @@ shadowPrismaModel(prisma, "autoRequestLedger", {
 // The history replace locks the connection row (SELECT … FOR UPDATE) and re-reads
 // its toggle; the stub answers from the same in-memory row.
 let lockedReads = 0;
-const queryRawInTx = async () => {
+const queryRawInTx = async (sql: { text?: string; values?: unknown[] }) => {
   lockedReads++;
-  return conns.length > 0 ? conns.map((c) => ({ historySeeds: c.historySeeds })).slice(0, 1) : [];
+  const userId = sql?.values?.[0];
+  rec("traktConnection.lock", { userId, forUpdate: /FOR UPDATE/.test(sql?.text ?? "") });
+  return conns.filter((c) => c.userId === userId).map((c) => ({ historySeeds: c.historySeeds })).slice(0, 1);
 };
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   rec("$transaction");
@@ -1089,4 +1091,76 @@ test("sync: a reconnect to ANOTHER Trakt account mid-read writes none of the old
 
 test("no success logs (guardrail 7) and nothing unexpected reached console.error", () => {
   assert.deepEqual(errors.filter((e) => !e.includes("sync failed for user")), []);
+});
+
+test("lock order: a reconnect and a revoked-grant cleanup lock the connection row BEFORE deleting any history, like the history import", async () => {
+  mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+  addUser("u1");
+  connect("u1", { providerAccountId: "uuid-OLD" });
+  watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "old", plays: 1, lastWatchedAt: new Date() });
+  respond = (c) => {
+    if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
+    if (c.path === "/oauth/device/token") return json({ access_token: "acc-new", refresh_token: "ref-new", expires_in: 86_400 });
+    if (c.path === "/users/settings") return json({ user: { username: "newacct", ids: { uuid: "uuid-NEW" } } });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  await trakt.startTraktDeviceAuth("u1", CFG);
+  mock.timers.tick(1_000);
+  ops.length = 0;
+  assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "newacct" });
+  const names = ops.map((o) => o.op);
+  const lockAt = names.indexOf("traktConnection.lock");
+  assert.ok(lockAt >= 0, "the reconnect locks the connection row");
+  assert.deepEqual(ops[lockAt].args, { userId: "u1", forUpdate: true });
+  assert.ok(lockAt < names.indexOf("account.deleteMany"), "before the old grant is deleted");
+  assert.ok(lockAt < names.indexOf("traktWatchedItem.deleteMany"), "before the history is deleted");
+  assert.ok(lockAt < names.indexOf("traktRating.deleteMany"), "before the ratings are deleted");
+  mock.timers.reset();
+
+  // The refused-grant cleanup takes the same order.
+  configure();
+  settings.set(FLAG_AUTO, "true");
+  settings.set(FLAG_FOR_YOU, "true");
+  accounts = [];
+  conns = [];
+  connect("u1", { expires_at: 0, refresh_token: "refresh-revoked" });
+  respond = (c) => {
+    if (c.path === "/oauth/token") return json({ error: "invalid_grant" }, 400);
+    throw new Error(`unexpected ${c.path}`);
+  };
+  ops.length = 0;
+  const result = await trakt.syncTraktUsers();
+  assert.equal(result.tokensRevoked, 1);
+  const after = ops.map((o) => o.op);
+  const lock2 = after.indexOf("traktConnection.lock");
+  assert.ok(lock2 >= 0, "the cleanup locks the connection row");
+  assert.ok(lock2 < after.indexOf("account.deleteMany"), "before the refused grant is deleted");
+  assert.ok(lock2 < after.indexOf("traktWatchedItem.deleteMany"), "before the history is deleted");
+});
+
+test("sync: a 401 AFTER a successful refresh is transient — the grant, history and ratings stay, the run reads error, not reauth", async () => {
+  configure();
+  settings.set(FLAG_AUTO, "true");
+  settings.set(FLAG_FOR_YOU, "false");
+  addUser("u1");
+  connect("u1");
+  watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "x", plays: 1, lastWatchedAt: new Date() });
+  ratings.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "x", rating: 9, ratedAt: new Date() });
+  respond = (c) => {
+    if (c.path === "/oauth/token") {
+      return json({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 86_400, created_at: Math.floor(Date.now() / 1000) });
+    }
+    // Trakt's API flaps: 401 for the stored token AND the one it just issued.
+    if (c.path.startsWith("/sync/watchlist/")) return new Response(null, { status: 401 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  const result = await trakt.syncTraktUsers();
+  assert.equal(calls.filter((c) => c.path === "/oauth/token").length, 1, "the refresh itself succeeded");
+  assert.equal(result.tokensRevoked, 0, "only invalid_grant on a refresh ends a grant (guardrail 34c)");
+  assert.equal(result.errors, 1);
+  assert.equal(accounts.length, 1, "the grant is kept");
+  assert.equal(accounts[0].refresh_token, "refresh-2", "and holds the rotated pair");
+  assert.equal(watched.length, 1, "the history is kept");
+  assert.equal(ratings.length, 1, "the ratings are kept");
+  assert.equal(conns[0].status, "error");
 });

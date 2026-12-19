@@ -93,12 +93,15 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 
 // ── recording fetch: every wire attempt is logged; default throws ───────────
 const fetchCalls: URL[] = [];
+// The request bodies, in the same order as fetchCalls.
+const fetchBodies: string[] = [];
 let fetchImpl: (url: URL) => Response | Promise<Response> = () => {
   throw new Error("unexpected fetch — this test's flow must be satisfied from stubs");
 };
-globalThis.fetch = (async (input: RequestInfo | URL) => {
+globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input));
   fetchCalls.push(url);
+  fetchBodies.push(typeof init?.body === "string" ? init.body : "");
   return fetchImpl(url);
 }) as typeof fetch;
 
@@ -345,6 +348,9 @@ const txLocks: string[] = [];
 const txRowLocks: Array<{ sql: string; values: unknown[] }> = [];
 let onTxLock: ((sql: string) => void) | null = null;
 let txCasRows = 1;
+// The password change's foothold wipe takes the per-user push-registration
+// lock (4620) in its batch.
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 0);
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   txCalls++;
   if (!Array.isArray(arg) && beforeTxCallback) beforeTxCallback();
@@ -499,6 +505,7 @@ beforeEach(() => {
   onTxLock = null;
   txCasRows = 1;
   fetchCalls.length = 0;
+  fetchBodies.length = 0;
   warns.length = 0;
   errors.length = 0;
   settings.clear();
@@ -728,6 +735,65 @@ test("PATCH notifications refuses a notificationEmail from a non-Jellyfin sign-i
   assert.equal(res.status, 403);
   assert.deepEqual(await res.json(), { error: "notificationEmail is read-only for this sign-in method" });
   assert.equal(opsOf("user.update").length, 0);
+});
+
+// Clearing the stored address silences every notification and security email
+// to it, so it takes the same step-up as binding one (guardrail 6g).
+test("PATCH notifications clearing a STORED address needs the step-up from a web session: a stale SSO sign-in is refused, nothing written", async () => {
+  const { sessionId, token } = await mintSession({ provider: "jellyfin", passwordHash: null, notificationEmail: "me@example.com" });
+  sessionCreatedAt.set(sessionId, new Date(Date.now() - 6 * 60_000));
+  for (const value of [null, ""]) {
+    const res = await patchNotifications(token, { notificationEmail: value, notifyOnApproved: false });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error, "session-too-old");
+  }
+  assert.equal(opsOf("user.update").length, 0);
+  assert.equal(opsOf("auditLog.create").length, 0);
+});
+
+test("PATCH notifications clearing a stored address passes on a fresh sign-in", async () => {
+  const { token } = await mintSession({ provider: "jellyfin", passwordHash: null, notificationEmail: "me@example.com" });
+  const res = await patchNotifications(token, { notificationEmail: null });
+  assert.equal(res.status, 200);
+  const update = opsOf("user.update")[0].args as { data: { notificationEmail: string | null } };
+  assert.equal(update.data.notificationEmail, null);
+});
+
+test("PATCH notifications clearing a stored address mails the REMOVED address, after the write", async () => {
+  settings.set("enableUserEmails", "true");
+  settings.set("emailBackend", "resend");
+  settings.set("resendApiKey", "re_test_key");
+  settings.set("resendFrom", "Summonarr <noreply@example.com>");
+  fetchImpl = () => new Response(JSON.stringify({ id: "email_1" }), { status: 200 });
+  const { token } = await mintSession({ provider: "jellyfin", passwordHash: null, notificationEmail: "me@example.com" });
+  const res = await patchNotifications(token, { notificationEmail: null });
+  assert.equal(res.status, 200);
+  for (let i = 0; i < 50 && fetchCalls.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  const sent = fetchCalls.findIndex((u) => u.hostname === "api.resend.com");
+  assert.ok(sent >= 0, "the notice is sent");
+  assert.match(fetchBodies[sent], /me@example\.com/, "to the address that was removed");
+});
+
+test("PATCH notifications clearing from a NATIVE session needs no step-up (the shipped app has no prompt)", async () => {
+  const { sessionId, token } = await mintSession({ provider: "jellyfin", passwordHash: null, notificationEmail: "me@example.com", native: true });
+  sessionCreatedAt.set(sessionId, new Date(Date.now() - 30 * 24 * 3600 * 1000));
+  const req = new NextRequest("http://localhost:3000/api/profile/notifications", {
+    method: "PATCH",
+    headers: { authorization: `Bearer ${token}`, "x-summonarr-client": "ios", "content-type": "application/json" },
+    body: JSON.stringify({ notificationEmail: null }),
+  });
+  const res = await inScope(() => notificationsPATCH(req, undefined));
+  assert.equal(res.status, 200);
+  assert.equal(opsOf("user.update").length, 1);
+});
+
+test("PATCH notifications sending null for an account with NO stored address is a no-op that needs no step-up", async () => {
+  // The iOS client PATCHes the whole prefs object back, null address included.
+  const { sessionId, token } = await mintSession({ provider: "jellyfin", passwordHash: null });
+  sessionCreatedAt.set(sessionId, new Date(Date.now() - 6 * 60_000));
+  const res = await patchNotifications(token, { notificationEmail: null, notifyOnApproved: false });
+  assert.equal(res.status, 200);
+  assert.equal(opsOf("user.update").length, 1);
 });
 
 // ═══ POST /api/profile/notification-email ═══════════════════════════════════

@@ -573,7 +573,7 @@ export const discoveryPaths: OpenApiPaths = {
         },
         "400": { description: `\`items\` missing / not an array, or over ${RATINGS_BATCH_MAX_ITEMS} entries` },
         "413": tooLargeAnswer(1024 * 1024),
-        "429": { description: "Rate limited (10 req/min per user)" },
+        "429": { description: "Rate limited (10 req/min per user)", headers: RETRY_AFTER_HEADER },
       },
     },
   },

@@ -432,6 +432,12 @@ const fakePrisma = {
     if (typeof arg === "function") {
       const tx = {
         $executeRawUnsafe: async (sql: string) => { rec("$", "executeRawUnsafe", sql); return 0; },
+        // registeredSlugsForUpdateInTx: a NEW identity on a named server reads
+        // the registry row under lock (created inactive when the server is gone).
+        $queryRaw: async (sql: { values?: unknown[] }) => {
+          const value = settings.get(String(sql.values?.[0]));
+          return value !== undefined ? [{ value }] : [];
+        },
         user: { findUnique: async () => null },
         mediaServerUser: {
           findUnique: async () => null,
@@ -1820,6 +1826,34 @@ test("a failed jellyfin itemId-change finalize is skipped, not counted as starte
   assert.equal(activeCreatesFor("jellyfin:jf-chg").length, 0);
   assert.ok(activeStore.has("jellyfin:jf-chg"), "the old row survives for the next tick's retry");
   assert.ok(warns.some((w) => w.includes("[play-history] itemId-change finalize failed for jellyfin:jf-chg")));
+});
+
+test("an item change under one key counts the previous item as ENDED (and the new one started), so history-updated fires", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    seed(makeRow("rk-next-ok", {
+      sourceItemId: "rk-prev", progressMs: 100_000n, progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    seed(makeRow("jf-next-ok", {
+      id: "jellyfin:jf-next-ok", source: "jellyfin", sessionKey: "jf-next-ok", sourceItemId: "jf-item-prev",
+      progressMs: 100_000n, progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    plexSnapshot = [plexSnap("rk-next-ok", { viewOffset: 5_000, ratingKey: "rk-following" })];
+    jfSnapshot = [jfSnap("jf-next-ok", { itemId: "jf-item-following", positionTicks: 50_000_000 })];
+
+    const res = await POST(phReq({ headers: AS_CRON_WRITES }));
+    const body = await bodyOf(res);
+    await settle();
+    assert.deepEqual(body.plex, { started: 1, updated: 0, ended: 1 });
+    assert.deepEqual(body.jellyfin, { started: 1, updated: 0, ended: 1 });
+    assert.equal(historyRows().length, 2, "both previous items were recorded");
+    assert.ok(events.includes("activity:history-updated"), `the history table is told to refresh: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
 });
 
 // ═══ Post-sync housekeeping failures degrade, never 500 ═════════════════════

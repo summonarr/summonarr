@@ -12,6 +12,8 @@ export const RebuildAnswer = v.object({
   usersEligible: v.optional(v.number()),
   usersFailed: v.optional(v.number()),
   graphFailed: v.optional(v.boolean()),
+  // The media servers' history import ran out of time (the rest is read next run).
+  serverHistory: v.optional(v.object({ aborted: v.optional(v.boolean()) })),
 });
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string;
@@ -50,6 +52,17 @@ export function rebuildOutcome(res: FetchJsonResult<unknown>, t: Translate): Reb
   // Finished, but some users failed (200 + `error`): the rest of the shelves —
   // usually the viewer's own — WERE rebuilt, so this is a warning and the grid
   // refreshes. Only graphFailed means nothing changed at all.
+  // Every shelf rebuilt, but the history import was cut short: not a user
+  // failure, so "0 failed" would mislead — say the rest of the history comes next run.
+  if (ok && data.error && !data.graphFailed && (data.usersFailed ?? 0) === 0 && data.serverHistory?.aborted === true) {
+    return {
+      text: t("browse.forYou.rebuild.historyCut", { updated: data.usersUpdated ?? 0, count: data.usersEligible ?? 0 }),
+      type: "warning",
+      detail: data.error,
+      cooldown: 60,
+      refresh: true,
+    };
+  }
   if (ok && data.error && !data.graphFailed) {
     return {
       text: t("browse.forYou.rebuild.partial", {

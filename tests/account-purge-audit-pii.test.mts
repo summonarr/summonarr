@@ -111,6 +111,8 @@ shadowPrismaModel(prisma, "verificationToken", { deleteMany: noopDeleteMany });
 // The revoke helpers run their reads and deletes in a $transaction, behind the
 // lock-42 role re-read: the tx is the shadowed client itself.
 shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async () => 0);
+// The foothold wipe's per-user push-registration lock (sign out everywhere).
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 0);
 shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma));
 
 const sessionsRoute = await import("../src/app/api/admin/users/[id]/sessions/route.ts");

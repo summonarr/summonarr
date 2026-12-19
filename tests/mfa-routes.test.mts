@@ -311,12 +311,16 @@ shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async (sql: string) => {
   onRaw?.(sql);
   return 1;
 });
-// A parameterised statement (one Prisma.sql value) is recorded with its values
-// written in, so both forms read alike.
-const renderSql = (q: { strings: readonly string[]; values: readonly unknown[] }) =>
+// A parameterised statement (one Prisma.sql value, or a tagged template's
+// strings and values — guardrail 23a) is recorded with its values written in,
+// so every form reads alike.
+type RawQuery = { strings: readonly string[]; values: readonly unknown[] };
+const renderSql = (q: RawQuery) =>
   q.strings.reduce((acc, part, i) => acc + part + (i < q.values.length ? String(q.values[i]) : ""), "");
-shadowPrismaClientMethod(prisma, "$executeRaw", async (q: { strings: readonly string[]; values: readonly unknown[] }) => {
-  const sql = renderSql(q);
+const asRawQuery = (q: RawQuery | readonly string[], values: unknown[]): RawQuery =>
+  Array.isArray(q) ? { strings: q as readonly string[], values } : (q as RawQuery);
+shadowPrismaClientMethod(prisma, "$executeRaw", async (q: RawQuery | readonly string[], ...values: unknown[]) => {
+  const sql = renderSql(asRawQuery(q, values));
   rawSql.push(sql);
   onRaw?.(sql);
   return 1;

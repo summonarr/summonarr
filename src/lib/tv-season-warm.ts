@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 import { settleLimit } from "@/lib/concurrency";
 import { warnOnChange } from "@/lib/log-dedup";
 import type { TmdbEpisode } from "@/lib/tmdb-types";
+import type { EPISODE_METADATA_COLUMNS } from "@/lib/episode-cache";
 
 // The season view's cache warm (GET /api/tv/[id]/season/[n]): the owned
 // episodes' TVEpisodeCache metadata, backfilled from TMDB's season fetch.
@@ -10,6 +11,11 @@ import type { TmdbEpisode } from "@/lib/tmdb-types";
 // shared by every viewer and stored data stays English (guardrail 40a). Warming
 // it in the viewer's language made viewers in different languages rewrite every
 // owned row back and forth on each expand.
+//
+// This warm is the ONLY writer of these columns: the library syncs write just
+// the episode keys and arrival dates, and carry these over when they rewrite a
+// row (episode-cache.ts, EPISODE_METADATA_COLUMNS), so a warmed season stays
+// warm across syncs.
 
 export type OwnedEpisodeRow = {
   source: string;
@@ -21,7 +27,7 @@ export type OwnedEpisodeRow = {
   overview: string | null;
 };
 
-export type EpisodeMetadata = Pick<OwnedEpisodeRow, "episodeName" | "airDate" | "stillPath" | "runtime" | "overview">;
+export type EpisodeMetadata = Pick<OwnedEpisodeRow, (typeof EPISODE_METADATA_COLUMNS)[number]>;
 
 /**
  * The writes that bring the owned rows in line with TMDB's English episode

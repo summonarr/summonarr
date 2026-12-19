@@ -36,8 +36,9 @@ import {
 //
 // Runs as phase 0 of the warm-recommendations cron, so it reads the servers at
 // that cron's 12-hour cadence and no more often. Light by construction:
-//   - Plex: ONE history walk per server, back only to the oldest identity's
-//     read point — after the first import that is a page or two;
+//   - Plex: ONE history walk per server for the identities already read, back
+//     only to the oldest of their read points — a page or two; an identity
+//     never read gets its own walk, filtered to its account, after that one;
 //   - Jellyfin: per active user, the items played since their read point (one
 //     request when nothing changed) plus, for a user linked to an account, one
 //     favorites request.
@@ -63,6 +64,9 @@ import {
 // the budget the run stops between identities — what finished is committed, the
 // rest is read next run.
 export const SERVER_HISTORY_RUN_BUDGET_MS = 10 * 60 * 1000;
+// Jellyfin is read FIRST, within this share of the budget, so a long Plex first
+// import can never starve it and a slow Jellyfin server leaves Plex the rest.
+export const SERVER_HISTORY_JELLYFIN_BUDGET_MS = 3 * 60 * 1000;
 // Plex records read by one walk. A first import of a very long history keeps
 // the newest this many plays (the ones that matter for taste) and says so once.
 export const PLEX_HISTORY_IMPORT_MAX = 200_000;
@@ -273,6 +277,12 @@ async function writeRowChangesInTx(
 // ones after it — are read again, and counted once, next run. A FIRST read
 // that is held still takes what no later read can: undated plays, and a
 // Jellyfin item's plays before its latest one (see the folds).
+//
+// Except when a held Jellyfin item the library can't name yet has earlier
+// plays: only a first read can count them, so the read stays a first read —
+// no plays counted and no read point stored — until the item resolves or its
+// hold lapses (UNRESOLVED_HOLD_MS bounds the wait). Nothing is counted twice:
+// the whole read is simply taken again next run.
 function foldHeld(
   fold: (bounds: FoldBounds) => FoldResult,
   readTo: Date | null,
@@ -282,7 +292,11 @@ function foldHeld(
   const first = fold({ holdUnresolvedSince: new Date(now.getTime() - UNRESOLVED_HOLD_MS) });
   if (first.heldAt === null) return { fold: first, next };
   const held = heldReadPoint(next, first.heldAt, readTo);
-  return { fold: fold({ readUntil: held }), next: held };
+  const bounded = fold({ readUntil: held });
+  if (readTo === null && (bounded.earlierUnresolved ?? 0) > 0) {
+    return { fold: { deltas: new Map(), unresolved: bounded.unresolved, heldAt: first.heldAt }, next: null };
+  }
+  return { fold: bounded, next: held };
 }
 
 // The commit and its bookkeeping, shared by both servers. False when the server
@@ -384,34 +398,85 @@ async function importPlexServer(slug: string, everyone: boolean, signal: AbortSi
   const eligible = identities.filter((i) => !(owner === null && i.isServerAdmin));
   if (eligible.length === 0) return;
 
-  // Back to the OLDEST read point, so every identity's unread window is inside
-  // the walk; an identity never read forces one full walk.
-  let stopBefore: Date | undefined;
+  // Identities already read share ONE walk, back to the OLDEST of their read
+  // points, and commit first. An identity never read needs its whole history:
+  // it gets a walk of its own, filtered to its account, AFTER the shared one —
+  // so a new identity's long first walk running out of budget never throws
+  // away the others' incremental import (it is simply tried again next run).
+  const known: IdentityRow[] = [];
+  const fresh: IdentityRow[] = [];
+  let stopBefore: Date | null = null;
   for (const i of eligible) {
     const readTo = i.watchCursor?.readTo ?? null;
     if (readTo === null) {
-      stopBefore = undefined;
-      break;
+      fresh.push(i);
+      continue;
     }
-    if (!stopBefore || readTo < stopBefore) stopBefore = readTo;
+    known.push(i);
+    if (stopBefore === null || readTo < stopBefore) stopBefore = readTo;
   }
+  const ctx: PlexWalkContext = { slug, url, token, owner, truncated: false };
+  if (stopBefore !== null && !(await walkAndCommitPlex(ctx, known, { stopBefore }, signal, result))) return;
+  for (const identity of fresh) {
+    if (signal.aborted) {
+      result.aborted = true;
+      return;
+    }
+    // Plex records the owner under the LOCAL id "1"; everyone else under their
+    // plex.tv id.
+    const accountId = owner !== null && identity.sourceUserId === owner ? "1" : identity.sourceUserId;
+    if (!PLEX_ACCOUNT_ID.test(accountId)) {
+      // A malformed id would make the filter throw (plex-history.ts); this one
+      // identity is skipped, never read unfiltered.
+      result.failedIdentities++;
+      console.error(`[server-history] Plex server user ${identity.id} has no usable account id; its history is not read`);
+      continue;
+    }
+    if (!(await walkAndCommitPlex(ctx, [identity], { accountId }, signal, result))) return;
+  }
+  if (!ctx.truncated) forgetWarnOnChange(`server-history:plex:${slug}:truncated`);
+}
+
+const PLEX_ACCOUNT_ID = /^\d{1,20}$/;
+
+interface PlexWalkContext {
+  slug: string;
+  url: string;
+  token: string;
+  owner: string | null;
+  // Some walk this run stopped at PLEX_HISTORY_IMPORT_MAX.
+  truncated: boolean;
+}
+
+// One history walk and the commits of the identities it covers. False when the
+// server's import should stop (aborted, or the server removed meanwhile).
+async function walkAndCommitPlex(
+  ctx: PlexWalkContext,
+  identities: readonly IdentityRow[],
+  filter: { stopBefore?: Date; accountId?: string },
+  signal: AbortSignal,
+  result: ServerHistoryImportResult,
+): Promise<boolean> {
+  const { slug, owner } = ctx;
   const walkStartedAt = new Date();
-  const history = await getPlexWatchHistory(url, token, {
+  const history = await getPlexWatchHistory(ctx.url, ctx.token, {
     signal,
     maxItems: PLEX_HISTORY_IMPORT_MAX,
-    ...(stopBefore ? { stopBefore } : {}),
+    ...filter,
   });
   // A walk cut short by the budget is discarded whole: nothing is written and
   // no read point moves, so the next run reads the same window again.
-  if (signal.aborted) return;
+  if (signal.aborted) {
+    result.aborted = true;
+    return false;
+  }
   if (history.truncated) {
+    ctx.truncated = true;
     warnOnChange(
       `server-history:plex:${slug}:truncated`,
       "truncated",
-      `[server-history] Plex server "${slug || "default"}" has more than ${PLEX_HISTORY_IMPORT_MAX} history records; For You reads the newest ${PLEX_HISTORY_IMPORT_MAX}`,
+      `[server-history] Plex server "${slug || "default"}" has more than ${PLEX_HISTORY_IMPORT_MAX} history records for one read; For You reads the newest ${PLEX_HISTORY_IMPORT_MAX}`,
     );
-  } else {
-    forgetWarnOnChange(`server-history:plex:${slug}:truncated`);
   }
 
   const keys: string[] = [];
@@ -423,20 +488,21 @@ async function importPlexServer(slug: string, everyone: boolean, signal: AbortSi
   const names = namesOf(titles.values());
   const titleFor = (k: string) => titles.get(k) ?? null;
   const walkNewest = nextReadTo(null, history.entries.map((e) => e.viewedAt));
-  // Split by account once, so each identity folds only its own records.
+  // Split by account once, so each identity folds only its own records (a
+  // server that ignores the account filter is only slower).
   const byAccount = groupPlexHistoryByAccount(history.entries, owner);
   const now = new Date();
 
-  for (const identity of eligible) {
+  for (const identity of identities) {
     if (signal.aborted) {
       result.aborted = true;
-      return;
+      return false;
     }
     const readTo = identity.watchCursor?.readTo ?? null;
     const own = byAccount.get(identity.sourceUserId) ?? [];
-    // The walk covered everything up to its newest record for EVERY identity,
-    // including ones with nothing new. A server with no dated history at all
-    // anchors at the walk's start so the next run is incremental, not full.
+    // The walk covered everything up to its newest record for EVERY identity
+    // it was for, including ones with nothing new. A walk with no dated
+    // history at all anchors at its start so the next run is incremental.
     const held = foldHeld(
       (bounds) => foldPlexHistory(own, identity.sourceUserId, owner, readTo, titleFor, bounds),
       readTo,
@@ -449,12 +515,13 @@ async function importPlexServer(slug: string, everyone: boolean, signal: AbortSi
     if (deltas.size === 0 && readTo !== null && next !== null && next.getTime() === readTo.getTime()) continue;
     try {
       const commit = { source: "plex" as const, slug, identityId: identity.id, fromReadTo: readTo, readTo: next, deltas, favorites: null, names };
-      if (!(await commitAndCount(commit, result))) return;
+      if (!(await commitAndCount(commit, result))) return false;
     } catch (err) {
       result.failedIdentities++;
       console.error(`[server-history] Plex history write failed for server user ${identity.id}: ${errorText(err)}`);
     }
   }
+  return true;
 }
 
 async function importJellyfinServer(slug: string, everyone: boolean, signal: AbortSignal, result: ServerHistoryImportResult): Promise<void> {
@@ -580,12 +647,15 @@ async function importJellyfinIdentity(
 // One pass over every configured Plex and Jellyfin server. Never throws: a
 // failure is counted and logged, and the caller (the warm-recommendations run)
 // carries on with whatever is already stored.
-export async function importServerWatchHistory(opts: { signal?: AbortSignal; budgetMs?: number } = {}): Promise<ServerHistoryImportResult> {
+export async function importServerWatchHistory(
+  opts: { signal?: AbortSignal; budgetMs?: number; jellyfinBudgetMs?: number } = {},
+): Promise<ServerHistoryImportResult> {
   const result: ServerHistoryImportResult = { servers: 0, identities: 0, failedServers: 0, failedIdentities: 0, unresolved: 0, aborted: false };
   const budget = AbortSignal.timeout(opts.budgetMs ?? SERVER_HISTORY_RUN_BUDGET_MS);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
+  const jellyfinSignal = AbortSignal.any([signal, AbortSignal.timeout(opts.jellyfinBudgetMs ?? SERVER_HISTORY_JELLYFIN_BUDGET_MS)]);
 
-  const run = async (service: "plex" | "jellyfin", importOne: (slug: string) => Promise<void>) => {
+  const run = async (service: "plex" | "jellyfin", serviceSignal: AbortSignal, importOne: (slug: string) => Promise<void>) => {
     let instances: { slug: string }[];
     try {
       instances = await getSyncableMediaInstances(service);
@@ -595,7 +665,7 @@ export async function importServerWatchHistory(opts: { signal?: AbortSignal; bud
       return;
     }
     for (const inst of instances) {
-      if (signal.aborted) {
+      if (serviceSignal.aborted) {
         result.aborted = true;
         return;
       }
@@ -620,8 +690,22 @@ export async function importServerWatchHistory(opts: { signal?: AbortSignal; bud
     console.warn(`[server-history] could not read the co-watch switch, importing linked identities only: ${errorText(err)}`);
     return false;
   });
-  await run("plex", (slug) => importPlexServer(slug, everyone, signal, result));
-  await run("jellyfin", (slug) => importJellyfinServer(slug, everyone, signal, result));
+  await run("jellyfin", jellyfinSignal, (slug) => importJellyfinServer(slug, everyone, jellyfinSignal, result));
+  await run("plex", signal, (slug) => importPlexServer(slug, everyone, signal, result));
   if (signal.aborted) result.aborted = true;
+  // A run cut short leaves identities unread (or a first import that never
+  // finishes): said once while it lasts (guardrail 7b), and the cron counts it
+  // as degraded.
+  if (result.aborted) {
+    warnOnChange(
+      SERVER_HISTORY_ABORTED_WARN_KEY,
+      "aborted",
+      "[server-history] the media servers' history import ran out of time before every identity was read; For You uses what is stored and the rest is read next run",
+    );
+  } else {
+    forgetWarnOnChange(SERVER_HISTORY_ABORTED_WARN_KEY);
+  }
   return result;
 }
+
+const SERVER_HISTORY_ABORTED_WARN_KEY = "server-history:aborted";

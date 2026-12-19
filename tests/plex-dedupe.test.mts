@@ -315,3 +315,17 @@ test("lostCanonicalKeys names every title taken off its canonical key — droppe
   assert.deepEqual(input.get("R"), [10, 20, 30], "the input map is not changed");
   assert.equal(withoutLostShowKeys(new Map([["R", [20]]]), [{ key: "R", tmdbId: 20 }]).has("R"), false, "a key left with no title leaves the map");
 });
+
+test("a DROPPED title loses every key it held, not only the conflated one — no episode rows reach it through a second shared key", async () => {
+  // 20 claims the conflated item R and also rides W, a copy 10 holds too, so
+  // it has no clean copy and is dropped. Its episodes must not be written
+  // through W either: it has no library row at all.
+  reset([]);
+  const rows = [frow(10, "R", ["R", "W"], null), frow(20, "R", ["R", "W"], null), frow(40, "U", ["U"], null)];
+  const kept = await deduplicatePlexRowsByRatingKey(rows, "TV", "", "sync");
+  assert.deepEqual(kept.map((r) => r.tmdbId), [10, 40]);
+  const lost = lostCanonicalKeys(rows, kept);
+  assert.deepEqual(lost.map((l) => [l.key, l.tmdbId]).sort(), [["R", 20], ["W", 20]]);
+  const out = withoutLostShowKeys(new Map([["R", [10, 20]], ["W", [10, 20]], ["U", [40]]]), lost);
+  assert.deepEqual([...out], [["R", [10]], ["W", [10]], ["U", [40]]]);
+});

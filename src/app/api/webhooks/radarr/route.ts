@@ -16,6 +16,7 @@ import {
 import { readRadarrPayload, type RadarrWebhookView } from "@/lib/arr-webhook-payload";
 import { evictArrCacheRows, lockArrCacheInTx } from "@/lib/arr-cache-refresh";
 import { BATCH_TX_TIMEOUT } from "@/lib/batch-write";
+import { announceStatus } from "@/lib/request-transition";
 
 // Only the top level is checked before the handler (arr-webhook.ts); every
 // field is read through readRadarrPayload.
@@ -211,26 +212,30 @@ async function handleMovieDownload(tmdbId: number, arrInstance: string): Promise
 // the title read "already available". Returns how many requests flipped.
 async function flipConfirmedMovie(tmdbId: number, arrInstance: string): Promise<number> {
   // Advisory lock 1001,1 prevents a concurrent Radarr sync from overwriting the wanted table mid-transaction
-  const marked = await prisma.$transaction(async (tx) => {
+  const flipped = await prisma.$transaction(async (tx) => {
     await lockArrCacheInTx(tx, "radarr");
     // Do NOT touch notifiedAvailable here; the orchestrator's CAS (guardrail #14) is the sole authority.
     // One UPDATE covers both a fresh approval (availableAt null) and a re-push of
     // an already-available title — the two used to differ only in a
     // notifiedAvailable write that guardrail 14 removed.
-    const updated = await tx.mediaRequest.updateMany({
+    const updated = await tx.mediaRequest.updateManyAndReturn({
       where: { tmdbId, mediaType: "MOVIE", arrInstance, status: "APPROVED" },
       // Clear the approve-time 90s backstop: the item is downloaded, so a stale
       // timer would fire a false "download pending" if a later sync revert flips
       // this back to APPROVED.
       data: { status: "AVAILABLE", availableAt: new Date(), pendingNotifyAt: null },
+      select: { id: true, requestedBy: true },
     });
     await tx.radarrWantedItem.deleteMany({ where: { tmdbId, arrInstance } });
     // The movie is available on this instance now, not absent from both caches
     // until the next sync.
     await tx.radarrAvailableItem.createMany({ data: [{ tmdbId, arrInstance }], skipDuplicates: true });
-    return updated.count;
+    return updated;
   }, { timeout: BATCH_TX_TIMEOUT });
 
+  // After the commit: the live request lists follow exactly the rows that moved.
+  for (const r of flipped) announceStatus(r, "AVAILABLE");
+  const marked = flipped.length;
   if (marked > 0) {
     void clearDeletionVotesForTmdbs([{ tmdbId, mediaType: "MOVIE" }]);
   }

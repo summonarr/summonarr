@@ -200,3 +200,15 @@ test("an account WITHOUT 2FA is unchanged: a stray secondFactor is ignored", asy
   assert.equal(res.status, 200);
   assert.deepEqual(Object.keys(await res.json()).sort(), ["expiresIn", "interval", "userCode", "verificationUrl"]);
 });
+
+test("the connect limit is spent only once the step-ups pass: the password prompts of five connects cost nothing", async () => {
+  // The web client's first request never carries the password; a refused
+  // step-up must not use up the five connects per ten minutes.
+  const token = await mint({ passwordHash: HASH });
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await post(token)).status, 401, `prompt ${i + 1}`);
+    assert.equal((await post(token, { confirmPassword: PASSWORD })).status, 200, `connect ${i + 1}`);
+  }
+  assert.equal(traktCalls, 5);
+  assert.equal((await post(token)).status, 429, "the sixth is refused before the step-up");
+});

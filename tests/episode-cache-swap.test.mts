@@ -71,8 +71,17 @@ const stagingModel = {
   },
 };
 
+// What the fake table holds for the recent-only merge's read of the tuples it
+// re-inserts.
+let storedRows: Array<Record<string, unknown>> = [];
+
 const txClient = {
   tVEpisodeCache: {
+    findMany: async (args: { where: { source: string; OR: Array<{ tmdbId: number; seasonNumber: number; episodeNumber: { in: number[] } }> } }) => {
+      rec("tx.tVEpisodeCache.findMany", { args });
+      return storedRows.filter((r) => args.where.OR.some((sc) =>
+        sc.tmdbId === r.tmdbId && sc.seasonNumber === r.seasonNumber && sc.episodeNumber.in.includes(r.episodeNumber as number)));
+    },
     deleteMany: async (args: DeleteManyArgs) => {
       rec("tx.tVEpisodeCache.deleteMany", { args });
       return { count: 0 };
@@ -123,6 +132,7 @@ const {
   earliestAddedPerEpisode,
   mergeRecentEpisodesForSource,
   recentEpisodeDeleteBatches,
+  EPISODE_METADATA_COLUMNS,
 } = await import("../src/lib/episode-cache.ts");
 const { BATCH_TX_TIMEOUT, POSTGRES_MAX_BIND_PARAMS } = await import("../src/lib/batch-write.ts");
 const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
@@ -134,6 +144,7 @@ function reset() {
   sweepThrows = false;
   txOptions = undefined;
   stored = undefined;
+  storedRows = [];
   resetLogDedup();
 }
 
@@ -142,11 +153,7 @@ const rowsOf = (n: number) =>
     tmdbId: 100 + i,
     seasonNumber: 1,
     episodeNumber: i + 1,
-    episodeName: `Episode ${i + 1}`,
-    airDate: "2026-01-01",
-    stillPath: null,
-    runtime: 42,
-    overview: "x",
+    addedAt: new Date("2026-01-01T00:00:00Z"),
   }));
 
 const opsOf = (op: string) => calls.filter((c) => c.op === op);
@@ -165,7 +172,7 @@ test("the bulk load goes to STAGING and runs OUTSIDE the transaction", async () 
   const allowedInTx = new Set(["tx.$executeRaw", "tx.tVEpisodeCache.deleteMany"]);
   assert.ok(
     insideTx.every((c) => allowedInTx.has(c.op)),
-    `only the lock, the scoped delete and the INSERT ... SELECT may run inside the transaction, saw: ${insideTx.map((c) => c.op).join(", ")}`,
+    `only the lock, the metadata carry, the scoped delete and the INSERT ... SELECT may run inside the transaction, saw: ${insideTx.map((c) => c.op).join(", ")}`,
   );
 });
 
@@ -187,10 +194,15 @@ test("the swap is DELETE + INSERT ... SELECT under the source's advisory lock", 
   await replaceEpisodeCacheForSource("plex", rowsOf(1));
 
   const sql = opsOf("tx.$executeRaw").map((c) => c.sql ?? "");
-  assert.equal(sql.length, 2, "lock + insert (the delete is a Prisma model call)");
+  assert.equal(sql.length, 3, "lock + metadata carry + insert (the delete is a Prisma model call)");
   assert.match(sql[0], /pg_advisory_xact_lock\(2002, 1\)/, "plex takes 2002,1");
-  assert.match(sql[1], /^INSERT INTO "TVEpisodeCache"/);
-  assert.match(sql[1], /SELECT .* FROM "TVEpisodeCacheStaging" WHERE "runId" = /);
+  assert.match(sql[1], /^UPDATE "TVEpisodeCacheStaging" AS s SET .* FROM "TVEpisodeCache" AS c WHERE s."runId" = \?/);
+  assert.match(sql[2], /^INSERT INTO "TVEpisodeCache"/);
+  assert.match(sql[2], /SELECT .* FROM "TVEpisodeCacheStaging" WHERE "runId" = /);
+
+  // The carry runs BEFORE the delete: after it the stored metadata is gone.
+  const order = calls.filter((c) => c.inTransaction).map((c) => c.op === "tx.$executeRaw" ? (c.sql ?? "").split(" ")[0] : c.op);
+  assert.deepEqual(order, ["SELECT", "UPDATE", "tx.tVEpisodeCache.deleteMany", "INSERT"]);
 
   // The whole-namespace delete stays a Prisma call so the sync suites keep
   // observing it, and it must be scoped to the source being replaced.
@@ -199,9 +211,10 @@ test("the swap is DELETE + INSERT ... SELECT under the source's advisory lock", 
   assert.deepEqual((deletes[0].args as DeleteManyArgs).where, { source: "plex" });
   assert.equal(deletes[0].inTransaction, true, "the delete must be inside the swap");
 
-  // The insert reads back exactly the rows this call staged.
+  // The carry and the insert read exactly the rows this call staged.
   const stagedRunId = (opsOf("staging.createMany")[0].args as CreateManyArgs).data[0].runId;
   assert.deepEqual(opsOf("tx.$executeRaw")[1].params, [stagedRunId]);
+  assert.deepEqual(opsOf("tx.$executeRaw")[2].params, [stagedRunId]);
 
   assert.deepEqual(txOptions, { timeout: BATCH_TX_TIMEOUT });
 });
@@ -254,7 +267,7 @@ test("a crashed run's stale rows are swept first, and a sweep failure never bloc
   const cutoff = (sweeps[0].args as DeleteManyArgs).where.createdAt as { lt: Date };
   assert.ok(cutoff.lt instanceof Date, "the sweep is bounded by age, never unscoped");
   // The sweep threw, and the swap still happened.
-  assert.equal(opsOf("tx.$executeRaw").length, 2);
+  assert.equal(opsOf("tx.$executeRaw").length, 3);
 });
 
 test("the sweep runs BEFORE anything is staged", async () => {
@@ -311,9 +324,9 @@ type Row = Parameters<typeof episodeCacheDigest>[0][number];
 const tableHolding = (rows: Row[]) => episodeCacheDigest(earliestAddedPerEpisode(rows));
 
 const richRows = (): Row[] => [
-  { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, episodeName: "Pilot", airDate: "2020-01-01", stillPath: "/a.jpg", runtime: 45, overview: "One.", addedAt: new Date("2024-03-01T10:00:00.123Z") },
-  { tmdbId: 7, seasonNumber: 1, episodeNumber: 2, episodeName: "Two", airDate: null, stillPath: null, runtime: null, overview: null, addedAt: null },
-  { tmdbId: 9, seasonNumber: 2, episodeNumber: 5, episodeName: "", airDate: "2021-06-30", stillPath: "/b.jpg", runtime: 0, overview: "Five.", addedAt: new Date("2023-12-31T23:59:59.999Z") },
+  { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, addedAt: new Date("2024-03-01T10:00:00.123Z") },
+  { tmdbId: 7, seasonNumber: 1, episodeNumber: 2, addedAt: null },
+  { tmdbId: 9, seasonNumber: 2, episodeNumber: 5, addedAt: new Date("2023-12-31T23:59:59.999Z") },
 ];
 
 test("an unchanged set is neither staged nor swapped — one read, outside any transaction", async () => {
@@ -349,13 +362,8 @@ test("a change in any single column rewrites", async () => {
     ["tmdbId", (r) => ({ ...r, tmdbId: r.tmdbId + 1000 })],
     ["seasonNumber", (r) => ({ ...r, seasonNumber: r.seasonNumber + 1 })],
     ["episodeNumber", (r) => ({ ...r, episodeNumber: r.episodeNumber + 100 })],
-    ["episodeName", (r) => ({ ...r, episodeName: "Renamed" })],
-    ["airDate", (r) => ({ ...r, airDate: "1999-09-09" })],
-    ["stillPath", (r) => ({ ...r, stillPath: "/other.jpg" })],
-    ["runtime", (r) => ({ ...r, runtime: 46 })],
-    ["overview", (r) => ({ ...r, overview: "Changed." })],
     ["addedAt", (r) => ({ ...r, addedAt: new Date("2024-03-01T10:00:00.124Z") })],
-    ["episodeName → null", (r) => ({ ...r, episodeName: null })],
+    ["addedAt → null", (r) => ({ ...r, addedAt: null })],
   ];
   for (const [label, change] of changes) {
     reset();
@@ -426,7 +434,7 @@ test("an empty set against an empty table is a no-op", async () => {
 });
 
 test("duplicates across servers compare as the set the swap would write", async () => {
-  const base = { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, episodeName: "Pilot" };
+  const base = { tmdbId: 7, seasonNumber: 1, episodeNumber: 1 };
   const rows: Row[] = [
     { ...base, addedAt: new Date("2024-05-01T00:00:00Z") },
     { ...base, addedAt: new Date("2024-01-01T00:00:00Z") },
@@ -439,17 +447,25 @@ test("duplicates across servers compare as the set the swap would write", async 
   assert.equal(await replaceEpisodeCacheForSource("plex", rows), "replaced");
 });
 
-test("the digest tells null from empty, and no value can shift into the next field", () => {
+test("the digest tells null from epoch, and ignores what a sync row does not own", () => {
   const one = (r: Partial<Row>) => episodeCacheDigest([{ tmdbId: 1, seasonNumber: 1, episodeNumber: 1, ...r }]).digest;
-  assert.notEqual(one({ overview: null }), one({ overview: "" }));
-  assert.notEqual(one({ runtime: null }), one({ runtime: 0 }));
   assert.notEqual(one({ addedAt: null }), one({ addedAt: new Date(0) }));
-  // A naive "|" join renders both of these as "x|y|z".
-  assert.notEqual(one({ episodeName: "x|y", airDate: "z" }), one({ episodeName: "x", airDate: "y|z" }));
+  assert.notEqual(episodeCacheDigest([{ tmdbId: 1, seasonNumber: 11, episodeNumber: 1 }]).digest, episodeCacheDigest([{ tmdbId: 11, seasonNumber: 1, episodeNumber: 1 }]).digest);
+  // The season view's TMDB warm writes the metadata; a caller's object that
+  // happens to carry some must not make a warmed set read as changed.
+  const withMeta = { tmdbId: 1, seasonNumber: 1, episodeNumber: 1, episodeName: "Pilot", overview: "x" } as Row;
+  assert.equal(episodeCacheDigest([withMeta]).digest, one({}));
   assert.deepEqual(episodeCacheDigest([]), { rows: 0, digest: null });
 });
 
-test("the digest covers exactly the columns the swap writes, in JS and in SQL", () => {
+test("staged rows carry only the sync's columns, so the swap's carry fills the metadata", async () => {
+  reset();
+  await replaceEpisodeCacheForSource("plex", [{ tmdbId: 1, seasonNumber: 1, episodeNumber: 1, episodeName: "from caller" } as Row]);
+  const data = (opsOf("staging.createMany")[0].args as CreateManyArgs).data;
+  assert.deepEqual(Object.keys(data[0]).sort(), ["addedAt", "episodeNumber", "runId", "seasonNumber", "source", "tmdbId"]);
+});
+
+test("the digest covers exactly the sync's columns, and the swap carries every other one", () => {
   const src = readFileSync(new URL("../src/lib/episode-cache.ts", import.meta.url), "utf8");
   const schema = readFileSync(new URL("../prisma/schema.prisma", import.meta.url), "utf8");
 
@@ -459,14 +475,20 @@ test("the digest covers exactly the columns the swap writes, in JS and in SQL", 
   const sqlCols = [...sqlBlock.matchAll(/"(\w+)"/g)].map((m) => m[1]);
   const jsBody = src.match(/function episodeRowText\([^)]*\)[^{]*\{([\s\S]*?)\n\}/)?.[1] ?? "";
   const jsCols = [...jsBody.matchAll(/\br\.(\w+)/g)].map((m) => m[1]);
+  const rowBody = src.match(/export interface EpisodeCacheRow \{([\s\S]*?)\n\}/)?.[1] ?? "";
+  const rowCols = [...rowBody.matchAll(/^\s+(\w+)\??:/gm)].map((m) => m[1]);
+  const carryBlock = src.match(/UPDATE "TVEpisodeCacheStaging" AS s\s+SET([\s\S]*?)FROM/)?.[1] ?? "";
+  const carryCols = [...carryBlock.matchAll(/"(\w+)" = c\."(\w+)"/g)].filter((m) => m[1] === m[2]).map((m) => m[1]);
   const modelBody = schema.match(/model TVEpisodeCache \{([\s\S]*?)\n\}/)?.[1] ?? "";
   const modelCols = [...modelBody.matchAll(/^\s+(\w+)\s+\w/gm)].map((m) => m[1]).filter((c) => c !== "source");
 
-  const sorted = (xs: string[]) => [...new Set(xs)].sort();
+  const sorted = (xs: readonly string[]) => [...new Set(xs)].sort();
   assert.ok(insertCols.length >= 9, "found the swap's INSERT column list");
-  assert.deepEqual(sorted(sqlCols), sorted(insertCols), "the SQL digest reads every column the swap writes");
-  assert.deepEqual(sorted(jsCols), sorted(insertCols), "the JS digest reads every column the swap writes");
   assert.deepEqual(sorted(modelCols), sorted(insertCols), "the swap writes every column of the model");
+  assert.deepEqual(sorted(sqlCols), sorted(rowCols), "the SQL digest reads every column a sync row carries");
+  assert.deepEqual(sorted(jsCols), sorted(rowCols), "the JS digest reads every column a sync row carries");
+  assert.deepEqual(sorted(carryCols), sorted(EPISODE_METADATA_COLUMNS), "the swap carries every metadata column");
+  assert.deepEqual(sorted([...rowCols, ...EPISODE_METADATA_COLUMNS]), sorted(modelCols), "every column is either the sync's or carried");
 });
 
 // ── The recent-only merge ───────────────────────────────────────────────────
@@ -507,11 +529,14 @@ test("a recent window the size of a library deletes in several statements, each 
   assert.equal(seen.length, rows.length);
   assert.deepEqual(new Set(seen), new Set(rows.map((r) => `${r.tmdbId}:${r.seasonNumber}:${r.episodeNumber}`)));
 
-  // Lock, every delete, then the inserts — one after another in one transaction.
+  // Lock, every read, every delete, then the inserts — one after another in one transaction.
   const order = calls.filter((c) => c.inTransaction).map((c) => c.op);
   assert.equal(order[0], "tx.$executeRaw");
+  const firstDelete = order.indexOf("tx.tVEpisodeCache.deleteMany");
   const firstInsert = order.indexOf("tx.tVEpisodeCache.createMany");
-  assert.ok(firstInsert > 0 && order.slice(1, firstInsert).every((op) => op === "tx.tVEpisodeCache.deleteMany"));
+  assert.ok(firstDelete > 1 && order.slice(1, firstDelete).every((op) => op === "tx.tVEpisodeCache.findMany"));
+  assert.equal(firstDelete - 1, deletes.length, "one read per delete statement, same scopes");
+  assert.ok(firstInsert > firstDelete && order.slice(firstDelete, firstInsert).every((op) => op === "tx.tVEpisodeCache.deleteMany"));
   const inserted = opsOf("tx.tVEpisodeCache.createMany").flatMap((c) => (c.args as CreateManyArgs).data);
   assert.equal(inserted.length, rows.length);
   assert.deepEqual(txOptions, { timeout: BATCH_TX_TIMEOUT });
@@ -545,4 +570,35 @@ test("a season longer than one statement's budget continues in the next, no epis
   for (const b of batches) assert.ok(scopeParams(b) <= 10, `${scopeParams(b)} parameters against a budget of 10`);
   assert.deepEqual(batches.flatMap(tuplesOf).sort(), rows.map((r) => `${r.tmdbId}:${r.seasonNumber}:${r.episodeNumber}`).sort());
   assert.ok(batches.every((b) => b.every((sc) => sc.episodeNumber.in.length > 0)));
+});
+
+test("a recent re-insert keeps the earliest addedAt and the warmed metadata of the row it replaces", async () => {
+  reset();
+  const early = new Date("2024-01-01T00:00:00Z");
+  const late = new Date("2025-06-01T00:00:00Z");
+  storedRows = [
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, addedAt: early, episodeName: "Pilot", airDate: "2020-01-01", stillPath: "/a.jpg", runtime: 45, overview: "One." },
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 2, addedAt: late, episodeName: null, airDate: null, stillPath: null, runtime: null, overview: null },
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 3, addedAt: null, episodeName: "Three", airDate: null, stillPath: null, runtime: null, overview: null },
+  ];
+  await mergeRecentEpisodesForSource("plex", [
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, addedAt: late }, // a newer copy: the stored arrival stands
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 2, addedAt: early }, // an earlier one: it wins
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 3, addedAt: late }, // stored unknown: the known date
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 4, addedAt: late }, // new episode
+  ]);
+  const inserted = opsOf("tx.tVEpisodeCache.createMany").flatMap((c) => (c.args as CreateManyArgs).data);
+  const byEp = new Map(inserted.map((r) => [r.episodeNumber, r]));
+  assert.equal((byEp.get(1)?.addedAt as Date).toISOString(), early.toISOString());
+  assert.equal((byEp.get(2)?.addedAt as Date).toISOString(), early.toISOString());
+  assert.equal((byEp.get(3)?.addedAt as Date).toISOString(), late.toISOString());
+  assert.equal((byEp.get(4)?.addedAt as Date).toISOString(), late.toISOString());
+  assert.deepEqual(
+    { episodeName: byEp.get(1)?.episodeName, airDate: byEp.get(1)?.airDate, stillPath: byEp.get(1)?.stillPath, runtime: byEp.get(1)?.runtime, overview: byEp.get(1)?.overview },
+    { episodeName: "Pilot", airDate: "2020-01-01", stillPath: "/a.jpg", runtime: 45, overview: "One." },
+    "the season view's warm survives a recent-only resync",
+  );
+  assert.equal(byEp.get(3)?.episodeName, "Three");
+  assert.equal(byEp.get(4)?.episodeName, undefined, "a new episode has nothing to carry");
+  assert.ok(inserted.every((r) => r.source === "plex"));
 });

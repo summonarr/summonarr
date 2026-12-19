@@ -130,7 +130,7 @@ async function runSyncPhases(actor: CronActor, t: Translator, signal?: AbortSign
   const { plex, jellyfin } = await syncLibraries(flags, targets, windDownBefore, signal);
 
   if (windDownBefore("de-registered sweep")) return windDownResponse();
-  const registered = await sweepDeregistered();
+  const registered = await sweepDeregistered({ plex, jellyfin });
 
   if (windDownBefore("revert")) return windDownResponse();
   const coverage = await libraryCoverage(flags, targets, registered);

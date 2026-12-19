@@ -417,8 +417,9 @@ async function searchMissingSeries(cfg: ArrCfg, instance: string, arrId: number,
     console.warn(`[missing] sonarr instance "${instance}" search for series ${arrId} stopped after ${queued.length} command(s):`, arrErrorMessage(err));
     return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
   }
-  // A plan a cap cut short is a search that started only in part, too.
-  if (plan.truncated) return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
+  // A plan a cap cut short, or an episode list longer than what was read, is a
+  // search that started only in part, too (the Cutoff twin's rule).
+  if (plan.truncated || rowsBeyond(rows, MAX_EPISODE_ROWS_READ)) return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
   return { commands: queued.length, seasons, episodes, commandIds: commandIdsOf(queued) };
 }
 

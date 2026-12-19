@@ -127,14 +127,22 @@ const finiteOrNull = (value: unknown): number | null => (typeof value === "numbe
 export const MAX_REJECTIONS = 50;
 const MAX_REJECTION_LEN = 300;
 const MAX_INDEXER_LEN = 200;
+/** The most rejection reasons one release has cleaned (safeMessage) — blanks included. */
+export const MAX_REJECTIONS_CLEANED = MAX_REJECTIONS * 2;
 // Free text an indexer or the arr wrote, relayed to delegates: one line each,
 // credentials masked (a reason can quote the URL it tried), bounded — and the
-// list is read only a bounded prefix far (guardrail 5i).
+// list is read only a bounded prefix far (guardrail 5i). Cleaning a reason runs
+// the credential masks, so at most MAX_REJECTIONS_CLEANED are cleaned per
+// release: the whole list's cost is bounded by the release cap times that.
 function rejectionsOf(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
-  for (let i = 0, n = Math.min(value.length, MAX_REJECTIONS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_REJECTIONS; i++) {
-    const reason = safeMessage(value[i], MAX_REJECTION_LEN);
+  let cleaned = 0;
+  for (let i = 0, n = Math.min(value.length, MAX_REJECTIONS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_REJECTIONS && cleaned < MAX_REJECTIONS_CLEANED; i++) {
+    const entry: unknown = value[i];
+    if (typeof entry !== "string") continue;
+    cleaned++;
+    const reason = safeMessage(entry, MAX_REJECTION_LEN);
     if (reason !== null) out.push(reason);
   }
   return out;
@@ -235,6 +243,13 @@ async function getAllowedQualityIds(cfg: ArrCfg, profileId?: number): Promise<Se
 }
 
 /**
+ * The most releases one search answers. A real interactive search returns
+ * hundreds, a few thousand at most; this is also the per-owner release-handle
+ * bound (release-handles.ts), so every release shown can be issued a handle.
+ */
+export const MAX_RELEASES = 5_000;
+
+/**
  * Releases the arr would let us grab, in the arr's OWN order. Radarr/Sonarr
  * answer an interactive search already prioritised for the title — quality
  * against the title's profile, custom-format score, protocol, size, age — and
@@ -247,9 +262,14 @@ async function getAllowedQualityIds(cfg: ArrCfg, profileId?: number): Promise<Se
  * the instance's add default; null = no split, the arr's own order); arrs too
  * old to send releaseWeight keep the old quality/seeders order.
  */
-function filterAndSortReleases(releases: readonly unknown[], allowedIds: Set<number> | null): ArrRelease[] {
+export function filterAndSortReleases(releases: readonly unknown[], allowedIds: Set<number> | null): ArrRelease[] {
   const downloadable: ArrRelease[] = [];
-  for (const raw of releases) {
+  // Bounded (guardrail 5i): at most MAX_RELEASES kept, PROJECTION_SCAN_FACTOR
+  // times that read. A release the arr won't let us grab is skipped before it
+  // is projected, so its rejection reasons are never cleaned.
+  for (let i = 0, n = Math.min(releases.length, MAX_RELEASES * PROJECTION_SCAN_FACTOR); i < n && downloadable.length < MAX_RELEASES; i++) {
+    const raw: unknown = releases[i];
+    if (asRecord(raw)?.downloadAllowed !== true) continue;
     const release = toArrRelease(raw);
     if (release?.downloadAllowed) downloadable.push(release);
   }

@@ -385,11 +385,13 @@ shadowPrismaModel(prisma, "mediaRequest", {
     }
     return { count };
   },
-  findMany: async (args: { where?: { id?: { in?: string[] }; status?: string } }) => {
+  findMany: async (args: { where?: { id?: { in?: string[] }; status?: string | { in?: string[] } } }) => {
     rec("mediaRequest.findMany", args);
     const w = args?.where;
     // The post-push re-read of which approvals still stand.
-    return w?.id?.in && w.status ? requestRows.filter((r) => w.id!.in!.includes(r.id) && r.status === w.status).map((r) => ({ id: r.id })) : [];
+    // The post-push re-read asks for a status LIST (APPROVAL_STILL_TRUE).
+    const statusOk = (st: string) => (typeof w?.status === "string" ? st === w.status : (w?.status?.in ?? []).includes(st));
+    return w?.id?.in && w.status ? requestRows.filter((r) => w.id!.in!.includes(r.id) && statusOk(r.status)).map((r) => ({ id: r.id })) : [];
   },
   findFirst: async (args: { where: { status?: string | { in?: string[] }; id?: unknown } }) => {
     rec("mediaRequest.findFirst", args.where);
@@ -1208,6 +1210,17 @@ test("/link with no token argument does not touch the token table", async () => 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(opsOf("discordLinkToken.findUnique").length, 0);
   assert.equal(linkTokens.length, 1);
+});
+
+test("/link is refused during maintenance: the token survives and nothing is linked", async () => {
+  settings.set("maintenanceEnabled", "true");
+  seedLinkToken();
+  await post(command("link", [{ name: "token", value: LINK_CODE }], "200000000000000010"));
+  await waitFor(() => discordEdits.length > 0, 400);
+  assert.equal(discordEdits.at(-1)?.content, "The site is currently under maintenance. Please try again later.");
+  assert.equal(opsOf("discordLinkToken.findUnique").length, 0, "the code is not even looked up");
+  assert.equal(linkTokens.length, 1);
+  assert.equal(opsOf("user.update").length, 0);
 });
 
 // ── hygiene ──────────────────────────────────────────────────────────────────

@@ -20,6 +20,7 @@ import type { TmdbMedia } from "@/lib/tmdb-types";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclined, restoreThread } from "@/lib/request-comment-carry";
+import { permanentDeclineScopeWhere } from "@/lib/request-availability";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
 import { pushApproval } from "@/lib/request-transition";
 import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
@@ -415,13 +416,16 @@ async function verifiedMeta(tmdbId: number, mediaType: "MOVIE" | "TV"): Promise<
 }
 
 // The requester's own earlier request for this title on this instance.
-// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403 —
-// a permanent decline on ANY instance, since it refuses the title to this user,
-// not one copy of it (another instance is not a way around it). An
-// ordinary decline is not terminal: its row is remembered and deleted in the
-// create transaction (commitRequest) — deleting it here destroyed the row (and
-// the admin's adminNote) on every path that then aborts without creating a
-// replacement: alreadyAvailable, the in-tx quota re-check 429, and the P2002 409.
+// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403.
+// The permanent decline is read across instances by ONE scope rule
+// (permanentDeclineBlocks): one on the 4K instance refuses only 4K, one on any
+// other instance refuses the title everywhere — another instance is not a way
+// around it. The instance's own live request is answered first, so a title
+// already requested here answers 409, never "declined". An ordinary decline is
+// not terminal: its row is remembered and deleted in the create transaction
+// (commitRequest) — deleting it here destroyed the row (and the admin's
+// adminNote) on every path that then aborts without creating a replacement:
+// alreadyAvailable, the in-tx quota re-check 429, and the P2002 409.
 async function priorRequestGate(
   userId: string,
   tmdbId: number,
@@ -429,22 +433,20 @@ async function priorRequestGate(
   instanceSlug: string,
   t: Translator,
 ): Promise<{ ok: true; staleDeclinedId: string | null } | { ok: false; refusal: Refusal }> {
-  const banned = await prisma.mediaRequest.findFirst({
-    where: { tmdbId, mediaType, requestedBy: userId, permanentlyDeclined: true },
-    select: { id: true },
-  });
-  if (banned) {
-    return { ok: false, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") };
-  }
+  const declined = () => ({ ok: false as const, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") });
   const existing = await prisma.mediaRequest.findFirst({
     where: { tmdbId, mediaType, requestedBy: userId, arrInstance: instanceSlug },
   });
-  if (!existing) return { ok: true, staleDeclinedId: null };
-  if (existing.permanentlyDeclined) {
-    return { ok: false, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") };
+  if (existing?.permanentlyDeclined) return declined();
+  if (existing && existing.status !== "DECLINED") {
+    return { ok: false, refusal: fail(409, t("apiUser.create.alreadyRequested"), "already-requested") };
   }
-  if (existing.status === "DECLINED") return { ok: true, staleDeclinedId: existing.id };
-  return { ok: false, refusal: fail(409, t("apiUser.create.alreadyRequested"), "already-requested") };
+  const banned = await prisma.mediaRequest.findFirst({
+    where: { tmdbId, mediaType, requestedBy: userId, permanentlyDeclined: true, ...permanentDeclineScopeWhere(instanceSlug) },
+    select: { id: true },
+  });
+  if (banned) return declined();
+  return { ok: true, staleDeclinedId: existing ? existing.id : null };
 }
 
 interface Availability {

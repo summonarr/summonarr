@@ -1730,6 +1730,25 @@ export interface WarmRecommendationsResult {
   serverHistoryFailed?: true;
 }
 
+// How the warm-recommendations cron reports a run: the problem count (above 0
+// the run is degraded, X-Cron-Degraded) and the `error` it answers with.
+//   - A failed graph refresh counts: no user is recomputed at all (there is no
+//     live fallback, guardrail 40), so the run must not look like a clean run
+//     where nobody happened to change.
+//   - A history import cut short by its budget counts: server users were left
+//     unread, and a first import that never fits would otherwise stay silent.
+export function warmRunProblems(result: WarmRecommendationsResult): { problems: number; error: string } {
+  const historyCut = result.serverHistory.aborted;
+  const messages: string[] = [];
+  if (result.graphFailed) messages.push("the recommendation graph refresh failed — no user was recomputed and every shelf was left as-is");
+  else if (result.usersFailed > 0 || !historyCut) messages.push(`${result.usersFailed} user(s) failed to warm`);
+  if (historyCut) messages.push("the media servers' history import ran out of time before every server user was read; the rest is read next run");
+  return {
+    problems: result.usersFailed + (result.graphFailed ? 1 : 0) + (historyCut ? 1 : 0),
+    error: messages.join("; "),
+  };
+}
+
 // One user's shelf, recomputed from their plan and stored: the number of rows
 // written, or null when the answer was inconclusive and the stored shelf kept.
 //

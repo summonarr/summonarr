@@ -9,6 +9,7 @@ import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
 import { logAudit, auditContext } from "@/lib/audit";
 import { generateDiscordLinkToken } from "@/lib/discord-link-token";
 import { isFeatureEnabled } from "@/lib/features";
+import { maintenanceGuard } from "@/lib/maintenance";
 
 const DISCORD_SNOWFLAKE = /^\d{17,20}$/;
 
@@ -20,6 +21,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
+  // Linking writes the account (a merge, a code), so maintenance refuses it
+  // like the Discord /link command; before any rate limit or step-up, so a
+  // refusal spends nothing. Unlinking stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   // PEEKED here and spent only once the step-up has passed, below: the web
   // client's first request never carries the password (and a 2FA account's
   // second carries no code), so spending here cost two or three hits per code.

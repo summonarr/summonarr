@@ -311,6 +311,9 @@ async function deliverWithRetry(agent: LoadedAgent, p: WebhookPayload, attempt =
     // failure. A refused retry is recorded as the final failure (both drop paths).
     const scheduled = scheduleDelayed(RETRY_DELAYS_MS[attempt], () => retryDelivery(agent.id, p, attempt + 1), {
       name: `notify-agent:${agent.id}`,
+      // Its own share of the pool, so a failing channel's retries can't crowd
+      // out the download checks and other follow-ups (delayed-jobs.ts).
+      lane: "agent-retry",
       onDrop: () => recordRetryDropped(agent, p, r),
     });
     if (!scheduled) recordRetryDropped(agent, p, r);

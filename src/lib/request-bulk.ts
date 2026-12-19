@@ -22,6 +22,7 @@ import { mapLimit } from "@/lib/concurrency";
 import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclinedMany, restoreThread } from "@/lib/request-comment-carry";
+import { permanentDeclineBlocks } from "@/lib/request-availability";
 import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict, requesterLabel } from "@/lib/request-policy";
 import { downloadChecksFor, pushApprovals, type FollowUpRow } from "@/lib/request-transition";
 
@@ -336,9 +337,11 @@ export async function classifyItems(
 // item's ROUTED instance and the target's visible servers.
 interface ItemState {
   existingByKey: Map<string, { id: string; status: string; permanentlyDeclined: boolean }>;
-  // Titles the target holds a permanent decline for on ANY instance: it refuses
-  // the title to them, not one copy of it (request-create.ts priorRequestGate).
-  permanentlyDeclinedKeys: Set<string>;
+  // The instances the target holds a permanent decline on, per title. Whether
+  // one refuses an item is the shared scope rule (permanentDeclineBlocks, as
+  // request-create.ts priorRequestGate): a 4K decline refuses only 4K, any
+  // other refuses the title on every instance.
+  declinedSlugsByKey: Map<string, string[]>;
   libraryAvailSet: Set<string>;
   arrAvailSet: Set<string>;
 }
@@ -361,7 +364,7 @@ async function loadItemState(
     }),
     prisma.mediaRequest.findMany({
       where: { requestedBy: ctx.targetUserId, permanentlyDeclined: true, OR: orPairs },
-      select: { tmdbId: true, mediaType: true },
+      select: { tmdbId: true, mediaType: true, arrInstance: true },
     }),
     prisma.plexLibraryItem.findMany({
       where: { OR: orPairs, serverInstance: { in: visible.plex } },
@@ -390,9 +393,16 @@ async function loadItemState(
   const arrAvailSet = new Set<string>();
   for (const r of radarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "MOVIE"));
   for (const r of sonarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "TV"));
+  const declinedSlugsByKey = new Map<string, string[]>();
+  for (const r of bannedReqs) {
+    const k = keyOf(r.tmdbId, r.mediaType);
+    const slugs = declinedSlugsByKey.get(k);
+    if (slugs) slugs.push(r.arrInstance);
+    else declinedSlugsByKey.set(k, [r.arrInstance]);
+  }
   return {
     existingByKey: new Map(existingReqs.map((r) => [keyOf(r.tmdbId, r.mediaType), r])),
-    permanentlyDeclinedKeys: new Set(bannedReqs.map((r) => keyOf(r.tmdbId, r.mediaType))),
+    declinedSlugsByKey,
     libraryAvailSet,
     arrAvailSet,
   };
@@ -423,12 +433,14 @@ function itemVerdict(
   const arrAvailSet = state.arrAvailSet;
   const arrCounts = arrAvailSet.has(k) && canAutoApproveInstance(targetPerms, inst, grants, it.mediaType) && filerMay(inst, it.mediaType, serverAll4k, true);
   if ((!inst.skipLibraryCheck && state.libraryAvailSet.has(k)) || arrCounts) return "already-available";
-  if (state.permanentlyDeclinedKeys.has(k)) return "skipped-declined";
+  // The routed instance's own request first: a live one answers
+  // already-requested even when a decline elsewhere would refuse a new one.
   const ex = state.existingByKey.get(k);
-  if (!ex) return "create";
-  if (ex.permanentlyDeclined) return "skipped-declined";
-  if (ex.status === "DECLINED") return { replacing: ex.id };
-  return "already-requested";
+  if (ex?.permanentlyDeclined) return "skipped-declined";
+  if (ex && ex.status !== "DECLINED") return "already-requested";
+  const slug = routing.slugOf(it);
+  if ((state.declinedSlugsByKey.get(k) ?? []).some((declined) => permanentDeclineBlocks(declined, slug))) return "skipped-declined";
+  return ex ? { replacing: ex.id } : "create";
 }
 
 /**

@@ -190,10 +190,13 @@ async function readCachedUnified(
   const omdb = omdbRow.value && !("_notFound" in omdbRow.value) ? omdbRow.value : null;
   const mdbUsable = mdb !== null && hasAnyMdblistRating(mdb);
   // MDBList's cold path runs when it holds no row of any kind; OMDb's when
-  // MDBList has nothing to show and OMDb holds no row either.
+  // MDBList has nothing to show and OMDb holds no row either. Each counts only
+  // when that provider would actually be asked: with no key, a refused key or
+  // a lockout the lookup sends nothing upstream, and charging the budget for it
+  // would spend a user's cold lookups on no-ops.
   const cold =
     (mdbRow.value === null && (await mdblistWouldBeAsked(mdbOpts))) ||
-    (!mdbUsable && omdbRow.value === null);
+    (!mdbUsable && omdbRow.value === null && (await omdbWouldBeAsked()));
   let result: UnifiedRatingsResult;
   if (mdb && mdbUsable) result = { found: true, keyConfigured: true, data: omdb ? overlayOmdb(mdb, omdb) : mdb };
   else if (omdb) result = { found: true, keyConfigured: true, data: overlayOmdb(mdb ?? EMPTY_MDBLIST_RATINGS, omdb) };
@@ -281,7 +284,8 @@ interface RatingsPlan {
 // `admit` is the caller's cold-lookup budget; `mdblistAsked` says whether a
 // title with no MDBList row would be sent to MDBList in this call (it only
 // matters with `admit`); `omdbAsked` whether a title with no OMDb row would be
-// sent to OMDb (the omdbRetry titles are offered only then).
+// sent to OMDb (the omdbRetry titles are offered only then, and a miss MDBList
+// would not be asked about is charged only then).
 function planRatings(
   items: TmdbMedia[],
   warm: WarmCache,
@@ -322,8 +326,8 @@ function planRatings(
   for (const item of items) {
     if (!isMdblistMiss(item, warm)) continue;
     // Charged only when something goes upstream for it: the MDBList batch, or
-    // the OMDb chain for a title with no OMDb row.
-    if (admit && (mdblistAsked || lacksOmdbRow(item, warm)) && !admit()) continue;
+    // the OMDb chain for a title with no OMDb row while OMDb would be asked.
+    if (admit && (mdblistAsked || (omdbAsked && lacksOmdbRow(item, warm))) && !admit()) continue;
     misses.push(item);
   }
 
@@ -359,10 +363,15 @@ export async function attachRatingsUnified(
   // Only a budgeted call with at least one MDBList miss needs to know whether
   // MDBList would be asked (a settings read, memoized in mdblist.ts).
   const budgeted = opts.admitMiss !== undefined && items.some((item) => isMdblistMiss(item, warm));
-  // Only a call holding an omdbRetry candidate asks whether OMDb would be
-  // called (a memoized settings read in omdb.ts).
-  const omdbAsked = items.some((item) => needsOmdbRetry(item, warm)) && (await omdbWouldBeAsked());
-  const plan = planRatings(items, warm, opts.admitMiss, budgeted ? await mdblistWouldBeAsked(mdbOpts) : true, omdbAsked);
+  const mdblistAsked = budgeted ? await mdblistWouldBeAsked(mdbOpts) : true;
+  // Only a call holding an omdbRetry candidate, or a budgeted miss MDBList
+  // would not be asked about and OMDb holds no row for, asks whether OMDb
+  // would be called (a memoized settings read in omdb.ts) — once per call.
+  const omdbAsked =
+    (items.some((item) => needsOmdbRetry(item, warm)) ||
+      (budgeted && !mdblistAsked && items.some((item) => isMdblistMiss(item, warm) && lacksOmdbRow(item, warm)))) &&
+    (await omdbWouldBeAsked());
+  const plan = planRatings(items, warm, opts.admitMiss, mdblistAsked, omdbAsked);
 
   if (!opts.blocking) {
     if (plan.misses.length > 0 || plan.staleMdblist.length > 0 || plan.staleOmdb.length > 0 || plan.omdbRetry.length > 0) {

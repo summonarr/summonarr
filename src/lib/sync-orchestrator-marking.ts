@@ -7,15 +7,16 @@ import { DEFAULT_MEDIA_INSTANCE } from "./media-instances";
 import { sonarrIncompleteKeys } from "./arr-availability";
 import { claimAvailableNotifications, clearDeletionVotesForTmdbs } from "./notify-available";
 import { fanOutAvailableWinners } from "./request-notifications";
+import { announceStatus } from "./request-transition";
 import { PENDING_REQUEST_SELECT, createRequesterCache, fallbackShouldNotify, inLibrary, markAvailableFromLibrary, readPendingRequests, requesterPermissions, withoutSonarrHeld, type LibrarySource, type PendingRequest } from "./available-marking";
 import { getArrInstancesChecked } from "./arr-instance-registry";
 import { FOURK_ARR_INSTANCE } from "./arr-instances";
 import { parseMediaServerGrants } from "./permissions";
 import { visibleInstancesFor, type VisibleServerInstances } from "./media-visibility";
 import { warnOnChange, forgetWarnOnChange } from "./log-dedup";
-import { vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-shared";
+import { greenlitTitleKeys, titleKey, vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-shared";
 import { type ArrRefresh, arrInstanceRefreshed, type ArrPresence } from "./sync-orchestrator-arr";
-import { type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
+import { dropDeregisteredPresence, type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
 
 // The REGISTERED media servers, read once after the library writes and shared
 // with the demote guard. `*Readable` is false when that service's registry
@@ -26,13 +27,19 @@ export interface RegisteredMediaServers {
   registeredJellyfin: MediaInstanceConfig[];
   plexRegistryReadable: boolean;
   jellyfinRegistryReadable: boolean;
+  // The slugs whose presence was dropped from the run's library arms because
+  // their server is no longer registered (dropDeregisteredPresence), sorted.
+  removedPlex: string[];
+  removedJellyfin: string[];
 }
 
 // The sweep's skip is a standing condition until an admin re-saves the list,
 // re-derived on every run: logged once per change (guardrail 7b).
 const SWEEP_SKIP_KEY = "sync:deregistered-sweep-skip";
 
-export async function sweepDeregistered(): Promise<RegisteredMediaServers> {
+export async function sweepDeregistered(
+  arms: { plex?: LibraryArm<unknown>; jellyfin?: LibraryArm<unknown> } = {},
+): Promise<RegisteredMediaServers> {
   // Sweep library rows belonging to servers that are no longer REGISTERED.
   //
   // Availability readers are an unscoped union across every row, and no sync
@@ -64,6 +71,17 @@ export async function sweepDeregistered(): Promise<RegisteredMediaServers> {
   ]);
   const registeredPlex = plexReg.instances;
   const registeredJellyfin = jellyfinReg.instances;
+  // The same removal for THIS run's library arms, before anything marks off
+  // them: an arm still holds the presence of a server removed during its walk,
+  // and the deleted rows alone don't stop marking from claiming (and
+  // announcing) titles no registered server holds. Only from a READABLE
+  // registry, for the same reason as the delete below.
+  const removedPlex = plexReg.readable && arms.plex
+    ? dropDeregisteredPresence(arms.plex, new Set(registeredPlex.map((i) => i.slug)))
+    : [];
+  const removedJellyfin = jellyfinReg.readable && arms.jellyfin
+    ? dropDeregisteredPresence(arms.jellyfin, new Set(registeredJellyfin.map((i) => i.slug)))
+    : [];
   const skipped: string[] = [];
   if (!plexReg.readable) skipped.push("plex");
   if (!jellyfinReg.readable) skipped.push("jellyfin");
@@ -149,6 +167,8 @@ export async function sweepDeregistered(): Promise<RegisteredMediaServers> {
     registeredJellyfin,
     plexRegistryReadable: plexReg.readable,
     jellyfinRegistryReadable: jellyfinReg.readable,
+    removedPlex,
+    removedJellyfin,
   };
 }
 
@@ -386,13 +406,15 @@ export async function revertAvailable(
   //
   // "Approved" is per TITLE on the instance (the watch grade's rule, guardrail
   // 34a): the row's own approvedAt, or any un-cleaned-up request for the same
-  // (tmdbId, mediaType, arrInstance) carrying one. A mirror copy made beside a
+  // (tmdbId, mediaType, arrInstance) carrying one and still standing (APPROVED
+  // or AVAILABLE) — `greenlitTitleKeys`, the re-push's own rule, so a title the
+  // re-push would never send is never parked in APPROVED. A mirror copy made beside a
   // greenlit peer has no approvedAt of its own (request-create.ts), but the
   // peer's approval covers it — that peer is demoted to APPROVED and re-pushed
   // anyway, so sending the copy to review would only ask an admin to re-decide
   // a title already approved. Rows from before the column existed were stamped
   // once at boot (backfillRequestApprovals), so they read as approved.
-  const approvedTitles = await approvedTitleKeys(toRevert);
+  const approvedTitles = await greenlitTitleKeys(toRevert);
   const isApproved = (r: AvailableRow) => approvedTitles.has(titleKey(r));
   const toApproved = toRevert.filter(isApproved).map((r) => r.id);
   const toPending = toRevert.filter((r) => !isApproved(r)).map((r) => r.id);
@@ -411,44 +433,24 @@ export async function revertAvailable(
   // Two literal writes, not one with a computed status: tests/request-approval
   // checks every status write in src/ by its literal value, and neither of
   // these may touch approvedAt.
-  const toApprovedCount = toApproved.length === 0 ? 0 : (await prisma.mediaRequest.updateMany({
+  const demotedToApproved = toApproved.length === 0 ? [] : await prisma.mediaRequest.updateManyAndReturn({
     where: { id: { in: toApproved }, status: "AVAILABLE", cleanedUpAt: null },
     data: { status: "APPROVED", pendingNotifyAt: null },
-  })).count;
-  const toPendingCount = toPending.length === 0 ? 0 : (await prisma.mediaRequest.updateMany({
+    select: { id: true, requestedBy: true },
+  });
+  const demotedToPending = toPending.length === 0 ? [] : await prisma.mediaRequest.updateManyAndReturn({
     where: { id: { in: toPending }, status: "AVAILABLE", cleanedUpAt: null },
     data: { status: "PENDING", pendingNotifyAt: null },
-  })).count;
+    select: { id: true, requestedBy: true },
+  });
+  // The live request lists follow exactly the rows that moved.
+  for (const r of demotedToApproved) announceStatus(r, "APPROVED");
+  for (const r of demotedToPending) announceStatus(r, "PENDING");
   return {
-    reverted: toApprovedCount + toPendingCount,
-    revertedToPending: toPendingCount,
+    reverted: demotedToApproved.length + demotedToPending.length,
+    revertedToPending: demotedToPending.length,
     revertedIds: new Set(toRevert.map((r) => r.id)),
   };
-}
-
-const titleKey = (r: { tmdbId: number; mediaType: string; arrInstance: string }) =>
-  `${r.mediaType}:${r.tmdbId}:${r.arrInstance}`;
-
-// Bounds one read's `tmdbId IN (…)` list well under Postgres's bind-parameter limit.
-const APPROVED_TITLE_CHUNK = 1000;
-
-// The (mediaType, tmdbId, arrInstance) keys among `rows` whose title carries an
-// approval: some un-cleaned-up request for it has approvedAt set.
-async function approvedTitleKeys(rows: AvailableRow[]): Promise<Set<string>> {
-  const wanted = new Set(rows.map(titleKey));
-  const tmdbIds = [...new Set(rows.map((r) => r.tmdbId))];
-  const out = new Set<string>();
-  for (let i = 0; i < tmdbIds.length; i += APPROVED_TITLE_CHUNK) {
-    const approved = await prisma.mediaRequest.findMany({
-      where: { tmdbId: { in: tmdbIds.slice(i, i + APPROVED_TITLE_CHUNK) }, approvedAt: { not: null }, cleanedUpAt: null },
-      select: { tmdbId: true, mediaType: true, arrInstance: true },
-    });
-    for (const a of approved) {
-      const key = titleKey(a);
-      if (wanted.has(key)) out.add(key);
-    }
-  }
-  return out;
 }
 
 // The two library marking passes. Returns how many requests each source's pass

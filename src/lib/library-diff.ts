@@ -130,6 +130,34 @@ export function fixAllEligible<M extends BadMatchKeys & { arrVerdict: "plex" | "
   return m.arrVerdict !== null && m.arrTmdbId !== null && badMatchSideKey(m, m.arrVerdict) !== null;
 }
 
+type BadMatchFixSide = { tmdbId: number; mediaType: "MOVIE" | "TV"; serverInstance: string };
+
+/**
+ * The fix-match request a bad match's WRONG side is fixed by (the bulk Fix
+ * all). It names the one copy the conflict is about (`onlyKeys`): the wrong
+ * side's row may hold other copies that are correctly matched (guardrail
+ * 37/37c), and a plain title-mode fix rematches every copy holding the id.
+ * `serverInstance` is omitted for the default server so that body stays as it
+ * was; without it on a named server the route would remap the default one.
+ */
+export function badMatchFixRequest(
+  m: BadMatchKeys & { arrVerdict: "plex" | "jellyfin"; arrTmdbId: number; plex: BadMatchFixSide; jellyfin: BadMatchFixSide },
+): {
+  server: "plex" | "jellyfin"; tmdbId: number; mediaType: "MOVIE" | "TV"; correctTmdbId: number; serverInstance?: string; onlyKeys: string[];
+} {
+  const side = m.arrVerdict;
+  const wrong = m[side];
+  const key = badMatchSideKey(m, side);
+  return {
+    server: side,
+    tmdbId: wrong.tmdbId,
+    mediaType: wrong.mediaType,
+    correctTmdbId: m.arrTmdbId,
+    ...(wrong.serverInstance ? { serverInstance: wrong.serverInstance } : {}),
+    onlyKeys: key ? [key] : [],
+  };
+}
+
 export function diffCollator(locale: string): Intl.Collator {
   try {
     return new Intl.Collator(locale, { numeric: true, sensitivity: "base" });

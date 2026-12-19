@@ -51,6 +51,9 @@ export interface TrashQualityProfile {
   minFormatScore?: number | null;
   minUpgradeFormatScore?: number | null;
   language?: string | null;
+  // Upstream's key is trash_score_set; score_set is the name this app read
+  // before, kept so a payload stored under it still applies.
+  trash_score_set?: string | null;
   score_set?: string | null;
   items?: Array<{
     name: string;

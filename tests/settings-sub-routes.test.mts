@@ -455,6 +455,36 @@ test("DELETE removes the keys and flushes the cache in ONE transaction, then exp
   assert.match(del, /expirePlexMembershipCache\(DEFAULT_MEDIA_INSTANCE\)/);
 });
 
+test("DELETE is refused while local login is off and the default Plex server is the last way in; another server or local login lets it through", async () => {
+  settings.set("disableLocalLogin", "true");
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "tok");
+  settings.set("plexAdminEmail", "owner@example.com");
+  try {
+    const t = await mintSession();
+    const refused = await deletePlex(t);
+    assert.equal(refused.status, 400);
+    assert.match(((await refused.json()) as { error: string }).error, /before disabling local login/);
+    assert.equal(settings.get("plexAdminToken"), "tok", "nothing is removed");
+    assert.equal(opsOf("plexTokenCache.deleteMany").length, 0);
+
+    // A configured Jellyfin server still signs people in.
+    settings.set("jellyfinUrl", "http://10.0.0.6:8096");
+    settings.set("jellyfinApiKey", "jf-key");
+    assert.equal((await deletePlex(t)).status, 200);
+    assert.equal(settings.get("plexAdminToken"), undefined);
+
+    // So does local login.
+    settings.delete("jellyfinUrl");
+    settings.delete("jellyfinApiKey");
+    settings.set("plexAdminToken", "tok");
+    settings.set("disableLocalLogin", "false");
+    assert.equal((await deletePlex(t)).status, 200);
+  } finally {
+    for (const k of ["disableLocalLogin", "plexServerUrl", "jellyfinUrl", "jellyfinApiKey"]) settings.delete(k);
+  }
+});
+
 test("DELETE removes ONLY the two Plex admin keys", async () => {
   settings.set("plexAdminToken", "tok");
   settings.set("plexAdminEmail", "owner@example.com");

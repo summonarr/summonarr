@@ -223,6 +223,8 @@ shadowPrismaModel(prisma, "auditLog", {
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
   Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: unknown) => Promise<unknown>)(prisma));
 shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async () => 1);
+// The password change's foothold wipe takes the per-user push-registration lock.
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 1);
 
 const credentialsRoute = await import("../src/app/api/auth/sign-in/credentials/route.ts");
 const mfaRoute = await import("../src/app/api/auth/sign-in/mfa/route.ts");

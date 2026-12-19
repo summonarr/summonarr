@@ -6,7 +6,8 @@ import { addMovieToRadarr, addSeriesToSonarr } from "./arr";
 import { refreshArrCache } from "./arr-cache-refresh";
 import { runDownloadCheck } from "./download-check";
 import { claimAndAnnounce, flipToAvailable } from "./available-marking";
-import { runConcurrent, vkey, type SyncFlags, type WindDown, type ApprovedRow, type AvailableRow } from "./sync-orchestrator-shared";
+import { announceStatus } from "./request-transition";
+import { greenlitTitleKeys, runConcurrent, titleKey, vkey, type SyncFlags, type WindDown, type ApprovedRow, type AvailableRow } from "./sync-orchestrator-shared";
 
 // Re-push backoff for APPROVED requests the *arr never accepted (e.g. unreleased title with
 // no Radarr/TheTVDB metadata yet). Without this the orchestrator would retry every sync tick
@@ -273,10 +274,20 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   // couldn't read risks re-adding an item that's actually there — both wait for a run
   // that actually synced their instance.
   const refreshed = stillApproved.filter((r) => arrInstanceRefreshed(r, flags, arr));
-  const greenlit = await greenlitTitles(refreshed.filter((r) => r.approvedAt === null));
+  // An APPROVED row with no approvedAt made no decision of its own: it is a
+  // mirror copy, created APPROVED because the title was already greenlit on its
+  // instance (request-create.ts, request-bulk.ts). Rows older than the column
+  // were stamped once (guardrail 34a), so every real approval carries one. A
+  // mirror is re-pushed only while its title is still greenlit
+  // (greenlitTitleKeys): once its source is gone, re-adding the title from it
+  // would undo a decline or a deletion no admin reversed.
+  const mirrors = refreshed.filter((r) => r.approvedAt === null);
+  const greenlit = await greenlitTitleKeys(mirrors);
   const candidates = refreshed.filter((r) => r.approvedAt !== null || greenlit.has(titleKey(r)));
-  const movieIds = [...new Set(candidates.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId))];
-  const tvIds    = [...new Set(candidates.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId))];
+  const orphanedMirrors = mirrors.filter((r) => !greenlit.has(titleKey(r)));
+  const probed = [...candidates, ...orphanedMirrors];
+  const movieIds = [...new Set(probed.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId))];
+  const tvIds    = [...new Set(probed.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId))];
   const knownRadarrSet = new Set<string>();
   const knownSonarrSet = new Set<string>();
   await Promise.all([
@@ -285,9 +296,13 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
     arrKeysIn("sonarrAvailableItem", tvIds, knownSonarrSet),
     arrKeysIn("sonarrWantedItem", tvIds, knownSonarrSet),
   ]);
-  const toRepush = candidates.filter((r) =>
-    !(r.mediaType === "MOVIE" ? knownRadarrSet : knownSonarrSet).has(vkey(r.tmdbId, r.arrInstance)),
-  );
+  const unknownToArr = (r: { tmdbId: number; mediaType: string; arrInstance: string }) =>
+    !(r.mediaType === "MOVIE" ? knownRadarrSet : knownSonarrSet).has(vkey(r.tmdbId, r.arrInstance));
+  const toRepush = candidates.filter(unknownToArr);
+  // A mirror whose title is no longer greenlit AND that its instance doesn't
+  // hold would otherwise sit APPROVED forever: never re-pushed, never made
+  // available. It goes back to the review queue.
+  await returnOrphanedMirrorsToPending(orphanedMirrors.filter(unknownToArr).map((r) => r.id));
   const { winners, siblingIds } = repushWinners(toRepush);
 
   let repushed = 0;
@@ -320,6 +335,26 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
       .catch((err) => console.error("[sync] re-push sibling backoff stamp failed:", err));
   }
   return repushed;
+}
+
+// Send orphaned mirror copies (see repushStranded) back to PENDING. A CAS on a
+// still-APPROVED row with no approvedAt of its own, so a row an admin decided
+// meanwhile (which stamps approvedAt) or a webhook moved on is left alone; the
+// live lists hear about exactly the rows that moved. A literal PENDING write
+// that leaves approvedAt alone (tests/request-approval). Logged, never thrown.
+async function returnOrphanedMirrorsToPending(ids: string[]): Promise<void> {
+  for (const chunk of inChunks(ids)) {
+    try {
+      const moved = await prisma.mediaRequest.updateManyAndReturn({
+        where: { id: { in: chunk }, status: "APPROVED", approvedAt: null },
+        data: { status: "PENDING", pendingNotifyAt: null },
+        select: { id: true, requestedBy: true },
+      });
+      for (const r of moved) announceStatus(r, "PENDING");
+    } catch (err) {
+      console.error("[sync] returning orphaned mirror requests to PENDING failed:", err);
+    }
+  }
 }
 
 // Two users can each hold an APPROVED request for the same (tmdbId, mediaType, variant)
@@ -360,36 +395,6 @@ export function arrInstanceRefreshed(req: { mediaType: string; arrInstance: stri
   return req.mediaType === "MOVIE"
     ? radarrEnabled && arr.radarrSyncedSlugs.has(req.arrInstance)
     : sonarrEnabled && arr.sonarrSyncedSlugs.has(req.arrInstance);
-}
-
-function titleKey(r: { tmdbId: number; mediaType: string; arrInstance: string }): string {
-  return `${r.mediaType}:${vkey(r.tmdbId, r.arrInstance)}`;
-}
-
-// An APPROVED row with no approvedAt made no decision of its own: it is a mirror
-// copy, created APPROVED because the title was already greenlit on its instance
-// (request-create.ts, request-bulk.ts). Rows older than the column were stamped
-// once (guardrail 34a), so every real approval carries one. A mirror is re-pushed
-// only while some request for the same title and instance still stands as a
-// decision — approvedAt set, APPROVED or AVAILABLE, not removed by a cleanup
-// (guardrail 14b). Once its source is declined the mirror vouches for nothing,
-// and re-adding the title from it would undo the decline. Returns the titleKeys
-// of the still-greenlit titles; read in chunks, one after another (guardrail 23c).
-async function greenlitTitles(mirrors: ReadonlyArray<{ tmdbId: number; mediaType: string; arrInstance: string }>): Promise<Set<string>> {
-  const out = new Set<string>();
-  if (mirrors.length === 0) return out;
-  const wanted = new Set(mirrors.map(titleKey));
-  for (const tmdbIds of inChunks([...new Set(mirrors.map((r) => r.tmdbId))])) {
-    const rows = await prisma.mediaRequest.findMany({
-      where: { tmdbId: { in: tmdbIds }, status: { in: ["APPROVED", "AVAILABLE"] }, approvedAt: { not: null }, cleanedUpAt: null },
-      select: { tmdbId: true, mediaType: true, arrInstance: true },
-    });
-    for (const r of rows) {
-      const key = titleKey(r);
-      if (wanted.has(key)) out.add(key);
-    }
-  }
-  return out;
 }
 
 // The available-request history only grows, so these `tmdbId IN` reads are

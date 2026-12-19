@@ -4,7 +4,7 @@
 // rank from the unfiltered page).
 import { prisma } from "./prisma";
 import { settleLimit } from "./concurrency";
-import { getMovieDetails, getTVDetails } from "./tmdb";
+import { getDetailsWithoutRatings } from "./tmdb";
 import type { TmdbMedia } from "./tmdb-types";
 import type { PopularResult } from "./play-history-popular";
 import type { TmdbMediaCore } from "@/generated/prisma";
@@ -80,11 +80,10 @@ export async function resolvePopularTitles(
 
   const results = await settleLimit(items, concurrency, async (item): Promise<PopularTitle> => {
     const core = coreMap.get(item.tmdbId);
-    const details = core
-      ? fromCore(item, type, core)
-      : type === "movie"
-        ? await getMovieDetails(item.tmdbId)
-        : await getTVDetails(item.tmdbId);
+    // Never the ratings-merging getters: their stale ratings refresh detaches,
+    // so this limit would bound only the reads (guardrail 31a). The callers'
+    // attachAllAvailability merges the ratings afterwards.
+    const details = core ? fromCore(item, type, core) : await getDetailsWithoutRatings(type, item.tmdbId);
     return {
       ...details,
       plays: item.plays,

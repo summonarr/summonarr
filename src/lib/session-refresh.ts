@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import {
   signSessionJwt,
+  verifySessionJwt,
   verifySessionToken,
   isTransportAllowed,
   type SessionClaims,
@@ -24,6 +25,8 @@ import {
 } from "@/lib/permissions";
 import { coalesce } from "@/lib/concurrency";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { processSingleton } from "@/lib/process-singleton";
+import { logAudit } from "@/lib/audit";
 
 // Verify-and-refresh for the Summonarr session JWT.
 //
@@ -132,6 +135,7 @@ export async function verifyAndRefreshSession(
     // The JWT's own exp (= the session deadline, re-signed that way on every
     // slow-path check) is all the time-based enforcement the fast path needs —
     // jose already rejected an expired token above.
+    if (transport === "cookie") endSessionReplacedBy(sessionId);
     return { claims };
   }
 
@@ -154,9 +158,115 @@ export async function verifyAndRefreshSession(
   // stale cookie is dead the moment the rotation lands). The key carries the
   // transport too: a pre-claim token that is valid on both gets re-signed bound
   // to the one it arrived on, so the two results are not interchangeable.
-  return coalesce(`session-verify:${transport}:${allowRotation ? "r" : "n"}:${token}`, () =>
+  const result = await coalesce(`session-verify:${transport}:${allowRotation ? "r" : "n"}:${token}`, () =>
     verifyAgainstDb(claims, sessionId, { transport, allowRotation, now }),
   );
+  // Keyed on the PRESENTED sessionId: a rotation in this verify renamed the row,
+  // but the pending entry was recorded under the id the sign-in minted.
+  if (result && transport === "cookie") endSessionReplacedBy(sessionId);
+  return result;
+}
+
+// ── The session a browser sign-in replaced ─────────────────────────────────
+//
+// Signing in again in the same browser overwrites that browser's session
+// cookie, so the session it held would otherwise stay listed, and valid for any
+// copy of its token, until its deadline. It is NOT ended at sign-in: the
+// sign-in response can be lost (a dropped connection, a proxy error, a closed
+// tab), and the browser would then be left holding a cookie for a session that
+// no longer exists — signed out by its own sign-in. Instead the sign-in records
+// the cookie it is replacing here (rememberReplacedBrowserSession, called from
+// sign-in-response.ts), keyed by the NEW session's id, and the old session ends
+// on the new session's first successful COOKIE-transport verify — proof that
+// the browser received the new cookie and is using it. A bearer verify never
+// consumes an entry (guardrail 6h: the entry is about a browser's cookie).
+//
+// In memory only (processSingleton, guardrail 27a): an entry lost to a restart,
+// or one whose new cookie never comes back within REPLACED_SESSION_TTL_MS,
+// leaves the old session exactly as it was before this sign-in — listed and
+// revocable by hand. Never the other way round.
+
+type ReplacedSessionEntry = { oldToken: string; recordedAt: number };
+
+const REPLACED_SESSION_TTL_MS = 60 * 60 * 1000;
+const REPLACED_SESSION_MAX = 10_000;
+
+const replacedSessions = processSingleton(
+  "session-refresh:replacedSessions",
+  () => new Map<string, ReplacedSessionEntry>(),
+);
+
+/**
+ * Records that the browser session carried by `oldToken` (the request's session
+ * cookie, unverified) is replaced by `newSessionId`. Synchronous, so the entry
+ * exists before the sign-in response leaves. Bounded: the oldest entry is
+ * dropped past REPLACED_SESSION_MAX, and expired entries are pruned on write.
+ */
+export function rememberReplacedBrowserSession(newSessionId: string, oldToken: string): void {
+  if (!newSessionId || !oldToken) return;
+  const now = Date.now();
+  for (const [key, entry] of replacedSessions) {
+    // Map order is insertion order, so the first live entry ends the sweep.
+    if (now - entry.recordedAt < REPLACED_SESSION_TTL_MS) break;
+    replacedSessions.delete(key);
+  }
+  replacedSessions.delete(newSessionId);
+  replacedSessions.set(newSessionId, { oldToken, recordedAt: now });
+  while (replacedSessions.size > REPLACED_SESSION_MAX) {
+    const oldest = replacedSessions.keys().next().value;
+    if (oldest === undefined) break;
+    replacedSessions.delete(oldest);
+  }
+}
+
+/** Test hook: how many replaced sessions are waiting for their new cookie. */
+export function pendingReplacedSessionCount(): number {
+  return replacedSessions.size;
+}
+
+// Never throws and is never awaited by the verify: the request in hand must
+// not wait on (or fail with) the old session's delete. The entry is taken
+// before any await, so a page's burst of sibling requests ends the old session
+// once. A failed delete puts the entry back for the next request to retry.
+function endSessionReplacedBy(newSessionId: string): void {
+  if (replacedSessions.size === 0) return;
+  const entry = replacedSessions.get(newSessionId);
+  if (!entry) return;
+  replacedSessions.delete(newSessionId);
+  if (Date.now() - entry.recordedAt >= REPLACED_SESSION_TTL_MS) return;
+  void revokeReplacedSession(newSessionId, entry);
+}
+
+async function revokeReplacedSession(newSessionId: string, entry: ReplacedSessionEntry): Promise<void> {
+  try {
+    // Only a COOKIE-bound session is a browser's session to end (guardrail
+    // 6h): a native token planted as a cookie never verifies here, so a native
+    // device is never signed out by a browser sign-in.
+    const old = await verifySessionJwt(entry.oldToken, "cookie");
+    if (!old?.sessionId || old.sessionId === newSessionId) return;
+    const deleted = await prisma.authSession.deleteMany({ where: { sessionId: old.sessionId } });
+    if (deleted.count === 0) return; // already revoked, rotated away or expired
+    // After the delete committed (guardrail 27).
+    markSessionForceRevoked(old.sessionId);
+    // Post-commit, so the swallowing variant (guardrail 26). Under the owner's
+    // user: target, named by id and display name only, never the email
+    // (guardrail 33).
+    void logAudit({
+      userId: old.id,
+      userName: old.name ?? null,
+      action: "SESSION_REVOKE",
+      target: `user:${old.id}`,
+      details: {
+        targetUserId: old.id,
+        ...(old.name ? { targetUser: old.name } : {}),
+        ...(old.deviceLabel ? { deviceLabel: old.deviceLabel } : {}),
+        reason: "replaced_by_sign_in",
+      },
+    });
+  } catch (err) {
+    if (!replacedSessions.has(newSessionId)) replacedSessions.set(newSessionId, entry);
+    console.warn("[auth] ending the replaced browser session failed:", err instanceof Error ? err.message : err);
+  }
 }
 
 // Fast path: the token was DB-validated recently enough to skip the DB round

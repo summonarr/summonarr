@@ -204,7 +204,8 @@ export function instancesPayload(drafts: Draft[], service: MediaServerService) {
       ? {
           serverUrl: d.url.trim(),
           adminToken: secretField(d),
-          adminEmail: d.adminEmail.trim(),
+          // No adminEmail: the server reads the owner's email from plex.tv
+          // with the token, so a typed one is never stored.
         }
       : {
           url: d.url.trim(),

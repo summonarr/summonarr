@@ -1,6 +1,22 @@
 import { prisma } from "@/lib/prisma";
 import type { Prisma } from "@/generated/prisma";
 import type { TmdbMedia } from "@/lib/tmdb-types";
+import { FOURK_ARR_INSTANCE } from "@/lib/arr-instances";
+
+// The scope of a permanent decline — ONE rule for the request routes and every
+// read that shows it. A permanent decline on the 4K instance refuses only 4K to
+// that user (the title itself stays requestable); one on any other instance
+// refuses the title on EVERY instance, 4K included — another instance is not a
+// way around it.
+export function permanentDeclineBlocks(declinedSlug: string, targetSlug: string): boolean {
+  return declinedSlug !== FOURK_ARR_INSTANCE || targetSlug === FOURK_ARR_INSTANCE;
+}
+
+// The same rule as a `where` fragment over the declined rows: the bans that
+// refuse a request on `targetSlug`. Spread beside `permanentlyDeclined: true`.
+export function permanentDeclineScopeWhere(targetSlug: string): Prisma.MediaRequestWhereInput {
+  return targetSlug === FOURK_ARR_INSTANCE ? {} : { arrInstance: { not: FOURK_ARR_INSTANCE } };
+}
 
 // Build one `tmdbId IN […]` clause per media type. Postgres can answer this
 // from the (tmdbId, mediaType) index; one OR branch per item could not.
@@ -70,19 +86,21 @@ export async function attachRequestedStatus(items: TmdbMedia[], userId?: string)
   });
 }
 
-// The titles THIS viewer can never re-request on the default instance: their
+// The titles THIS viewer can never re-request through the bulk route: their
 // PERMANENTLY declined requests (an ordinary decline is re-requestable — the
 // request routes drop the stale row and file a fresh one). The collection
 // "Request all" button leaves these out; it used to count and send them on
 // every visit, and the bulk route answered `skipped-declined` each time.
 // Keyed `${mediaType}:${id}` in TmdbMedia's own lowercase mediaType, so a
-// client component rebuilds the key from the item it holds. Default instance
-// only, like attachRequestedStatus.
+// client component rebuilds the key from the item it holds. The bulk route
+// never files on the 4K instance (default or an auto-routed named one), so the
+// bans that refuse it are exactly those on a non-4K instance
+// (permanentDeclineBlocks): a 4K-only decline leaves the title requestable.
 export async function permanentlyDeclinedKeys(items: TmdbMedia[], userId: string): Promise<string[]> {
   const baseWhere = buildMediaTypeWhere(items);
   if (!baseWhere) return [];
   const rows = await prisma.mediaRequest.findMany({
-    where: { requestedBy: userId, arrInstance: "", permanentlyDeclined: true, ...baseWhere },
+    where: { requestedBy: userId, permanentlyDeclined: true, ...permanentDeclineScopeWhere(""), ...baseWhere },
     select: { tmdbId: true, mediaType: true },
   });
   return rows.map(rowKey);

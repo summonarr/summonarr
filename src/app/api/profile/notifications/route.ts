@@ -9,6 +9,8 @@ import { isNotificationEmailEnabled } from "@/lib/email";
 import { prisma } from "@/lib/prisma";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { canSetOwnNotificationEmail } from "@/lib/notification-email-verify";
+import { isNativeSessionForStepUp, requireStepUp } from "@/lib/step-up-auth";
+import { notifyAccountSecurityEvent } from "@/lib/account-security-notify";
 import type { Translator } from "@/lib/i18n/translate";
 
 // The boolean preference columns a PATCH may set. Each must be a User column:
@@ -82,13 +84,15 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
   // profile delete/password routes. GET stays open.
   const maint = await maintenanceGuard(session);
   if (maint) return maint;
-  const parsed = await readJsonCapped<Partial<Record<PrefKey, unknown>> & { notificationEmail?: unknown }>(req, 16384);
+  const parsed = await readJsonCapped<Partial<Record<PrefKey, unknown>> & { notificationEmail?: unknown; confirmPassword?: unknown }>(req, 16384);
   if (parsed instanceof NextResponse) return parsed;
   const body = parsed;
 
   // Non-boolean values and unknown keys are ignored (the iOS client PATCHes the
   // whole prefs object back).
   const data: Prisma.UserUpdateInput = {};
+  // The stored address a clear removes, read before the write (its notice goes there).
+  let clearedAddress: string | null = null;
   for (const key of PREF_KEYS) {
     const v = body[key];
     if (typeof v === "boolean") data[key] = v;
@@ -103,6 +107,31 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
     }
     const email = await notificationEmailWrite(body.notificationEmail, session.user.id, t);
     if (email instanceof NextResponse) return email;
+    // Clearing a stored address silences every notification AND security
+    // email to it (a password change, sign-out-everywhere, a Discord link), so
+    // a hijacked session could clear it first and act unseen. The same
+    // step-up as binding one (POST /api/profile/notification-email, guardrail
+    // 6g), with its native exemption: the shipped iOS app has no prompt. A
+    // null sent for an account that stores none is a no-op (the iOS client
+    // PATCHes the whole prefs object back) and needs nothing.
+    if (email.value === null) {
+      const me = await prisma.user.findUnique({ where: { id: session.user.id }, select: { notificationEmail: true } });
+      clearedAddress = me?.notificationEmail ?? null;
+      if (me?.notificationEmail && !(await isNativeSessionForStepUp(session, req))) {
+        const denied = await requireStepUp({
+          req,
+          session,
+          confirmPassword: body.confirmPassword,
+          context: "notification-email-clear",
+          messages: {
+            passwordRequired: t("apiAuth.stepUp.passwordRequired"),
+            recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
+          },
+          t,
+        });
+        if (denied) return denied;
+      }
+    }
     data.notificationEmail = email.value;
   }
 
@@ -111,6 +140,9 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
   }
 
   await prisma.user.update({ where: { id: session.user.id }, data });
+  // The removed address is told, after the commit (6g's notice, sent where the
+  // owner was reading account mail until now). Never awaited, never throws.
+  if (clearedAddress) void notifyAccountSecurityEvent(session.user.id, "notification-email-cleared", { toEmail: clearedAddress });
   // Clearing the notification address changes where the server's outbound
   // mail goes, so it leaves a trail like the verified bind does (guardrail 26:
   // swallowing variant, after the committed write).

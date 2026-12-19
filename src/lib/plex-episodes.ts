@@ -6,7 +6,7 @@ import { v, type Infer } from "./validate";
 import { idKey, loose, looseList, looseString, numberish, parseEach } from "./media-server-payload";
 import { plexFetchAllPages, plexUrl } from "./plex-http";
 import { extractAllTmdbIds, firstPartFile, PlexMetadataItemSchema } from "./plex-metadata";
-import { getPlexLibrarySections, walkPlexSection, type PlexSection } from "./plex-library";
+import { getPlexLibrarySections, plexAddedAtDate, walkPlexSection, type PlexSection } from "./plex-library";
 
 export interface PlexTVEpisodeData {
   tmdbId: number;
@@ -47,7 +47,9 @@ function isWholeNumber(n: unknown): n is number {
 }
 
 function episodeAddedAt(ep: PlexEpisode): Date | null {
-  return ep.addedAt !== undefined && ep.addedAt > 0 ? new Date(ep.addedAt * 1000) : null;
+  // Out of the Date range reads as missing (plexAddedAtDate), never an
+  // Invalid Date that fails the episode-cache write.
+  return ep.addedAt !== undefined && ep.addedAt > 0 ? plexAddedAtDate(ep.addedAt) : null;
 }
 
 /** getPlexTVEpisodes' optional inputs and outputs. */

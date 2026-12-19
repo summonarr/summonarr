@@ -35,6 +35,7 @@ import { countSpecs, filterSpecs, specMatches, SPEC_FILTERS, SPEC_FILTER_LABEL_K
 import { StatusNote } from "./status-note";
 import { useTrashRun, type TrashRun } from "./use-trash-run";
 import { withBasePath } from "@/lib/base-path";
+import { profileScoreSet } from "@/lib/trash-validators";
 
 interface SpecSectionProps {
   title: string;
@@ -988,6 +989,7 @@ function QualityProfileDetail({ detail }: { detail: SpecDetail }) {
     cutoffFormatScore?: number;
     minFormatScore?: number;
     minUpgradeFormatScore?: number;
+    trash_score_set?: string;
     score_set?: string;
     language?: string;
     items?: Array<{ name?: string; allowed?: boolean; items?: string[] }>;
@@ -1007,7 +1009,7 @@ function QualityProfileDetail({ detail }: { detail: SpecDetail }) {
         {payload.minUpgradeFormatScore != null && (
           <div><span className="text-zinc-500">{t("trash.spec.detail.minUpgradeScore")}</span> {payload.minUpgradeFormatScore}</div>
         )}
-        <div><span className="text-zinc-500">{t("trash.spec.detail.scoreSet")}</span> {payload.score_set ?? "default"}</div>
+        <div><span className="text-zinc-500">{t("trash.spec.detail.scoreSet")}</span> {profileScoreSet(payload)}</div>
         <div><span className="text-zinc-500">{t("trash.spec.detail.language")}</span> {payload.language ?? "Original"}</div>
       </div>
 

@@ -186,7 +186,11 @@ async function mintSession(
   sessionRows.add(sessionId);
   const iat = Math.floor(Date.now() / 1000);
   const token = await signSessionJwt(
-    { id: userId, role, permissions, provider: opts.provider ?? "credentials", sessionId, expiresAt: iat + 86_400 },
+    {
+      id: userId, role, permissions, provider: opts.provider ?? "credentials", sessionId, expiresAt: iat + 86_400,
+      // A Plex/Jellyfin sign-in pins mediaServer in the token itself.
+      ...(opts.mediaServer !== undefined ? { mediaServer: opts.mediaServer } : {}),
+    },
     { expiresInSeconds: 7_200, iat },
   );
   return { userId, token };
@@ -507,9 +511,10 @@ test("person: availability is keyed on (tmdbId, mediaType) — a movie id can't 
 
 test("person: a provider-narrowed viewer's badge mask does not widen the underlying query", async () => {
   jellyfinLib = [{ tmdbId: 603, mediaType: "MOVIE", serverInstance: "" }];
-  const me = await mintSession({ provider: "plex" });
+  const me = await mintSession({ provider: "plex", mediaServer: "plex" });
   const body = await (await getPerson(me.token, "6384")).json();
-  // getBadgeVisibility hides the Jellyfin badge for a Plex-signin user…
+  // getBadgeVisibility hides the Jellyfin badge for a Plex-pinned user (an
+  // account with no assigned server sees both)…
   assert.equal(body.credits.find((c: { id: number }) => c.id === 603).jellyfinAvailable, false);
 });
 

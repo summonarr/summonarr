@@ -114,6 +114,9 @@ async function testWebSubscriptions(
 // service's refusal keeps its status; anything else is a fixed phrase.
 function webFailure(err: unknown, t: Translator): { status?: number; message?: string } {
   if (err instanceof SafeFetchError) return { message: t("apiUser.common.couldNotConnect", { service: "Web Push" }) };
+  // Status 0 is this server's own refusal before any send (bad subscription
+  // keys, an unusable VAPID key): no push service answered, so a fixed phrase.
+  if (err instanceof WebPushError && err.statusCode === 0) return { message: t("apiUser.push.webSendFailed") };
   if (err instanceof WebPushError) return { status: err.statusCode, message: err.message };
   // Anything else (a key that would not decrypt, a malformed subscription) is
   // an internal fault: the detail goes to the log, the caller gets a fixed phrase.

@@ -47,6 +47,16 @@ export function RequestThread({
   const [open, setOpen] = useState(defaultOpen);
   const [comments, setComments] = useState<CommentData[]>([]);
   const [count, setCount] = useState(initialCount);
+  // Both pages that mount a thread re-read their rows when the live stream
+  // comes back after a drop (LiveRefresh, the admin list's onReconnect), and a
+  // closed thread learns the comments it missed from that new count. It only
+  // ever raises the count: comments are never removed, and the viewer's own
+  // sends may be counted here before the page's read sees them.
+  const [seenInitialCount, setSeenInitialCount] = useState(initialCount);
+  if (seenInitialCount !== initialCount) {
+    setSeenInitialCount(initialCount);
+    setCount((c) => Math.max(c, initialCount));
+  }
   const [loadState, setLoadState] = useState<ThreadLoadState>("idle");
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
@@ -152,6 +162,14 @@ export function RequestThread({
       },
       [requestId, open, load],
     ),
+    {
+      // The stream has no replay: a comment posted while it was down never
+      // announces itself. An open thread re-reads; a closed one takes the
+      // count from the page's own re-read (initialCount, above).
+      onReconnect: () => {
+        if (open) void load(undefined, { silent: true });
+      },
+    },
   );
 
   useEffect(() => {

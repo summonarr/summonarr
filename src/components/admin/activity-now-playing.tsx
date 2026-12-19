@@ -126,6 +126,15 @@ export function ActivityNowPlaying({
         prev.map((r) => (r.instance === event.instance ? { ...r, reachable: event.reachable } : r)),
       );
     }
+  }, {
+    // The stream has no replay: a plex:reachability change emitted while it
+    // was down never arrives, and the chips would keep the last pushed state.
+    // Go back to the server's read; the page's own re-read on reconnect
+    // (ActivityLiveRefresher) brings a fresh one, followed above when it
+    // differs. Without this, a fresh read EQUAL to the old prop (the server
+    // was unreachable at render, a push said it recovered, then it went down
+    // again during the gap) would be ignored: the prop's key never changed.
+    onReconnect: () => setReachability(plexReachability),
   });
 
   return (

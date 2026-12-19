@@ -147,9 +147,12 @@ function keysOf(r: PlexDedupeRow): Set<string> {
 }
 
 /**
- * The (conflated key, tmdbId) pairs the dedupe took a title off: every batch
- * row whose canonical key is no longer its canonical key in `kept` — dropped,
- * or re-pointed onto its own clean copy. Pure.
+ * The (key, tmdbId) pairs the dedupe took a title off. A RE-POINTED title
+ * loses only its conflated canonical key (it keeps its own clean copy and its
+ * other keys). A DROPPED title — no row in `kept` at all — loses EVERY key it
+ * held, canonical and `plexRatingKeys` alike: it has no library row, so no
+ * key may give it episode rows (its other keys are shared with a kept title or
+ * conflated, which is why it had no clean copy). Pure.
  */
 export function lostCanonicalKeys(
   rows: readonly PlexDedupeRow[],
@@ -159,6 +162,10 @@ export function lostCanonicalKeys(
   for (const r of kept) keptKey.set(r.tmdbId, r.plexRatingKey);
   const out: Array<{ key: string; tmdbId: number }> = [];
   for (const r of rows) {
+    if (!keptKey.has(r.tmdbId)) {
+      for (const key of keysOf(r)) out.push({ key, tmdbId: r.tmdbId });
+      continue;
+    }
     if (!r.plexRatingKey) continue;
     if (keptKey.get(r.tmdbId) === r.plexRatingKey) continue;
     out.push({ key: r.plexRatingKey, tmdbId: r.tmdbId });
@@ -169,8 +176,8 @@ export function lostCanonicalKeys(
 /**
  * A copy of a show walk's ratingKey → tmdb ids map without the titles the
  * dedupe took off each key, so the type=4 episode walk writes no TVEpisodeCache
- * rows for a title on a key it lost (a dropped title gets none at all; a
- * re-pointed one keeps its own clean copy's). Pure; the input is not changed.
+ * rows for a title on a key it lost (a dropped title gets none at all, through
+ * any of its keys; a re-pointed one keeps its own clean copy's). Pure; the input is not changed.
  */
 export function withoutLostShowKeys(
   ratingKeyToTmdb: ReadonlyMap<string, readonly number[]>,

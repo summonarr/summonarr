@@ -73,6 +73,11 @@ export interface FoldResult {
   unresolved: number;
   // The oldest dated unresolved play at or after holdUnresolvedSince, if any.
   heldAt: Date | null;
+  // Jellyfin only: on a FIRST read held below them, the earlier plays
+  // (PlayCount − 1) of items the library can't name yet. No later read can
+  // count them — an incremental read adds one play per item — so a first read
+  // that leaves any behind must not be committed (see foldHeld).
+  earlierUnresolved?: number;
 }
 
 function later(a: Date | null, b: Date | null): Date | null {
@@ -198,6 +203,9 @@ export interface JellyfinPlayedRecord {
 // play to the next, incremental read, which adds exactly one for the item. The
 // item's EARLIER plays (PlayCount − 1) are counted now, undated, or the lifetime
 // tally would shrink to that single play. Each play is still counted once.
+// When such an item can't be named yet those earlier plays have nowhere to go;
+// they are reported as `earlierUnresolved` so the caller keeps the read a FIRST
+// read until the item resolves (or the hold lapses).
 export function foldJellyfinPlayed(
   items: Iterable<JellyfinPlayedRecord>,
   readTo: Date | null,
@@ -206,6 +214,7 @@ export function foldJellyfinPlayed(
 ): FoldResult {
   const deltas = new Map<string, PlayDelta>();
   const acc = { unresolved: 0, heldAt: null as Date | null };
+  let earlierUnresolved = 0;
   for (const it of items) {
     const lifetime = Math.max(1, Math.floor(it.playCount));
     const inside = inWindow(it.lastPlayedAt, readTo, bounds.readUntil ?? null);
@@ -217,12 +226,13 @@ export function foldJellyfinPlayed(
     const want: MediaType = it.kind === "movie" ? "MOVIE" : "TV";
     if (!title || title.mediaType !== want) {
       if (inside) noteUnresolved(acc, it.lastPlayedAt, bounds.holdUnresolvedSince ?? null);
+      else earlierUnresolved += earlier;
       continue;
     }
     if (inside) addDelta(deltas, title, readTo === null ? lifetime : 1, it.lastPlayedAt);
     else addDelta(deltas, title, earlier, null);
   }
-  return { deltas, ...acc };
+  return { deltas, ...acc, earlierUnresolved };
 }
 
 // The newest dated play in a read — the identity's next read point. Never moves

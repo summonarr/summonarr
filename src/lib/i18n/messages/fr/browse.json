@@ -129,6 +129,8 @@
   "browse.forYou.rebuild.done_other": "{updated} rangées reconstruites sur {count}",
   "browse.forYou.rebuild.partial_one": "{updated} rangée reconstruite sur {count} ; {failed} en échec",
   "browse.forYou.rebuild.partial_other": "{updated} rangées reconstruites sur {count} ; {failed} en échec",
+  "browse.forYou.rebuild.historyCut_one": "{updated} rangée reconstruite sur {count} ; une partie de l’historique sera chargée au prochain passage",
+  "browse.forYou.rebuild.historyCut_other": "{updated} rangées reconstruites sur {count} ; une partie de l’historique sera chargée au prochain passage",
   "browse.forYou.rebuild.label": "Reconstruire les suggestions",
   "browse.forYou.rebuild.wait": "Patientez {seconds} s",
   "browse.forYou.rebuild.title": "Relancer maintenant la construction des recommandations. Reconstruit la rangée de chaque utilisateur actif, pas seulement la vôtre, et peut prendre quelques minutes sur un graphe froid.",

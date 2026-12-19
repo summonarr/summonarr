@@ -102,6 +102,7 @@
   "notify.account.event.signed-out-all": "你的 Summonarr 账户已在所有设备上退出登录，包括发起此操作的设备。",
   "notify.account.event.signed-out-others": "你的 Summonarr 账户已在所有其他设备上退出登录。",
   "notify.account.event.discord-linked": "一个 Discord 账户已关联到你的 Summonarr 账户。它现在可以以你的身份提交请求和报告问题。",
+  "notify.account.event.notification-email-cleared": "你的 Summonarr 账户的通知邮箱地址已被移除，账户和安全邮件将不再发送到此地址。如果这不是你本人操作，请修改密码并退出所有设备。",
   "notify.account.event.app-signed-in": "有一个 Summonarr 应用登录了你的账户。设备：{device}。应用会一直保持登录，直到被退出登录。",
   "notify.account.unknownDevice": "未知设备",
   "notify.account.event.sign-in-locked": "你的 Summonarr 账户输入了过多错误的密码，因此密码登录已暂停，最长 {minutes} 分钟。可能有人正在尝试猜测你的密码。",

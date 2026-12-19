@@ -539,9 +539,20 @@ const fetchCalls: FetchCall[] = [];
 let respond: (url: URL, init?: RequestInit) => Response | Promise<Response> = () => {
   throw new Error("unexpected fetch — script a responder for this test");
 };
+// plex.tv's /api/v2/user asked with an instance's ADMIN token (every fixture
+// admin token starts "admin-") names the server OWNER — the membership gate
+// asks it to admit the owner by account id. Keyed per token, so a test can
+// give one server's owner a specific account; the default owner is nobody a
+// test signs in as.
+const plexOwnerByAdminToken = new Map<string, Record<string, unknown>>();
+const DEFAULT_PLEX_OWNER = { id: 990001, email: "server-owner@example.com", username: "Owner" };
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input));
   fetchCalls.push({ url, init });
+  const plexToken = new Headers(init?.headers).get("x-plex-token") ?? "";
+  if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user" && plexToken.startsWith("admin-")) {
+    return jsonResponse(plexOwnerByAdminToken.get(plexToken) ?? DEFAULT_PLEX_OWNER);
+  }
   return respond(url, init);
 }) as typeof fetch;
 
@@ -1287,6 +1298,63 @@ test("plex sign-in: with /identity down the server OWNER (the stored admin email
   await flushAsync();
   assert.equal(auditDetails().reason, "membership_check_failed");
   assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
+test("plex sign-in: an owner whose plex.tv email changed (stale stored admin email) is admitted by their account id; anyone else is not", async () => {
+  const ua = chromeUa("plex-owner-moved");
+  seedTwoPlexInstances();
+  // Fresh admin tokens: the owner-id lookup is cached per token.
+  settings.set("plexAdminToken", "admin-owner-moved-default");
+  settings.set("plexRemoteAdminToken", "admin-owner-moved-remote");
+  settings.set("plexAdminEmail", "old-owner@example.com");
+  plexOwnerByAdminToken.set("admin-owner-moved-default", { id: 6060, email: "new-owner@example.com", username: "Owner" });
+  let account: Record<string, unknown> = { id: 6060, email: "new-owner@example.com", username: "Owner", thumb: "" };
+  const listXml = xmlResponse(friendsXml([{ email: "friend@example.com", machineId: "machine-1" }]));
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.hostname === "203.0.113.10" && url.pathname === "/identity") {
+      return jsonResponse({ MediaContainer: { machineIdentifier: "machine-1" } });
+    }
+    if (url.hostname === "203.0.113.20" && url.pathname === "/identity") {
+      return jsonResponse({ MediaContainer: { machineIdentifier: "machine-2" } });
+    }
+    if (url.hostname === "plex.tv" && url.pathname === "/api/users") return listXml.clone();
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-moved" }, makeReq(ua));
+  assert.ok(owner, "the owner is admitted by the account id behind the admin token");
+  assert.equal(owner.email, "new-owner@example.com");
+
+  account = { id: 6161, email: "stranger-moved@example.com", username: "Stranger", thumb: "" };
+  const stranger = await authorizeWithPlex({ plexToken: "plex-tok-stranger-moved" }, makeReq(ua));
+  assert.equal(stranger, null, "another account is not the owner");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "invalid_credentials");
+});
+
+test("plex sign-in: with the friend list unreadable, the moved owner is still admitted by account id; a member still fails closed", async () => {
+  const ua = chromeUa("plex-owner-moved-down");
+  seedTwoPlexInstances();
+  settings.set("plexAdminToken", "admin-owner-down-default");
+  settings.set("plexRemoteAdminToken", "admin-owner-down-remote");
+  settings.set("plexAdminEmail", "old-owner@example.com");
+  plexOwnerByAdminToken.set("admin-owner-down-remote", { id: 7070, email: "moved@example.com", username: "Owner" });
+  let account: Record<string, unknown> = { id: 7070, email: "moved@example.com", username: "Owner", thumb: "" };
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-down" }, makeReq(ua));
+  assert.ok(owner, "the remote server's owner signs in by account id while its list can't be read");
+
+  account = { id: 7171, email: "member-down@example.com", username: "Member", thumb: "" };
+  const member = await authorizeWithPlex({ plexToken: "plex-tok-member-down" }, makeReq(ua));
+  assert.equal(member, null);
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
 });
 
 test("plex multi-instance: a blank-config default (token without URL) is skipped, not fatal — the named instance still admits", async () => {

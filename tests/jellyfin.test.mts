@@ -420,8 +420,8 @@ test("library query pins the exact /Items wire shape (Fields list, BoxSet exclus
   assert.equal(sent.length, 1);
   assert.equal(
     sent[0].url,
-    `${B}/Items?IncludeItemTypes=Movie&ExcludeItemTypes=BoxSet&CollapseBoxSetItems=false&Recursive=true&Fields=ProviderIds,Path,Name,ProductionYear,Overview,OfficialRating,CommunityRating,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=5000`,
-    "the library sync's exact query — a drift here silently empties the sync",
+    `${B}/Items?IncludeItemTypes=Movie&ExcludeItemTypes=BoxSet&CollapseBoxSetItems=false&Recursive=true&Fields=ProviderIds,Path,Name,ProductionYear,Overview,OfficialRating,CommunityRating,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=5001`,
+    "the library sync's exact query (5000 a page plus the one boundary item) — a drift here silently empties the sync",
   );
   assert.deepEqual(items.get(550), {
     filePath: "/movies/Fight Club (1999)/fc.mkv",
@@ -582,6 +582,55 @@ test("paging: an item deleted mid-walk (every later item shifts down one) is not
   assert.ok(items.has(5001), "the item at the page boundary survives");
   assert.equal(items.size, 10_000, "every item still in the library — the deleted one is gone");
   assert.deepEqual(warns, []);
+});
+
+test("paging: an item deleted AND another added mid-walk (count unchanged) is not lost — the page boundary drift is read again", async () => {
+  // Page 0 counts 10,001. Before the later pages are read, item 3 is deleted
+  // and a new item lands at the end: the count stays 10,001, every later item
+  // shifts down one, and item 5000 slips to index 4999, which page 0 already
+  // passed. The walk serves exactly the count it expected, so only the
+  // boundary check can see it.
+  const B = nextBase();
+  let walks = 0;
+  const shifted = (url: string) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    const present = Array.from({ length: 10_002 }, (_, i) => i).filter((i) => i !== 3);
+    const Items = present.slice(start, start + limit).map((i) => ({ Id: `m${i}`, ProviderIds: { Tmdb: String(i + 1) } }));
+    return okJson({ Items, TotalRecordCount: present.length });
+  };
+  respond = (url) => {
+    const start = new URL(url).searchParams.get("StartIndex");
+    if (start === "0") walks++;
+    if (walks === 1 && start === "0") return libraryPage(url, 10_001);
+    return shifted(url);
+  };
+  const items = await getJellyfinTmdbIds(B, "k", "MOVIE");
+  assert.equal(walks, 2, "the drifted walk was read again");
+  assert.ok(items.has(5001), "the item at the page boundary survives");
+  assert.ok(items.has(10_002), "the added item is listed");
+  assert.ok(!items.has(4), "the deleted item is gone");
+  assert.equal(items.size, 10_001);
+});
+
+test("paging: page-boundary drift on BOTH walks rejects — the instance keeps its stored rows", async () => {
+  const B = nextBase();
+  let walks = 0;
+  respond = (url) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    if (start === 0) walks++;
+    // Page 0 sees the listing before this walk's change; every later page
+    // sees it after (one item deleted near the top, one added at the end).
+    const removed = start === 0 ? walks - 1 : walks;
+    const present = Array.from({ length: 10_001 + removed }, (_, i) => i).filter((i) => i < 1 || i > removed);
+    const Items = present.slice(start, start + limit).map((i) => ({ Id: `m${i}`, ProviderIds: { Tmdb: String(i + 1) } }));
+    return okJson({ Items, TotalRecordCount: present.length });
+  };
+  await assert.rejects(() => getJellyfinTmdbIds(B, "k", "MOVIE"), /listing changed while it was read/);
+  assert.equal(walks, 2);
 });
 
 test("paging: short twice with a MOVED count rejects (the instance keeps its stored rows); short twice by the same count is read as served, warned once", async () => {
@@ -930,7 +979,7 @@ test("episodes with a provided series map: exact fields query, SeriesId→tmdbId
   const episodes = await getJellyfinTVEpisodes(B, "k", undefined, seriesMap);
   assert.equal(
     sent[0].url,
-    `${B}/Items?IncludeItemTypes=Episode&Recursive=true&Fields=SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1000`,
+    `${B}/Items?IncludeItemTypes=Episode&Recursive=true&Fields=SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1001`,
   );
   assert.deepEqual(
     episodes.sort((a, b) => a.tmdbId - b.tmdbId),
@@ -1061,6 +1110,51 @@ test("sequential episode paging advances StartIndex by items served and stops on
     "episode pages are sequential 1000-item steps; the short page ends the loop",
   );
   assert.equal(episodes.length, 1500);
+});
+
+test("library episode walk: a delete plus an add mid-walk (count unchanged) is caught at the page boundary and read again", async () => {
+  // The episode cache is replaced whole from this walk. Page 0 is read before
+  // episode e3 is deleted and e1500 added; page 1000 is read after, so e1000
+  // falls back to index 999, which page 0 already passed.
+  const B = nextBase();
+  let walks = 0;
+  const listing = (changed: boolean) =>
+    Array.from({ length: 1501 }, (_, i) => i)
+      .filter((i) => (changed ? i !== 3 : i !== 1500))
+      .map((i) => ({ Id: `e${i}`, SeriesId: "ser-1", ParentIndexNumber: 1, IndexNumber: i + 1 }));
+  respond = (url) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    if (start === 0) walks++;
+    const all = listing(!(walks === 1 && start === 0));
+    return okJson({ Items: all.slice(start, start + limit), TotalRecordCount: all.length });
+  };
+  const episodes = await getJellyfinTVEpisodes(B, "k", undefined, new Map([["ser-1", 42]]));
+  assert.equal(walks, 2, "the drifted walk was read again");
+  assert.ok(episodes.some((e) => e.episodeNumber === 1001), "the episode at the page boundary survives");
+  assert.ok(episodes.some((e) => e.episodeNumber === 1501), "the added episode is listed");
+});
+
+test("library episode walk: page-boundary drift on both reads rejects (the stored cache is kept)", async () => {
+  const B = nextBase();
+  let walks = 0;
+  respond = (url) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    if (start === 0) walks++;
+    const removed = start === 0 ? walks - 1 : walks;
+    const all = Array.from({ length: 1500 + removed }, (_, i) => i)
+      .filter((i) => i < 1 || i > removed)
+      .map((i) => ({ Id: `e${i}`, SeriesId: "ser-1", ParentIndexNumber: 1, IndexNumber: i + 1 }));
+    return okJson({ Items: all.slice(start, start + limit), TotalRecordCount: all.length });
+  };
+  await assert.rejects(
+    () => getJellyfinTVEpisodes(B, "k", undefined, new Map([["ser-1", 42]])),
+    /episode listing changed while it was read/,
+  );
+  assert.equal(walks, 2);
 });
 
 // A body of 1000 index-less items: every one is skipped by processEpisodes, so

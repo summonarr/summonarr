@@ -10,6 +10,7 @@ import { sanitizeForLog } from "./sanitize";
 import { upstreamFailed, upstreamMissing, upstreamOk, valueOr, type UpstreamResult } from "./upstream-result";
 import { syncTmdbMediaCore, upsertTmdbMediaCore } from "./tmdb-core-sync";
 import { fetchUnifiedRatings, type UnifiedRatingsResult } from "./omdb-availability";
+import { overlayWithinBudget } from "./tmdb-localize";
 import type { MdblistRatings } from "./mdblist";
 import { tmdbAuth } from "./tmdb-auth";
 import type { Locale } from "./i18n/locales";
@@ -970,11 +971,17 @@ function cacheAppendedLists<R extends { id: number; poster_path?: string | null 
   r: { credits?: { cast?: unknown }; recommendations?: { results?: unknown }; similar?: { results?: unknown } },
   normalize: (r: R) => TmdbMedia,
 ): void {
-  if (r.credits?.cast) setCache(creditsKey(type, id), castMembers(r.credits.cast), TTL.DETAILS).catch(() => {});
+  // An empty list is never cached, as loadCredits/loadSuggestions never cache
+  // one: it would hide a real cast or real suggestions for the full TTL.
+  if (r.credits?.cast) {
+    const cast = castMembers(r.credits.cast);
+    if (cast.length > 0) setCache(creditsKey(type, id), cast, TTL.DETAILS).catch(() => {});
+  }
   const recommended = r.recommendations?.results;
   const similar = r.similar?.results;
   if (Array.isArray(recommended) && Array.isArray(similar)) {
-    setCache(suggestionsKey(type, id), mergeSuggestionPages(recommended, similar, id, normalize), TTL.DETAILS).catch(() => {});
+    const suggestions = mergeSuggestionPages(recommended, similar, id, normalize);
+    if (suggestions.length > 0) setCache(suggestionsKey(type, id), suggestions, TTL.DETAILS).catch(() => {});
   }
 }
 
@@ -1111,7 +1118,10 @@ function loadDetails(type: "movie" | "tv", id: number): Promise<TmdbMedia> {
   });
 }
 
-async function fetchDetails(type: "movie" | "tv", id: number, key: string): Promise<TmdbMedia> {
+// `withRatings: false` leaves the ratings fields undefined — the lazy upgrade
+// above fills them on the next getMovieDetails/getTVDetails read, as for a row
+// the library prewarm wrote.
+async function fetchDetails(type: "movie" | "tv", id: number, key: string, withRatings = true): Promise<TmdbMedia> {
   // Sequential on purpose: the ratings caches derive their TTL from the release
   // date (libraryDetailsTtl). Fetching in parallel passed no date, so a
   // brand-new release's MDBList/OMDB rows were cached with the 30-day
@@ -1120,7 +1130,7 @@ async function fetchDetails(type: "movie" | "tv", id: number, key: string): Prom
   const media = buildDetailsMedia(r, type);
   // The appended external_ids already carry the IMDb id — hand it to the ratings
   // chain so a cold OMDB fallback doesn't re-buy it with a second TMDB call.
-  applyRatingsResult(media, await fetchUnifiedRatings(id, type, media.releaseDate, media.imdbId ?? null));
+  if (withRatings) applyRatingsResult(media, await fetchUnifiedRatings(id, type, media.releaseDate, media.imdbId ?? null));
 
   if (type === "movie") cacheAppendedLists("movie", id, r as RawMovie, normalizeMovie);
   else cacheAppendedLists("tv", id, r as RawTV, normalizeTV);
@@ -1132,6 +1142,24 @@ async function fetchDetails(type: "movie" | "tv", id: number, key: string): Prom
 
 export async function getMovieDetails(id: number): Promise<TmdbMedia> {
   return loadDetails("movie", id);
+}
+
+/**
+ * A title's details for a list that merges its ratings itself (through
+ * attachRatingsUnified / attachAllAvailability): the cached row as stored,
+ * else a fresh TMDB read stored WITHOUT the ratings step. Nothing here asks a
+ * ratings provider — not even a detached stale refresh, which no caller's
+ * concurrency limit would reach (guardrail 31a).
+ */
+export function getDetailsWithoutRatings(type: "movie" | "tv", id: number): Promise<TmdbMedia> {
+  const key = tmdbDetailsKey(type, id);
+  return coalesce(`${key}:without-ratings`, async () => {
+    const cached = (await getCacheEntry<TmdbMedia>(key))?.value;
+    // The same validity rules as loadDetails: a row without mediaType is a
+    // poisoned blob, and a TV row without seasons predates that field.
+    if (cached && cached.mediaType && !(type === "tv" && cached.seasons === undefined)) return cached;
+    return fetchDetails(type, id, key, false);
+  });
 }
 
 export async function getTVDetails(id: number): Promise<TmdbMedia> {
@@ -1177,16 +1205,20 @@ export async function getTVSeasonEpisodesLocalized(
   const english = await getTVSeasonEpisodes(tmdbId, seasonNumber);
   if (!language || english.length === 0) return { episodes: english, english };
   const key = `tv:${tmdbId}:season:${seasonNumber}:${language}`;
-  let local = await getCache<{ n: number; name: string; overview: string }[]>(key);
-  if (!local) {
-    try {
+  // Through the overlay's own rails (tmdb-localize.ts): coalesced, under the
+  // process-wide translation limiter, skipped while the key backs off after a
+  // transient failure, and waited for at most the miss budget. An empty list is
+  // not stored, so the next view asks again.
+  const local = await overlayWithinBudget<{ n: number; name: string; overview: string }[]>(
+    key,
+    async () => {
       const r = await tmdbFetch<{ episodes?: RawEpisode[] }>(`/tv/${tmdbId}/season/${seasonNumber}`, { language });
-      local = (r.episodes ?? []).map((e) => ({ n: e.episode_number, name: (e.name ?? "").trim(), overview: (e.overview ?? "").trim() }));
-      if (local.length > 0) await setCache(key, local, TTL.DETAILS);
-    } catch {
-      return { episodes: english, english }; // a failed translation never fails the season
-    }
-  }
+      return (r.episodes ?? []).map((e) => ({ n: e.episode_number, name: (e.name ?? "").trim(), overview: (e.overview ?? "").trim() }));
+    },
+    { ttlSeconds: TTL.DETAILS, notFoundValue: [], shouldCache: (v) => v.length > 0 },
+  );
+  // A translation that failed, backs off or missed the budget never fails the season.
+  if (!local || !Array.isArray(local)) return { episodes: english, english };
   const byNumber = new Map(local.map((e) => [e.n, e]));
   const episodes = english.map((e) => {
     const l = byNumber.get(e.episodeNumber);

@@ -1054,6 +1054,14 @@ function plexFixtureFetch(serverUrl: string, machine: string, friendEmails: stri
         { status: 200, headers: { "content-type": "application/xml" } },
       );
     }
+    // The server owner's own account (the admin token's), which both
+    // membership gates also admit by its plex.tv account id.
+    if (url.startsWith("https://plex.tv/api/v2/user")) {
+      return new Response(JSON.stringify({ id: 900001, email: "owner@example.com", username: "owner" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
     throw new Error(`unexpected fetch to ${url}`);
   }) as typeof fetch;
 }

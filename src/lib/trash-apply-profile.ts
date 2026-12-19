@@ -25,7 +25,7 @@ import {
   type RemoteCf,
 } from "./trash-apply-common";
 import { buildProfileItems, SchemaQualityItemsSchema, type ProfileQualityItem, type SchemaQualityItem } from "./trash-profile-items";
-import { isCustomFormatPayload, isQualityProfilePayload } from "./trash-validators";
+import { isCustomFormatPayload, isQualityProfilePayload, profileScoreSet } from "./trash-validators";
 import type { ApplyOptions, ApplyResult, TrashQualityProfile } from "./trash-types";
 import type { TrashService, TrashSpec } from "@/generated/prisma";
 
@@ -261,7 +261,7 @@ async function buildProfileBody(
   mapEmbeddedTrashIds(remotes.remoteCfs, mapping.appliedByTrashId);
 
   const { items, idByName } = buildProfileItems(remotes.schemaItems, profile.items ?? []);
-  const scoreSet = profile.score_set ?? "default";
+  const scoreSet = profileScoreSet(profile);
   const scoreByTrashId = new Map<string, number>();
   for (const trashId of referenced) scoreByTrashId.set(trashId, cfScore(mapping.specByTrashId.get(trashId), scoreSet));
   return assembleProfileBody(remotes.schema, profile, {

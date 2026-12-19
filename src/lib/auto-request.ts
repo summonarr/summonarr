@@ -338,12 +338,21 @@ export async function fileAutoRequestTitles(
   });
   const byKey = new Map(ledger.map((r) => [`${r.mediaType}:${r.tmdbId}`, r]));
   const now = Date.now();
-  const due: typeof titles = [];
+  const due: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; lastTriedAt: number | null }> = [];
   for (const t of titles) {
-    if (shouldAttemptAutoRequest(byKey.get(`${t.mediaType}:${t.tmdbId}`), now)) due.push(t);
+    const row = byKey.get(`${t.mediaType}:${t.tmdbId}`);
+    if (shouldAttemptAutoRequest(row, now)) due.push({ ...t, lastTriedAt: row ? row.updatedAt.getTime() : null });
     else tally.alreadyHandled++;
   }
   if (due.length === 0) return;
+  // The cap must not follow list order: a list read movies-then-shows (Trakt)
+  // with more retrying movies than the cap would defer every show, run after
+  // run. Never-tried titles first (in list order), then retries oldest attempt
+  // first, so every due title reaches the front eventually.
+  due.sort((a, b) => {
+    if (a.lastTriedAt === null || b.lastTriedAt === null) return (a.lastTriedAt === null ? 0 : 1) - (b.lastTriedAt === null ? 0 : 1);
+    return a.lastTriedAt - b.lastTriedAt;
+  });
   const batch = due.slice(0, MAX_AUTO_REQUESTS_PER_USER_PER_RUN);
   if (due.length > batch.length) tally.deferred = (tally.deferred ?? 0) + (due.length - batch.length);
 

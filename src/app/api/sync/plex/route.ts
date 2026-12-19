@@ -7,7 +7,8 @@ import { plexLibraryRow } from "@/lib/library-rows";
 import { resolvePlexLegacyGuidsDetailed, mergeResolvedLegacyItems, storedRowsLostToLegacyShortfall, legacyShortfallError } from "@/lib/plex-legacy-resolve";
 import { getPlexConfig } from "@/lib/plex-config";
 import { type MediaInstanceKey, DEFAULT_MEDIA_INSTANCE, plexSettingKey } from "@/lib/media-instances";
-import { getMediaInstances } from "@/lib/media-instance-registry";
+import { getMediaInstancesChecked } from "@/lib/media-instance-registry";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { getCronActor, type CronActor } from "@/lib/cron-auth";
 import { cronSkippedResponse, withCronRunRecording } from "@/lib/cron-history";
 import { BATCH_TX_TIMEOUT, batchCreateMany } from "@/lib/batch-write";
@@ -84,6 +85,22 @@ type PlexFetch = {
   ratingKeyToTmdb: Map<string, number[]>;
 };
 
+// The episode-cache owner note, or — when the registry could not be read — why
+// the cache was left alone this run (guardrail 7b: once per change).
+function noteRegistryForEpisodeCache(readable: boolean, registeredServers: number): void {
+  const key = "sync/plex:episode-cache-registry";
+  if (readable) {
+    forgetWarnOnChange(key);
+    noteEpisodeCacheOwner("plex", registeredServers);
+    return;
+  }
+  warnOnChange(
+    key,
+    "unreadable",
+    "[sync/plex] the Plex server registry could not be read — leaving the shared TVEpisodeCache to the orchestrator.",
+  );
+}
+
 // Resyncs ONE Plex server — the default ("") unless the body names another via
 // `instance`. Every library read/delete is scoped to that server's
 // serverInstance, so resyncing one can never wipe or mask another's rows.
@@ -104,15 +121,21 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   }
   const { recentOnly, instance } = target;
 
-  // getMediaInstances, NOT getSyncableMediaInstances: the latter probes each
+  // getMediaInstancesChecked, NOT getSyncableMediaInstances: the latter probes each
   // instance with a setting.findMany, and this path is held to the same
   // findUnique-only read shape as the other per-instance config readers
   // (guardrail 35).
-  const [plexConfig, librariesRow, plexInstances] = await Promise.all([
+  const [plexConfig, librariesRow, plexInstancesRead] = await Promise.all([
     getPlexConfig(instance),
     prisma.setting.findUnique({ where: { key: plexSettingKey(instance, "Libraries") } }),
-    getMediaInstances("plex"),
+    getMediaInstancesChecked("plex"),
   ]);
+  const plexInstances = plexInstancesRead.instances;
+  // An unreadable registry lists only the default server. Counted as it is, this
+  // resync would read as the episode cache's sole owner and rewrite the shared
+  // namespace from this one server, wiping every named server's episodes; nor is
+  // it a complete picture for the orchestrator's success stamp.
+  const registryReadable = plexInstancesRead.readable;
 
   if (!plexConfig.url || !plexConfig.token) {
     return NextResponse.json({ error: t("apiAdmin.common.plexNotConfigured") }, { status: 400 });
@@ -133,7 +156,7 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
     token: plexConfig.token,
     selectedKeys: parseLibrarySelection(librariesRow?.value),
   };
-  const ownsCache = ownsEpisodeCache(plexInstances.length);
+  const ownsCache = registryReadable && ownsEpisodeCache(plexInstances.length);
 
   let fetched: PlexFetch;
   try {
@@ -153,7 +176,7 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   // never throw.
   if (signal.aborted) return resyncWindDownResponse(t);
 
-  noteEpisodeCacheOwner("plex", plexInstances.length);
+  noteRegistryForEpisodeCache(registryReadable, plexInstances.length);
   // Deduped BEFORE the episode walk starts: the walk reads each show's tmdb ids
   // from `showKeys`, which no longer names a title on a conflated key it lost.
   const { finalMovieRows, finalTvRows, droppedMovieIds, droppedTvIds, showKeys } = await dedupedPlexRows(fetched, instance);
@@ -187,7 +210,7 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
 
   // Keeps the orchestrator's 24h-stale fallback from firing falsely when the
   // admin resyncs more recently than the orchestrator runs.
-  await stampResyncSuccess("plex", { instance, recentOnly, registeredServers: plexInstances.length });
+  if (registryReadable) await stampResyncSuccess("plex", { instance, recentOnly, registeredServers: plexInstances.length });
 
   if (signal.aborted) return resyncWindDownResponse(t);
 

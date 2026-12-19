@@ -119,8 +119,8 @@ test("the memoized wrapper is still a memo — a repeat call issues no second qu
 // under the show's tmdbId, so a title-level `HAVING COUNT(*) > 1` ranked any
 // show with two different episodes watched once each as a rewatch, and every
 // multi-episode show outranked a genuinely rewatched movie. The query must
-// count plays inside a (tmdbId, mediaType, season, episode) partition — the
-// same COALESCE(…, -1) key the arc CTEs use — and only then roll up per title.
+// count plays inside a (viewer, tmdbId, mediaType, season, episode) partition —
+// the same COALESCE(…, -1) key the arc CTEs use — and only then roll up per title.
 test("the rewatch verdict is keyed per episode, and the limit stays the last bound param", async () => {
   rows = [];
   rawSql.length = 0;
@@ -135,6 +135,10 @@ test("the rewatch verdict is keyed per episode, and the limit stays the last bou
   assert.ok(partition.includes(`"tmdbId"`) && partition.includes(`"mediaType"`), `partition carries the title key: ${partition}`);
   assert.ok(partition.includes(`COALESCE("seasonNumber", -1)`), `partition carries the season: ${partition}`);
   assert.ok(partition.includes(`COALESCE("episodeNumber", -1)`), `partition carries the episode: ${partition}`);
+  assert.ok(
+    partition.includes(`"mediaServerUserId"`),
+    `partition carries the viewer — two people each watching once is not a rewatch: ${partition}`,
+  );
   assert.ok(/WHERE episode_plays > 1/.test(sql), "rows survive only when THEIR episode was played more than once");
   assert.ok(
     !/HAVING COUNT\(\*\) > 1/.test(sql),

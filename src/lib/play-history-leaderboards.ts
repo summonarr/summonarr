@@ -66,10 +66,14 @@ export async function getMostRewatchedUncached(filters: PlayHistoryStatsFilters 
     // was played more than once survive the filter; the title then rolls up
     // plays/viewers over those rows only. Movies have NULL season/episode, so
     // they form one -1/-1 partition and keep exactly the old semantics.
+    //
+    // It is also decided PER VIEWER: two people each watching a film once is
+    // two first watches, not a rewatch, so the partition carries the
+    // mediaServerUserId and `viewers` counts the people who rewatched.
     `WITH rewatched_rows AS (
        SELECT "tmdbId", "mediaType"::text AS "mediaType", "title", "posterPath", "mediaServerUserId",
               COUNT(*) OVER (
-                PARTITION BY "tmdbId", "mediaType", COALESCE("seasonNumber", -1), COALESCE("episodeNumber", -1)
+                PARTITION BY "mediaServerUserId", "tmdbId", "mediaType", COALESCE("seasonNumber", -1), COALESCE("episodeNumber", -1)
               ) AS episode_plays
        FROM "PlayHistory"
        WHERE ${where} AND "tmdbId" IS NOT NULL AND "watched" = true

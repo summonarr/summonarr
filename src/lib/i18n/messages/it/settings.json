@@ -23,6 +23,8 @@
   "settings.cron.runningNamed": "{name} in esecuzione",
   "settings.cron.skipped": "Saltato, non è stato eseguito nulla: {reason}",
   "settings.cron.skippedNoReason": "Saltato, non è stato eseguito nulla",
+  "settings.cron.degraded": "Terminato con errori",
+  "settings.cron.noAnswer": "Nessuna risposta: il job potrebbe essere ancora in esecuzione. Ricontrolla più tardi.",
   "settings.cron.interval.hourly": "ogni ora",
   "settings.cron.interval.daily": "ogni giorno",
   "settings.cron.interval.weekly": "ogni settimana",

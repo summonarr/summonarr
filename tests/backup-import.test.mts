@@ -99,7 +99,7 @@ const fakeTx = {
   },
   // The session footholds (guardrail 6g) the restore clears with the sessions.
   ...Object.fromEntries(
-    ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
+    ["pushSubscription", "pushSubscriptionRemoval", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
       model,
       {
         deleteMany: async (args: unknown) => {
@@ -447,6 +447,8 @@ test("setup mode on a genuinely fresh server proceeds to the full restore", asyn
 const SESSION_WIPE = [
   "authSession.deleteMany({})",
   "pushSubscription.deleteMany({})",
+  // The backup's removal tombstones go with the registrations they describe.
+  "pushSubscriptionRemoval.deleteMany({})",
   "discordLinkToken.deleteMany({})",
   "discordMergeCode.deleteMany({})",
   'verificationToken.deleteMany({"where":{"identifier":{"startsWith":"notif-email:"}}})',

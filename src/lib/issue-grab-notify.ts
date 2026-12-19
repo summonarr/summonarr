@@ -1,7 +1,8 @@
 // The push that tells an admin "the replacement for this issue landed".
 //
-// It is owed from the moment a Download webhook claims the grab
-// (IssueGrab.notifiedAt, a once-only compare-and-swap — arr-webhook.ts), so the
+// It is owed from the moment a Download webhook claims the grab of an issue
+// that is still open (IssueGrab.notifiedAt, a once-only compare-and-swap —
+// arr-webhook.ts), so the
 // claim queues it in the same transaction (outbox.ts) and it is deleted only
 // once the push service has answered. A push that failed in a way worth
 // repeating, or a process that died after the claim, leaves the row for the
@@ -37,13 +38,24 @@ export const grabPushOf = (grab: GrabPushFields): GrabPush => ({
 
 /**
  * Claim a grab and queue its push, together. True for the one caller that won
- * the claim. The queue insert is the transaction's last statement: a push that
- * cannot be queued rolls the claim back, so a later delivery claims it again.
+ * the claim of a grab whose issue is still open — that caller then emits, tries
+ * the auto-resolve and sends the push. The queue insert is the transaction's
+ * last statement: a push that cannot be queued rolls the claim back, so a later
+ * delivery claims it again.
+ *
+ * A grab whose issue was RESOLVED (or deleted) before the claim — an admin
+ * closed it while the delivery waited to be confirmed — is still CLAIMED, so
+ * no later delivery re-asks the instance about it or announces it once the
+ * issue reopens, but it owes nothing: no push is queued and the answer is
+ * false, so nothing is emitted, sent or auto-resolved for it. The status is
+ * read inside the claim's transaction, after the claim.
  */
 export async function claimGrabAndQueuePush(grab: IssueGrab, now: Date): Promise<boolean> {
   return prisma.$transaction(async (tx: PrismaTxClient) => {
     const claimed = await tx.issueGrab.updateMany({ where: { id: grab.id, notifiedAt: null }, data: { notifiedAt: now } });
     if (claimed.count === 0) return false;
+    const issue = await tx.issue.findUnique({ where: { id: grab.issueId }, select: { status: true } });
+    if (!issue || issue.status === "RESOLVED") return false;
     await queueGrabPush(tx, grab.id, grab.triggeredById, { ...grabPushOf(grab) });
     return true;
   });

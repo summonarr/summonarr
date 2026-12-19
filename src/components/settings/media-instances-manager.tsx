@@ -230,15 +230,16 @@ function InstanceCard({
         </div>
       </div>
 
-      {service === "plex" && (
+      {/* The owner's email comes from plex.tv when the token is saved; it is
+          shown, never typed (the server ignores a typed value). */}
+      {service === "plex" && d.adminEmail && (
         <div className="space-y-1.5">
-          <Label htmlFor={field("email")}>{t("settings.media.adminEmail")} <span className="text-zinc-500">{t("settings.common.optional")}</span></Label>
+          <Label htmlFor={field("email")}>{t("settings.media.adminEmail")}</Label>
           <Input
             id={field("email")}
             type="email"
             value={d.adminEmail}
-            onChange={(e) => onUpdate({ adminEmail: e.target.value })}
-            placeholder="you@example.com"
+            readOnly
             className="bg-zinc-800 border-zinc-700"
           />
         </div>

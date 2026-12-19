@@ -160,12 +160,17 @@ shadowPrismaModel(prisma, "setting", {
   deleteMany: async () => ({ count: 0 }),
 });
 
-type Lib = { tmdbId: number; mediaType: "MOVIE" | "TV"; serverInstance: string; title: string; year: string | null; addedAt: Date | null };
+type Lib = { tmdbId: number; mediaType: "MOVIE" | "TV"; serverInstance: string; title: string; year: string | null; addedAt: Date | null; plexRatingKey?: string | null; plexRatingKeys?: string[] };
 let plexLib: Lib[] = [];
 const inIds = (where: { tmdbId?: { in?: number[] } } | undefined, id: number | null) =>
   !where?.tmdbId?.in || (id !== null && where.tmdbId.in.includes(id));
 shadowPrismaModel(prisma, "plexLibraryItem", {
-  findMany: async (args: { where?: { tmdbId?: { in?: number[] } } }) => plexLib.filter((r) => inIds(args.where, r.tmdbId)),
+  // A bare tmdbId + mediaType is the execute re-check's read of one title's copies.
+  findMany: async (args: { where?: { tmdbId?: number | { in?: number[] }; mediaType?: string } }) => {
+    const w = args.where;
+    if (typeof w?.tmdbId === "number") return plexLib.filter((r) => r.tmdbId === w.tmdbId && r.mediaType === w.mediaType);
+    return plexLib.filter((r) => inIds(w as { tmdbId?: { in?: number[] } }, r.tmdbId));
+  },
 });
 shadowPrismaModel(prisma, "jellyfinLibraryItem", { findMany: async () => [] });
 // Plays attributed by tmdb id — the never-watched loader's first evidence read.
@@ -224,7 +229,18 @@ shadowPrismaModel(prisma, "mediaRequest", {
   },
 });
 shadowPrismaModel(prisma, "watchlistItem", { groupBy: async () => [] });
-shadowPrismaModel(prisma, "activeSession", { findMany: async () => [] });
+// Sessions the execute's last-moment re-check finds (titleChangedSinceConfirmation);
+// the report's own read stays empty. Each entry answers a findFirst whose
+// where it matches.
+let liveSessions: Array<(where: unknown) => boolean> = [];
+const sessionChecks: unknown[] = [];
+shadowPrismaModel(prisma, "activeSession", {
+  findMany: async () => [],
+  findFirst: async (args: { where: unknown }) => {
+    sessionChecks.push(args.where);
+    return liveSessions.some((m) => m(args.where)) ? { id: "s1" } : null;
+  },
+});
 shadowPrismaModel(prisma, "upstreamWatchEvidence", { findMany: async () => [] });
 let protections: Array<{ tmdbId: number; mediaType: string; title: string | null; reason: string | null; addedBy?: string; createdAt: Date }> = [];
 const protectionUpserts: Array<{ create: Record<string, unknown>; update: Record<string, unknown> }> = [];
@@ -233,6 +249,8 @@ const protectionUpserts: Array<{ create: Record<string, unknown>; update: Record
 let protectionsGate: Promise<void> | null = null;
 let protectionReads = 0;
 shadowPrismaModel(prisma, "cleanupProtection", {
+  findUnique: async (args: { where: { tmdbId_mediaType: { tmdbId: number; mediaType: string } } }) =>
+    protections.find((p) => p.tmdbId === args.where.tmdbId_mediaType.tmdbId && p.mediaType === args.where.tmdbId_mediaType.mediaType) ?? null,
   findMany: async (args: { where?: { tmdbId?: { in?: number[] } }; take?: number }) => {
     protectionReads++;
     const seen = protections.filter((p) => inIds(args.where, p.tmdbId)).slice(0, args.take ?? Infinity);
@@ -350,6 +368,8 @@ const deletes = () => calls.filter((c) => c.method === "DELETE");
 // protected; 300 = show on Sonarr; 400 = movie no *arr manages; 500 = movie with
 // a pending request.
 beforeEach(() => {
+  liveSessions = [];
+  sessionChecks.length = 0;
   seq = [];
   calls = [];
   afterTasks.length = 0;
@@ -624,6 +644,63 @@ test("a Radarr instance answering 200 with something that isn't a listing is unr
 });
 
 // ── 5/6: partial failure + the no-re-download stamp ─────────────────────────
+
+// The run judges once, then deletes for minutes: a title that changed after
+// the confirmation is re-checked right before its own stamp and delete.
+type SessionWhere = { OR?: Array<{ tmdbId?: number; source?: string; serverInstance?: string; sourceItemId?: { in: string[] }; sourceShowId?: { in: string[] } }> };
+const sessionFor = (test: (o: NonNullable<SessionWhere["OR"]>[number]) => boolean) => (where: unknown) => ((where as SessionWhere).OR ?? []).some(test);
+
+test("execute: a title someone started playing after the confirmation is left alone — nothing stamped or deleted, reported as changed", async () => {
+  // Planned (the report saw no session), then a session for the show appears.
+  liveSessions = [sessionFor((o) => o.tmdbId === 300)];
+  const body = await (await execute(await mintSession(), { items: [MOVIE_100, SHOW_300], confirmTargets: 3 })).json();
+  const show = body.results.find((r: { tmdbId: number }) => r.tmdbId === 300);
+  assert.equal(show.status, "failed");
+  assert.equal(show.changedSinceConfirmation, true);
+  assert.match(show.reason, /changed after you confirmed/);
+  assert.deepEqual(show.deleted, []);
+  assert.deepEqual(deletes().map((c) => c.path).sort(), ["/api/v3/movie/11", "/api/v3/movie/21"], "only the movie went");
+  assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null, "the show's request was never stamped");
+  assert.ok(!audits.some((a) => a.target === "cleanup:TV:300"), "nothing deleted, nothing audited");
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 100).status, "deleted");
+});
+
+test("execute: a session with no tmdb id still holds the title back by its library copy's key", async () => {
+  plexLib.find((r) => r.tmdbId === 300)!.plexRatingKeys = ["k300", "k300b"];
+  plexLib.find((r) => r.tmdbId === 100)!.plexRatingKey = "k100";
+  liveSessions = [sessionFor((o) => o.source === "plex" && o.serverInstance === "" && (o.sourceShowId?.in.includes("k300b") ?? false))];
+  const body = await (await execute(await mintSession(), { items: [MOVIE_100, SHOW_300], confirmTargets: 3 })).json();
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 300).changedSinceConfirmation, true);
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 100).status, "deleted");
+  // A movie is matched by its own item, a show by the show key.
+  const movieCheck = sessionChecks.find((w) => ((w as SessionWhere).OR ?? []).some((o) => o.tmdbId === 100)) as SessionWhere;
+  assert.ok(movieCheck.OR!.some((o) => o.sourceItemId?.in.includes("k100")));
+});
+
+test("execute: a title protected after the confirmation is left alone", async () => {
+  const report = protections.slice();
+  // The report's read (findMany) still sees the old list; the re-check reads the row.
+  protections.push({ tmdbId: 300, mediaType: "TV", title: "Show 300", reason: null, createdAt: new Date() });
+  const findMany = (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany;
+  (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany = async () => report;
+  try {
+    const body = await (await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 })).json();
+    assert.equal(body.results[0].changedSinceConfirmation, true);
+    assert.deepEqual(deletes(), []);
+    assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null);
+  } finally {
+    (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany = findMany;
+  }
+});
+
+test("execute: a re-check that can't be read deletes nothing (fail closed)", async () => {
+  liveSessions = [() => { throw new Error("db down"); }];
+  const body = await (await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 })).json();
+  assert.equal(body.results[0].status, "failed");
+  assert.match(body.results[0].bookkeepingError, /db down/);
+  assert.deepEqual(deletes(), []);
+  assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null);
+});
 
 test("execute: requests are stamped cleanedUpAt BEFORE the first delete, and audit lands AFTER it", async () => {
   await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 });

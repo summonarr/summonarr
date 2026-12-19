@@ -79,6 +79,11 @@ const setting = {
     }
     return { count };
   },
+  upsert: async ({ where, create, update }: { where: { key: string }; create: { value: string }; update: { value: string } }) => {
+    txOps.push(`${inTx ? "tx" : "pool"}:setting.upsert`);
+    settings.set(where.key, settings.has(where.key) ? update.value : create.value);
+    return {};
+  },
 };
 const queuedAlerts: string[] = [];
 const outbox = {
@@ -88,6 +93,14 @@ const outbox = {
   },
   deleteMany: async () => ({ count: 0 }),
 };
+// The title's advisory lock (deletion-vote-threshold.ts), recorded in order.
+const lockKeys: unknown[] = [];
+const $executeRaw = async (strings: readonly string[], ...values: unknown[]) => {
+  txOps.push(`${inTx ? "tx" : "pool"}:$executeRaw`);
+  assert.match(strings.join("?"), /pg_advisory_xact_lock\(4650, hashtext\(\?\)\)/);
+  lockKeys.push(values[0]);
+  return 1;
+};
 shadowPrismaModel(prisma, "deletionVote", deletionVote);
 shadowPrismaModel(prisma, "setting", setting);
 shadowPrismaModel(prisma, "outbox", outbox);
@@ -95,7 +108,7 @@ shadowPrismaClientMethod(prisma, "$transaction", (fn: (tx: unknown) => Promise<u
   const run = (async () => {
     inTx++;
     try {
-      return await fn({ deletionVote, setting, outbox });
+      return await fn({ deletionVote, setting, outbox, $executeRaw });
     } finally {
       inTx--;
     }
@@ -122,6 +135,7 @@ beforeEach(() => {
   queuedAlerts.length = 0;
   errors.length = 0;
   lastTx = null;
+  lockKeys.length = 0;
 });
 
 // The threshold alert already fired for the title (two votes, marker set).
@@ -130,7 +144,7 @@ function alertedTitle(): void {
     { userId: "u-req", tmdbId: 550, mediaType: "MOVIE" },
     { userId: "u-other", tmdbId: 550, mediaType: "MOVIE" },
   ];
-  settings.set(MARKER, "1");
+  settings.set(MARKER, "at:2");
 }
 
 // A vote lands again and the title is back at the threshold: the alert's
@@ -148,7 +162,9 @@ test("single request: the requester's vote and the stale threshold marker go in 
   await settled();
   assert.deepEqual(votes.map((v) => v.userId), ["u-other"]);
   assert.equal(settings.has(MARKER), false, "the marker is re-armed below the threshold");
-  assert.deepEqual(txOps, ["tx:deletionVote.deleteMany", "tx:setting.deleteMany"]);
+  // The title's lock comes after the delete and before the marker read and count.
+  assert.deepEqual(txOps, ["tx:deletionVote.deleteMany", "tx:$executeRaw", "tx:setting.deleteMany"]);
+  assert.deepEqual(lockKeys, ["550:MOVIE"]);
   assert.equal(await recrossAlerts(), true);
   assert.deepEqual(errors, []);
 });
@@ -191,7 +207,7 @@ test("bulk request: the votes and every stale threshold marker go in ONE transac
   alertedTitle();
   // A second title still well over the threshold keeps its marker.
   const otherMarker = deletionVoteMarkerKey(13, "MOVIE");
-  settings.set(otherMarker, "1");
+  settings.set(otherMarker, "2");
   votes.push(
     { userId: "u-req", tmdbId: 13, mediaType: "MOVIE" },
     { userId: "u-a", tmdbId: 13, mediaType: "MOVIE" },
@@ -204,6 +220,7 @@ test("bulk request: the votes and every stale threshold marker go in ONE transac
   assert.equal(settings.has(MARKER), false);
   assert.equal(settings.has(otherMarker), true);
   assert.ok(txOps.every((op) => op.startsWith("tx:")), txOps.join(", "));
+  assert.deepEqual(lockKeys, ["13:MOVIE", "550:MOVIE"], "every title locked, in one sorted order");
   assert.equal(await recrossAlerts(), true);
   assert.deepEqual(errors, []);
 });
@@ -214,10 +231,45 @@ test("bulk request on behalf: the filer's vote goes too, and the marker is re-ar
     { userId: "u-filer", tmdbId: 550, mediaType: "MOVIE" },
     { userId: "u-other", tmdbId: 550, mediaType: "MOVIE" },
   ];
-  settings.set(MARKER, "1");
+  settings.set(MARKER, "2");
   const ctx = { session: { user: { id: "u-filer" } }, isOnBehalf: true, targetUserId: "u-target" } as unknown as BulkCtx;
   clearRequestedDeletionVotes(ctx, [prepared(550)]);
   await settled();
   assert.deepEqual(votes.map((v) => v.userId), ["u-other"]);
   assert.equal(settings.has(MARKER), false);
+});
+
+test("threshold switched off: a title that falls below the threshold its marker fired at still loses the marker", async () => {
+  alertedTitle();
+  settings.set(DELETION_VOTE_THRESHOLD_KEY, "0");
+  clearOwnDeletionVote("u-req", 550, "MOVIE");
+  await settled();
+  assert.equal(settings.has(MARKER), false, "1 vote left, under the 2 the marker fired at");
+  // Switched back on at the same value: the next crossing alerts again.
+  settings.set(DELETION_VOTE_THRESHOLD_KEY, "2");
+  assert.equal(await recrossAlerts(), true);
+});
+
+test("a marker written under another threshold blocks nothing: the claim replaces it with the current threshold", async () => {
+  votes = [
+    { userId: "u-a", tmdbId: 550, mediaType: "MOVIE" },
+    { userId: "u-b", tmdbId: 550, mediaType: "MOVIE" },
+  ];
+  settings.set(MARKER, "at:5"); // fired at an older threshold of 5
+  assert.equal(await recrossAlerts(), true);
+  assert.equal(settings.get(MARKER), "at:2");
+  // The marker now stands for 2: another vote alerts nothing.
+  queuedAlerts.length = 0;
+  assert.equal(await recrossAlerts(), false);
+  assert.equal(settings.get(MARKER), "at:2");
+});
+
+test("a marker from before the threshold was recorded (plain \"1\") stands for the current threshold: the upgrade re-alerts nothing", async () => {
+  votes = [
+    { userId: "u-a", tmdbId: 550, mediaType: "MOVIE" },
+    { userId: "u-b", tmdbId: 550, mediaType: "MOVIE" },
+  ];
+  settings.set(MARKER, "1");
+  assert.equal(await recrossAlerts(), false, "an already-alerted title is not alerted again after the upgrade");
+  assert.equal(settings.get(MARKER), "1");
 });

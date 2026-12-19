@@ -460,6 +460,51 @@ export function chunkReadTo(chunk: ReadonlyArray<{ viewedAt: Date | null }>): Da
   return newestDate(chunk, (p) => p.viewedAt);
 }
 
+// Where a read point moves after a read that reached `readTo`. Never past
+// `now`: a play dated in the future (a client or server with its clock ahead)
+// would otherwise push the read point ahead of every real play to come, and
+// each later read, which starts at the read point minus the overlap, would skip
+// them until the clock caught up — for good, since nothing reads behind a read
+// point. A point already stored ahead of `now` is pulled back to it (or to the
+// newest real play) so a pair that hit this before heals on its next read.
+// null = leave the stored point alone.
+export function nextReadPoint(current: Date | null, readTo: Date | null, now: Date): Date | null {
+  const capped = readTo !== null && readTo.getTime() > now.getTime() ? now : readTo;
+  if (current !== null && current.getTime() > now.getTime()) return capped ?? now;
+  if (capped === null || (current !== null && capped.getTime() <= current.getTime())) return null;
+  return capped;
+}
+
+// Which library row OWNS each Jellyfin item id on one server, for marking. A
+// title's array column can carry an id another title also holds (a conflated
+// copy, a fix-match that has not settled — guardrail 37), and marking it would
+// mark the OTHER title played. An id held by one title is that title's; held
+// by several, it is the one title whose CANONICAL id it is; anything else is
+// ambiguous and owned by nobody — a missed mark beats a wrong one (19e).
+export function jellyfinIdOwners<R extends { tmdbId: number; mediaType: string; jellyfinItemId: string | null; jellyfinItemIds?: readonly string[] | null }>(
+  rows: readonly R[],
+): Map<string, R> {
+  const holders = new Map<string, Map<string, R>>();
+  for (const r of rows) {
+    const title = `${r.mediaType}:${r.tmdbId}`;
+    for (const id of [r.jellyfinItemId, ...(r.jellyfinItemIds ?? [])]) {
+      if (!id) continue;
+      let byTitle = holders.get(id);
+      if (!byTitle) holders.set(id, (byTitle = new Map()));
+      // The canonical holder's own row wins over a duplicate read of the title.
+      if (!byTitle.has(title) || r.jellyfinItemId === id) byTitle.set(title, r);
+    }
+  }
+  const owners = new Map<string, R>();
+  for (const [id, byTitle] of holders) {
+    const list = [...byTitle.values()];
+    if (list.length === 1) { owners.set(id, list[0]); continue; }
+    const canonical = list.filter((r) => r.jellyfinItemId === id);
+    if (canonical.length === 1) owners.set(id, canonical[0]);
+  }
+  return owners;
+}
+
 // ── admin page ordering ──────────────────────────────────────────────────────
 
 // A–Z ignoring case and accents, numbers in natural order ("user2" < "user10").

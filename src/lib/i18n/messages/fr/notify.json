@@ -102,6 +102,7 @@
   "notify.account.event.signed-out-all": "Tous les appareils ont été déconnectés de votre compte Summonarr, y compris celui qui l’a demandé.",
   "notify.account.event.signed-out-others": "Tous les autres appareils ont été déconnectés de votre compte Summonarr.",
   "notify.account.event.discord-linked": "Un compte Discord a été associé à votre compte Summonarr. Il peut désormais faire des demandes et signaler des problèmes en votre nom.",
+  "notify.account.event.notification-email-cleared": "L’adresse e-mail de notification de votre compte Summonarr a été supprimée : les e-mails de compte et de sécurité n’arriveront plus à cette adresse. Si ce n’était pas vous, changez votre mot de passe et déconnectez tous les appareils.",
   "notify.account.event.app-signed-in": "Une application Summonarr s’est connectée à votre compte. Appareil : {device}. Une application reste connectée jusqu’à ce qu’elle soit déconnectée.",
   "notify.account.unknownDevice": "appareil inconnu",
   "notify.account.event.sign-in-locked": "Trop de mots de passe incorrects ont été saisis pour votre compte Summonarr : la connexion par mot de passe est suspendue pendant {minutes} minutes au maximum. Quelqu'un essaie peut-être de deviner votre mot de passe.",

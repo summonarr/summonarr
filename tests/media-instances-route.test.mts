@@ -46,11 +46,32 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
+import { Client } from "pg";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-crypto at load
 process.env.NEXTAUTH_SECRET = "media-instances-route-test-secret-0123456789";
 process.env.AUTH_URL = "http://localhost:3000"; // unprefixed cookie name + trusted origin
 process.env.TRUST_PROXY = "true"; // silence rate-limit's module-load warning
+process.env.DATABASE_URL = "postgres://u:p@127.0.0.1:5432/db"; // Client.prototype is stubbed; never dialed
+
+// ── pg advisory-lock seam (a removal holds the watch-sync run's lock) ────────
+let watchSyncLockFree = true;
+const lockEvents: string[] = [];
+const pgProto = Client.prototype as unknown as {
+  connect: () => Promise<void>;
+  query: (text: string, values?: unknown[]) => Promise<{ rows: unknown[] }>;
+  end: () => Promise<void>;
+};
+pgProto.connect = async () => {};
+pgProto.query = async (text, values) => {
+  if (text.includes("pg_try_advisory_lock")) {
+    lockEvents.push(`try:${String(values?.[0])}`);
+    return { rows: [{ acquired: watchSyncLockFree }] };
+  }
+  if (text.includes("pg_advisory_unlock")) lockEvents.push("unlock");
+  return { rows: [] };
+};
+pgProto.end = async () => {};
 
 // ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
@@ -416,6 +437,8 @@ beforeEach(() => {
   failUpsertKey = null;
   onLock = null;
   grantRows = [];
+  watchSyncLockFree = true;
+  lockEvents.length = 0;
   respond = (url) => { throw new Error(`unexpected fetch ${url}`); };
 });
 
@@ -910,8 +933,8 @@ test("an untouched secret sent back as the mask sentinel is SKIPPED, not written
   const upserted = (key: string) => opsFor("setting", "upsert").filter((o) => (o.where as { key: string }).key === key);
   assert.equal(upserted("plexRemoteAdminToken").length, 0, "the mask sentinel must never reach the DB");
   assert.equal(settings.get("plexRemoteAdminToken"), "original-secret", "the stored secret survives an unedited save");
-  assert.equal(settings.get("plexRemoteServerUrl"), "http://10.0.0.5:32400", "URL/email values are trimmed");
-  assert.equal(settings.get("plexRemoteAdminEmail"), "a@b.co");
+  assert.equal(settings.get("plexRemoteServerUrl"), "http://10.0.0.5:32400", "URL values are trimmed");
+  assert.equal(settings.get("plexRemoteAdminEmail"), undefined, "a typed owner email is never stored: it follows the token");
   assert.equal(upserted("plexFreshAdminToken")[0]?.data, "brand-new-secret");
   assert.ok(
     !String(settings.get("plexFreshAdminToken")).startsWith("enc:v1:"),
@@ -1182,7 +1205,9 @@ test("the registry read that decides removals runs in the transaction, after the
   assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
 
   const lockAt = ops.findIndex((o) => o.model === "$executeRaw");
-  const readAt = ops.findIndex((o) => o.model === "setting" && o.op === "findUnique" && (o.where as { key: string }).key === "plexInstances");
+  // The save's own read (a read before the transaction only decides whether a
+  // removal takes the watch-sync lock).
+  const readAt = ops.findIndex((o) => o.txId !== null && o.model === "setting" && o.op === "findUnique" && (o.where as { key: string }).key === "plexInstances");
   const writeAt = ops.findIndex((o) => o.model === "setting" && o.op === "upsert" && (o.where as { key: string }).key === "plexInstances");
   assert.ok(lockAt >= 0 && readAt > lockAt && writeAt > readAt, "lock → registry read → registry write");
   assert.match(String((ops[lockAt].where as { sql: string }).sql), /pg_advisory_xact_lock\(2101, 3\)/, "Plex's own save lock");
@@ -1491,3 +1516,173 @@ test("GUARDRAIL 34e: removing a Jellyfin server whose Id was never stamped retir
   assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
 });
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// The owner email follows the token; the main server's token is Connect Plex's
+// ════════════════════════════════════════════════════════════════════════════
+
+test("the main Plex server's owner token or email is refused here with no write — Connect Plex owns them", async () => {
+  const admin = await mintSession("ADMIN");
+  for (const fields of [{ adminToken: "tok" }, { adminToken: MASK }, { adminEmail: "me@example.com" }]) {
+    const res = await POST(postReq({ service: "plex", instances: [{ slug: "", name: "Main", ...fields }] }, admin.header), undefined);
+    assert.equal(res.status, 400, JSON.stringify(fields));
+    assert.match(((await res.json()) as { error: string }).error, /Connect Plex/);
+  }
+  assert.equal(opsFor("setting", "upsert").length, 0);
+  // The same fields on a NAMED server, and the main server's other fields, still save.
+  respond = () => okJson({}, 401);
+  assert.equal((await POST(postReq({ service: "plex", instances: [{ slug: "", name: "Main", libraries: "1" }, { slug: "remote", name: "Remote", adminToken: "tok" }] }, admin.header), undefined)).status, 200);
+});
+
+test("a named Plex server's owner email is the written token's plex.tv owner: a typed one is ignored, a new token without an owner drops it, a kept token keeps it", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  settings.set("plexRemoteAdminToken", "old-token");
+  settings.set("plexRemoteAdminEmail", "previous-owner@example.com");
+  const save = (adminToken: string | undefined, adminEmail = "typed@example.com") =>
+    POST(postReq({ service: "plex", instances: [{ slug: "remote", name: "Remote", adminToken, adminEmail }] }, admin.header), undefined);
+
+  // A kept token (mask or omitted) keeps the stored email; the typed one is ignored.
+  assert.equal((await save(MASK)).status, 200);
+  assert.equal(settings.get("plexRemoteAdminEmail"), "previous-owner@example.com");
+  assert.equal((await save(undefined)).status, 200);
+  assert.equal(settings.get("plexRemoteAdminEmail"), "previous-owner@example.com");
+
+  // A new token: its plex.tv owner.
+  respond = (url) => url.hostname === "plex.tv" && url.pathname === "/api/v2/user"
+    ? okJson({ id: 42, email: "new-owner@example.com", username: "new" })
+    : okJson({}, 401);
+  assert.equal((await save("new-token")).status, 200);
+  assert.equal(settings.get("plexRemoteAdminEmail"), "new-owner@example.com", "derived from the token, not typed");
+
+  // A token plex.tv won't name an owner for: the previous owner is dropped.
+  respond = () => okJson({}, 401);
+  assert.equal((await save("unknown-token")).status, 200);
+  assert.equal(settings.has("plexRemoteAdminEmail"), false, "the previous owner no longer passes the sign-in allowlist");
+
+  // A cleared token: no owner either.
+  settings.set("plexRemoteAdminEmail", "stale@example.com");
+  assert.equal((await save("")).status, 200);
+  assert.equal(settings.has("plexRemoteAdminEmail"), false);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Local login off: the last sign-in server can't be taken away here
+// ════════════════════════════════════════════════════════════════════════════
+
+test("with local login off, a save that leaves no Plex or Jellyfin server to sign in with is refused and rolled back; another way in lets it through", async () => {
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  settings.set("plexKeepAdminToken", "");
+  settings.set("disableLocalLogin", "true");
+
+  // The refusal is THROWN inside the save's transaction (rolling it back on a
+  // real database — this fake applies writes as they come), after every write.
+  let threwInTx = false;
+  const realTx = fakePrisma.$transaction;
+  fakePrisma.$transaction = async (arg: unknown, opts?: { timeout?: number }) => {
+    try {
+      return await realTx(arg, opts);
+    } catch (err) {
+      threwInTx = true;
+      throw err;
+    }
+  };
+  try {
+    const refused = await POST(postReq(removeAll, admin.header), undefined);
+    assert.equal(refused.status, 400);
+    assert.match(((await refused.json()) as { error: string }).error, /before disabling local login/);
+  } finally {
+    fakePrisma.$transaction = realTx;
+  }
+  assert.ok(threwInTx, "refused by a throw out of the transaction, so its writes roll back");
+  await flush();
+  assert.equal(auditRows.length, 0, "nothing is audited as saved");
+  seedPlexRemote();
+  settings.set("plexKeepAdminToken", "");
+  // A clear of the last server's token is the same lock-out.
+  const cleared = await POST(postReq({ service: "plex", instances: [{ slug: "remote", name: "Remote", adminToken: "" }, { slug: "keep", name: "Keep" }] }, admin.header), undefined);
+  assert.equal(cleared.status, 400);
+
+  // A configured Jellyfin server still signs people in.
+  settings.set("jellyfinUrl", "http://10.0.0.6:8096");
+  settings.set("jellyfinApiKey", "jf-key");
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// A removal holds the watch-sync run's lock around its pair deletion (19e)
+// ════════════════════════════════════════════════════════════════════════════
+
+test("a removal holds the watch-sync lock around its pair deletion; a busy run is a 409 that removes nothing; a save without a removal takes no lock", async () => {
+  const { WATCH_SYNC_LOCK_ID } = await import("../src/lib/advisory-lock.ts");
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  watchSyncPairs = [{ id: "pair-1", plexUser: { source: "plex", serverInstance: "remote" }, jellyfinUser: { source: "jellyfin", serverInstance: "" } }];
+
+  watchSyncLockFree = false;
+  const busy = await POST(postReq(removeAll, admin.header), undefined);
+  assert.equal(busy.status, 409);
+  assert.equal(busy.headers.get("Retry-After"), "30");
+  assert.equal(watchSyncPairs.length, 1, "the pair is not deleted under a running sync");
+  assert.equal(opsFor("setting", "upsert").length, 0, "nothing written");
+
+  watchSyncLockFree = true;
+  lockEvents.length = 0;
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+  assert.equal(watchSyncPairs.length, 0);
+  assert.deepEqual(lockEvents, [`try:${WATCH_SYNC_LOCK_ID}`, "unlock"], "taken before the save, released after it");
+
+  lockEvents.length = 0;
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+  assert.deepEqual(lockEvents, [], "nothing to remove: no lock");
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Never-watched coverage is not inherited by a server re-registered under a slug
+// ════════════════════════════════════════════════════════════════════════════
+
+test("a removal stamps the slug's coverage reset, and the stamp survives the cleanup", async () => {
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  const before = Date.now();
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+  const stamp = settings.get("playHistoryTrackedSince:plex:remote");
+  assert.ok(stamp && Date.parse(stamp) >= before, "stamped at the removal");
+  assert.equal(settings.has("playHistoryTrackedSince:plex:keep"), false, "a kept server is not reset");
+});
+
+test("a Jellyfin slug re-addressed to another (or an unread) server resets its coverage; the same server does not", async () => {
+  const admin = await mintSession("ADMIN");
+  seedJellyfinRemote(JF_ID_A);
+  const save = (url: string, apiKey: string) =>
+    POST(postReq({ service: "jellyfin", instances: [{ slug: "remote", name: "Remote", url, apiKey }] }, admin.header), undefined);
+  const KEY = "playHistoryTrackedSince:jellyfin:remote";
+
+  jellyfinIds({ "10.0.0.19": JF_ID_A });
+  assert.equal((await save("http://10.0.0.19:8096", "new-key")).status, 200);
+  assert.equal(settings.has(KEY), false, "the same server Id: its plays are still its own");
+
+  jellyfinIds({ "10.0.0.77": JF_ID_B });
+  assert.equal((await save("http://10.0.0.77:8096", "newer-key")).status, 200);
+  assert.ok(settings.has(KEY), "another server");
+
+  settings.delete(KEY);
+  jellyfinIds({});
+  assert.equal((await save("http://10.0.0.88:8096", "newest-key")).status, 200);
+  assert.ok(settings.has(KEY), "an unread server may be another one");
+});
+
+test("a removal the transaction finds but the save did not plan (a server added meanwhile) is refused as stale, never run without the watch-sync lock", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexInstances", JSON.stringify([{ slug: "keep", name: "Keep" }]));
+  onLock = () => {
+    onLock = null;
+    settings.set("plexInstances", JSON.stringify([{ slug: "keep", name: "Keep" }, { slug: "west", name: "West" }]));
+    settings.set("plexWestAdminToken", "west-token");
+  };
+  const res = await POST(postReq(removeAll, admin.header), undefined);
+  assert.equal(res.status, 409);
+  assert.deepEqual(lockEvents, [], "no lock was planned");
+  assert.equal(settings.get("plexWestAdminToken"), "west-token", "nothing of west removed");
+});

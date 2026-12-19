@@ -52,7 +52,7 @@ test("the events route marks exactly the inbox event types `own`, from the same 
 
 test("the store decides through reloadsInbox, not an inline list that can drift", () => {
   const src = readFileSync(new URL("../src/components/notifications/notification-store.tsx", import.meta.url), "utf-8");
-  assert.match(src, /useLiveEvents\(\(event\) => \{\s*if \(reloadsInbox\(event\)\)/);
+  assert.match(src, /useLiveEvents\(\(event\) => \{\s*if \(!reloadsInbox\(event\)\) return;/);
   assert.doesNotMatch(src, /event\.type === "/, "the store filters event types inline again");
 });
 

@@ -104,7 +104,15 @@ const SWAP_B_URL = "http://203.0.113.70:32400";
 const SWAP_B_MACHINE = "machine-swap-b";
 const SWAP_B_TOKEN = "swap-b-plex-token";
 
+const LODGE_URL = "http://203.0.113.80:32400";
+const LODGE_MACHINE = "machine-lodge";
+const LODGE_TOKEN = "lodge-plex-token";
+
 type FetchCall = { url: string; headers: Headers };
+const ownerCalls: FetchCall[] = [];
+// Unscripted, plex.tv's owner read fails: the owner id is best-effort, so every
+// test above runs on the email alone, as before.
+let ownerResponder: (call: FetchCall) => Response = () => new Response("not scripted", { status: 503 });
 type Responder = () => Response | Promise<Response>;
 const identityCalls: FetchCall[] = [];
 const usersCalls: FetchCall[] = [];
@@ -162,6 +170,15 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("https://plex.tv/api/users")) {
     usersCalls.push(call);
     return usersResponder(call);
+  }
+  if (url.startsWith(`${LODGE_URL}/identity`)) {
+    identityCalls.push(call);
+    return identityJson(LODGE_MACHINE);
+  }
+  // The server owner's account, read with the instance's admin token.
+  if (url.startsWith("https://plex.tv/api/v2/user")) {
+    ownerCalls.push(call);
+    return ownerResponder(call);
   }
   throw new Error(`unexpected fetch to ${url}`);
 }) as typeof fetch;
@@ -851,4 +868,40 @@ test("confirming read: the two empty answers that shrink a set stay a retry back
   const afterBackoff = await getConfirmedPlexAllowlist(0);
   assert.equal(homeReads() - before, 2);
   assert.ok(afterBackoff && !afterBackoff.emails.has("h@example.com"), "a second empty answer, a backoff later, does");
+});
+
+test("the server owner is a member by their plex.tv account id (read from the admin token), so a changed plex.tv email can't drop them; cached per token", async () => {
+  const { getCachedPlexMembersByInstance, getPlexOwnerAccountId } = await import("../src/lib/plex-membership.ts");
+  fakeNow += 31 * MIN;
+  settings.plexInstances = registryJson("lodge");
+  settings.plexLodgeServerUrl = LODGE_URL;
+  settings.plexLodgeAdminToken = LODGE_TOKEN;
+  settings.plexLodgeAdminEmail = "old-owner@example.com"; // stale: the owner moved address
+  ownerResponder = (call) => {
+    if (call.headers.get("x-plex-token") !== LODGE_TOKEN) throw new Error("owner read with the wrong token");
+    return new Response(JSON.stringify({ id: 31337, email: "new-owner@example.com", username: "owner" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  usersResponder = (call) => {
+    if (call.headers.get("x-plex-token") === LODGE_TOKEN) {
+      return xmlResponse(usersXml([{ email: "lfriend@example.com", machine: LODGE_MACHINE }]));
+    }
+    throw new Error("unexpected plex.tv token");
+  };
+  const ownerReadsBefore = ownerCalls.length;
+
+  const members = await getCachedPlexAllowlist();
+  assert.ok(members, "a configured instance answers");
+  assert.ok(members.ids.has("31337"), "the owner's immutable account id is in the set");
+  assert.ok(members.emails.has("old-owner@example.com"), "the stored admin email still counts");
+  assert.ok(members.emails.has("lfriend@example.com"));
+  assert.ok((await getCachedPlexMembersByInstance())?.get("lodge")?.ids.has("31337"));
+  assert.equal(ownerCalls.length - ownerReadsBefore, 1);
+
+  // Cached per token: no second plex.tv read, and a never-logged token.
+  assert.equal(await getPlexOwnerAccountId(LODGE_TOKEN), "31337");
+  assert.equal(ownerCalls.length - ownerReadsBefore, 1, "the owner id is read once per token");
+  assert.ok(!warns.some((w) => w.includes(LODGE_TOKEN)), "the admin token never reaches a log line");
 });

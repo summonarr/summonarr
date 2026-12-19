@@ -67,12 +67,18 @@ shadowPrismaModel(prisma, "tmdbCache", {
   deleteMany: async () => ({ count: 0 }),
 });
 let requestRows: Array<{ tvdbId: number; tmdbId: number }> = [];
+let requestInLists: number[] = [];
 shadowPrismaModel(prisma, "mediaRequest", {
-  findMany: async (args: { where: { tvdbId: { in: number[] } } }) => requestRows.filter((r) => args.where.tvdbId.in.includes(r.tvdbId)),
+  findMany: async (args: { where: { tvdbId: { in: number[] } } }) => {
+    requestInLists.push(args.where.tvdbId.in.length);
+    const wanted = new Set(args.where.tvdbId.in);
+    return requestRows.filter((r) => wanted.has(r.tvdbId));
+  },
 });
 
 const { loadCalendar } = await import("../src/lib/arr-calendar-data.ts");
-const { resolveTvdbToTmdbCached } = await import("../src/lib/arr-id-map.ts");
+const { resolveTvdbToTmdb, resolveTvdbToTmdbCached } = await import("../src/lib/arr-id-map.ts");
+const { IN_LIST_CHUNK } = await import("../src/lib/in-list-chunks.ts");
 
 const START = "2026-10-01T00:00:00Z";
 const END = "2026-10-31T00:00:00Z";
@@ -84,6 +90,7 @@ beforeEach(() => {
   tmdbCalls = [];
   tmdbCache.clear();
   requestRows = [];
+  requestInLists = [];
   answers.clear();
   answers.set(`${RADARR}/api/v3/calendar`, () => []);
   answers.set(`${RADARR}/api/v3/queue`, emptyQueue);
@@ -111,4 +118,27 @@ test("the cached resolver remembers a request's mapping, and reads a cached 'no 
   assert.equal(tmdbCache.get("tvdb-to-tmdb:7"), JSON.stringify({ tmdbId: 70 }));
   assert.deepEqual(tmdbCalls, []);
   assert.deepEqual([...(await resolveTvdbToTmdbCached([]))], []);
+});
+
+test("a request that stored both ids outranks a cached 'no such show', and the cached null still keeps TMDB out", async () => {
+  tmdbCache.set("tvdb-to-tmdb:8", JSON.stringify({ tmdbId: null }));
+  tmdbCache.set("tvdb-to-tmdb:9", JSON.stringify({ tmdbId: null }));
+  requestRows = [{ tvdbId: 8, tmdbId: 80 }];
+  assert.deepEqual([...(await resolveTvdbToTmdbCached([8, 9]))], [[8, 80]]);
+  assert.equal(tmdbCache.get("tvdb-to-tmdb:8"), JSON.stringify({ tmdbId: 80 }), "the request's mapping replaces the cached null");
+
+  tmdbCache.set("tvdb-to-tmdb:8", JSON.stringify({ tmdbId: null }));
+  const { map, hadErrors } = await resolveTvdbToTmdb([8, 9]);
+  assert.deepEqual([...map], [[8, 80]]);
+  assert.equal(hadErrors, false);
+  assert.deepEqual(tmdbCalls, [], "a cached 'no such show' with no request is not asked again");
+});
+
+test("the requests half reads a library's worth of tvdb ids in chunks, never one oversized in-list", async () => {
+  const ids = Array.from({ length: IN_LIST_CHUNK * 2 + 5 }, (_, i) => i + 1);
+  requestRows = [{ tvdbId: ids.at(-1)!, tmdbId: 4242 }];
+  const map = await resolveTvdbToTmdbCached(ids);
+  assert.equal(map.get(ids.at(-1)!), 4242);
+  assert.equal(requestInLists.length, 3);
+  assert.ok(requestInLists.every((n) => n <= IN_LIST_CHUNK), `in-lists of ${requestInLists.join(", ")}`);
 });

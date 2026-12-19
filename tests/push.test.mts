@@ -1442,8 +1442,10 @@ test("grab-completed outcome mapping: skipped-no-subs / delivered / rejected (a 
   subRows = [iosSub("u-grab", "grab-ok", { e2e: device, user: GRAB_ADMIN })];
   assert.equal(await notifyAdminGrabCompletedPush(data), "delivered");
   assert.equal(relayCalls.at(-1)?.body.collapseId, "grab_complete");
+  // The admin issue view, where the admin who pressed Replace works the issue.
+  assert.equal(relayCalls.at(-1)?.body.payload.url, "/admin/issues?selected=iss-7");
   // No u key: grab pushes carry no media deep link — the tap target is the
-  // cleartext payload.url (/issues?selected=…) alone.
+  // cleartext payload.url (/admin/issues?selected=…) alone.
   assert.deepEqual(decryptE2e(device, relayCalls.at(-1)!.body.payload.e2e!), {
     t: "Download complete",
     b: "Dune Part Two Season 2 has finished downloading",
@@ -1493,6 +1495,16 @@ test("grab-completed: only a send worth repeating reads as failed — every devi
   const web = webSub("u-grab", "grab-web-corrupt", { user: GRAB_ADMIN });
   web.auth = "enc:v1:not-a-real-ciphertext";
   subRows = [web];
+  assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
+  assert.equal(webCalls.length, 0);
+
+  // And web keys that decrypt but are not Web Push keys (a 15-byte auth secret,
+  // an off-curve point): every attempt fails the same way, so refused.
+  const shortAuth = webSub("u-grab", "grab-web-short-auth", { user: GRAB_ADMIN });
+  shortAuth.auth = encryptToken(randomBytes(15).toString("base64url"));
+  const offCurve = webSub("u-grab", "grab-web-off-curve", { user: GRAB_ADMIN });
+  offCurve.p256dh = encryptToken(Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]).toString("base64url"));
+  subRows = [shortAuth, offCurve];
   assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
   assert.equal(webCalls.length, 0);
 });

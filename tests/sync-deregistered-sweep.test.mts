@@ -133,3 +133,34 @@ test("demote guard: an unreadable registry with no named rows does not veto", as
   const cov = await libraryCoverage(flags, { plexInstances: [{ slug: "", name: "Default", restricted: false }], jellyfinInstances: [] } as unknown as Parameters<typeof libraryCoverage>[1], registered);
   assert.equal(cov.plexUnionIncomplete, false);
 });
+
+// A server removed while the arms walked its library still contributes presence
+// to them after the sweep deleted its rows: marking off that presence would
+// claim and announce titles no registered server holds.
+function armWith(entries: Array<[number, string[]]>) {
+  const movieIds = new Map<number, unknown>();
+  const movieSlugs = new Map<number, Set<string>>();
+  for (const [tmdbId, slugs] of entries) {
+    movieIds.set(tmdbId, {});
+    movieSlugs.set(tmdbId, new Set(slugs));
+  }
+  return { movieIds, tvIds: new Map<number, unknown>(), movieSlugs, tvSlugs: new Map<number, Set<string>>(), succeeded: true };
+}
+
+test("the sweep drops a de-registered server's presence from the run's arms and names it", async () => {
+  settings.set("plexInstances", JSON.stringify([{ slug: "kept", name: "Kept" }]));
+  const plex = armWith([[1, ["gone"]], [2, ["", "gone"]], [3, ["kept"]]]);
+  const out = await sweepDeregistered({ plex });
+  assert.deepEqual(out.removedPlex, ["gone"]);
+  assert.deepEqual(out.removedJellyfin, []);
+  assert.deepEqual([...plex.movieIds.keys()].sort(), [2, 3], "a title only the removed server held is gone");
+  assert.deepEqual([...(plex.movieSlugs.get(2) ?? [])], [""], "a title another server holds keeps that server only");
+});
+
+test("an unreadable registry leaves the arms untouched", async () => {
+  settings.set("plexInstances", "{}");
+  const plex = armWith([[1, ["named"]]]);
+  const out = await sweepDeregistered({ plex });
+  assert.deepEqual(out.removedPlex, []);
+  assert.deepEqual([...plex.movieIds.keys()], [1]);
+});

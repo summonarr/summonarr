@@ -23,6 +23,8 @@
   "settings.cron.runningNamed": "{name} en cours",
   "settings.cron.skipped": "Ignoré, rien n'a été exécuté : {reason}",
   "settings.cron.skippedNoReason": "Ignoré, rien n'a été exécuté",
+  "settings.cron.degraded": "Terminé avec des échecs",
+  "settings.cron.noAnswer": "Pas de réponse : la tâche est peut-être encore en cours. Revenez plus tard.",
   "settings.cron.interval.hourly": "toutes les heures",
   "settings.cron.interval.daily": "tous les jours",
   "settings.cron.interval.weekly": "toutes les semaines",

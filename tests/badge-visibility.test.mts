@@ -2,7 +2,9 @@
 // which media-server badges (Plex / Jellyfin) a user sees. The contract:
 // admins (ADMIN superbit) and issue managers (MANAGE_ISSUES bit) see BOTH
 // badges so they have full context on any item; a regular user sees only the
-// badge for the server they authenticated with; a disabled integration hides
+// badge for the server they authenticated with, and an account with no assigned
+// server sees both (the recently-added shelf's "unpinned sees the union"); a
+// disabled integration hides
 // its badge for everyone; and no session means no badges (fail-closed).
 // The decision reads ONLY the permissions bitmask — the role string is
 // deliberately ignored (effectivePermissions is applied upstream in
@@ -11,7 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { SummonarrSession } from "../src/lib/api-auth.ts";
 import { Permission, PRESETS } from "../src/lib/permissions.ts";
-import { getBadgeVisibility } from "../src/lib/badge-visibility.ts";
+import { getBadgeVisibility, getClientBadgeVisibility } from "../src/lib/badge-visibility.ts";
 
 function makeSession(
   permissions: bigint,
@@ -46,14 +48,30 @@ test("regular Jellyfin user sees only the Jellyfin badge", () => {
   assert.deepEqual(getBadgeVisibility(session), { showPlex: false, showJellyfin: true });
 });
 
-test("regular user with no mediaServer (null/undefined) sees neither badge", () => {
+test("regular user with no mediaServer (null/undefined) sees both badges", () => {
   assert.deepEqual(getBadgeVisibility(makeSession(PRESETS.USER, null)), {
+    showPlex: true,
+    showJellyfin: true,
+  });
+  assert.deepEqual(getBadgeVisibility(makeSession(PRESETS.USER, undefined)), {
+    showPlex: true,
+    showJellyfin: true,
+  });
+});
+
+test("an unassigned account still follows the integration switches", () => {
+  assert.deepEqual(getBadgeVisibility(makeSession(PRESETS.USER, null), { plex: false, jellyfin: true }), {
+    showPlex: false,
+    showJellyfin: true,
+  });
+  assert.deepEqual(getBadgeVisibility(makeSession(PRESETS.USER, null), { plex: false, jellyfin: false }), {
     showPlex: false,
     showJellyfin: false,
   });
-  assert.deepEqual(getBadgeVisibility(makeSession(PRESETS.USER, undefined)), {
-    showPlex: false,
-    showJellyfin: false,
+  // The client twin agrees (permissions arrive as a decimal string there).
+  assert.deepEqual(getClientBadgeVisibility({ permissions: String(PRESETS.USER), mediaServer: null }, { plex: true, jellyfin: true }), {
+    showPlex: true,
+    showJellyfin: true,
   });
 });
 

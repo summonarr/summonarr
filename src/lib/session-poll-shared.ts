@@ -10,6 +10,7 @@ import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import {
   applyFinalTick,
+  preBootLastSeenAt,
   recordCompletedSession,
   resolveMediaServerUser,
   SESSION_ABSENCE_GRACE_MS,
@@ -19,8 +20,11 @@ import {
 /** One server's tick: sessions it started, updated and ended. */
 export type SyncResult = { started: number; updated: number; ended: number };
 
-/** What one session's write did. "skipped" is counted nowhere. */
-export type SessionWriteOutcome = "started" | "updated" | "ended" | "skipped";
+/**
+ * What one session's write did. "skipped" is counted nowhere; "replaced" is an
+ * item change under one key: the previous item ended AND the next one started.
+ */
+export type SessionWriteOutcome = "started" | "updated" | "ended" | "replaced" | "skipped";
 
 // Both session helpers compose an episode's display title as
 // `${show} — ${episode}` (plex.ts / jellyfin.ts). Recover the episode half by
@@ -129,6 +133,10 @@ export function tickResult(outcomes: ReadonlyArray<SessionWriteOutcome>, sweptEn
     if (o === "started") started++;
     else if (o === "updated") updated++;
     else if (o === "ended") ended++;
+    else if (o === "replaced") {
+      ended++;
+      started++;
+    }
   }
   return { started, updated, ended };
 }
@@ -298,7 +306,10 @@ export function posterOf(
 /**
  * Force-finalize a row whose playback has ended under its key (the next item
  * of an auto-play, a stalled ghost): its final tick is written as of `now`.
- * False — warned, nothing recorded — when the write fails, so the caller
+ * A row nothing has seen live since the boot re-anchor ended during the
+ * outage, not now: like the absence finalizes, it records its pre-boot
+ * lastSeenAt as the stop and gets no final tick (the gap is not playtime —
+ * guardrail 21). False — warned, nothing recorded — when the write fails, so the caller
  * skips the session and the next tick retries; the caller updates any
  * in-memory ledger only on true (guardrail 27).
  */
@@ -309,11 +320,33 @@ export async function forceFinalizeSession(
   sessionId: string,
 ): Promise<boolean> {
   try {
-    await recordCompletedSession(applyFinalTick(existing, now), { skipSSE: true, stoppedAt: now });
+    const preBoot = preBootLastSeenAt(existing);
+    await recordCompletedSession(
+      preBoot ? existing : applyFinalTick(existing, now),
+      { skipSSE: true, stoppedAt: preBoot ?? now },
+    );
     return true;
   } catch (err) {
     console.warn(`[play-history] ${label} failed for ${sessionId}:`, err);
     return false;
+  }
+}
+
+/**
+ * The outcome of a session whose previous item was just force-finalized under
+ * the same key: that item ENDED whatever happens to the next one's create, so
+ * the tick counts it (and the route fires activity:history-updated). A create
+ * that throws is warned like writeEachSession's and still reports the end.
+ */
+export async function afterItemChangeFinalize(
+  sessionId: string,
+  create: () => Promise<SessionWriteOutcome>,
+): Promise<SessionWriteOutcome> {
+  try {
+    return (await create()) === "started" ? "replaced" : "ended";
+  } catch (err) {
+    console.warn(`[play-history] session write failed for ${sessionId}:`, err);
+    return "ended";
   }
 }
 

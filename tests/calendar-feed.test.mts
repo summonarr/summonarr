@@ -334,7 +334,46 @@ const W = { from: "2026-09-01", to: "2027-10-01" };
 
 test("calendarWindow is ~30 days back to ~1 year ahead, as UTC days", () => {
   const w = events.calendarWindow(new Date("2026-10-01T23:30:00Z"));
-  assert.deepEqual(w, { from: "2026-09-01", to: "2027-10-01" });
+  assert.deepEqual(w, { from: "2026-09-01", to: "2027-10-01", today: "2026-10-01" });
+});
+
+test("the event cap keeps upcoming events first, then the newest of the look-back, sorted by date", () => {
+  // One movie per day: 30 look-back days, then far more upcoming days than the cap.
+  const day = (offset: number) => new Date(Date.UTC(2026, 9, 1) + offset * 86_400_000).toISOString().slice(0, 10);
+  const titles: { tmdbId: number; mediaType: "movie"; title: string }[] = [];
+  const movies = new Map<number, { primary: string }>();
+  const pastDays = 30;
+  const total = events.MAX_CALENDAR_EVENTS - 10 + pastDays; // 10 room for the look-back
+  for (let i = 0; i < total; i++) {
+    const id = i + 1;
+    titles.push({ tmdbId: id, mediaType: "movie", title: `M${id}` });
+    // Several a day so the window still holds them all.
+    movies.set(id, { primary: day(Math.floor((i - pastDays) / 10)) });
+  }
+  const w = { from: day(-30), to: day(365), today: day(0) };
+  const out = events.buildCalendarEvents(titles, { movies, tv: new Map(), episodes: new Map() }, w, null);
+  assert.equal(out.length, events.MAX_CALENDAR_EVENTS);
+  const upcoming = out.filter((e) => e.date >= w.today);
+  const past = out.filter((e) => e.date < w.today);
+  assert.equal(upcoming.length, events.MAX_CALENDAR_EVENTS - 10, "every upcoming event is kept");
+  assert.equal(past.length, 10, "only the room left goes to the look-back");
+  // The look-back that is kept is the newest of it.
+  assert.ok(past.every((e) => e.date === day(-1)), "the newest past events fill the room");
+  const dates = out.map((e) => e.date);
+  assert.deepEqual(dates, [...dates].sort(), "output is sorted by date");
+
+  // More upcoming events than the cap: no look-back at all, nearest upcoming kept.
+  const many = new Map<number, { primary: string }>();
+  const manyTitles: typeof titles = [];
+  for (let i = 0; i < events.MAX_CALENDAR_EVENTS + 50; i++) {
+    manyTitles.push({ tmdbId: i + 1, mediaType: "movie", title: `N${i}` });
+    many.set(i + 1, { primary: i < 5 ? day(-2) : day(Math.floor(i / 10)) });
+  }
+  const capped = events.buildCalendarEvents(manyTitles, { movies: many, tv: new Map(), episodes: new Map() }, w, null);
+  assert.equal(capped.length, events.MAX_CALENDAR_EVENTS);
+  assert.ok(capped.every((e) => e.date >= w.today), "upcoming events outrank the look-back");
+  const furthest = day(Math.floor((events.MAX_CALENDAR_EVENTS + 49) / 10));
+  assert.ok(!capped.some((e) => e.date === furthest), "the cap drops the furthest upcoming events, never the nearest");
 });
 
 test("movie: theatrical/digital/physical each become an event, only inside the window", () => {

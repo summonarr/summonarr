@@ -1497,6 +1497,51 @@ test("a token change restarts the stream with the new token and never reconnects
   assert.equal(reanchorCalls().length, 1, "guardrail 21: the config-change reconnect must not re-run the boot re-anchor either");
 });
 
+test("an unchanged bootstrap failure warns once across reconnects (guardrail 7b); a successful bootstrap re-arms it", async () => {
+  const bootstrapWarns = () => warns.filter((w) => w.includes("bootstrap reconcile failed")).length;
+  // Each token change restarts the stream at once (no backoff wait) and re-runs the bootstrap.
+  const reconnectWith = async (token: string) => {
+    const before = sessionFetches().length;
+    const old = currentStream();
+    plexAdminToken = token;
+    await reconcilePlexEventStream();
+    await waitFor(() => sessionFetches().length === before + 1, `the bootstrap snapshot for ${token}`);
+    await drain(30);
+    old.end(); // the old loop sees it no longer owns the stream after its backoff and exits
+  };
+  const start = bootstrapWarns();
+  try {
+    plexSnapshotStatus = 500;
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 1, "the first failure warns");
+    await reconnectWith(TOKEN2);
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 1, "the same failure on later reconnects is not repeated");
+
+    plexSnapshotStatus = 200;
+    await reconnectWith(TOKEN2);
+    plexSnapshotStatus = 500;
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 2, "a failure after a successful bootstrap warns again");
+  } finally {
+    plexSnapshotStatus = 200;
+  }
+  await reconnectWith(TOKEN2);
+  await sleepMs(1_300); // let the superseded loops wake from their 1s backoff and exit
+  await drain(20);
+});
+
+// The persistent-outage warn only fires once the backoff has reached its 60s
+// ceiling, which is too slow to drive on the real clock this suite reconnects
+// on — so its routing through warnOnChange is pinned on the source.
+test("the persistent-outage warn goes through warnOnChange and is re-armed once a stream connects (guardrail 7b)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../src/lib/plex-events.ts", import.meta.url), "utf8");
+  assert.ok(!/console\.warn\([^)]*connection failing repeatedly/.test(src), "no bare console.warn for the repeated-failure line");
+  assert.match(src, /warnOnChange\(this\.connectionWarnKey\(\), msg, `\[plex-events\] \$\{this\.label\(\)\} connection failing repeatedly/);
+  assert.match(src, /connectedAt = Date\.now\(\);\s*forgetWarnOnChange\(this\.connectionWarnKey\(\)\);/, "an established stream forgets the outage");
+});
+
 test("removing the Plex config stops the loop for good, with no crash and no console.error anywhere", async () => {
   plexServerUrl = null;
   plexAdminToken = null;

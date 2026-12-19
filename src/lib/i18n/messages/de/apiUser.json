@@ -116,6 +116,7 @@
   "apiUser.push.endpointUnrecognized": "Der Push-Endpunkt stammt nicht von einem bekannten Push-Dienst",
   "apiUser.push.fieldsRequired": "endpoint, keys.p256dh und keys.auth sind erforderlich",
   "apiUser.push.fieldsTooLong": "Felder des Push-Abonnements überschreiten die maximale Länge",
+  "apiUser.push.keysInvalid": "Die Schlüssel des Push-Abonnements sind keine gültigen Web-Push-Schlüssel",
   "apiUser.push.idOrEndpointRequired": "id oder endpoint ist erforderlich",
   "apiUser.push.noSubscription": "Für Ihr Konto wurde kein Push-Abonnement gefunden – registrieren Sie zuerst die App oder abonnieren Sie in einem Browser.",
   "apiUser.push.subscriptionRemoved": "Die Push-Registrierung dieses Geräts wurde entfernt. Aktiviere die Benachrichtigungen erneut, um sie zu nutzen.",

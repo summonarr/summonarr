@@ -1294,9 +1294,10 @@ export async function getMdblistTopRated(
  */
 export async function getMdblistTopRatedWithStatus(
   mediaType: "movie" | "tv",
+  opts: MdblistCallOptions = {},
 ): Promise<{ items: TmdbMedia[]; complete: boolean }> {
   try {
-    return await loadMdblistTopRated(mediaType, 5, {});
+    return await loadMdblistTopRated(mediaType, 5, opts);
   } catch (err) {
     console.error(`[mdblist] top-rated ${mediaType} failed:`, err instanceof Error ? err.message : err);
     return { items: [], complete: false };

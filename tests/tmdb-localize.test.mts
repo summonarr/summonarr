@@ -665,3 +665,43 @@ test("createInFlightLimiter reports how many callers are parked", async () => {
   await Promise.all([a, b, c]);
   assert.equal(limiter.waiting(), 0);
 });
+
+test("a collection name or biography in a failure backoff is not fetched again: the next views show English at once", async () => {
+  respond = () => json({ status_message: "busy" }, 503);
+  assert.equal(await localizedCollectionName(8800, "The Collection", "de"), "The Collection");
+  assert.equal(await localizedBiography(9800, "de"), null);
+  const afterFirst = fetched.length;
+  assert.ok(afterFirst > 0);
+  assert.equal(await localizedCollectionName(8800, "The Collection", "de"), "The Collection");
+  assert.equal(await localizedBiography(9800, "de"), null);
+  assert.equal(fetched.length, afterFirst, "no refetch inside the backoff");
+});
+
+test("a localized season goes through the overlay's rails: concurrent views share one fetch, and a failure backs off", async () => {
+  const englishSeason = [
+    { episodeNumber: 1, seasonNumber: 1, name: "Pilot", overview: "English one", airDate: null, stillPath: null, runtime: 40, voteAverage: 8 },
+  ];
+  seed("tv:41:season:1", englishSeason);
+  const gate = deferred<void>();
+  respond = async () => {
+    await gate.promise;
+    return json({ episodes: [{ episode_number: 1, name: "Pilotfolge", overview: "Deutsch eins" }] });
+  };
+  const views = [getTVSeasonEpisodesLocalized(41, 1, "de-DE"), getTVSeasonEpisodesLocalized(41, 1, "de-DE")];
+  for (let i = 0; i < 50 && fetched.length === 0; i++) await new Promise((r) => setImmediate(r));
+  gate.resolve();
+  const out = await Promise.all(views);
+  assert.equal(fetched.length, 1, "one fetch for both views");
+  assert.deepEqual(out.map((o) => o.episodes[0].name), ["Pilotfolge", "Pilotfolge"]);
+
+  seed("tv:42:season:1", englishSeason);
+  respond = () => json({ status_message: "busy" }, 503);
+  fetched.length = 0;
+  const failed = await getTVSeasonEpisodesLocalized(42, 1, "de-DE");
+  assert.equal(failed.episodes[0].name, "Pilot", "a failed translation never fails the season");
+  const afterFirst = fetched.length;
+  assert.ok(afterFirst > 0);
+  const again = await getTVSeasonEpisodesLocalized(42, 1, "de-DE");
+  assert.equal(again.episodes[0].name, "Pilot");
+  assert.equal(fetched.length, afterFirst, "no refetch inside the backoff");
+});

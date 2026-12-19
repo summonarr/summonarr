@@ -129,6 +129,12 @@ const { arrSettingKey } = await import("../src/lib/arr-instances.ts");
 const { encryptToken } = await import("../src/lib/token-crypto.ts");
 const { POST: radarrPOST } = await import("../src/app/api/webhooks/radarr/route.ts");
 const { POST: sonarrPOST } = await import("../src/app/api/webhooks/sonarr/route.ts");
+const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+// The live request lists' feed: every request:updated a handler emitted.
+const requestSse: string[] = [];
+sseEmitter.on("event", (e: { type: string; requestId?: string; status?: string; userId?: string }) => {
+  if (e.type === "request:updated") requestSse.push(`${e.requestId}:${e.status}:${e.userId}`);
+});
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const { _resetArrHealthDedupeForTests } = await import("../src/lib/arr-health-notify.ts");
 
@@ -351,6 +357,19 @@ const mediaRequestStub = {
       count++;
     }
     return { count };
+  },
+  // The Download flips: the same write, answered with the rows that moved so
+  // exactly those are announced on the live request lists.
+  updateManyAndReturn: async (args: UpdateManyCall) => {
+    requestUpdateManyCalls.push(args);
+    const moved: Array<{ id: string; requestedBy: string }> = [];
+    for (const row of requests) {
+      if (!rowMatches(row as unknown as Record<string, unknown>, args.where)) continue;
+      Object.assign(row, args.data);
+      const r = row as unknown as { id: string; requestedBy: string };
+      moved.push({ id: r.id, requestedBy: r.requestedBy });
+    }
+    return moved;
   },
   findFirst: async (args: { where: Record<string, unknown> }) => {
     const hit = requests.find((r) => rowMatches(r as unknown as Record<string, unknown>, args.where));
@@ -580,6 +599,14 @@ const txDelegates = {
   },
   mediaRequest: mediaRequestStub,
   issueGrab: issueGrabStub,
+  // The claim re-reads its issue's status in the claim's transaction: a seeded
+  // grab carries it as issueStatus.
+  issue: {
+    findUnique: async (args: { where: { id: string } }) => {
+      const g = grabs.find((x) => x.issueId === args.where.id);
+      return g ? { status: g.issueStatus ?? "OPEN" } : null;
+    },
+  },
   outbox: outboxStub,
   radarrWantedItem: radarrWantedStub,
   radarrAvailableItem: radarrAvailableStub,
@@ -757,6 +784,7 @@ function honourAgentUrl(): void {
 }
 
 beforeEach(() => {
+  requestSse.length = 0;
   warns.length = 0;
   errors.length = 0;
   fetchCalls.length = 0;
@@ -1104,6 +1132,11 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   }
   assert.equal(pending.status, "PENDING", "only APPROVED requests flip on a Download");
   assert.equal(declined.status, "DECLINED");
+  assert.deepEqual(
+    requestSse.sort(),
+    [`${fresh.id}:AVAILABLE:user-1`, `${rePush.id}:AVAILABLE:user-1`].sort(),
+    "the live request lists hear exactly the rows that flipped",
+  );
 
   // Instance-scoped where-shapes, under the Radarr advisory lock (1001, 1).
   assert.ok(executeRawCalls.some((sql) => sql.includes("pg_advisory_xact_lock(1001, 1)")));
@@ -1576,6 +1609,28 @@ test("an unverified grab is returned for ONE later attempt, which claims it once
   assert.equal(grabUpdateManyCalls.length, 1);
 });
 
+test("a grab whose issue was RESOLVED while it waited for the later attempt is claimed but owes nothing: no push, no emit", async () => {
+  const { claimCompletedGrabs, retryUnverifiedGrabs } = await import("../src/lib/arr-webhook.ts");
+  const grab = { ...seedGrab({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" }), tmdbId: 603 };
+  agentRows.push(agentRow("arr.grab_completed"));
+  honourAgentUrl();
+  settings.set(arrSettingKey("radarr", "", "Url"), RADARR_DEFAULT_URL);
+  settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
+  const unverified = await claimCompletedGrabs([grab as never], "radarr", { arrInstance: "" });
+  assert.deepEqual(unverified.map((g) => g.id), [grab.id]);
+
+  // An admin resolves the issue before the deferred attempt runs.
+  grabs[0].issueStatus = "RESOLVED";
+  scriptRadarr(603, FILE_AFTER_GRAB);
+  const warnsBefore = warns.length;
+  await retryUnverifiedGrabs(unverified, "radarr", { arrInstance: "" });
+  await drainMicrotasks();
+  assert.ok((grabs[0].notifiedAt as Date | null) instanceof Date, "claimed, so no later delivery re-asks about it");
+  assert.equal(outboxRows.size, 0, "no push is queued for a resolved issue");
+  assert.ok(!warns.slice(warnsBefore).some((w) => w.includes("grab push") || w.includes("grab notification")), "and none is sent");
+  assert.equal(agentPosts().length, 0, "nor announced to the agents");
+});
+
 test("grab confirmation is bounded and instance-scoped: a file row past the read cap confirms nothing, and a sibling instance's grab is refuted without a call", async () => {
   const { confirmDeliveredGrabs, MAX_CONFIRM_ROWS } = await import("../src/lib/arr-grab-confirm.ts");
   const grab = { ...seedGrab({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" }), tmdbId: 603 };
@@ -1918,6 +1973,7 @@ test("sonarr Download by tmdbId: instance-scoped flip + wanted eviction + tvdbId
   assert.ok(animeRow.availableAt instanceof Date);
   assert.equal(animeRow.pendingNotifyAt, null);
   assert.equal(defaultRow.status, "APPROVED", "an anime webhook must never flip a default-instance request");
+  assert.deepEqual(requestSse, [`${animeRow.id}:AVAILABLE:user-1`], "the live request lists hear exactly the row that flipped");
 
   // Wanted eviction scoped to the firing instance, under the Sonarr lock (1001, 2).
   assert.deepEqual(sonarrWantedDeletes, [{ tmdbId: 888, arrInstance: "anime" }]);
@@ -1963,6 +2019,7 @@ test("sonarr Download by tvdbId only: the request is matched via tvdbId and the 
   assert.deepEqual(body, { ok: true, marked: 1 });
   assert.equal(defaultRow.status, "AVAILABLE");
   assert.equal(animeRow.status, "APPROVED", "the tvdb path is arrInstance-scoped too");
+  assert.deepEqual(requestSse, [`${defaultRow.id}:AVAILABLE:user-1`], "the tvdb path announces exactly the row that flipped");
   // No tmdbId in the payload ⇒ no lookup round-trip; just the filtered library read.
   assert.equal(fetchCalls.length, 1);
   assert.ok(fetchCalls[0].url.startsWith(`${SONARR_DEFAULT_URL}/api/v3/series?tvdbId=5555`));

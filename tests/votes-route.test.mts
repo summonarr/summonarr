@@ -10,24 +10,25 @@
 // hit a unique-key error. In Postgres that error aborts the whole transaction
 // (there is no SAVEPOINT at the top level), so the vote was silently ROLLED
 // BACK while the route still answered 201. The fix moved the gate OUT of the
-// vote's write and made it an idempotent createMany({skipDuplicates:true}).
+// vote's write; the claim is now an upsert under the title's advisory lock.
 // This file pins that fix:
 //   - the vote insert is one standalone create, never inside a transaction.
 //     The only transaction on the POST path is the claim's own, AFTER the vote
 //     committed: the claim and the outbox row that owes the alert (outbox.ts),
 //     neither of which can raise a duplicate-key error;
 //   - the threshold gate runs only AFTER the vote create and cannot undo it:
-//     when createMany reports count 0 (someone else already claimed the key)
+//     when a marker for the current threshold stands (someone else already claimed it)
 //     the response is STILL 201 with the created vote row;
-//   - only the single claim winner (count === 1, and a recount still at or
+//   - only the single claim winner (no marker for this threshold under the lock, and a recount still at or
 //     above the threshold) queues the admin notification via after(); losers,
 //     votes below the threshold, and a recount that dropped (an admin dismissed
 //     the votes meanwhile) queue nothing;
 //   - a duplicate vote's P2002 (Prisma's "unique constraint" error) comes out
 //     of the create and becomes 409 "Already voted" — never a 500 or a fake 201;
 //   - DELETE clears the one-shot claim key INSIDE its transaction when the
-//     tally drops below the threshold, and leaves it alone when the tally stays
-//     at/above it (or no threshold is configured).
+//     tally drops below the threshold (or the one its marker fired at), counting
+//     only under the title's advisory lock, and leaves it alone when the tally
+//     stays at/above it (or no marker stands).
 // Also covered: auth (401 before any business read), the feature-flag and
 // maintenance gates, the per-user rate limit, guardrail-30 body caps, field
 // validation, the request-token check, TMDB verification failure, the
@@ -202,7 +203,7 @@ const COOKIE = getSessionCookieName();
 // ── business-model stubs ────────────────────────────────────────────────────
 const settings = new Map<string, string>();
 let claimThrows = false; // the claim write fails (a transient DB error after the vote committed)
-let claimCount = 1; // setting.createMany({skipDuplicates}) result — 1 ⇒ this caller won the one-shot claim
+let onLock: (() => void) | null = null; // runs when a transaction takes the title's advisory lock
 const settingModel = {
   findUnique: async (args: { where: { key: string } }) => {
     rec("setting.findUnique", args);
@@ -211,6 +212,7 @@ const settingModel = {
   },
   upsert: async (args: { where: { key: string }; create: { key: string; value: string }; update: { value: string } }) => {
     rec("setting.upsert", args);
+    if (claimThrows && args.where.key.startsWith("deletionVoteNotified:")) throw new Error("claim write failed");
     settings.set(args.where.key, args.create.value);
     return { key: args.where.key, value: args.create.value };
   },
@@ -226,8 +228,7 @@ const settingModel = {
   },
   createMany: async (args: { data: { key: string; value: string }[]; skipDuplicates?: boolean }) => {
     rec("setting.createMany", args);
-    if (claimThrows) throw new Error("claim write failed");
-    return { count: claimCount };
+    return { count: 0 };
   },
   deleteMany: async (args: { where: { key: string | { in: string[] } } }) => {
     rec("setting.deleteMany", args);
@@ -360,7 +361,16 @@ shadowPrismaModel(prisma, "pushSubscription", {
 
 // $transaction recording stub. Callback form: ops inside it are marked inTx.
 // Array form (what PATCH dismiss uses): just awaits the already-started calls.
-const txObj = { deletionVote: deletionVoteModel, setting: settingModel, outbox: outboxModel };
+const txObj = {
+  deletionVote: deletionVoteModel,
+  setting: settingModel,
+  outbox: outboxModel,
+  $executeRaw: async (strings: readonly string[], ...values: unknown[]) => {
+    rec("$executeRaw", { sql: strings.join("?"), values });
+    onLock?.();
+    return 1;
+  },
+};
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   txCalls++;
   if (Array.isArray(arg)) return Promise.all(arg);
@@ -464,7 +474,7 @@ beforeEach(() => {
   warns.length = 0;
   errors.length = 0;
   settings.clear();
-  claimCount = 1;
+  onLock = null;
   claimThrows = false;
   voteCreateImpl = async (args) => ({ id: `vote-${++voteSeq}`, createdAt: new Date(), ...args.data });
   voteCounts = [];
@@ -726,10 +736,9 @@ test("a duplicate vote's P2002 propagates from the bare create and maps to 409 '
   assert.equal(afterTasks.length, 0);
 });
 
-test("threshold WINNER: the gate runs strictly AFTER the create, claims via createMany(skipDuplicates), recounts, and enqueues exactly one notify task that completes offline", async () => {
+test("threshold WINNER: the gate runs strictly AFTER the create, claims under the title's lock with the threshold in the marker, recounts, and enqueues exactly one notify task that completes offline", async () => {
   settings.set("deletionVoteThreshold", "5");
-  voteCounts = [5, 5]; // count at threshold, recount confirms
-  claimCount = 1; // this caller wins the one-shot claim
+  voteCounts = [5, 5, 5]; // count at threshold, the locked count, the recount
   const { userId, token } = await mintSession();
 
   const res = await post(token, voteBody(userId));
@@ -743,13 +752,18 @@ test("threshold WINNER: the gate runs strictly AFTER the create, claims via crea
     "setting.findUnique", // deletionVoteThreshold read
     "deletionVote.count",
     "setting.findUnique", // already-alerted check
-    "setting.createMany", // the idempotent one-shot claim…
+    "$executeRaw", // the title's lock…
+    "deletionVote.count", // …the count under it…
+    "setting.findUnique", // …the marker under it…
+    "setting.upsert", // …the claim…
     "outbox.upsert", // …and the alert it owes, in the claim's transaction
-    "deletionVote.count", // the dismiss-race recount, only after winning
+    "deletionVote.count", // the wipe-race recount, only after winning
   ]);
-  // The claim's transaction holds exactly the claim and its queued alert: two
-  // statements that cannot raise a duplicate-key error (skipDuplicates, upsert).
-  assert.deepEqual(ops.filter((o) => o.inTx).map((o) => o.op), ["setting.createMany", "outbox.upsert"]);
+  // The claim's transaction: lock, count, marker read, and two writes that
+  // cannot raise a duplicate-key error (both upserts).
+  assert.deepEqual(ops.filter((o) => o.inTx).map((o) => o.op), ["$executeRaw", "deletionVote.count", "setting.findUnique", "setting.upsert", "outbox.upsert"]);
+  assert.deepEqual(opsOf("$executeRaw")[0].args, { sql: "SELECT pg_advisory_xact_lock(4650, hashtext(?))", values: ["603:MOVIE"] });
+  assert.equal(opsOf("setting.createMany").length, 0);
   assert.equal(txCalls, 1);
   const queued = outboxRows.get(VOTE_ALERT_KEY);
   assert.deepEqual(
@@ -758,12 +772,12 @@ test("threshold WINNER: the gate runs strictly AFTER the create, claims via crea
     "the alert is owed from the moment the claim commits",
   );
 
-  const claim = opsOf("setting.createMany")[0].args as {
-    data: { key: string; value: string }[];
-    skipDuplicates?: boolean;
-  };
-  assert.deepEqual(claim.data, [{ key: "deletionVoteNotified:603:MOVIE", value: "1" }]);
-  assert.equal(claim.skipDuplicates, true, "the claim must be skipDuplicates — a bare create would throw");
+  const claim = opsOf("setting.upsert").find((o) => (o.args as { where: { key: string } }).where.key.startsWith("deletionVoteNotified:"))!.args;
+  assert.deepEqual(claim, {
+    where: { key: "deletionVoteNotified:603:MOVIE" },
+    create: { key: "deletionVoteNotified:603:MOVIE", value: "at:5" },
+    update: { value: "at:5" },
+  }, "the marker records the threshold it fired at");
 
   // Exactly one notify fan-out enqueued via after(); running it must
   // short-circuit every channel (nothing configured) without touching the wire.
@@ -775,11 +789,30 @@ test("threshold WINNER: the gate runs strictly AFTER the create, claims via crea
   assert.equal(outboxRows.has(VOTE_ALERT_KEY), false, "a delivered alert is no longer owed");
 });
 
+test("a marker written under ANOTHER threshold is no claim: the title alerts again and the marker is rewritten for the current one", async () => {
+  settings.set("deletionVoteThreshold", "5");
+  settings.set("deletionVoteNotified:603:MOVIE", "at:3"); // fired when the threshold was 3
+  voteCounts = [5, 5, 5];
+  const { userId, token } = await mintSession();
+  assert.equal((await post(token, voteBody(userId))).status, 201);
+  assert.equal(settings.get("deletionVoteNotified:603:MOVIE"), "at:5");
+  assert.equal(afterTasks.length, 1, "the new threshold's alert fires");
+
+  // Now it stands for 5: the next vote claims nothing.
+  ops.length = 0;
+  afterTasks.length = 0;
+  voteCounts = [6];
+  const b = await mintSession();
+  assert.equal((await post(b.token, voteBody(b.userId))).status, 201);
+  assert.equal(txCalls, 1, "no second claim transaction");
+  assert.equal(opsOf("setting.upsert").length, 0);
+  assert.equal(afterTasks.length, 0);
+});
+
 test("a crash between the claim and the send leaves the alert queued; the drain's half sends it only while it is still owed", async () => {
   const { deliverQueuedVoteAlert } = await import("../src/lib/deletion-vote-threshold.ts");
   settings.set("deletionVoteThreshold", "5");
-  voteCounts = [5, 5];
-  claimCount = 1;
+  voteCounts = [5, 5, 5];
   const { userId, token } = await mintSession();
   assert.equal((await post(token, voteBody(userId))).status, 201);
   // The process dies before after() runs: the row stays.
@@ -788,7 +821,7 @@ test("a crash between the claim and the send leaves the alert queued; the drain'
   const requeue = () => outboxRows.set(VOTE_ALERT_KEY, { kind: "vote.threshold", channel: "all", userId: null, payload: queued });
 
   // Still claimed and still over the threshold: sent, and the row goes.
-  settings.set("deletionVoteNotified:603:MOVIE", "1");
+  settings.set("deletionVoteNotified:603:MOVIE", "at:5");
   voteCounts = [6];
   assert.equal(await deliverQueuedVoteAlert(queued), true);
   assert.equal(outboxRows.has(VOTE_ALERT_KEY), false);
@@ -810,17 +843,27 @@ test("a crash between the claim and the send leaves the alert queued; the drain'
   assert.equal(opsOf("setting.createMany").length, 0);
   assert.equal(outboxRows.has(VOTE_ALERT_KEY), false);
 
+  // The threshold changed since: the marker stands for the old one, so the
+  // alert it queued is not owed — dropped without counting.
+  requeue();
+  settings.set("deletionVoteNotified:603:MOVIE", "at:5");
+  settings.set("deletionVoteThreshold", "8");
+  ops.length = 0;
+  voteCounts = [9];
+  assert.equal(await deliverQueuedVoteAlert(queued), false);
+  assert.equal(opsOf("deletionVote.count").length, 0);
+
   // The threshold was switched off since.
   requeue();
-  settings.set("deletionVoteNotified:603:MOVIE", "1");
   settings.delete("deletionVoteThreshold");
   assert.equal(await deliverQueuedVoteAlert(queued), false);
 });
 
-test("threshold LOSER (claim count 0 — another caller won): the vote STILL commits behind 201 and nothing is notified — the exact silent-rollback bug guardrail 23 documents", async () => {
+test("threshold LOSER (another caller claimed while this one waited on the lock): the vote STILL commits behind 201 and nothing is notified — the exact silent-rollback bug guardrail 23 documents", async () => {
   settings.set("deletionVoteThreshold", "5");
-  voteCounts = [5];
-  claimCount = 0; // the claim key already exists — the historic P2002-in-tx trigger
+  voteCounts = [5, 5];
+  // The winner commits its marker while this caller waits on the title's lock.
+  onLock = () => { settings.set("deletionVoteNotified:603:MOVIE", "at:5"); };
   const { userId, token } = await mintSession();
 
   const res = await post(token, voteBody(userId));
@@ -830,14 +873,25 @@ test("threshold LOSER (claim count 0 — another caller won): the vote STILL com
 
   assert.equal(opsOf("deletionVote.create").length, 1, "the vote insert happened and nothing rolled it back");
   assert.equal(opsOf("deletionVote.create")[0].inTx, false, "the vote is in no tx whose abort could discard it");
+  assert.equal(opsOf("setting.upsert").length, 0, "a loser writes no marker");
   assert.equal(opsOf("outbox.upsert").length, 0, "a loser queues nothing");
-  assert.equal(opsOf("deletionVote.count").length, 1, "losers must not recount");
+  assert.equal(opsOf("deletionVote.count").length, 2, "losers must not recount");
   assert.equal(afterTasks.length, 0, "only the single claim winner notifies");
+});
+
+test("a marker standing for the current threshold stops a later vote before any transaction", async () => {
+  settings.set("deletionVoteThreshold", "5");
+  settings.set("deletionVoteNotified:603:MOVIE", "at:5");
+  voteCounts = [7];
+  const { userId, token } = await mintSession();
+  assert.equal((await post(token, voteBody(userId))).status, 201);
+  assert.equal(txCalls, 0);
+  assert.equal(afterTasks.length, 0);
 });
 
 test("a failing threshold alert never turns the committed vote into a 500", async () => {
   settings.set("deletionVoteThreshold", "5");
-  voteCounts = [5];
+  voteCounts = [5, 5];
   claimThrows = true;
   const { userId, token } = await mintSession();
 
@@ -854,19 +908,27 @@ test("the gate stays quiet below the threshold, and the winner's recount suppres
   const a = await mintSession();
   const below = await post(a.token, voteBody(a.userId));
   assert.equal(below.status, 201);
-  assert.equal(opsOf("setting.createMany").length, 0);
+  assert.equal(opsOf("setting.upsert").length, 0);
   assert.equal(afterTasks.length, 0);
 
-  // Winner whose RECOUNT dropped below threshold (an admin dismiss raced the
-  // claim): claim key created, but no alert for a title whose votes were wiped.
+  // Below threshold once the lock is held (an un-vote or dismiss got there
+  // first): nothing claimed.
   ops.length = 0;
   voteCounts = [5, 4];
-  claimCount = 1;
+  const c = await mintSession();
+  assert.equal((await post(c.token, voteBody(c.userId))).status, 201);
+  assert.equal(opsOf("setting.upsert").length, 0, "the locked count decides");
+  assert.equal(afterTasks.length, 0);
+
+  // Winner whose RECOUNT dropped below threshold (a "now available" wipe raced
+  // the claim): claim key created, but no alert for a title whose votes were wiped.
+  ops.length = 0;
+  voteCounts = [5, 5, 4];
   const b = await mintSession();
   const raced = await post(b.token, voteBody(b.userId));
   assert.equal(raced.status, 201);
-  assert.equal(opsOf("setting.createMany").length, 1, "the claim itself was won");
-  assert.equal(opsOf("deletionVote.count").length, 2, "the recount ran");
+  assert.equal(opsOf("setting.upsert").length, 1, "the claim itself was won");
+  assert.equal(opsOf("deletionVote.count").length, 3, "the recount ran");
   assert.equal(afterTasks.length, 0, "a recount below threshold must not alert");
   assert.equal(outboxRows.has(VOTE_ALERT_KEY), false, "the alert the claim queued is taken back with the claim");
   assert.deepEqual(
@@ -913,8 +975,9 @@ test("DELETE is rate-limited per user like every sibling mutation: the 61st un-v
   assert.equal((await del(other.token, "603", "MOVIE")).status, 404);
 });
 
-test("DELETE re-arms the one-shot notify gate INSIDE its tx when the tally drops below threshold", async () => {
+test("DELETE re-arms the one-shot notify gate INSIDE its tx when the tally drops below threshold, counting only under the title's lock", async () => {
   settings.set("deletionVoteThreshold", "2");
+  settings.set("deletionVoteNotified:603:MOVIE", "at:2");
   voteDeleteCount = 1;
   voteCounts = [1]; // remaining after removal < threshold
   const { userId, token } = await mintSession();
@@ -930,6 +993,11 @@ test("DELETE re-arms the one-shot notify gate INSIDE its tx when the tally drops
     mediaType: "MOVIE",
     userId,
   });
+  // Delete, THEN the lock, THEN the count: two concurrent un-votes are
+  // decided one after the other, the second counting with the first committed.
+  const txOps = ops.filter((o) => o.inTx).map((o) => o.op);
+  assert.deepEqual(txOps, ["deletionVote.deleteMany", "$executeRaw", "setting.findUnique", "setting.findUnique", "deletionVote.count", "setting.deleteMany"]);
+  assert.deepEqual(opsOf("$executeRaw")[0].args, { sql: "SELECT pg_advisory_xact_lock(4650, hashtext(?))", values: ["603:MOVIE"] });
   const rearm = opsOf("setting.deleteMany");
   assert.equal(rearm.length, 1, "the claim key must be cleared so a future re-crossing can alert again");
   assert.equal(rearm[0].inTx, true, "the re-arm must be atomic with the vote removal");
@@ -938,8 +1006,9 @@ test("DELETE re-arms the one-shot notify gate INSIDE its tx when the tally drops
   });
 });
 
-test("DELETE leaves the claim key alone when the tally stays at/above threshold, and skips the recount entirely with no threshold configured", async () => {
+test("DELETE leaves the claim key alone when the tally stays at/above threshold, and counts nothing when no marker stands", async () => {
   settings.set("deletionVoteThreshold", "2");
+  settings.set("deletionVoteNotified:603:MOVIE", "at:2");
   voteCounts = [2]; // still at threshold after removal
   const a = await mintSession();
   const still = await del(a.token, "603", "MOVIE");
@@ -947,12 +1016,28 @@ test("DELETE leaves the claim key alone when the tally stays at/above threshold,
   assert.equal(opsOf("setting.deleteMany").length, 0, "an armed gate above threshold must stay armed");
 
   ops.length = 0;
-  settings.delete("deletionVoteThreshold");
+  settings.delete("deletionVoteNotified:603:MOVIE");
   const b = await mintSession();
-  const noThreshold = await del(b.token, "603", "MOVIE");
-  assert.equal(noThreshold.status, 200);
-  assert.equal(opsOf("deletionVote.count").length, 0, "no threshold ⇒ no remaining-tally count");
+  const noMarker = await del(b.token, "603", "MOVIE");
+  assert.equal(noMarker.status, 200);
+  assert.equal(opsOf("deletionVote.count").length, 0, "no marker ⇒ nothing to re-arm, no count");
   assert.equal(opsOf("setting.deleteMany").length, 0);
+});
+
+test("DELETE with the threshold switched off still re-arms a title below the threshold its marker fired at", async () => {
+  settings.set("deletionVoteNotified:603:MOVIE", "at:3");
+  voteCounts = [2];
+  const { token } = await mintSession();
+  assert.equal((await del(token, "603", "MOVIE")).status, 200);
+  assert.equal(settings.has("deletionVoteNotified:603:MOVIE"), false, "2 votes left, under the 3 it fired at");
+
+  // At or over the threshold it fired at, it stays.
+  ops.length = 0;
+  settings.set("deletionVoteNotified:603:MOVIE", "at:3");
+  voteCounts = [3];
+  const b = await mintSession();
+  assert.equal((await del(b.token, "603", "MOVIE")).status, 200);
+  assert.equal(settings.has("deletionVoteNotified:603:MOVIE"), true);
 });
 
 // ── PATCH /api/votes/[tmdbId] (admin dismiss-all) ───────────────────────────
@@ -970,6 +1055,11 @@ test("PATCH is admin-only (USER → 403) and dismisses votes + claim key togethe
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true, dismissed: 4 });
   assert.equal(txCalls >= 1, true, "the dismiss pairs both deletes in one $transaction");
+  assert.deepEqual(
+    ops.filter((o) => o.inTx).map((o) => o.op),
+    ["deletionVote.deleteMany", "$executeRaw", "setting.deleteMany"],
+    "the votes, then the title's lock (so no claim writes the marker back between them), then the marker",
+  );
   assert.deepEqual((opsOf("deletionVote.deleteMany")[0].args as { where: unknown }).where, {
     tmdbId: 603,
     mediaType: "MOVIE",

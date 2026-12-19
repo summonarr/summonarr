@@ -249,7 +249,7 @@ shadowPrismaModel(prisma, "webhookReplay", {
   delete: async (args: { where: { digest: string } }) => { replay.delete(args.where.digest); return { digest: args.where.digest }; },
   deleteMany: async () => ({ count: 0 }),
 });
-const mediaRequestStub = { updateMany: async () => ({ count: 0 }), findMany: async () => [], findFirst: async () => null };
+const mediaRequestStub = { updateMany: async () => ({ count: 0 }), updateManyAndReturn: async () => [], findMany: async () => [], findFirst: async () => null };
 shadowPrismaModel(prisma, "mediaRequest", mediaRequestStub);
 const cacheStub = { deleteMany: async () => ({ count: 0 }), createMany: async () => ({ count: 0 }) };
 for (const model of ["radarrWantedItem", "radarrAvailableItem", "sonarrWantedItem", "sonarrAvailableItem"]) {
@@ -281,7 +281,7 @@ const txDelegates = {
 shadowPrismaModel(prisma, "outbox", { create: async () => ({}), deleteMany: async () => ({ count: 0 }) });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
   typeof arg === "function"
-    ? (arg as (tx: unknown) => Promise<unknown>)({ ...txDelegates, issueGrab: prisma.issueGrab, outbox: prisma.outbox })
+    ? (arg as (tx: unknown) => Promise<unknown>)({ ...txDelegates, issueGrab: prisma.issueGrab, outbox: prisma.outbox, issue: prisma.issue })
     : Promise.all(arg as Promise<unknown>[]),
 );
 

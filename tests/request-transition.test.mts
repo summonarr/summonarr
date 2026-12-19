@@ -92,9 +92,11 @@ let rollbackThrows = false;
 let reReadThrows = false;
 const mediaRequestStub = {
   // The follow-up's re-read of which approved rows are still APPROVED.
-  findMany: async (args: { where: { id: { in: string[] }; status: string } }) => {
+  findMany: async (args: { where: { id: { in: string[] }; status: string | { in: string[] } } }) => {
     if (reReadThrows) throw new Error("pool timeout");
-    return rows.filter((r) => args.where.id.in.includes(r.id) && r.status === args.where.status).map((r) => ({ id: r.id }));
+    const st = args.where.status;
+    const statusOk = (s: string) => (typeof st === "string" ? s === st : st.in.includes(s));
+    return rows.filter((r) => args.where.id.in.includes(r.id) && statusOk(r.status)).map((r) => ({ id: r.id }));
   },
   updateMany: async (args: { where: { id: string; status?: string }; data: Record<string, unknown> }) => {
     writes.push(args);
@@ -331,6 +333,29 @@ test("an approval declined while its push ran gets no 'approved' and its queued 
   assert.deepEqual(ownerReads, [["u-kept"]]);
   const channels = ["discord", "push", "inbox", "agents", "email"];
   assert.deepEqual(cancelled.sort(), channels.map((c) => `request.approved:raced:${c}`).sort());
+});
+
+// The file was already there, so a webhook or the sync flipped the row to
+// AVAILABLE while the push settled. The approval stood: the requester is still
+// owed "approved", exactly as the outbox drain would deliver it.
+test("an approval that went AVAILABLE while its push ran keeps its 'approved' notice", async () => {
+  const cancelled: string[] = [];
+  shadowPrismaModel(prisma, "outbox", {
+    deleteMany: async (args: { where: { dedupeKey: { in: string[] } } }) => {
+      const keys = args.where.dedupeKey.in;
+      // A cancel takes every channel at once; a channel settling deletes its own.
+      if (keys.some((k) => k.endsWith(":discord")) && keys.some((k) => k.endsWith(":email"))) cancelled.push(...keys);
+      return { count: keys.length };
+    },
+  });
+  rows = [{ ...approvedRow("fast"), status: "AVAILABLE", pendingNotifyAt: null }];
+  const settled = [{ row: followRow("fast", "u-fast"), outcome: { kind: "pushed" as const } }];
+  followUpDecidedApprovals(settled, { actorId: "admin-1", checkName: "test:download-check", logScope: "test" });
+  for (let i = 0; i < 50 && ownerReads.length === 0; i++) await new Promise((r) => setImmediate(r));
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+
+  assert.deepEqual(ownerReads, [["u-fast"]]);
+  assert.ok(!cancelled.some((k) => k.startsWith("request.approved:fast:")), "the AVAILABLE row's approved notice is not cancelled");
 });
 
 test("a failed post-push re-read announces nothing and leaves the standing notices to the drain", async () => {

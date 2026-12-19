@@ -291,7 +291,7 @@ let createImpls: Array<(args: { data: Record<string, unknown> }) => Record<strin
 let requestCounts: number[] = []; // shifted per mediaRequest.count call
 let existingRow: Record<string, unknown> | null = null; // the caller's own prior request
 // The caller's permanently declined request for this title on ANOTHER instance.
-let otherInstanceBan: { id: string } | null = null;
+let otherInstanceBan: { id: string; arrInstance: string } | null = null;
 let greenlitRow: { status: string; cleanedUpAt?: Date | null } | null = null; // any APPROVED/AVAILABLE peer
 let earlierPendingRow: { id: string } | null = null; // a pending peer (notify dedupe)
 // Scripted answers for successive PENDING-peer reads (shifted per read); empty ⇒
@@ -305,8 +305,14 @@ const mediaRequestModel = {
   findFirst: async (args: { where: Record<string, unknown> }) => {
     rec("mediaRequest.findFirst", args);
     const w = args.where ?? {};
-    // The any-instance permanent-decline check, then the per-instance duplicate check.
-    if (w.permanentlyDeclined === true) return otherInstanceBan ?? (existingRow?.permanentlyDeclined === true ? existingRow : null);
+    // The cross-instance permanent-decline check, honouring its arrInstance scope
+    // (`{ not: "4k" }` for a non-4K target, absent for a 4K one).
+    if (w.permanentlyDeclined === true) {
+      const scope = w.arrInstance as { not?: string } | undefined;
+      const inScope = (row: { arrInstance?: unknown }) => !scope || row.arrInstance !== scope.not;
+      if (otherInstanceBan && inScope(otherInstanceBan)) return otherInstanceBan;
+      return existingRow?.permanentlyDeclined === true && inScope(existingRow) ? existingRow : null;
+    }
     if ("requestedBy" in w) return existingRow; // the pre-tx duplicate check
     if (w.status && typeof w.status === "object" && "in" in (w.status as object)) {
       // A lookup carrying `cleanedUpAt: null` never sees a stamped (removed) peer.
@@ -990,9 +996,9 @@ test("a title already in a library short-circuits with 200 { alreadyAvailable } 
   assert.equal(afterTasks.length, 0);
 });
 
-test("a permanent decline on ANOTHER instance refuses the title with the same 403; the check is not instance-scoped", async () => {
+test("a permanent decline on another non-4K instance refuses the title with the same 403", async () => {
   const a = await mintSession();
-  otherInstanceBan = { id: "req-banned-4k" };
+  otherInstanceBan = { id: "req-banned-anime", arrInstance: "anime" };
   const res = await post(a.token, requestBody(a.userId));
   assert.equal(res.status, 403);
   assert.deepEqual(await res.json(), { error: "This request has been permanently denied" });
@@ -1000,8 +1006,35 @@ test("a permanent decline on ANOTHER instance refuses the title with the same 40
   const ban = opsOf("mediaRequest.findFirst").map((o) => (o.args as { where: Record<string, unknown> }).where)
     .find((w) => w.permanentlyDeclined === true);
   assert.ok(ban, "the permanent-decline lookup ran");
-  assert.equal("arrInstance" in ban, false, "a permanent decline blocks the title on every instance");
+  assert.deepEqual(ban.arrInstance, { not: "4k" }, "only a 4K decline is left out of a non-4K request's check");
   assert.equal(ban.requestedBy, a.userId);
+});
+
+test("a permanent decline on the 4K instance refuses only 4K: the default instance stays requestable", async () => {
+  const a = await mintSession();
+  otherInstanceBan = { id: "req-banned-4k", arrInstance: "4k" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 201, "a 4K-only decline does not refuse the title elsewhere");
+});
+
+test("a permanent decline on a non-4K instance refuses 4K too", async () => {
+  seedFourKInstance();
+  const a = await mintSession({ permissions: String(Permission.REQUEST | Permission.REQUEST_4K) });
+  otherInstanceBan = { id: "req-banned-default", arrInstance: "" };
+  const res = await post(a.token, requestBody(a.userId, { is4k: true }));
+  assert.equal(res.status, 403);
+  const ban = opsOf("mediaRequest.findFirst").map((o) => (o.args as { where: Record<string, unknown> }).where)
+    .find((w) => w.permanentlyDeclined === true);
+  assert.equal(ban && "arrInstance" in ban, false, "a 4K request is refused by a decline on any instance");
+});
+
+test("a live request on the instance answers 409 even when a decline elsewhere would refuse a new one", async () => {
+  const a = await mintSession();
+  existingRow = { id: "req-live", status: "PENDING", permanentlyDeclined: false };
+  otherInstanceBan = { id: "req-banned-anime", arrInstance: "anime" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "Already requested" });
 });
 
 test("duplicates: PENDING → 409; permanently declined → 403; a plain DECLINED row is CAS-deleted and re-requested fresh", async () => {

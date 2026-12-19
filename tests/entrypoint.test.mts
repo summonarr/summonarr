@@ -324,7 +324,9 @@ test("a cron URL override may be https: the call speaks TLS instead of refusing 
 
 // ── the cron scheduler ───────────────────────────────────────────────────────
 
-const SHORT_CADENCE = ["watch-sync", "arr-watch", "arr-snapshots"];
+// watch-sync runs every 300s too, but one run may last its 20-minute budget, so
+// it is a main-loop job: in the fast loop it held the monitor and snapshots back.
+const SHORT_CADENCE = ["arr-watch", "arr-snapshots"];
 
 test("the schedule table: one row per job, short-cadence jobs in their own loop, defaults in step with compose and Settings", () => {
   const rows = jobs();
@@ -369,6 +371,8 @@ _cron_sync() {
   _t=$(cat "$DIR/clock")
   if [ "$_t" -gt "$STOP_AT" ]; then exit 0; fi
   echo "$_t $2 $1 $3" >> "$DIR/calls"
+  # A job takes time: SLOW_JOB runs for SLOW_SECS, every other call is instant.
+  if [ "$2" = "\${SLOW_JOB:-}" ]; then echo $(( _t + SLOW_SECS )) > "$DIR/clock"; fi
   if [ "$2" = "\${FAIL_JOB:-}" ]; then return 1; fi
   return 0
 }
@@ -429,8 +433,36 @@ test("the fast loop runs only the short-cadence jobs, each on its interval, and 
   const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
   assert.deepEqual([...new Set(calls.map((c) => c.split(" ")[1]))].sort(), [...SHORT_CADENCE].sort());
   assert.deepEqual(at("arr-snapshots"), [1300, 1600, 1900, 2200, 2500], "every 300s after +300");
-  assert.deepEqual(at("watch-sync"), [1780, 2080, 2380], "every 300s after +780");
   assert.deepEqual(at("arr-watch"), [1660, 1780, 1900, 2020, 2140, 2260, 2380, 2500], "failing: CRON_RETRY_INTERVAL, not 900s");
+});
+
+test("watch-sync is a main-loop job, so a long run never holds the Radarr/Sonarr monitor or the snapshots back", () => {
+  assert.equal(jobs().find((j) => j.label === "watch-sync")?.loop, "main");
+  const { calls } = runScheduler("main", { STOP_AT: "2400" });
+  const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
+  assert.deepEqual(at("watch-sync"), [1780, 2080, 2380], "every 300s after +780");
+});
+
+// The jobs of one loop run in sequence, so a tick's later jobs start well after
+// the tick did. The next run counts from when the job RETURNED.
+test("a job's next run counts from when it finished, not from the tick it started in", () => {
+  const { calls } = runScheduler("main", {
+    STOP_AT: "2000",
+    SLOW_JOB: "sync",
+    SLOW_SECS: "600",
+    FAIL_JOB: "sync",
+    CRON_RETRY_INTERVAL: "300",
+    WARM_ACTIVITY_INTERVAL: "900",
+  });
+  const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
+  // Started at 1060, failed at 1660: the retry is 300s after that, not the
+  // next tick (counting from 1060 put it at 1360, already past).
+  assert.deepEqual(at("sync"), [1060, 1960]);
+  // The jobs after it in that tick started at 1660 and come due from there:
+  // warm-activity (900s here) is next due at 2560, not at 1060 + 900.
+  assert.deepEqual(at("warm-activity"), [1660]);
+  // upcoming came due during the slow run and runs on the next tick.
+  assert.deepEqual(at("upcoming"), [1720]);
 });
 
 // ── play history ─────────────────────────────────────────────────────────────

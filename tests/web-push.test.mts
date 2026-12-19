@@ -31,6 +31,7 @@ import {
   signVapidJwt,
   MAX_PUSH_PAYLOAD_BYTES,
   WebPushError,
+  isValidSubscriptionKeys,
 } from "../src/lib/web-push.ts";
 import type { PushSubscription, SendOptions } from "../src/lib/web-push.ts";
 import { SafeFetchError } from "../src/lib/safe-fetch.ts";
@@ -385,7 +386,7 @@ test("sendPushNotification: malformed subscription keys are rejected before any 
         "x",
         SEND_OPTS,
       ),
-      /Invalid subscription p256dh/,
+      isKeyRefusal,
     );
     // right length, but compressed-point marker instead of 0x04
     const compressed = Buffer.concat([Buffer.from([0x02]), ua.publicRaw.subarray(1)]);
@@ -395,7 +396,7 @@ test("sendPushNotification: malformed subscription keys are rejected before any 
         "x",
         SEND_OPTS,
       ),
-      /Invalid subscription p256dh/,
+      isKeyRefusal,
     );
     // auth secret must be exactly 16 bytes
     await assert.rejects(
@@ -404,7 +405,17 @@ test("sendPushNotification: malformed subscription keys are rejected before any 
         "x",
         SEND_OPTS,
       ),
-      /expected 16 bytes, got 15/,
+      isKeyRefusal,
+    );
+    // 65 bytes with the 0x04 marker, but a point that is not on the curve
+    const offCurve = Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]);
+    await assert.rejects(
+      sendPushNotification(
+        { endpoint: ENDPOINT, keys: { p256dh: offCurve.toString("base64url"), auth: ua.authSecret.toString("base64url") } },
+        "x",
+        SEND_OPTS,
+      ),
+      isKeyRefusal,
     );
     // unparseable endpoint URL
     await assert.rejects(
@@ -413,6 +424,43 @@ test("sendPushNotification: malformed subscription keys are rejected before any 
     );
   });
   assert.equal(calls.length, 0, "no request may leave the process for invalid subscriptions");
+});
+
+// A key problem is a WebPushError with status 0: no push service answered, and
+// the same keys fail every attempt, so push.ts reads it as refused ("rejected"),
+// never as a send worth repeating.
+function isKeyRefusal(err: unknown): boolean {
+  return err instanceof WebPushError && err.statusCode === 0;
+}
+
+test("sendPushNotification: an unusable VAPID key is a status-0 WebPushError before any network call", async () => {
+  const ua = makeUa();
+  const { calls } = await withFetchStub(noFetchExpected, async () => {
+    await assert.rejects(
+      sendPushNotification(ua.subscription, "x", { ...SEND_OPTS, vapidPublicKey: "AAAA" }),
+      (err: unknown) => isKeyRefusal(err) && /VAPID/.test((err as Error).message),
+    );
+    await assert.rejects(
+      sendPushNotification(ua.subscription, "x", { ...SEND_OPTS, vapidPrivateKey: "not-a-scalar" }),
+      (err: unknown) => isKeyRefusal(err) && /VAPID/.test((err as Error).message),
+    );
+  });
+  assert.equal(calls.length, 0);
+});
+
+test("isValidSubscriptionKeys: a 65-byte on-curve 0x04 point and a 16-byte secret, base64url", () => {
+  const ua = makeUa();
+  const p256dh = ua.publicRaw.toString("base64url");
+  const auth = ua.authSecret.toString("base64url");
+  assert.equal(isValidSubscriptionKeys(p256dh, auth), true);
+  assert.equal(isValidSubscriptionKeys(`${p256dh}=`, `${auth}==`), true, "padding is accepted");
+  assert.equal(isValidSubscriptionKeys(randomBytes(64).toString("base64url"), auth), false, "short point");
+  assert.equal(isValidSubscriptionKeys(Buffer.concat([Buffer.from([0x02]), ua.publicRaw.subarray(1)]).toString("base64url"), auth), false, "compressed marker");
+  assert.equal(isValidSubscriptionKeys(Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]).toString("base64url"), auth), false, "off the curve");
+  assert.equal(isValidSubscriptionKeys(p256dh, randomBytes(15).toString("base64url")), false, "15-byte auth");
+  assert.equal(isValidSubscriptionKeys(p256dh, randomBytes(17).toString("base64url")), false, "17-byte auth");
+  assert.equal(isValidSubscriptionKeys(`${p256dh}!`, auth), false, "not base64url");
+  assert.equal(isValidSubscriptionKeys(p256dh, "a b c d e f g h i j k l m n o p"), false, "not base64url");
 });
 
 test("sendPushNotification: private/loopback endpoints are blocked by the SSRF policy (no fetch)", async () => {

@@ -193,14 +193,15 @@ test("a Radarr/Sonarr connection key or integration switch is arr config; other 
 
 test("config writes drop every snapshot: a cached read never runs its route's own instance checks", () => {
   const settings = src("src/app/api/settings/route.ts");
-  assert.match(settings, /const arrConfigChanged = changedKeys\.some\(isArrConfigKey\);\s*if \(arrConfigChanged\) clearArrSnapshots\(\);/);
+  // The cleanup's Radarr/Sonarr library listing is dropped with them.
+  assert.match(settings, /const arrConfigChanged = changedKeys\.some\(isArrConfigKey\);\s*if \(arrConfigChanged\) \{\s*clearArrSnapshots\(\);\s*invalidateArrLibraryIndexCache\(\);\s*\}/);
   // The connection tests run before the write, so there is no rollback to undo:
   // one drop, after the commit.
   assert.equal((settings.match(/clearArrSnapshots\(\)/g) ?? []).length, 1, "the write path only");
   assert.ok(settings.indexOf("clearArrSnapshots()") > settings.indexOf("await prisma.$transaction("), "after the commit");
   const instances = src("src/app/api/admin/arr-instances/route.ts");
   // Cleared before the audit write; the 4K visibility memo is dropped beside it.
-  assert.match(instances.replace(/\/\/[^\n]*/g, ""), /clearArrSnapshots\(\);\s*invalidateShow4kVisibilityCache\(\);\s*void logAudit\(/);
+  assert.match(instances.replace(/\/\/[^\n]*/g, ""), /clearArrSnapshots\(\);\s*invalidateArrLibraryIndexCache\(\);\s*invalidateShow4kVisibilityCache\(\);\s*void logAudit\(/);
 });
 
 test("dropArrTitleSnapshots drops every title-manager view of that title on that instance, in every language — nothing else", () => {

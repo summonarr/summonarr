@@ -659,13 +659,28 @@ export interface ImportTarget { id: number; title: string; year: number | null }
 export async function searchImportTargets(service: QueueService, instance: string, term: string): Promise<ImportTarget[]> {
   const cfg = await configuredCfg(service, instance);
   const path = service === "radarr" ? "/api/v3/movie/lookup" : "/api/v3/series/lookup";
-  const rows = await arrFetch<unknown>(cfg, `${path}?${new URLSearchParams({ term }).toString()}`);
+  return projectImportTargets(await arrFetch<unknown>(cfg, `${path}?${new URLSearchParams({ term }).toString()}`));
+}
+
+/** The most re-match targets one search answers. */
+export const MAX_IMPORT_TARGETS = 25;
+
+/**
+ * A lookup answer as re-match targets: library titles only (a positive id),
+ * each id once, at most MAX_IMPORT_TARGETS of them, reading at most
+ * PROJECTION_SCAN_FACTOR times that of the raw list — a lookup of junk or
+ * non-library titles never reaches the output cap (guardrail 5i).
+ */
+export function projectImportTargets(rows: unknown): ImportTarget[] {
   if (!Array.isArray(rows)) return [];
   const out: ImportTarget[] = [];
-  for (const r of rows as Array<{ id?: unknown; title?: unknown; year?: unknown } | null>) {
+  const seen = new Set<number>();
+  for (let i = 0, n = Math.min(rows.length, MAX_IMPORT_TARGETS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_IMPORT_TARGETS; i++) {
+    const r = rows[i] as { id?: unknown; title?: unknown; year?: unknown } | null;
     if (typeof r?.id !== "number" || !Number.isSafeInteger(r.id) || r.id <= 0 || typeof r.title !== "string") continue;
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
     out.push({ id: r.id, title: r.title.slice(0, 300), year: typeof r.year === "number" && r.year > 0 ? r.year : null });
-    if (out.length >= 25) break;
   }
   return out;
 }

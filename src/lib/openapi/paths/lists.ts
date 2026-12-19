@@ -236,6 +236,7 @@ export const listsPaths: OpenApiPaths = {
         "413": tooLargeAnswer(16 * 1024),
         "422": { description: "Could not verify media with TMDB" },
         "429": { description: "Rate limited" },
+        "503": { description: "Maintenance mode (non-ADMIN callers)" },
       },
     },
     delete: {
@@ -249,6 +250,7 @@ export const listsPaths: OpenApiPaths = {
         "200": { description: "{ ok: true } — removed, or it was not there (idempotent)", content: { "application/json": { schema: OK_TRUE } } },
         "400": { description: "tmdbId or mediaType missing or invalid" },
         "429": { description: "Rate limited (60/min)" },
+        "503": { description: "Maintenance mode (non-ADMIN callers)" },
       },
     },
   },
@@ -269,7 +271,7 @@ export const listsPaths: OpenApiPaths = {
       tags: ["Lists"],
       summary: "Hide a title from the caller's discovery",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["tmdbId", "mediaType"], properties: { tmdbId: { type: "integer" }, mediaType: { $ref: "#/components/schemas/MediaType" }, title: { type: "string", maxLength: 500, description: "Optional; cut to 500 characters. Not verified against TMDB" }, posterPath: { type: "string", nullable: true, maxLength: 500, description: "Stored only when 1–500 characters, else null" } } } } } },
-      responses: { "201": { description: "Hidden — { tmdbId, mediaType, title, posterPath, createdAt }", content: { "application/json": { schema: LIST_ITEM } } }, "400": { description: "tmdbId or mediaType missing or invalid" }, "409": { description: "Already hidden" }, "413": tooLargeAnswer(16 * 1024), "429": { description: "Rate limited (60/min)" } },
+      responses: { "201": { description: "Hidden — { tmdbId, mediaType, title, posterPath, createdAt }", content: { "application/json": { schema: LIST_ITEM } } }, "400": { description: "tmdbId or mediaType missing or invalid" }, "409": { description: "Already hidden" }, "413": tooLargeAnswer(16 * 1024), "429": { description: "Rate limited (60/min)" }, "503": { description: "Maintenance mode (non-ADMIN callers)" } },
     },
     delete: {
       tags: ["Lists"],
@@ -278,7 +280,7 @@ export const listsPaths: OpenApiPaths = {
         { name: "tmdbId", in: "query", required: true, schema: { type: "integer" } },
         { name: "mediaType", in: "query", required: true, schema: { $ref: "#/components/schemas/MediaType" } },
       ],
-      responses: { "200": { description: "{ ok: true } — un-hidden, or it was not hidden (idempotent)", content: { "application/json": { schema: OK_TRUE } } }, "400": { description: "tmdbId or mediaType missing or invalid" }, "429": { description: "Rate limited (60/min)" } },
+      responses: { "200": { description: "{ ok: true } — un-hidden, or it was not hidden (idempotent)", content: { "application/json": { schema: OK_TRUE } } }, "400": { description: "tmdbId or mediaType missing or invalid" }, "429": { description: "Rate limited (60/min)" }, "503": { description: "Maintenance mode (non-ADMIN callers)" } },
     },
   },
   "/notifications": {

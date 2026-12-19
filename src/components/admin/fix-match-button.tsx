@@ -44,6 +44,10 @@ interface Props {
   // both the candidates query and the POST body so the remote rewrite lands on
   // the same server the row (and its ratingKey) came from.
   serverInstance?: string;
+
+  // Remap only these copies of the title (title mode). The bad-match card names
+  // the one wrong copy, so a correctly matched copy beside it is left alone.
+  onlyKeys?: string[];
 }
 
 const LEVEL_STYLES: Record<CandidateMatch, { border: string; bg: string; badge: string }> = {
@@ -555,7 +559,7 @@ function CandidateGenres({ genres, targetGenres }: { genres: string[]; targetGen
 // from because the apply is deterministic by TMDB id.
 export function FixMatchButton({
   server, tmdbId, mediaType, correctTmdbId, label, arrTmdbId = null,
-  serverInstance = DEFAULT_MEDIA_INSTANCE,
+  serverInstance = DEFAULT_MEDIA_INSTANCE, onlyKeys,
 }: Props) {
   const router = useRouter();
   const t = useT();
@@ -607,6 +611,7 @@ export function FixMatchButton({
       const outcome = await runFixMatch({
         server, tmdbId, mediaType, correctTmdbId, canonicalGuid,
         ...(serverInstance ? { serverInstance } : {}),
+        ...(onlyKeys && onlyKeys.length > 0 ? { onlyKeys } : {}),
       }, {
         onProgress: (progress) => setState((s) => (s.phase === "applying" ? { ...s, progress } : s)),
         signal: ac.signal,

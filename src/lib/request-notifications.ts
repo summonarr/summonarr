@@ -364,16 +364,25 @@ const ITEM_POLL_MAX = 24;
 // up on the next tick.
 const inFlightPolls = new Map<string, Promise<void>>();
 
+// `restrictedOnly` marks a type whose configured servers are ALL restricted
+// (visibleAvailabilityChecks): it has no probe, but it is configured — a
+// requester on it is never satisfied here, and the sync's grant-aware sweep
+// notifies them. With no probe at all and such a type present, nothing is
+// claimed: "no server configured" would burn every requester's once-only
+// claim (guardrail 14) off a library nobody looked at.
 export async function pollAndNotifyAvailable(
   pending: PendingAvailableRequest[],
   checkPlex: (() => Promise<boolean>) | null,
   checkJellyfin: (() => Promise<boolean>) | null,
   logScope: string,
+  restrictedOnly: { plex: boolean; jellyfin: boolean } = { plex: false, jellyfin: false },
 ): Promise<void> {
-  const plexConfigured = !!checkPlex;
-  const jellyfinConfigured = !!checkJellyfin;
+  const plexConfigured = !!checkPlex || restrictedOnly.plex;
+  const jellyfinConfigured = !!checkJellyfin || restrictedOnly.jellyfin;
 
-  if (!plexConfigured && !jellyfinConfigured) {
+  if (!checkPlex && !checkJellyfin) {
+    // Only restricted servers: nothing this poll may look at — the sync decides.
+    if (plexConfigured || jellyfinConfigured) return;
     // No polling happens on this branch — nothing to coalesce.
     await notifyAvailablePerServer(pending, false, false, false, false, logScope);
     return;
@@ -408,7 +417,10 @@ export async function pollAndNotifyAvailable(
       const allSatisfied = pending.every((req) =>
         satisfiedFor(req.user?.mediaServer ?? null, inPlex, inJellyfin, plexConfigured, jellyfinConfigured),
       );
-      if (allSatisfied) break;
+      // Every probe already found the title: more polling can't change a
+      // verdict (a requester on a restricted-only type waits for the sync).
+      const probesDone = (!checkPlex || inPlex) && (!checkJellyfin || inJellyfin);
+      if (allSatisfied || probesDone) break;
     }
 
     await notifyAvailablePerServer(pending, inPlex, inJellyfin, plexConfigured, jellyfinConfigured, logScope);

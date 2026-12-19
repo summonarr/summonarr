@@ -15,6 +15,7 @@ import {
   isQualityProfilePayload,
   isQualitySizePayload,
   isNamingPayload,
+  profileScoreSet,
 } from "../src/lib/trash-validators.ts";
 
 // Non-object junk every guard must reject without throwing. All of these are
@@ -302,7 +303,7 @@ test("quality profile: the scores and settings sent to the arr must have their o
     assert.equal(isQualityProfilePayload({ ...base, [key]: "100" }), false, key);
     assert.equal(isQualityProfilePayload({ ...base, [key]: Infinity }), false, key);
   }
-  for (const key of ["cutoff", "language", "score_set", "trash_description"]) {
+  for (const key of ["cutoff", "language", "trash_score_set", "score_set", "trash_description"]) {
     assert.equal(isQualityProfilePayload({ ...base, [key]: "x" }), true, key);
     assert.equal(isQualityProfilePayload({ ...base, [key]: 3 }), false, key);
   }
@@ -328,4 +329,13 @@ test("naming: non-objects and arrays are rejected", () => {
   for (const v of NON_OBJECTS) {
     assert.equal(isNamingPayload(v), false, `expected reject for ${JSON.stringify(v)}`);
   }
+});
+
+test("quality profile: the score set is read from upstream's trash_score_set, then the older score_set", () => {
+  assert.equal(profileScoreSet({ trash_score_set: "sqp-1-1080p" }), "sqp-1-1080p");
+  assert.equal(profileScoreSet({ score_set: "sqp-2" }), "sqp-2", "a payload stored under the older name still applies");
+  assert.equal(profileScoreSet({ trash_score_set: "sqp-1-1080p", score_set: "other" }), "sqp-1-1080p");
+  assert.equal(profileScoreSet({}), "default");
+  assert.equal(profileScoreSet({ trash_score_set: null, score_set: null }), "default");
+  assert.equal(profileScoreSet({ trash_score_set: "" }), "default");
 });

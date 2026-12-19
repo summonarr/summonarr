@@ -224,6 +224,9 @@ const READERS = [
   // only while a request for the title on its instance still carries one, so a
   // declined source is never undone by its mirror.
   "src/lib/sync-orchestrator-arr.ts",
+  // greenlitTitleKeys: the ONE "title still greenlit" rule both of the above
+  // read (a standing approval: approvedAt set, APPROVED or AVAILABLE).
+  "src/lib/sync-orchestrator-shared.ts",
 ];
 // Readers that name the column inside raw SQL. The AST write scan below can't
 // see into SQL text, so each one is held to read-only SQL instead: no

@@ -102,6 +102,7 @@
   "notify.account.event.signed-out-all": "Alle Geräte wurden von Ihrem Summonarr-Konto abgemeldet, auch das Gerät, das dies angefordert hat.",
   "notify.account.event.signed-out-others": "Alle anderen Geräte wurden von Ihrem Summonarr-Konto abgemeldet.",
   "notify.account.event.discord-linked": "Ein Discord-Konto wurde mit Ihrem Summonarr-Konto verknüpft. Es kann jetzt in Ihrem Namen Anfragen stellen und Probleme melden.",
+  "notify.account.event.notification-email-cleared": "Die Benachrichtigungs-E-Mail-Adresse deines Summonarr-Kontos wurde entfernt, daher kommen Konto- und Sicherheits-E-Mails nicht mehr an diese Adresse. Wenn du das nicht warst, ändere dein Passwort und melde alle Geräte ab.",
   "notify.account.event.app-signed-in": "Eine Summonarr-App hat sich bei Ihrem Konto angemeldet. Gerät: {device}. Eine App bleibt angemeldet, bis sie abgemeldet wird.",
   "notify.account.unknownDevice": "unbekanntes Gerät",
   "notify.account.event.sign-in-locked": "Für Ihr Summonarr-Konto wurden zu viele falsche Passwörter eingegeben, daher ist die Anmeldung per Passwort für bis zu {minutes} Minuten pausiert. Möglicherweise versucht jemand, Ihr Passwort zu erraten.",

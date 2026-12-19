@@ -65,9 +65,21 @@ test("a RESTRICTED server is never probed, and alone it leaves no probe at all",
   settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote", restricted: true }]));
   jellyfin("remote", "10.0.0.3:8096");
   holdingHosts = new Set(["10.0.0.3:8096"]);
-  const { checkJellyfin } = await visibleAvailabilityChecks(1399, "tv");
+  const { checkJellyfin, restrictedOnly } = await visibleAvailabilityChecks(1399, "tv");
   assert.equal(checkJellyfin, null);
   assert.deepEqual(asked, []);
+  // ...but the type is not "unconfigured": the poll must not claim off it.
+  assert.deepEqual(restrictedOnly, { plex: false, jellyfin: true });
+});
+
+test("restrictedOnly is false with no server at all, and false once an unrestricted one is probed", async () => {
+  assert.deepEqual((await visibleAvailabilityChecks(1399, "tv")).restrictedOnly, { plex: false, jellyfin: false });
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote", restricted: true }]));
+  jellyfin("", "10.0.0.1:8096");
+  jellyfin("remote", "10.0.0.3:8096");
+  const { checkJellyfin, restrictedOnly } = await visibleAvailabilityChecks(1399, "tv");
+  assert.ok(checkJellyfin);
+  assert.deepEqual(restrictedOnly, { plex: false, jellyfin: false });
 });
 
 test("the manual-interaction marker names the service, the firing instance and the stable id", () => {

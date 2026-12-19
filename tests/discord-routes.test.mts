@@ -511,6 +511,30 @@ test("the user-facing routes admit a plain USER", async () => {
   assert.equal((await doUnlink(token)).status, 200);
 });
 
+// ── maintenance ──────────────────────────────────────────────────────────────
+
+test("maintenance refuses every linking route with 503 before any code is minted, stored, DMed or claimed; unlink stays open", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { userId, token } = await mintSession();
+  seedCode(userId);
+  assert.equal((await doGenerate(token)).status, 503);
+  assert.equal((await doInitiate(token, { discordId: VALID_SNOWFLAKE })).status, 503);
+  assert.equal((await doConfirm(token, { code: "ABCDEF123456" })).status, 503);
+  assert.equal(opsOf("discordLinkToken.upsert").length, 0);
+  assert.equal(opsOf("discordMergeCode.upsert").length, 0);
+  assert.equal(opsOf("discordMergeCode.deleteMany").length, 0);
+  assert.equal(mergeCodes.length, 1, "the pending code is neither claimed nor swept");
+  assert.equal(fetchCalls.length, 0);
+  // Removing a link is always allowed.
+  assert.equal((await doUnlink(token)).status, 200);
+});
+
+test("maintenance lets an ADMIN link", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mintSession({ role: "ADMIN", permissions: Permission.ADMIN });
+  assert.equal((await doGenerate(token)).status, 200);
+});
+
 // ── step-up before linking (guardrail 6g) ───────────────────────────────────
 //
 // A redeemed link lets that Discord account act as this user and survives a

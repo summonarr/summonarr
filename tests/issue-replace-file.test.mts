@@ -729,13 +729,18 @@ test("one replace per issue at a time: a second POST while one runs is 409 with 
   const first = postFiles(await mintSession(), "issue-1", { instance: "", fileIds: [503], then: "markFailed" });
   assert.ok(await until(() => deletes().length === 1));
   const casesBefore = seq.filter((x) => x === "db:issue.updateMany").length;
+  const arrCallsBefore = arrCalls().length;
   const secondCall = tracked(postFiles(await mintSession(), "issue-1", { instance: "", fileIds: [504], then: "markFailed" }));
   const answeredWhileParked = await until(secondCall.settled);
   const deletesWhileParked = deletes().length;
+  const arrCallsWhileParked = arrCalls().length;
   open();
   const second = await secondCall.p;
   assert.ok(answeredWhileParked, "refused at once, while the first is still running");
   assert.equal(deletesWhileParked, 1, "no second delete");
+  // Claimed before the files are re-read: the second POST never reads a file
+  // list the first replace is in the middle of changing.
+  assert.equal(arrCallsWhileParked, arrCallsBefore, "the refused POST reads nothing from Sonarr");
   assert.equal(second.status, 409);
   assert.match(((await second.json()) as { error: string }).error, /already running/);
   assert.equal(seq.filter((x) => x === "db:issue.updateMany").length, casesBefore, "no second CAS");
@@ -752,6 +757,18 @@ test("a refusal after the claim (the CAS losing) releases it", async () => {
   assert.equal((await postFiles(await mintSession(), "issue-1", { instance: "", fileIds: [7], then: "search" })).status, 409);
   casCount = 1;
   assert.equal((await postFiles(await mintSession(), "issue-1", { instance: "", fileIds: [7], then: "search" })).status, 200);
+});
+
+test("every refusal between the claim and the replace releases it: a file outside the scope, a title the instance lacks, an unknown instance", async () => {
+  const token = await mintSession();
+  issueRow = { ...SEASON_ISSUE };
+  assert.equal((await postFiles(token, "issue-1", { instance: "", fileIds: [501], then: "search" })).status, 409, "not in scope");
+  assert.equal((await postFiles(token, "issue-1", { instance: "anime", fileIds: [503], then: "search" })).status, 404, "no such instance");
+  issueRow = { ...MOVIE_ISSUE, tmdbId: 999 };
+  assert.equal((await postFiles(token, "issue-1", { instance: "", fileIds: [7], then: "search" })).status, 404, "not on the instance");
+  issueRow = { ...SEASON_ISSUE };
+  const res = await postFiles(token, "issue-1", { instance: "", fileIds: [503], then: "search" });
+  assert.equal(res.status, 200, "the claim was released by each refusal");
 });
 
 test("async: 202 { job } at once, the replace runs once in the background, and the poll answers exactly what the synchronous POST would", async () => {

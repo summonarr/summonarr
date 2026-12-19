@@ -958,9 +958,14 @@ async function restoreInTransaction(
     // older backup would hand back a channel the owner had cut. Every account,
     // one statement at a time (guardrail 23c). No PushSubscriptionRemoval
     // tombstone is written: the owner's own devices re-register on their own.
+    // The backup's OWN tombstones go with the registrations they describe: one
+    // for a device the owner removed and later turned back on (which cleared it
+    // live) would otherwise refuse that device's re-registration after the
+    // restore wiped its row.
     if (!keepSessionsOpt) {
       await tx.authSession.deleteMany({});
       await tx.pushSubscription.deleteMany({});
+      await tx.pushSubscriptionRemoval.deleteMany({});
       await tx.discordLinkToken.deleteMany({});
       await tx.discordMergeCode.deleteMany({});
       await tx.verificationToken.deleteMany({ where: { identifier: { startsWith: NOTIF_EMAIL_IDENTIFIER_PREFIX } } });

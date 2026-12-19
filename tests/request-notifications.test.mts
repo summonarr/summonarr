@@ -613,6 +613,32 @@ test("no media server configured: notifies immediately — no polling, no timers
   await quiesce();
 });
 
+test("only RESTRICTED servers configured: nothing is claimed — the sync's grant-aware sweep notifies", async () => {
+  const pending = [reqRow("ro1", "plex"), reqRow("ro2", null)];
+  await pollAndNotifyAvailable(pending, null, null, "ro", { plex: false, jellyfin: true });
+  assert.equal(claims.length, 0, "the once-only claim is not burned off a library nobody looked at");
+  assert.equal(createManyCalls.length, 0);
+  await quiesce();
+});
+
+test("a restricted-only type is configured, not absent: its requester waits for the sync while the visible type's is told", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let checks = 0;
+  const checkPlex = async () => {
+    checks++;
+    return true;
+  };
+  const p = pollAndNotifyAvailable([reqRow("mx1", "plex"), reqRow("mx2", "jellyfin")], checkPlex, null, "mixed", { plex: false, jellyfin: true });
+  t.mock.timers.tick(30_000);
+  await drain();
+  await p;
+  assert.equal(checks, 1, "every probe found it — no more polling");
+  assert.equal(claims.length, 1);
+  assert.deepEqual(claims[0].values, ["mx1"], "the Jellyfin requester is left to the sync");
+  await waitFor(() => createManyCalls.length === 1, "inbox write");
+  await quiesce();
+});
+
 test("polls on the 30s cadence until the server reports the item, then claims exactly once", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let plexChecks = 0;

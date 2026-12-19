@@ -129,3 +129,22 @@ test("structural: the bad-match list is drawn under a cap, with the same notice 
   assert.match(section, /\{matches\.length > BAD_MATCH_RENDER_CAP && \(/);
   assert.match(section, /t\("adminManage\.library\.diff\.renderCap", \{ cap: BAD_MATCH_RENDER_CAP\.toLocaleString\(locale\)/);
 });
+
+import { badMatchFixRequest } from "../src/lib/library-diff.ts";
+test("Fix all limits a bad match's fix to the ONE copy its conflict names, on the wrong side's own server", () => {
+  const side = (tmdbId: number, serverInstance = "") => ({ tmdbId, mediaType: "MOVIE" as const, serverInstance });
+  const base = { arrTmdbId: 5, plexRatingKey: "1001", jellyfinItemId: "c".repeat(32), plex: side(9), jellyfin: side(5, "remote") };
+  assert.deepEqual(badMatchFixRequest({ ...base, arrVerdict: "plex" }),
+    { server: "plex", tmdbId: 9, mediaType: "MOVIE", correctTmdbId: 5, onlyKeys: ["1001"] }, "the default server's body carries no serverInstance");
+  assert.deepEqual(badMatchFixRequest({ ...base, arrVerdict: "jellyfin", jellyfin: side(7, "remote") }),
+    { server: "jellyfin", tmdbId: 7, mediaType: "MOVIE", correctTmdbId: 5, serverInstance: "remote", onlyKeys: ["c".repeat(32)] });
+  const src = readFileSync(new URL("../src/components/admin/library-diff-client.tsx", import.meta.url), "utf8");
+  assert.match(src, /request: badMatchFixRequest\(match\),/, "the Fix all entry sends that request");
+});
+
+test("the bad-match card's own Fix sends only the wrong copy's key, like Fix all", () => {
+  const card = readFileSync(new URL("../src/components/admin/library-diff-client.tsx", import.meta.url), "utf8");
+  const button = readFileSync(new URL("../src/components/admin/fix-match-button.tsx", import.meta.url), "utf8");
+  assert.match(card, /<FixMatchButton\s+onlyKeys=\{wrongKey \? \[wrongKey\] : undefined\}/);
+  assert.match(button, /\.\.\.\(onlyKeys && onlyKeys\.length > 0 \? \{ onlyKeys \} : \{\}\)/);
+});

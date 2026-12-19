@@ -129,6 +129,8 @@
   "browse.forYou.rebuild.done_other": "已重建 {updated} / {count} 个推荐栏",
   "browse.forYou.rebuild.partial_one": "已重建 {updated} / {count} 个推荐栏，{failed} 个失败",
   "browse.forYou.rebuild.partial_other": "已重建 {updated} / {count} 个推荐栏，{failed} 个失败",
+  "browse.forYou.rebuild.historyCut_one": "已重建 {updated} / {count} 个推荐栏，部分观看记录将在下次运行时载入",
+  "browse.forYou.rebuild.historyCut_other": "已重建 {updated} / {count} 个推荐栏，部分观看记录将在下次运行时载入",
   "browse.forYou.rebuild.label": "重建推荐",
   "browse.forYou.rebuild.wait": "请等待 {seconds} 秒",
   "browse.forYou.rebuild.title": "立即重新运行推荐构建。这会重建所有活跃用户的推荐栏，而不仅是你的；推荐图尚未预热时可能需要几分钟。",

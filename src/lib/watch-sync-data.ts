@@ -69,6 +69,8 @@ import {
   WATCH_SYNC_RUN_BUDGET_MS,
   WATCH_SYNC_STOPPED_MESSAGE,
   chunkReadTo,
+  jellyfinIdOwners,
+  nextReadPoint,
   oldestFirst,
   WATCH_SYNC_PROGRESS_MAX_UNITS,
   WATCH_SYNC_FULL_PROGRESS_MAX_UNITS,
@@ -680,11 +682,13 @@ async function planInChunks(
 }
 
 async function advance(pair: PairRow, column: "historyReadTo" | "jellyfinReadTo", readTo: Date | null): Promise<void> {
-  const current = pair[column];
-  if (!readTo || (current && readTo <= current)) return;
+  // Never past the clock (nextReadPoint): a future-dated play must not skip
+  // every real play until the clock catches up.
+  const next = nextReadPoint(pair[column], readTo, new Date());
+  if (!next) return;
   // updateMany: a pair an admin removed during the run is not an exception.
-  await prisma.watchSyncPair.updateMany({ where: { id: pair.id }, data: { [column]: readTo } });
-  pair[column] = readTo;
+  await prisma.watchSyncPair.updateMany({ where: { id: pair.id }, data: { [column]: next } });
+  pair[column] = next;
 }
 
 async function applyToJellyfin(run: DirectionRun, pendingOnly = false): Promise<number> {
@@ -956,6 +960,26 @@ function everyCopy(one: string | null, all: readonly string[] | null | undefined
   return [...new Set([...(one ? [one] : []), ...(all ?? []).filter(Boolean)])];
 }
 
+// The copies a title may MARK: every key it holds (everyCopy) that it also
+// OWNS on the server. The array columns can carry a key another title holds
+// too (a conflated Plex ratingKey — 37c; a Jellyfin id two rows share — 37),
+// and marking it would mark that other title played for the user. `owners`
+// comes from every row on the server holding any of those keys.
+function ownedCopies<R extends { tmdbId: number; mediaType: string }>(
+  rows: readonly R[],
+  copiesOf: (r: R) => string[],
+  owners: ReadonlyMap<string, { tmdbId: number; mediaType: string }>,
+): (r: R) => string[] {
+  const owned = new Map<R, string[]>();
+  for (const r of rows) {
+    owned.set(r, copiesOf(r).filter((k) => {
+      const o = owners.get(k);
+      return o !== undefined && o.tmdbId === r.tmdbId && o.mediaType === r.mediaType;
+    }));
+  }
+  return (r) => owned.get(r) ?? [];
+}
+
 // The library rows some plays can land on: each played movie and each series an
 // episode play belongs to, by TMDB id. null when the plays name nothing, so the
 // caller answers empty targets without a read or a config check.
@@ -1118,7 +1142,16 @@ class PlexServer {
       where: { serverInstance: this.slug, OR: titles },
       select: { tmdbId: true, mediaType: true, plexRatingKey: true, plexRatingKeys: true },
     });
-    return buildMarkTargets(rows, (r) => everyCopy(r.plexRatingKey, r.plexRatingKeys), (showKey) => this.episodesOf(showKey), this.signal);
+    const copiesOf = (r: (typeof rows)[number]) => everyCopy(r.plexRatingKey, r.plexRatingKeys);
+    // Every row on this server holding one of those keys, so each key resolves
+    // to its one owner (indexPlexRowsByKey — 37b/37c's total order).
+    const keys = [...new Set(rows.flatMap(copiesOf))];
+    const holders = await readInChunks(keys, (chunk) => prisma.plexLibraryItem.findMany({
+      where: { serverInstance: this.slug, OR: [{ plexRatingKey: { in: chunk } }, { plexRatingKeys: { hasSome: chunk } }] },
+      select: { tmdbId: true, mediaType: true, plexRatingKey: true, plexRatingKeys: true },
+    }));
+    const owners = indexPlexRowsByKey([...rows, ...holders]);
+    return buildMarkTargets(rows, ownedCopies(rows, copiesOf, owners), (showKey) => this.episodesOf(showKey), this.signal);
   }
 }
 
@@ -1195,7 +1228,16 @@ class JellyfinLookups {
       where: { serverInstance: slug, OR: titles },
       select: { tmdbId: true, mediaType: true, jellyfinItemId: true, jellyfinItemIds: true },
     });
-    return buildMarkTargets(rows, (r) => everyCopy(r.jellyfinItemId, r.jellyfinItemIds), (seriesId) => this.episodesOf(slug, seriesId), this.signal);
+    const copiesOf = (r: (typeof rows)[number]) => everyCopy(r.jellyfinItemId, r.jellyfinItemIds);
+    // Every row on this server holding one of those ids: an id another title
+    // also holds is marked only for the title that owns it (jellyfinIdOwners).
+    const ids = [...new Set(rows.flatMap(copiesOf))];
+    const holders = await readInChunks(ids, (chunk) => prisma.jellyfinLibraryItem.findMany({
+      where: { serverInstance: slug, OR: [{ jellyfinItemId: { in: chunk } }, { jellyfinItemIds: { hasSome: chunk } }] },
+      select: { tmdbId: true, mediaType: true, jellyfinItemId: true, jellyfinItemIds: true },
+    }));
+    const owners = jellyfinIdOwners([...rows, ...holders]);
+    return buildMarkTargets(rows, ownedCopies(rows, copiesOf, owners), (seriesId) => this.episodesOf(slug, seriesId), this.signal);
   }
 }
 

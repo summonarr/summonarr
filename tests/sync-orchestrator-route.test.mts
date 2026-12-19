@@ -178,7 +178,7 @@ type ReqWhere = {
   OR?: Array<{ lastArrPushAt?: null | { lte?: Date } }>;
   cleanedUpAt?: null;
   tmdbId?: { in: number[] };
-  approvedAt?: { not: null };
+  approvedAt?: { not: null } | null;
 };
 function reqMatches(row: ReqRow, where: ReqWhere | undefined): boolean {
   if (!where) return true;
@@ -195,6 +195,7 @@ function reqMatches(row: ReqRow, where: ReqWhere | undefined): boolean {
   if (where.cleanedUpAt === null && row.cleanedUpAt !== null) return false;
   if (where.tmdbId?.in && !where.tmdbId.in.includes(row.tmdbId)) return false;
   if (where.approvedAt && row.approvedAt === null) return false;
+  if (where.approvedAt === null && row.approvedAt !== null) return false;
   if (where.OR) {
     const any = where.OR.some((c) => {
       if (c.lastArrPushAt === null) return row.lastArrPushAt === null;
@@ -376,6 +377,16 @@ const fakePrisma = {
         if (reqMatches(r, args.where)) { Object.assign(r, args.data); count++; }
       }
       return { count };
+    },
+    // The status writes that announce exactly the rows they moved. Recorded with
+    // the plain updateMany calls: the same write, answered with the rows.
+    updateManyAndReturn: async (args: { where?: ReqWhere; data: Record<string, unknown> }) => {
+      mediaRequestUpdateManyCalls.push(args);
+      const moved: Array<{ id: string; requestedBy: string }> = [];
+      for (const r of requests.values()) {
+        if (reqMatches(r, args.where)) { Object.assign(r, args.data); moved.push({ id: r.id, requestedBy: r.requestedBy }); }
+      }
+      return moved;
     },
     // runDownloadCheck's status re-read (the pendingNotifyAt backstop). Recorded
     // so a test can tell whether the backstop ran for a row at all.
@@ -659,6 +670,12 @@ const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+// The live request lists' feed: every request:updated the run emitted.
+const requestSse: Array<{ requestId: string; status: string; userId: string }> = [];
+sseEmitter.on("event", (e: { type: string; requestId?: string; status?: string; userId?: string }) => {
+  if (e.type === "request:updated") requestSse.push({ requestId: e.requestId ?? "", status: e.status ?? "", userId: e.userId ?? "" });
+});
 
 type Req = InstanceType<typeof NextRequest>;
 
@@ -797,6 +814,7 @@ function notifiedTmdbIds(): number[] {
 }
 
 beforeEach(() => {
+  requestSse.length = 0;
   fetchCalls.length = 0;
   failSwapOnTables.clear();
   libraryStagingLoads.length = 0;
@@ -878,7 +896,7 @@ test("Bearer CRON_SECRET authorizes and drives the full pipeline (library writes
   // The run reached the library-replace stage for both sources and the tail purge.
   assert.equal(txTouching("plexLibraryItem").length, 1, "authorized run must replace the Plex library");
   assert.equal(txTouching("jellyfinLibraryItem").length, 1, "authorized run must replace the Jellyfin library");
-  assert.equal(tmdbCacheDeleteManyCalls.length, 3, "the tail purge is three passes: everything else now, ratings and :details each on their own grace");
+  assert.equal(tmdbCacheDeleteManyCalls.length, 4, "the tail purge is four passes: everything else now; ratings, :details and the calendar feed's date blobs each on their own grace");
   // A CRON_SECRET run has no session to attribute — no LIBRARY_SYNC audit row.
   assert.equal(auditRows.length, 0);
 });
@@ -2599,8 +2617,8 @@ test("the expired-TmdbCache purge fires near the end (deleteMany where expiresAt
       OR?: Array<{ key?: { startsWith?: string } }>;
     };
   };
-  assert.equal(tmdbCacheDeleteManyCalls.length, 3, "three purge passes per run");
-  const [general, ratings, details] = tmdbCacheDeleteManyCalls as PurgeArg[];
+  assert.equal(tmdbCacheDeleteManyCalls.length, 4, "four purge passes per run");
+  const [general, ratings, details, calendar] = tmdbCacheDeleteManyCalls as PurgeArg[];
   assert.ok(general.where?.expiresAt?.lt instanceof Date, "the purge must scope to expiresAt < now, not wipe the whole cache");
 
   // The ratings namespaces AND the :details blobs are serve-stale surfaces:
@@ -2618,8 +2636,17 @@ test("the expired-TmdbCache purge fires near the end (deleteMany where expiresAt
       { key: { startsWith: "omdb:tmdb:" } },
       { key: { startsWith: "movie:", endsWith: ":details" } },
       { key: { startsWith: "tv:", endsWith: ":details" } },
+      ...(calendar.where?.OR ?? []),
     ] },
     "the immediate purge must spare every serve-stale namespace",
+  );
+  // The iCal feed reads its date blobs regardless of expiry (calendar-feed.ts);
+  // their exact shapes and the overlay exclusion are pinned in
+  // tests/tmdb-cache-purge.test.mts.
+  assert.equal(calendar.where?.OR?.length, 3, "the calendar grace pass covers release-info, calendar and season blobs");
+  assert.ok(
+    Date.now() - (calendar.where?.expiresAt?.lt as Date).getTime() >= 29 * 24 * 60 * 60 * 1000,
+    "the calendar grace spans the feed's look-back",
   );
   assert.deepEqual(
     details.where?.OR,
@@ -3665,6 +3692,75 @@ test("re-push counterpart: a mirror copy whose source still stands is pushed", a
   await settle();
   assert.ok(radarrAddAttempts().length > 0, "the still-greenlit title is put back in Radarr");
   assert.notEqual(requests.get("req-mirror")?.lastArrPushAt, null, "the mirror carried the push");
+});
+
+// A mirror whose source is gone was never re-pushed, never made available, and
+// so sat APPROVED for good. It goes back to the review queue instead.
+test("re-push: a mirror copy whose source was declined goes back to PENDING and the live lists hear it", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-source", tmdbId: 962, mediaType: "MOVIE", requestedBy: "u-clean", status: "DECLINED" });
+  seedRequest({ id: "req-mirror", tmdbId: 962, mediaType: "MOVIE", requestedBy: "u-other", status: "APPROVED" });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-mirror")?.status, "PENDING");
+  assert.deepEqual(radarrAddAttempts().map((c) => c.url.pathname), []);
+  assert.ok(requestSse.some((e) => e.requestId === "req-mirror" && e.status === "PENDING" && e.userId === "u-other"));
+  const write = mediaRequestUpdateManyCalls.find((c) => c.data.status === "PENDING" && c.where?.id?.in?.includes("req-mirror"));
+  assert.equal(write?.where?.approvedAt, null, "the CAS spares a row an admin decided meanwhile");
+  assert.equal(write?.where?.status, "APPROVED");
+});
+
+test("re-push: a mirror whose source was rolled back to PENDING (approvedAt kept) is not greenlit either", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-source", tmdbId: 963, mediaType: "MOVIE", requestedBy: "u-clean", status: "PENDING", approvedAt: APPROVED_AT });
+  seedRequest({ id: "req-mirror", tmdbId: 963, mediaType: "MOVIE", requestedBy: "u-other", status: "APPROVED" });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(radarrAddAttempts().map((c) => c.url.pathname), [], "a rolled-back approval vouches for nothing");
+  assert.equal(requests.get("req-mirror")?.status, "PENDING");
+});
+
+test("re-push: a mirror whose title Radarr still holds is not sent back to review (it is not stuck)", async () => {
+  cleanupScenario();
+  arrAvailableRows.push({ model: "radarrAvailableItem", tmdbId: 964, arrInstance: "" });
+  seedRequest({ id: "req-source", tmdbId: 964, mediaType: "MOVIE", requestedBy: "u-clean", status: "DECLINED" });
+  seedRequest({ id: "req-mirror", tmdbId: 964, mediaType: "MOVIE", requestedBy: "u-other", status: "APPROVED" });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.notEqual(requests.get("req-mirror")?.status, "PENDING", "Radarr holds the title, so the run marks it, never reviews it");
+  assert.equal(requests.get("req-mirror")?.status, "AVAILABLE");
+  assert.deepEqual(
+    requestSse.filter((e) => e.requestId === "req-mirror"),
+    [{ requestId: "req-mirror", status: "AVAILABLE", userId: "u-other" }],
+    "the claim's AVAILABLE flip reaches the live lists, once",
+  );
+});
+
+test("demote: a mirror whose only approved peer was rolled back to PENDING goes to PENDING, not APPROVED", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-peer", tmdbId: 965, mediaType: "MOVIE", requestedBy: "u-clean", status: "PENDING", approvedAt: APPROVED_AT });
+  seedRequest({ id: "req-mirror", tmdbId: 965, mediaType: "MOVIE", requestedBy: "u-other", status: "AVAILABLE", notifiedAvailable: true });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-mirror")?.status, "PENDING", "the re-push would never send it, so APPROVED would strand it");
+});
+
+test("demote: both demotes announce request:updated for exactly the rows they moved", async () => {
+  cleanupScenario();
+  seedRequest({ id: "req-approved", tmdbId: 966, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, approvedAt: APPROVED_AT });
+  seedRequest({ id: "req-unreviewed", tmdbId: 967, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true });
+  seedRequest({ id: "req-cleaned", tmdbId: 968, mediaType: "MOVIE", requestedBy: "u-clean", status: "AVAILABLE", notifiedAvailable: true, cleanedUpAt: new Date("2026-09-01T00:00:00.000Z") });
+
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(
+    requestSse.map((e) => `${e.requestId}:${e.status}`).sort(),
+    ["req-approved:APPROVED", "req-unreviewed:PENDING"],
+  );
 });
 
 // ── the Sonarr hold when the Sonarr refresh THROWS ──────────────────────────

@@ -5,6 +5,7 @@
 import { prisma } from "./prisma";
 import { safeFetchTrusted } from "./safe-fetch";
 import { mapLimit } from "./concurrency";
+import { IN_LIST_CHUNK, inListChunks } from "./in-list-chunks";
 import { sanitizeForLog } from "./sanitize";
 import { getCache, getCacheMany, setCache } from "./tmdb-cache";
 import { tmdbAuth, type TmdbAuth } from "./tmdb-auth";
@@ -40,37 +41,49 @@ const LOOKUP_FAILED = "failed" as const;
 
 const tvdbToTmdbKey = (tvdbId: number) => `tvdb-to-tmdb:${tvdbId}`;
 
-// The cached half: every id with a stored row lands in `into` (or is known to
-// have no mapping); the ids with no usable row come back.
-async function readCachedTvdbMappings(tvdbIds: readonly number[], into: Map<number, number>): Promise<number[]> {
+// The cached half: every id with a stored mapping lands in `into`. A stored
+// "no such show" (tmdbId null) is not final for the requests half — a request
+// that stored both ids outranks it — so those ids come back in `cachedNull`
+// (and are never sent to TMDB again until the row expires); the ids with no
+// usable row come back in `uncached`.
+async function readCachedTvdbMappings(
+  tvdbIds: readonly number[],
+  into: Map<number, number>,
+): Promise<{ uncached: number[]; cachedNull: number[] }> {
   // One batched cache read for the whole id set, instead of one read per id
   // (hundreds of round-trips per sync on libraries where Sonarr gives no tmdbId).
   const cachedRows = await getCacheMany<unknown>(tvdbIds.map(tvdbToTmdbKey));
   const uncached: number[] = [];
+  const cachedNull: number[] = [];
   for (const tvdbId of tvdbIds) {
     const cached = cachedRows.get(tvdbToTmdbKey(tvdbId));
     const row = cached === undefined ? null : check(TvdbToTmdbCache, cached);
     if (row?.ok) {
       if (row.value.tmdbId !== null) into.set(tvdbId, row.value.tmdbId);
+      else cachedNull.push(tvdbId);
     } else {
       uncached.push(tvdbId);
     }
   }
-  return uncached;
+  return { uncached, cachedNull };
 }
 
 // The requests half: a request that stored both ids names the mapping. Each hit
-// is cached; the ids still unknown come back.
-async function resolveFromRequests(uncached: readonly number[], into: Map<number, number>): Promise<number[]> {
-  const reqRows = await prisma.mediaRequest.findMany({
-    where: { mediaType: "TV", tvdbId: { in: [...uncached] } },
-    select: { tvdbId: true, tmdbId: true },
-  });
+// is cached (replacing a stored "no such show"); the ids still unknown come back.
+async function resolveFromRequests(ids: readonly number[], into: Map<number, number>): Promise<number[]> {
   const fromReq = new Map<number, number>();
-  for (const r of reqRows) if (r.tvdbId != null) fromReq.set(r.tvdbId, r.tmdbId);
+  // A library's worth of tvdb ids is read in chunks, one awaited statement
+  // each, never one `in` list past the bind-parameter limit (guardrail 23c).
+  for (const chunk of inListChunks(ids, IN_LIST_CHUNK)) {
+    const reqRows = await prisma.mediaRequest.findMany({
+      where: { mediaType: "TV", tvdbId: { in: chunk } },
+      select: { tvdbId: true, tmdbId: true },
+    });
+    for (const r of reqRows) if (r.tvdbId != null) fromReq.set(r.tvdbId, r.tmdbId);
+  }
   const stillUnknown: number[] = [];
   const fromReqHits: Array<[tvdbId: number, tmdbId: number]> = [];
-  for (const tvdbId of uncached) {
+  for (const tvdbId of ids) {
     const tmdbId = fromReq.get(tvdbId);
     if (tmdbId !== undefined) {
       into.set(tvdbId, tmdbId);
@@ -143,9 +156,12 @@ export async function resolveTvdbToTmdb(
 ): Promise<{ map: Map<number, number>; hadErrors: boolean }> {
   const map = new Map<number, number>();
   if (tvdbIds.length === 0) return { map, hadErrors: false };
-  const uncached = await readCachedTvdbMappings(tvdbIds, map);
-  if (uncached.length === 0) return { map, hadErrors: false };
-  const stillUnknown = await resolveFromRequests(uncached, map);
+  const { uncached, cachedNull } = await readCachedTvdbMappings(tvdbIds, map);
+  if (uncached.length === 0 && cachedNull.length === 0) return { map, hadErrors: false };
+  // A cached "no such show" is final for TMDB (it re-tries when the row
+  // expires), but never outranks a request that stored both ids.
+  const unresolved = new Set(await resolveFromRequests([...uncached, ...cachedNull], map));
+  const stillUnknown = uncached.filter((id) => unresolved.has(id));
   if (stillUnknown.length === 0) return { map, hadErrors: false };
 
   const auth = tmdbAuth();
@@ -175,8 +191,8 @@ export async function resolveTvdbToTmdb(
 export async function resolveTvdbToTmdbCached(tvdbIds: number[]): Promise<Map<number, number>> {
   const map = new Map<number, number>();
   if (tvdbIds.length === 0) return map;
-  const uncached = await readCachedTvdbMappings(tvdbIds, map);
-  if (uncached.length > 0) await resolveFromRequests(uncached, map);
+  const { uncached, cachedNull } = await readCachedTvdbMappings(tvdbIds, map);
+  if (uncached.length > 0 || cachedNull.length > 0) await resolveFromRequests([...uncached, ...cachedNull], map);
   return map;
 }
 

@@ -15,7 +15,7 @@
 //     (normalizeSpecFields), naming merge (full GET → merged PUT; Radarr vs the
 //     nested Sonarr episodes shapes), quality-size last-writer-wins merge, and
 //     the full quality-profile body build (schema carry, allowed-items mapping,
-//     group cutoff id, score_set→default→0 scores, remote trash_id metadata
+//     group cutoff id, trash_score_set→default→0 scores, remote trash_id metadata
 //     mapping, dependency-CF auto-apply);
 //   - identity/recovery: remoteId-from-application beats name-match beats POST,
 //     PUT-404 → POST recreate (`recreated` flag), prefetch failure fails the
@@ -1413,7 +1413,7 @@ test("applyQualityProfiles builds the full body: schema carry, allowed items, gr
       minFormatScore: 0,
       minUpgradeFormatScore: 5000,
       language: "any",
-      score_set: "sqp-1-1080p",
+      trash_score_set: "sqp-1-1080p", // upstream's key (sqp-1-1080p.json)
       items: [
         { name: "Bluray-1080p", allowed: true },
         { name: "WEB 1080p", allowed: true, items: ["WEBDL-1080p", "WEBRip-1080p"] },
@@ -1923,9 +1923,35 @@ test("a group never pushes a member whose application is paused on that instance
   assert.equal(after.appliedAt, stampedAt, "a paused member is not stamped as applied");
 });
 
+test("a group on an instance that is not configured records nothing, even when it has no member to push (guardrail 32)", async () => {
+  configureRadarr();
+  configureRadarrAnime(); // leftover settings of a slug the registry no longer lists
+  const paused = seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-p", name: "P", payload: { trash_id: "cf-p", name: "P" } });
+  seedApp(paused.id, "anime", { enabled: false, remoteId: 4 });
+  const allPaused = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-all-paused", name: "AP",
+    payload: { trash_id: "grp-all-paused", name: "AP", custom_formats: [{ name: "P", trash_id: "cf-p", required: true }] },
+  });
+  const noMembers = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-none", name: "N",
+    payload: { trash_id: "grp-none", name: "N", custom_formats: [{ name: "X", trash_id: "cf-not-in-catalog", required: true }] },
+  });
+
+  await assert.rejects(() => applyCustomFormatGroups("RADARR", [allPaused.id, noMembers.id], "anime"), /RADARR \(anime\) is not configured/);
+  const results = await applySpecs([allPaused.id, noMembers.id], "anime");
+  assert.deepEqual(results.map((r) => [r.ok, r.error]), [
+    [false, "RADARR (anime) is not configured"],
+    [false, "RADARR (anime) is not configured"],
+  ]);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(findApp(allPaused.id, "anime"), undefined, "no row for a group on an instance that is not there");
+  assert.equal(findApp(noMembers.id, "anime"), undefined);
+});
+
 test("a group whose members are entirely absent from the catalog fails with the refresh hint and no arr traffic", async () => {
-  // Deliberately NO radarr configuration: the missing-members path never
-  // resolves an arr config, so it must work (and fail cleanly) regardless.
+  // The instance is configured: on one that isn't, the group records nothing
+  // at all (the not-configured test below).
+  configureRadarr();
   const group = seedSpec({
     service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-ghost", name: "Ghost",
     payload: {

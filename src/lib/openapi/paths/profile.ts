@@ -531,8 +531,9 @@ export const profilePaths: OpenApiPaths = {
                 ...NOTIFICATION_PREF_FLAGS,
                 notificationEmail: {
                   type: "string", nullable: true,
-                  description: "Jellyfin-provider accounts only — any other provider gets 403. Null or blank clears it. A NEW address is also 403: it must be verified through POST /profile/notification-email (mails a one-time link, bound when it is confirmed); only a write-back of the currently stored address is accepted here.",
+                  description: "Jellyfin-provider accounts only — any other provider gets 403. Null or blank clears it; clearing a STORED address needs a step-up from a web session (guardrail 6g: `confirmPassword`, or an SSO sign-in younger than 5 minutes) — a native session is exempt, and null for an account with no address is a no-op that needs none. A NEW address is also 403: it must be verified through POST /profile/notification-email (mails a one-time link, bound when it is confirmed); only a write-back of the currently stored address is accepted here.",
                 },
+                confirmPassword: { type: "string", writeOnly: true, description: "The step-up password, when a web session on a local-password account clears a stored notificationEmail" },
               },
             },
           },
@@ -541,8 +542,10 @@ export const profilePaths: OpenApiPaths = {
       responses: {
         "200": { description: "Preferences updated — { ok: true }", content: { "application/json": { schema: OK_TRUE } } },
         "400": { description: "No valid field in the body, or a malformed notificationEmail" },
+        "401": STEP_UP_401,
         "403": { description: "notificationEmail was sent by a non-Jellyfin account, or names a new unverified address" },
         "413": tooLargeAnswer(16 * 1024),
+        "429": { description: "Too many step-up password attempts (clearing a stored notificationEmail)" },
         "503": { description: "Maintenance mode (non-ADMIN callers)" },
       },
     },
@@ -898,7 +901,8 @@ export const profilePaths: OpenApiPaths = {
       },
       responses: {
         "200": { description: "Subscription registered ({ ok: true })", content: { "application/json": { schema: OK_TRUE } } },
-        "400": { description: "Missing fields, over-long fields (endpoint 2048, keys 256), a non-https endpoint, or an endpoint that is not a recognized push service" },
+        "400": { description: "Missing fields, over-long fields (endpoint 2048, keys 256), keys that are not Web Push keys (p256dh a 65-byte uncompressed P-256 point, auth 16 bytes, base64url), a non-https endpoint, or an endpoint that is not a recognized push service" },
+        "401": { description: "Not signed in, or the session was signed out (sign out everywhere, a password change) while the registration waited — nothing is stored" },
         "403": { description: "feature.integration.push is disabled" },
         "409": { description: "Endpoint already registered to another user" },
         "410": { description: "resync only: the endpoint was removed (device list or the per-user cap), or re-adding it would exceed the cap — the browser should drop its subscription" },
@@ -957,8 +961,10 @@ export const profilePaths: OpenApiPaths = {
       responses: {
         "200": { description: "{ ok: true }", content: { "application/json": { schema: OK_TRUE } } },
         "400": { description: "Invalid deviceToken" },
+        "401": { description: "Not signed in, or the session was signed out (sign out everywhere, a password change) while the registration waited — nothing is stored" },
         "403": { description: "feature.integration.push is off" },
         "409": { description: "That device token is registered to another account — its owner must unregister it first" },
+        "410": { description: "This device was removed (Profile → Devices, or evicted by the per-user cap) after the calling session signed in — it stays removed until the device signs in again" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "Rate limited" },
         "503": { description: "Maintenance mode" },

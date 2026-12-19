@@ -74,6 +74,18 @@ export function upstreamStatusKey(source: NwSource, instance: string): string {
   return `${UPSTREAM_STATUS_PREFIX}${source}:${instance}`;
 }
 
+// When one server's recording starts counting again (an ISO time): written
+// when a named server is de-registered or a Jellyfin slug is pointed at another
+// server. PlayHistory keeps the old server's rows under the slug (guardrail 19),
+// so without it a server later registered under that slug inherits their
+// coverage: the earliest play reads as "recorded since", and the new server's
+// titles are judged over a window it was never watched in (guardrail 14d).
+const INSTANCE_COVERAGE_PREFIX = "playHistoryTrackedSince:";
+
+export function instanceCoverageStampKey(source: NwSource, instance: string): string {
+  return `${INSTANCE_COVERAGE_PREFIX}${source}:${instance}`;
+}
+
 export function parseUpstreamStatus(raw: string | null | undefined): NwUpstreamStatus | null {
   if (!raw) return null;
   try {
@@ -890,6 +902,7 @@ async function loadCoverage(
         OR: [
           { key: { in: Object.values(TRACKING_STAMP_KEYS) } },
           { key: { startsWith: UPSTREAM_STATUS_PREFIX } },
+          { key: { startsWith: INSTANCE_COVERAGE_PREFIX } },
         ],
       },
       select: { key: true, value: true },
@@ -920,7 +933,10 @@ async function loadCoverage(
     // time tracking (global or this source) was switched back on, and the
     // retention cutoff — a play before it is deleted (or about to be), so it
     // can never be evidence and a window must never reach back past it.
-    c.since = first ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff) : null;
+    // So is the last time this slug was pointed at a different server: plays
+    // before it were another server's.
+    const instanceSince = parseStampDate(settings.get(instanceCoverageStampKey(s.source, s.serverInstance)));
+    c.since = first ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff, instanceSince) : null;
   }
   // A holding server with nothing recorded yet still needs its entry, or the
   // verdict would read it as "untracked" instead of "no history". Servers with

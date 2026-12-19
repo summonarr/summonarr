@@ -25,6 +25,7 @@ import {
 } from "./arr";
 import { commandIdsOf, configuredArrCfg, postArrCommand, type ArrService } from "./arr-admin";
 import { NothingMissingError } from "./arr-missing-data";
+import { MAX_REPLACE_HISTORY } from "./issue-replace";
 import { keyedSerial } from "./keyed-serial";
 import { processSingleton } from "./process-singleton";
 import { failsIdlessGrab, projectHistoryRecords, sortHistoryEvents, type ArrHistoryEvent } from "./arr-history";
@@ -563,6 +564,9 @@ export async function renameTitleFiles(
  * kinds and download ids: Mark failed, whose write must not fail on a read
  * that is only for display.
  */
+/** The most history events a title read keeps: one past MAX_REPLACE_HISTORY. */
+export const MAX_TITLE_HISTORY = MAX_REPLACE_HISTORY + 1;
+
 async function readTitleHistory(
   cfg: ArrCfg,
   service: ArrService,
@@ -573,7 +577,9 @@ async function readTitleHistory(
   const path = service === "radarr"
     ? `/api/v3/history/movie?movieId=${arrId}`
     : `/api/v3/history/series?seriesId=${arrId}&includeEpisode=${withEpisodes}`;
-  const events = projectHistoryRecords(service, instance, await arrFetch<unknown>(cfg, path))
+  // Bounded (guardrail 5i), one event past Replace file's limit so a history
+  // longer than it still reads as longer there (indexReplaceHistory's `complete`).
+  const events = projectHistoryRecords(service, instance, await arrFetch<unknown>(cfg, path), MAX_TITLE_HISTORY)
     .filter((e) => e.arrMediaId === null || e.arrMediaId === arrId);
   // Sonarr v4's per-series history embeds no `episode` (only v3 does); the S/E
   // comes from the series' own episode list, by the record's episodeId.

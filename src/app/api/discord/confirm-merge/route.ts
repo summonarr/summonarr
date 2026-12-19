@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, DiscordIdentityDisabledError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
 import { assignDiscordRolesForUser } from "@/lib/discord-notify";
 import { isFeatureEnabled } from "@/lib/features";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { readJsonCapped } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -21,6 +22,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
+  // Linking writes the account (a merge, a code), so maintenance refuses it
+  // like the Discord /link command; before any rate limit or step-up, so a
+  // refusal spends nothing. Unlinking stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   if (!checkRateLimit(`discord-merge:${session.user.id}`, 5, 10 * 60 * 1000)) {
     await prisma.discordMergeCode.deleteMany({ where: { userId: session.user.id } });
     return NextResponse.json(

@@ -68,3 +68,15 @@ test("the cleanup pages' day formatter is the guarded one: a date that isn't one
   assert.equal(day(null), "—");
   assert.equal(day("2026-03-01T00:00:00.000Z"), "Mar 1, 2026", "the UTC day, as before");
 });
+
+test("a title held back at execute time keeps its translated reason for the results list", () => {
+  const answer = readExecuteAnswer(200, {
+    deletedCount: 0, partialCount: 0, failedCount: 1,
+    results: [{ tmdbId: 7, mediaType: "MOVIE", title: "Held", status: "failed", deleted: [], failed: [],
+      changedSinceConfirmation: true, reason: "Started playing after you confirmed" }],
+  });
+  assert.equal(answer.kind, "done");
+  if (answer.kind !== "done") return;
+  assert.equal(answer.result.results[0].changedSinceConfirmation, true);
+  assert.equal(answer.result.results[0].reason, "Started playing after you confirmed");
+});

@@ -7,7 +7,7 @@ import { logAudit, auditContext } from "@/lib/audit";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { isFeatureEnabled } from "@/lib/features";
 import { deletionVoteMarkerKey } from "@/lib/deletion-vote-keys";
-import { parseVoteTitleParams, readDeletionVoteThreshold } from "@/lib/deletion-vote-threshold";
+import { lockVoteTitleInTx, parseVoteTitleParams, rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
 
@@ -35,23 +35,17 @@ export const DELETE = withAuth(async (
   const { tmdbId, mediaType } = title;
 
   // Re-arm the one-shot threshold alert if removing this vote drops the tally
-  // below the threshold. The notify path (votes POST) only alerts when it is the
-  // first to create the `deletionVoteNotified:` Setting key, so a stale key left
-  // behind here would silently block the alert the next time the title crosses
-  // the threshold. The admin dismiss (PATCH below) clears the key the same way.
+  // below the threshold. The notify path (votes POST) only alerts when no
+  // `deletionVoteNotified:` marker for the current threshold stands, so a stale
+  // one left behind here would silently block the alert the next time the
+  // title crosses the threshold. The re-arm takes the title's lock before it
+  // counts, so two concurrent un-votes can't both miss each other's delete.
+  // The admin dismiss (PATCH below) clears the marker the same way.
   const deleted = await prisma.$transaction(async (tx) => {
     const removed = await tx.deletionVote.deleteMany({
       where: { tmdbId, mediaType, userId: session.user.id },
     });
-    if (removed.count > 0) {
-      const threshold = await readDeletionVoteThreshold(tx);
-      if (threshold > 0) {
-        const remaining = await tx.deletionVote.count({ where: { tmdbId, mediaType } });
-        if (remaining < threshold) {
-          await tx.setting.deleteMany({ where: { key: deletionVoteMarkerKey(tmdbId, mediaType) } });
-        }
-      }
-    }
+    if (removed.count > 0) await rearmVoteAlertsBelowThreshold(tx, [{ tmdbId, mediaType }]);
     return removed;
   });
 
@@ -80,13 +74,17 @@ export const PATCH = withAdmin(async (
   const { tmdbId, mediaType } = title;
 
   // Wrap delete + Setting cleanup in a single transaction so a "notified" flag never
-  // outlives the votes it referenced. The Setting key may not exist (notification
-  // never fired), so the delete uses deleteMany — which is null-safe by design.
+  // outlives the votes it referenced. The title's lock (taken after the delete,
+  // like every vote path — deletion-vote-threshold.ts) keeps an alert claim from
+  // writing the marker back between the two. The Setting key may not exist
+  // (notification never fired), so the delete uses deleteMany — null-safe by design.
   const settingKey = deletionVoteMarkerKey(tmdbId, mediaType);
-  const [deleted] = await prisma.$transaction([
-    prisma.deletionVote.deleteMany({ where: { tmdbId, mediaType } }),
-    prisma.setting.deleteMany({ where: { key: settingKey } }),
-  ]);
+  const deleted = await prisma.$transaction(async (tx) => {
+    const removed = await tx.deletionVote.deleteMany({ where: { tmdbId, mediaType } });
+    await lockVoteTitleInTx(tx, tmdbId, mediaType);
+    await tx.setting.deleteMany({ where: { key: settingKey } });
+    return removed;
+  });
 
   void logAudit({
     userId: session.user.id,

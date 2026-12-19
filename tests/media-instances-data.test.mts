@@ -58,6 +58,7 @@ test("a pasted token is sent trimmed; blank over a saved one keeps it; the draft
   const [payload] = payloadOf([draft], "plex");
   assert.equal(payload.adminToken, "abc123");
   assert.equal("id" in payload, false);
+  assert.equal("adminEmail" in payload, false, "the owner email follows the token on the server; a typed one is not sent");
   const [kept] = payloadOf([{ ...draft, token: "   " }], "plex");
   assert.equal(kept.adminToken, SECRET_MASK_SENTINEL, "whitespace alone is no new token");
   const jelly = toDraft({ slug: "jf", name: "JF", url: "http://j:8096", hasApiKey: false }, "jellyfin");

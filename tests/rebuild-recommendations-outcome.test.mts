@@ -72,3 +72,15 @@ test("the button waits with no client timeout and keeps a fixed accessible name"
   assert.match(src, /aria-label=\{t\("browse\.forYou\.rebuild\.label"\)\}/);
   assert.match(src, /if \(outcome\.refresh\) router\.refresh\(\);/);
 });
+
+test("a run whose history import ran out of time, with no user failing, says the history finishes next run — never \"0 failed\"", () => {
+  const error = "the media servers' history import ran out of time before every server user was read; the rest is read next run";
+  const out = rebuildOutcome(ok({ error, usersUpdated: 5, usersEligible: 5, usersFailed: 0, serverHistory: { aborted: true } }), t);
+  assert.equal(out.type, "warning");
+  assert.equal(out.refresh, true);
+  assert.match(out.text, /^browse\.forYou\.rebuild\.historyCut /);
+  assert.equal(out.detail, error);
+  // A user failure as well still reads as a partial rebuild with its count.
+  const both = rebuildOutcome(ok({ error, usersUpdated: 4, usersEligible: 5, usersFailed: 1, serverHistory: { aborted: true } }), t);
+  assert.match(both.text, /^browse\.forYou\.rebuild\.partial /);
+});

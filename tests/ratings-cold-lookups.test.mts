@@ -410,3 +410,11 @@ test("every title MDBList's batch could not rate goes to OMDb — no single-titl
   assert.equal(omdbCalls(), 3);
   assert.deepEqual(rated.map((m) => m.imdbRating), ["7.0", "7.0", "7.0"]);
 });
+
+test("past the route's per-user rate limit the 429 carries Retry-After, as the spec documents", async () => {
+  const token = await mintSession();
+  for (let i = 0; i < 10; i++) assert.equal((await postBatch(token, [])).status, 200);
+  const res = await postBatch(token, []);
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), "60");
+});

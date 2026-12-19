@@ -1,29 +1,38 @@
 // The episode cache's unchanged-set skip against a REAL Postgres. The unit suite
 // pins the call sequence with a fake digest; only a real database can prove that
 // the JS digest (episodeCacheDigest) and the SQL one computed over the stored
-// rows agree byte for byte — and that a stored row edited by anyone else is
-// seen as a change. If the two ever disagree on a value, the skip just stops
+// rows agree byte for byte, that a change to a column the sync owns is seen,
+// and that the season view's TMDB warm (the only writer of the descriptive
+// columns) neither forces a rewrite nor is wiped by one. If the two ever disagree on a value, the skip just stops
 // firing for that set (the rewrite runs, as it always did); these tests make
 // that silent loss visible.
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { prisma, resetDb, closeDb } from "./_harness.mts";
-import { replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache.ts";
+import { mergeRecentEpisodesForSource, replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache.ts";
 
 before(resetDb);
 beforeEach(resetDb);
 after(closeDb);
 
-// Values chosen to stress the text encoding on both sides: multi-byte UTF-8
-// (accents, CJK, an emoji outside the BMP), the field separators themselves,
-// quotes, backslashes, newlines, empty strings vs nulls, a zero runtime, a
-// pre-1970 timestamp and millisecond precision.
+// A sync row is the episode key and its arrival: values chosen to stress the
+// text encoding on both sides — a pre-1970 timestamp, millisecond precision,
+// nulls, a zero and the int4 ceiling. The descriptive columns belong to the
+// season view's TMDB warm and are not compared (see the carry tests below).
 const rows = (): EpisodeCacheRow[] => [
-  { tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, episodeName: "Winter Is Coming", airDate: "2011-04-17", stillPath: "/still1.jpg", runtime: 62, overview: "Lord Stark…", addedAt: new Date("2024-03-01T10:00:00.123Z") },
-  { tmdbId: 1399, seasonNumber: 1, episodeNumber: 2, episodeName: "", airDate: null, stillPath: null, runtime: 0, overview: "", addedAt: null },
-  { tmdbId: 1399, seasonNumber: 0, episodeNumber: 1, episodeName: "Épisode spécial — 日本語 🎬", airDate: "2010-12-05", stillPath: null, runtime: null, overview: null, addedAt: new Date("1969-07-20T20:17:40.001Z") },
-  { tmdbId: 42, seasonNumber: 3, episodeNumber: 10, episodeName: "a|b:c", airDate: "-", stillPath: "0:", runtime: 2147483647, overview: "line one\nline \"two\" \\ three\t", addedAt: new Date("2026-11-06T20:05:47.999Z") },
+  { tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: new Date("2024-03-01T10:00:00.123Z") },
+  { tmdbId: 1399, seasonNumber: 1, episodeNumber: 2, addedAt: null },
+  { tmdbId: 1399, seasonNumber: 0, episodeNumber: 1, addedAt: new Date("1969-07-20T20:17:40.001Z") },
+  { tmdbId: 42, seasonNumber: 3, episodeNumber: 2147483647, addedAt: new Date("2026-11-06T20:05:47.999Z") },
 ];
+
+/** What the season view's TMDB warm writes (tv-season-warm.ts), in place. */
+async function warm(source: "plex" | "jellyfin", tmdbId: number, seasonNumber: number, episodeNumber: number) {
+  await prisma.tVEpisodeCache.update({
+    where: { source_tmdbId_seasonNumber_episodeNumber: { source, tmdbId, seasonNumber, episodeNumber } },
+    data: { episodeName: "Épisode — 日本語 🎬", airDate: "2011-04-17", stillPath: "/s.jpg", runtime: 62, overview: "line \"two\" \\ three\n" },
+  });
+}
 
 async function stored(source: "plex" | "jellyfin") {
   return prisma.tVEpisodeCache.findMany({
@@ -43,13 +52,13 @@ test("a set written once compares as unchanged on the next run, in any order", a
   assert.equal(await prisma.tVEpisodeCacheStaging.count(), 0, "nothing was staged");
 });
 
-test("a changed field rewrites, and the next identical run skips again", async () => {
+test("a changed addedAt rewrites, and the next identical run skips again", async () => {
   await replaceEpisodeCacheForSource("jellyfin", rows());
   const changed = rows();
-  changed[3] = { ...changed[3], overview: "line one\nline \"two\" \\ three" }; // trailing tab dropped
+  changed[1] = { ...changed[1], addedAt: new Date("2025-01-01T00:00:00.000Z") };
   assert.equal(await replaceEpisodeCacheForSource("jellyfin", changed), "replaced");
-  const row = (await stored("jellyfin")).find((r) => r.tmdbId === 42);
-  assert.equal(row?.overview, "line one\nline \"two\" \\ three");
+  const row = (await stored("jellyfin")).find((r) => r.tmdbId === 1399 && r.seasonNumber === 1 && r.episodeNumber === 2);
+  assert.equal(row?.addedAt?.toISOString(), "2025-01-01T00:00:00.000Z");
   assert.equal(await replaceEpisodeCacheForSource("jellyfin", changed), "unchanged");
 });
 
@@ -60,16 +69,61 @@ test("a one-millisecond addedAt change is a change", async () => {
   assert.equal(await replaceEpisodeCacheForSource("plex", changed), "replaced");
 });
 
-test("an edit made by another writer is seen, and the sync puts the server's row back", async () => {
+test("metadata the season warm wrote does not count as a change, and survives the sync", async () => {
   await replaceEpisodeCacheForSource("plex", rows());
-  // The season page's TMDB refresh updates rows in place, outside the sync.
-  await prisma.tVEpisodeCache.update({
-    where: { source_tmdbId_seasonNumber_episodeNumber: { source: "plex", tmdbId: 1399, seasonNumber: 1, episodeNumber: 1 } },
-    data: { overview: "TMDB's text" },
-  });
-  assert.equal(await replaceEpisodeCacheForSource("plex", rows()), "replaced");
-  const row = (await stored("plex")).find((r) => r.seasonNumber === 1 && r.episodeNumber === 1);
-  assert.equal(row?.overview, "Lord Stark…");
+  await warm("plex", 1399, 1, 1);
+  const warmed = await stored("plex");
+  assert.equal(await replaceEpisodeCacheForSource("plex", rows()), "unchanged", "a warmed set is still the sync's set");
+  assert.deepEqual(await stored("plex"), warmed);
+});
+
+test("a rewrite carries the warmed metadata over for every episode that survives it", async () => {
+  await replaceEpisodeCacheForSource("plex", rows());
+  await replaceEpisodeCacheForSource("jellyfin", rows());
+  await warm("plex", 1399, 1, 1);
+  await warm("plex", 42, 3, 2147483647);
+  await warm("jellyfin", 1399, 0, 1);
+  const before = (await stored("plex")).find((r) => r.seasonNumber === 1 && r.episodeNumber === 1);
+
+  // Episode 42/3 leaves the library, 1399/1/1 gets a new arrival, one is new.
+  const next: EpisodeCacheRow[] = [
+    { ...rows()[0], addedAt: new Date("2023-01-01T00:00:00.000Z") },
+    rows()[1],
+    rows()[2],
+    { tmdbId: 7, seasonNumber: 1, episodeNumber: 1, addedAt: null },
+  ];
+  assert.equal(await replaceEpisodeCacheForSource("plex", next), "replaced");
+  const after = await stored("plex");
+  assert.equal(after.length, 4);
+  const kept = after.find((r) => r.tmdbId === 1399 && r.seasonNumber === 1 && r.episodeNumber === 1);
+  assert.deepEqual(
+    { ...kept, addedAt: null },
+    { ...before, addedAt: null },
+    "every metadata column carried over, byte for byte",
+  );
+  assert.equal(kept?.addedAt?.toISOString(), "2023-01-01T00:00:00.000Z", "the sync's own column is the sync's");
+  assert.equal(after.find((r) => r.tmdbId === 42), undefined, "a removed episode is gone, metadata and all");
+  assert.equal(after.find((r) => r.tmdbId === 7)?.episodeName, null, "a new episode starts unwarmed");
+  // Another source's warmed row is never read into this source's rows.
+  assert.equal(after.find((r) => r.tmdbId === 1399 && r.seasonNumber === 0)?.episodeName, null);
+  assert.equal((await stored("jellyfin")).find((r) => r.seasonNumber === 0)?.episodeName, "Épisode — 日本語 🎬");
+  assert.equal(await prisma.tVEpisodeCacheStaging.count(), 0, "nothing left in staging");
+});
+
+test("a recent-only merge keeps the earliest arrival and the warmed metadata", async () => {
+  await replaceEpisodeCacheForSource("plex", rows());
+  await warm("plex", 1399, 1, 1);
+  await mergeRecentEpisodesForSource("plex", [
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: new Date("2026-12-01T00:00:00.000Z") },
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 2, addedAt: new Date("2026-12-01T00:00:00.000Z") },
+  ]);
+  const after = await stored("plex");
+  const one = after.find((r) => r.tmdbId === 1399 && r.seasonNumber === 1 && r.episodeNumber === 1);
+  assert.equal(one?.addedAt?.toISOString(), "2024-03-01T10:00:00.123Z", "the stored, earlier arrival stands");
+  assert.equal(one?.overview, "line \"two\" \\ three\n");
+  const two = after.find((r) => r.tmdbId === 1399 && r.seasonNumber === 1 && r.episodeNumber === 2);
+  assert.equal(two?.addedAt?.toISOString(), "2026-12-01T00:00:00.000Z", "an unknown stored arrival takes the known one");
+  assert.equal(await replaceEpisodeCacheForSource("plex", rows().map((r) => r.episodeNumber === 2 && r.seasonNumber === 1 ? { ...r, addedAt: new Date("2026-12-01T00:00:00.000Z") } : r)), "unchanged");
 });
 
 test("each source is compared on its own rows only", async () => {

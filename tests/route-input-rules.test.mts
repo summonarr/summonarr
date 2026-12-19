@@ -15,8 +15,11 @@ const {
   isSelfPrivilegeField,
   storedQuotaValue,
   contentCapBeyondOwn,
+  instanceGrantsBeyondOwn,
+  mediaServerGrantsBeyondOwn,
   USER_NOTIF_KEYS,
 } = await import("../src/lib/admin-user-fields.ts");
+const { Permission } = await import("../src/lib/permissions.ts");
 const { parseTerminateRequest, upstreamFailureDetail, SESSION_KEY_MAX_LEN } = await import("../src/lib/terminate-session-request.ts");
 const { SafeFetchError } = await import("../src/lib/safe-fetch.ts");
 const { plexDeviceValue } = await import("../src/lib/plex-pin.ts");
@@ -84,6 +87,35 @@ test("a capped delegate may not clear a cap or loosen it; an uncapped one may se
   assert.equal(contentCapBeyondOwn(null, "PG-13"), true);
   assert.equal(contentCapBeyondOwn("R", "PG-13"), true);
   assert.equal(contentCapBeyondOwn("PG", "PG-13"), false);
+});
+
+test("a delegate's auto-approve grant must hold for BOTH movies and TV: the grant is type-agnostic", () => {
+  const movieOnly = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE_MOVIE | Permission.AUTO_APPROVE_4K_MOVIE;
+  const both = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE | Permission.AUTO_APPROVE_4K;
+  const none = new Map();
+  // The legacy 4k slug reads the per-type bits: a movie-only delegate holds half of it.
+  assert.equal(instanceGrantsBeyondOwn({ "4k": { autoApprove: true } }, movieOnly, {}, none), true);
+  assert.equal(instanceGrantsBeyondOwn({ "4k": { autoApprove: true } }, both, {}, none), false);
+  // An explicit named grant is type-agnostic, so holding it is holding both.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { autoApprove: true } }, movieOnly, { anime: { autoApprove: true } }, none), false);
+});
+
+test("a delegate may not plant a grant on an OPEN instance it holds no explicit grant for", () => {
+  const delegate = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE;
+  const open = new Map([["anime", [{ slug: "anime", restricted: false, serverAll: false }]]]);
+  const serverAll = new Map([["anime", [{ slug: "anime", restricted: true, serverAll: true }]]]);
+  for (const registry of [open, serverAll]) {
+    assert.equal(instanceGrantsBeyondOwn({ anime: { request: true } }, delegate, {}, registry), true);
+    assert.equal(instanceGrantsBeyondOwn({ anime: { autoApprove: true } }, delegate, {}, registry), true);
+    assert.equal(instanceGrantsBeyondOwn({ anime: { request: true, autoApprove: true } }, delegate, { anime: { request: true, autoApprove: true } }, registry), false);
+  }
+  const media = { plex: new Map([["remote", { slug: "remote", restricted: false }]]), jellyfin: new Map([["den", { slug: "den", restricted: false }]]) };
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, delegate, {}, media), true);
+  assert.equal(mediaServerGrantsBeyondOwn({ jellyfin: { den: { view: true } } }, delegate, {}, media), true);
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, delegate, { plex: { remote: { view: true } } }, media), false);
+  // An ADMIN caller is never bounded.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true, autoApprove: true } }, Permission.ADMIN, {}, open), false);
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, Permission.ADMIN, {}, media), false);
 });
 
 // ── terminate playback ───────────────────────────────────────────────────────

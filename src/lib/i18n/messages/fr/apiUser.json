@@ -116,6 +116,7 @@
   "apiUser.push.endpointUnrecognized": "Le point de terminaison push ne provient pas d'un service push reconnu",
   "apiUser.push.fieldsRequired": "endpoint, keys.p256dh et keys.auth sont obligatoires",
   "apiUser.push.fieldsTooLong": "Les champs de l'abonnement push dépassent la longueur maximale",
+  "apiUser.push.keysInvalid": "Les clés de l'abonnement push ne sont pas des clés Web Push valides",
   "apiUser.push.idOrEndpointRequired": "id ou endpoint est obligatoire",
   "apiUser.push.noSubscription": "Aucun abonnement push trouvé pour votre compte — enregistrez d'abord l'app ou abonnez-vous dans un navigateur.",
   "apiUser.push.subscriptionRemoved": "L'enregistrement push de cet appareil a été supprimé. Réactivez les notifications pour l'utiliser.",

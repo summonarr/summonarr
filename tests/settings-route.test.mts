@@ -657,6 +657,30 @@ test("PATCH: writing a Sonarr URL + key with a healthy server → 200 with the r
   assert.equal(upsertFor("sonarrApiKey")[0].create.value, "sonarr-plaintext");
 });
 
+
+// The cleanup's Radarr/Sonarr library listing's invalidation counter (a
+// processSingleton, so it is read through the process-wide registry).
+const arrIndexGen = () =>
+  ((globalThis as unknown as Record<symbol, Map<string, { gen: number }> | undefined>)[Symbol.for("summonarr.processSingletons")]?.get("library-cleanup:arr-index")?.gen ?? 0);
+
+test("PATCH: an arr connection change drops the cleanup's cached Radarr/Sonarr library listing", async () => {
+  const admin = await mintSession("ADMIN");
+  respond = (url) => {
+    if (url.hostname === "10.0.0.2" && url.pathname === "/api/v3/system/status") return okJson({ version: "4.0.0.999" });
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const { processSingleton } = await import("../src/lib/process-singleton.ts");
+  const cooldowns = processSingleton("settings:lastKeyWriteAt", () => new Map<string, number>());
+  cooldowns.delete("sonarrUrl");
+  cooldowns.delete("sonarrApiKey");
+  const before = arrIndexGen();
+  const res = await PATCH(patchReq(JSON.stringify({ sonarrUrl: "http://10.0.0.2:8989", sonarrApiKey: "sonarr-other" }), admin.header), undefined);
+  assert.equal(res.status, 200);
+  assert.ok(arrIndexGen() > before, "the listing was read from the old connection");
+  cooldowns.delete("sonarrUrl");
+  cooldowns.delete("sonarrApiKey");
+});
+
 // ── clearing a webhook secret ───────────────────────────────────────────────
 
 test("PATCH: an empty webhook secret is WRITTEN, not skipped — the admin form's clear must actually clear", async () => {

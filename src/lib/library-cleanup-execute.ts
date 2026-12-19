@@ -18,6 +18,7 @@
 // them, as a delete that went through does: the arr may have taken the delete,
 // and an unstamp on a deleted title re-downloads it. Status and approvedAt are
 // never touched (guardrails 34a, 14b).
+import type { Prisma } from "@/generated/prisma";
 import { prisma } from "./prisma";
 import { processSingleton } from "./process-singleton";
 import { logAudit, type AuditParams } from "./audit";
@@ -51,6 +52,11 @@ export type CleanupTitleResult = {
   failed: CleanupTargetFailure[];
   blacklisted: boolean;
   uncertain?: true;
+  // The title changed between the confirmation and its turn in the run (an
+  // admin protected it, or someone started playing it): nothing was stamped or
+  // deleted. `reason` is the translated sentence the page shows.
+  changedSinceConfirmation?: true;
+  reason?: string;
   // Every bookkeeping write that failed, joined in the order they ran — never
   // the first or the last alone, so one failure can't mask another (an unstamp
   // or re-assert failure is the one guardrail 14b cares about).
@@ -62,6 +68,9 @@ export type CleanupExecuteContext = {
   blacklist: boolean;
   // Already translated: the stored reason follows the instance language.
   blacklistReason: string;
+  // Already translated: shown on a title skipped because it changed after the
+  // admin confirmed (titleChangedSinceConfirmation).
+  changedReason: string;
   // Who is deleting, for the audit row and the blacklist entry.
   actor: Omit<AuditParams, "action" | "target" | "details"> & { userId: string };
 };
@@ -257,6 +266,54 @@ async function retireTitle(row: CleanupRow, ctx: CleanupExecuteContext, note: No
   }
 }
 
+// The run re-judges every title ONCE, then deletes two at a time, one target
+// after another — a large selection takes minutes, and the judgement can go
+// stale meanwhile. Right before a title's stamp and delete, the two cheap
+// holds that can appear in that time are checked again: an admin's
+// protection, and a session playing the title now (by its tmdb id, or by any
+// of its library copies' item/show keys on that server — a session whose
+// tmdb id was never resolved still names the copy it plays). Anything found ⇒
+// the title is left alone. Throws on a failed read; the caller fails closed.
+export async function titleChangedSinceConfirmation(row: Pick<CleanupRow, "tmdbId" | "mediaType">): Promise<boolean> {
+  const { tmdbId, mediaType } = row;
+  const protection = await prisma.cleanupProtection.findUnique({
+    where: { tmdbId_mediaType: { tmdbId, mediaType } },
+    select: { tmdbId: true },
+  });
+  if (protection) return true;
+  const plexRows = await prisma.plexLibraryItem.findMany({
+    where: { tmdbId, mediaType },
+    select: { serverInstance: true, plexRatingKey: true, plexRatingKeys: true },
+  });
+  const jellyfinRows = await prisma.jellyfinLibraryItem.findMany({
+    where: { tmdbId, mediaType },
+    select: { serverInstance: true, jellyfinItemId: true, jellyfinItemIds: true },
+  });
+  // A movie session names the movie's own item; an episode session the show.
+  const byCopy: Prisma.ActiveSessionWhereInput[] = [];
+  const addCopies = (source: "plex" | "jellyfin", serverInstance: string, one: string | null, all: readonly string[] | null | undefined) => {
+    const keys = [...new Set([...(one ? [one] : []), ...(all ?? []).filter(Boolean)])];
+    if (keys.length === 0) return;
+    byCopy.push(mediaType === "MOVIE"
+      ? { source, serverInstance, sourceItemId: { in: keys } }
+      : { source, serverInstance, sourceShowId: { in: keys } });
+  };
+  for (const r of plexRows) addCopies("plex", r.serverInstance, r.plexRatingKey, r.plexRatingKeys);
+  for (const r of jellyfinRows) addCopies("jellyfin", r.serverInstance, r.jellyfinItemId, r.jellyfinItemIds);
+  const session = await prisma.activeSession.findFirst({
+    where: {
+      OR: [
+        // A session with no media type is counted too: refusing a delete is
+        // the safe side of a movie/show tmdb id collision.
+        { tmdbId, OR: [{ mediaType }, { mediaType: null }] },
+        ...byCopy,
+      ],
+    },
+    select: { id: true },
+  });
+  return session !== null;
+}
+
 /**
  * Runs one planned title. Never throws: everything past the upstream delete is
  * bookkeeping for a delete that is already durable, and a throw would reject
@@ -268,6 +325,24 @@ export async function executeCleanupTitle(
   ctx: CleanupExecuteContext,
 ): Promise<CleanupTitleResult> {
   const { tmdbId, mediaType, title } = row;
+  // Re-checked before anything is written: a title that changed since the
+  // admin confirmed is not deleted, and a failed check deletes nothing either.
+  let changed: boolean;
+  try {
+    changed = await titleChangedSinceConfirmation(row);
+  } catch (err) {
+    console.error(`[cleanup] re-checking ${mediaType}:${tmdbId} before its delete failed — not deleting it:`, err);
+    return {
+      tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      bookkeepingError: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (changed) {
+    return {
+      tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      changedSinceConfirmation: true, reason: ctx.changedReason,
+    };
+  }
   // This title's own stamp time (allocateCleanupStamp): stamp, unstamp and
   // re-assert are all keyed on it, never on the run's shared `now`.
   const stampAt = allocateCleanupStamp(ctx.now);

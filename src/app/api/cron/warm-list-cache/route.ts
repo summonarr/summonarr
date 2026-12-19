@@ -8,8 +8,8 @@ import {
   getMovieGenres, getTVGenres, getWatchProviders,
   type PagedList,
 } from "@/lib/tmdb";
-import { getTraktPopularMovies, getTraktPopularTV } from "@/lib/trakt";
-import { getMdblistTopRated } from "@/lib/mdblist";
+import { getTraktPopularWithStatus } from "@/lib/trakt";
+import { getMdblistTopRatedWithStatus } from "@/lib/mdblist";
 
 // A cron's MDBList calls stop at the reserve kept for pages (guardrail 31b).
 const BACKGROUND_MDBLIST = { background: true } as const;
@@ -20,14 +20,14 @@ const BACKGROUND_MDBLIST = { background: true } as const;
 // Promise.allSettled below counts it as an error and the run is recorded as
 // not ok.
 //
-// The paged TMDB lists absorb a failed page and answer with what they got (an
-// empty list on an outage, and during the 60 s backoff after one), so they are
-// read with their `complete` flag and an incomplete list rejects here. Partial
+// The paged lists (TMDB, Trakt) absorb a failed page and answer with what they
+// got (an empty list on an outage, a lockout or a backoff), so they are read
+// with their `complete` flag and an incomplete list rejects here. Partial
 // counts too: only a complete list is written to the cache, so a list with
 // items but a failed page was served, not warmed.
 const warmed = (load: () => Promise<PagedList>) => async (): Promise<readonly unknown[]> => {
   const { items, complete } = await load();
-  if (!complete) throw new Error(`TMDB did not answer every page (${items.length} item(s), not cached)`);
+  if (!complete) throw new Error(`the source did not answer every page (${items.length} item(s), not cached)`);
   return items;
 };
 
@@ -45,10 +45,10 @@ const WARM_TASKS: ReadonlyArray<{ name: string; fn: () => Promise<readonly unkno
   { name: "movieGenres", fn: getMovieGenres },
   { name: "tvGenres", fn: getTVGenres },
   { name: "watchProviders", fn: () => getWatchProviders("movie") },
-  { name: "traktPopularMovies", fn: getTraktPopularMovies },
-  { name: "traktPopularTV", fn: getTraktPopularTV },
-  { name: "mdblistMovies", fn: () => getMdblistTopRated("movie", undefined, BACKGROUND_MDBLIST) },
-  { name: "mdblistTV", fn: () => getMdblistTopRated("tv", undefined, BACKGROUND_MDBLIST) },
+  { name: "traktPopularMovies", fn: warmed(() => getTraktPopularWithStatus("movie")) },
+  { name: "traktPopularTV", fn: warmed(() => getTraktPopularWithStatus("tv")) },
+  { name: "mdblistMovies", fn: warmed(() => getMdblistTopRatedWithStatus("movie", BACKGROUND_MDBLIST)) },
+  { name: "mdblistTV", fn: warmed(() => getMdblistTopRatedWithStatus("tv", BACKGROUND_MDBLIST)) },
 ];
 
 export const POST = defineCronRoute({

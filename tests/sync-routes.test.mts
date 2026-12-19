@@ -1129,6 +1129,33 @@ test("as the ONLY Jellyfin server it still walks episodes and rewrites the cache
   );
 });
 
+test("an UNREADABLE server registry never makes a Resync the episode cache's owner, on either source", async () => {
+  // An unreadable registry lists only the default server. Counted as it is, a
+  // default-server Resync read as the only server, rewrote the shared namespace
+  // from itself and wiped every named server's episodes; it also stamped the
+  // orchestrator's last-success as if it had the whole picture.
+  configurePlex();
+  configureJellyfin();
+  settings.set("plexInstances", "{not json");
+  settings.set("jellyfinInstances", "{not json");
+
+  respond = plexMovieResponder([PLEX_ITEM_FULL]);
+  assert.equal((await postPlexSync(plexReq({ headers: AS_CRON, body: JSON.stringify({ full: true }) }))).status, 200);
+  respond = jellyfinSeriesResponder();
+  assert.equal((await postJellyfinSync(jfReq({ headers: AS_CRON, body: JSON.stringify({ full: true }) }))).status, 200);
+  await settleFireAndForget();
+
+  assert.ok(stagedLibraryRows("plexLibraryItemStaging").length > 0, "control: the default Plex server WAS resynced");
+  assert.ok(stagedLibraryRows("jellyfinLibraryItemStaging").length > 0, "control: the default Jellyfin server WAS resynced");
+  assert.deepEqual(transactions.flatMap((t) => t.ops).filter((o) => o.model === "tVEpisodeCache"), [], "the shared episode cache is left alone");
+  assert.deepEqual(episodeStagingLoads, [], "no whole-source episode rewrite was staged");
+  assert.equal(episodeFetches().length, 0, "no Episode walk is paid for a cache it will not write");
+  assert.ok(!settings.has("lastPlexSyncSucceededAt"), "no complete-picture stamp without the registry");
+  assert.ok(!settings.has("lastJellyfinSyncSucceededAt"));
+  assert.ok(warns.some((w) => w.startsWith("[sync/plex] the Plex server registry could not be read")), warns.join(" | "));
+  assert.ok(warns.some((w) => w.startsWith("[sync/jellyfin] the Jellyfin server registry could not be read")), warns.join(" | "));
+});
+
 test("jellyfin recentOnly with a small windowed series set fetches episodes PER SERIES (ParentId-scoped), never the library-wide walk", async () => {
   // getJellyfinTVEpisodes page-walks EVERY Episode in the library and filters
   // client-side — the right shape for a full sync, but the 2h recentOnly window
@@ -1156,6 +1183,9 @@ test("jellyfin recentOnly with a small windowed series set fetches episodes PER 
   assert.deepEqual(
     epOps.map((o) => ({ method: o.method, args: o.args })),
     [
+      // The stored rows of the tuples it re-inserts: their earliest arrival and
+      // warmed metadata are kept.
+      { method: "findMany", args: { where: { source: "jellyfin", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] }, select: { tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true, episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true } } },
       { method: "deleteMany", args: { where: { source: "jellyfin", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] } } },
       // addedAt from the per-show helper's DateCreated (the fixture serves none ⇒ null).
       { method: "createMany", args: { data: [{ source: "jellyfin", tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null }], skipDuplicates: true } },
@@ -1248,6 +1278,7 @@ test("plex recentOnly merges ONLY the window's shows into the episode cache — 
   assert.deepEqual(episodeStagingLoads, [], "recentOnly must not stage a whole-source episode rewrite");
   const episodeOps = transactions.flatMap((t) => t.ops).filter((o) => o.model === "tVEpisodeCache");
   assert.deepEqual(episodeOps.map((o) => [o.method, o.args]), [
+    ["findMany", { where: { source: "plex", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] }, select: { tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true, episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true } }],
     ["deleteMany", { where: { source: "plex", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] } }],
     ["createMany", { data: [{ source: "plex", tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null }], skipDuplicates: true }],
   ], "only the window's show reaches the cache, and the delete is scoped to its re-inserted tuples");

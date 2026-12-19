@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { maintenanceGuard } from "@/lib/maintenance";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
 import { sanitizeForLog } from "@/lib/sanitize";
 import {
   TraktRateLimitedError,
@@ -22,7 +22,13 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
   const maint = await maintenanceGuard(session);
   if (maint) return maint;
-  if (!checkRateLimit(`trakt-device:${session.user.id}`, 5, 10 * 60_000)) {
+  // PEEKED here and spent only once the step-ups have passed, below: the web
+  // client's first request never carries the password (and a 2FA account's
+  // second carries no code), so spending here cost two or three hits per
+  // connect — the generate-link pattern.
+  const limitKey = `trakt-device:${session.user.id}`;
+  const limitWindowMs = 10 * 60_000;
+  if (!peekRateLimit(limitKey, 5, limitWindowMs)) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
   const [cfg, uses] = await Promise.all([getTraktOAuthConfig(), traktUsesFor(session.user.permissions)]);
@@ -51,6 +57,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // the password and before Trakt is asked for a code (step-up-second-factor.ts).
   const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "trakt-connect" });
   if (factorDenied) return factorDenied;
+  // Spend it, now that this request will ask Trakt for a code. A concurrent
+  // request may have taken the last slot since the peek.
+  if (!checkRateLimit(limitKey, 5, limitWindowMs)) {
+    return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
+  }
   try {
     return NextResponse.json(await startTraktDeviceAuth(session.user.id, cfg));
   } catch (err) {

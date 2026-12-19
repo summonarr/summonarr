@@ -18,11 +18,23 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { Client } from "pg";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.NEXTAUTH_SECRET = "upstream-watch-instance-removal-test-secret-0123456789";
 process.env.AUTH_URL = "http://localhost:3000";
 process.env.TRUST_PROXY = "true";
+process.env.DATABASE_URL = "postgres://u:p@127.0.0.1:5432/db"; // Client.prototype is stubbed; never dialed
+
+// A removal holds the watch-sync run's lock on its own pg connection: always free here.
+const pgProto = Client.prototype as unknown as {
+  connect: () => Promise<void>;
+  query: (text: string) => Promise<{ rows: unknown[] }>;
+  end: () => Promise<void>;
+};
+pgProto.connect = async () => {};
+pgProto.query = async (text) => ({ rows: text.includes("pg_try_advisory_lock") ? [{ acquired: true }] : [] });
+pgProto.end = async () => {};
 
 console.warn = () => {};
 console.error = () => {};

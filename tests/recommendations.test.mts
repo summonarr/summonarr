@@ -110,7 +110,7 @@ if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
-const { computeRecommendationsForUser, selectSeedPlan, warmRecommendationsCache, getUserRecommendations, getRecommendationsComputedAt, summarizeRecommendationSeeds, qualityScoreOf, orderReasonSeeds, parseReasonSeeds, storedReasonSeeds, MAX_REASON_SEEDS, SEED_RECENCY_HALF_LIFE_MS, SEED_RECENCY_FLOOR, SEED_COUNT_WEIGHT, MAX_WATCH_HISTORY_SEEDS, mergeHistorySeedRows, tasteFactor, isQuitShow, TASTE_MEH_FACTOR, TASTE_LOVED_FACTOR, QUIT_SHOW_SETTLE_MS, applyCorroboration, applyLanguageProfile, applyAbandonDamp, requiredSeedSources } =
+const { computeRecommendationsForUser, selectSeedPlan, warmRecommendationsCache, getUserRecommendations, getRecommendationsComputedAt, summarizeRecommendationSeeds, qualityScoreOf, orderReasonSeeds, parseReasonSeeds, storedReasonSeeds, MAX_REASON_SEEDS, SEED_RECENCY_HALF_LIFE_MS, SEED_RECENCY_FLOOR, SEED_COUNT_WEIGHT, MAX_WATCH_HISTORY_SEEDS, mergeHistorySeedRows, tasteFactor, isQuitShow, TASTE_MEH_FACTOR, TASTE_LOVED_FACTOR, QUIT_SHOW_SETTLE_MS, applyCorroboration, applyLanguageProfile, applyAbandonDamp, requiredSeedSources, warmRunProblems } =
   await import("../src/lib/recommendations.ts");
 const { invalidateBlacklistCache } = await import("../src/lib/blacklist.ts");
 const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
@@ -4117,6 +4117,21 @@ test("40c co-watch SQL: each person pairs only a capped set of titles, and a cap
   assert.match(sql, /people AS MATERIALIZED \(/);
 });
 
+test("40c co-watch OFF with no TMDB token: the build makes nothing, but still deletes the shared edges", async () => {
+  seedCoWatch({ tmdbId: 60, mediaType: "MOVIE" }, [{ tmdbId: 601, mediaType: "MOVIE" }]);
+  const queriesBefore = coWatchQueries;
+  const token = process.env.TMDB_READ_TOKEN;
+  delete process.env.TMDB_READ_TOKEN;
+  try {
+    const stats = await refreshRecommendationGraph();
+    assert.equal(stats.sources, 0, "nothing is built without TMDB");
+  } finally {
+    process.env.TMDB_READ_TOKEN = token;
+  }
+  assert.equal(coWatchRows.length, 0, "no shared signal outlives the switch, token or not");
+  assert.equal(coWatchQueries, queriesBefore, "the cross-viewer aggregate never ran");
+});
+
 test("40c co-watch never counts toward seed coverage — it cannot make a TMDB-outage shelf look complete", async () => {
   linkUser();
   setCoWatch(true);
@@ -4143,8 +4158,14 @@ test("40c co-watch SQL: a person is the linked account (FK, then the provider su
   const sql = q.text.replace(/\s+/g, " ");
   assert.match(
     sql,
-    /person_titles AS \( SELECT COALESCE\( m\."userId", up\."id", uj\."id", m\."source" \|\| ':' \|\| m\."sourceUserId" \) AS person,/,
+    /person_titles AS \( SELECT COALESCE\( m\."userId", up\."id", uj\."id", CASE WHEN .* ELSE m\."source" \|\| ':' \|\| m\."sourceUserId" END \) AS person,/,
     "FK, then the Plex subject's account, then the Jellyfin subject's, then source:sourceUserId (one plex.tv account across servers)",
+  );
+  // A Plex owner's phantom local "1" row (plex.tv down when it was created) is
+  // every server's owner id: keyed per server, two servers' owners stay two people.
+  assert.match(
+    sql,
+    /CASE WHEN m\."source" = 'plex' AND m\."sourceUserId" = '1' THEN m\."source" \|\| ':' \|\| m\."serverInstance" \|\| ':' \|\| m\."sourceUserId" ELSE/,
   );
   assert.doesNotMatch(sql, /m\."id"\) AS person/, "a MediaServerUser row id is never a person");
   // The subject branches are AUTOMATIC resolution: they skip a row an admin
@@ -4364,4 +4385,21 @@ test("verdict pass: a REFUSED MDBList key is MDBList not answering — no null v
     mdblistKeyConfigured = false;
     mdblistReply = "answer";
   }
+});
+
+test("warm-recommendations: a history import cut short by its budget is a degraded run, beside failed users and a failed graph", () => {
+  const base = {
+    usersEligible: 3, usersUpdated: 3, usersSkipped: 0, usersFailed: 0, candidatesWritten: 9, graphFailed: false,
+    graph: {} as never,
+    serverHistory: { servers: 1, identities: 1, failedServers: 0, failedIdentities: 0, unresolved: 0, aborted: false },
+  };
+  assert.equal(warmRunProblems(base).problems, 0);
+  const cut = warmRunProblems({ ...base, serverHistory: { ...base.serverHistory, aborted: true } });
+  assert.equal(cut.problems, 1);
+  assert.match(cut.error, /history import ran out of time/);
+  assert.doesNotMatch(cut.error, /0 user\(s\) failed/, "no invented user failure");
+  const both = warmRunProblems({ ...base, usersFailed: 2, graphFailed: true, serverHistory: { ...base.serverHistory, aborted: true } });
+  assert.equal(both.problems, 4);
+  assert.match(both.error, /graph refresh failed.*history import/);
+  assert.equal(warmRunProblems({ ...base, usersFailed: 2 }).error, "2 user(s) failed to warm");
 });

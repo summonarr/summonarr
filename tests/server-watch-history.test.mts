@@ -858,3 +858,96 @@ test("parseWatchTitleKey reads back only keys watchTitleKey made", () => {
   assert.deepEqual(pure.parseWatchTitleKey(pure.watchTitleKey(12, "TV")), { tmdbId: 12, mediaType: "TV" });
   for (const bad of ["12:tv", "0:MOVIE", "x:MOVIE", "12", "12:MOVIE:extra"]) assert.equal(pure.parseWatchTitleKey(bad), null, bad);
 });
+
+// ═══ budgets, and identities never read ═════════════════════════════════════
+
+test("plex: a never-read identity gets its OWN account-filtered walk after the others commit — its walk running out never throws theirs away", async () => {
+  plexSetup();
+  // The owner was read before; the friend is new.
+  cursors = [{ mediaServerUserId: "msu-owner", readTo: new Date(secs(ago(7)) * 1000), importedAt: ago(7) }];
+  const run = new AbortController();
+  respond = (url) => {
+    // A walk with no viewedAt> filter is a whole-history walk: it runs out.
+    if (url.pathname === "/status/sessions/history/all" && ![...url.searchParams.keys()].some((k) => k.startsWith("viewedAt"))) run.abort();
+    return serve(url);
+  };
+  const result = await importServerWatchHistory({ signal: run.signal });
+  assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 1, false]], "the known identity's incremental walk committed (only the play after its read point)");
+  assert.equal(cursorOf("msu-friend"), null, "the cut walk wrote nothing for the new identity");
+  assert.equal(result.aborted, true);
+  const full = calls.filter((c) => c.path === "/status/sessions/history/all" && ![...c.params.keys()].some((k) => k.startsWith("viewedAt")));
+  assert.equal(full.length, 1);
+  assert.equal(full[0].params.get("accountID"), "2", "the new identity's walk asks for its account only");
+  assert.ok(warns.some((w) => w.includes("ran out of time")), "a cut-short import says so");
+
+  // Next run, with time to spare: the new identity's history arrives, nothing counts twice.
+  respond = serve;
+  warns.length = 0;
+  const second = await importServerWatchHistory();
+  assert.equal(second.aborted, false);
+  assert.deepEqual(rowsOf("msu-friend"), [[450, "TV", 1, false]]);
+  assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 1, false]]);
+  // The owner's own first walk, when it is the new one, asks for the local "1".
+  cursors = [];
+  rows = [];
+  calls = [];
+  identities = identities.filter((i) => i.id === "msu-owner");
+  await importServerWatchHistory();
+  assert.equal(calls.find((c) => c.path === "/status/sessions/history/all")!.params.get("accountID"), "1");
+  assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 2, false]]);
+});
+
+test("jellyfin is read before Plex, so a Plex walk that runs out of time never starves it", async () => {
+  plexSetup();
+  configureJellyfin();
+  identities.push({ id: "msu-jf", source: "jellyfin", serverInstance: "", sourceUserId: "jf-user", isServerAdmin: false, userId: "u1", active: true });
+  jfPlayed.set("jf-user", [jfItem({ type: "Movie", id: "jf-movie-700", played: ago(2), count: 1 })]);
+  const run = new AbortController();
+  respond = (url) => {
+    if (url.pathname === "/status/sessions/history/all") run.abort();
+    return serve(url);
+  };
+  const result = await importServerWatchHistory({ signal: run.signal });
+  assert.deepEqual(rowsOf("msu-jf"), [[700, "MOVIE", 1, false]]);
+  assert.equal(result.aborted, true);
+});
+
+test("jellyfin's own share of the budget running out leaves Plex its time", async () => {
+  plexSetup();
+  configureJellyfin();
+  identities.push({ id: "msu-jf", source: "jellyfin", serverInstance: "", sourceUserId: "jf-user", isServerAdmin: false, userId: "u1", active: true });
+  respond = async (url) => {
+    if (url.origin === JF) await new Promise((r) => setTimeout(r, 30));
+    return serve(url);
+  };
+  const result = await importServerWatchHistory({ jellyfinBudgetMs: 5 });
+  assert.equal(cursorOf("msu-jf"), null, "jellyfin ran out");
+  assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 2, false]], "plex was still imported");
+  assert.equal(result.aborted, true);
+});
+
+test("jellyfin: a FIRST read held below an unknown item it watched several times stays a first read until the item resolves — its earlier plays are never lost", async () => {
+  configureJellyfin();
+  identities = [{ id: "msu-jf", source: "jellyfin", serverInstance: "", sourceUserId: "jf-user", isServerAdmin: false, userId: "u1", active: true }];
+  jfPlayed.set("jf-user", [
+    jfItem({ type: "Movie", id: "jf-movie-700", played: ago(3), count: 2 }),
+    jfItem({ type: "Movie", id: "jf-new", played: ago(1), count: 3 }), // not in the library yet, watched three times
+  ]);
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), [], "nothing counted yet");
+  assert.equal(cursorOf("msu-jf"), null, "still a first read");
+
+  jfLib.push({ tmdbId: 950, mediaType: "MOVIE", serverInstance: "", jellyfinItemId: "jf-new", jellyfinItemIds: [], title: "New Film" });
+  await importServerWatchHistory();
+  const settled = [[700, "MOVIE", 2, false], [950, "MOVIE", 3, false]];
+  assert.deepEqual(rowsOf("msu-jf"), settled, "the lifetime PlayCount of 3, not 1");
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), settled, "nothing counted twice");
+});
+
+test("foldJellyfinPlayed reports a first read's earlier plays it could not place", () => {
+  const items = [{ kind: "movie" as const, itemKey: "unknown", showKey: null, lastPlayedAt: ago(0.5), playCount: 4 }];
+  const none = () => null;
+  assert.equal(pure.foldJellyfinPlayed(items, null, none, { readUntil: ago(1) }).earlierUnresolved, 3);
+  assert.equal(pure.foldJellyfinPlayed(items, ago(5), none, { readUntil: ago(1) }).earlierUnresolved, 0, "an incremental read has none");
+});

@@ -22,6 +22,7 @@ import {
   continuingUpdateFields,
   capPolledSessions,
   finalizeAbsentSessions,
+  afterItemChangeFinalize,
   forceFinalizeSession,
   isJitterBackstep,
   hasStoredPoster,
@@ -399,8 +400,12 @@ async function writePlexSession(tick: PlexTick, r: ResolvedPlexSession): Promise
     // would be a no-op counted as "started", and the new item's markers would
     // land on the old row. The next tick sees the item change again and retries.
     if (!(await forceFinalizeSession(existing, tick.now, "ratingKey-change finalize", r.sessionId))) return "skipped";
+    return afterItemChangeFinalize(r.sessionId, () => createNewPlexSession(tick, r));
   }
+  return createNewPlexSession(tick, r);
+}
 
+async function createNewPlexSession(tick: PlexTick, r: ResolvedPlexSession): Promise<SessionWriteOutcome> {
   // DLNA phantom filter: require two consecutive snapshots before creating a
   // new DLNA session (see pendingDlnaSessions).
   if (r.s.platform === "DLNA") {

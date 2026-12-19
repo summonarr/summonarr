@@ -191,28 +191,32 @@ function isPrismaNotFound(err: unknown): boolean {
 export { revokeAllUserSessions } from "@/lib/session-refresh";
 
 // Revokes every session of `userId` EXCEPT `keepSessionId` — used when a user
-// changes their own two-factor enrollment, so a session an attacker may already
-// hold is cut off while the device making the change stays signed in. Unlike
-// revokeAllUserSessions this deliberately does NOT stamp sessionsRevokedAt: that
-// cutoff is per-USER (`iat <= cutoff`) and would kill the kept session too.
-// It doesn't need it — a deleted AuthSession row fails the slow-path presence
-// check, and markSessionForceRevoked forces the very next request of each
-// revoked session onto that slow path (single process, guardrail 17).
+// changes their own two-factor enrollment (and by sign-out-everywhere), so a
+// session an attacker may already hold is cut off while the device making the
+// change stays signed in. Unlike revokeAllUserSessions this deliberately does
+// NOT stamp sessionsRevokedAt: that cutoff is per-USER (`iat <= cutoff`) and
+// would kill the kept session too. A deleted AuthSession row fails the
+// slow-path presence check; until a revoked token next reaches the slow path it
+// can still be honoured on the dbCheckedAt fast path, which is why the caller
+// marks each returned id (markSessionForceRevoked) and the user
+// (markUserForceRevalidate) after the commit — in-memory marks, so they reach
+// this process only (guardrail 17).
 //
 // It runs inside the CALLER's transaction, so the 2FA change and the sign-out
-// it requires commit together: a separate second transaction that failed would
-// 500 a change that already landed and leave the other sessions live. There is
-// deliberately no standalone wrapper. Returns the revoked session ids; the
-// caller marks each with markSessionForceRevoked only AFTER its transaction
-// commits (guardrail 27). One query at a time on the tx connection (23c).
+// it requires commit together. There is deliberately no standalone wrapper.
+// It writes NO audit row and marks nothing itself: the caller does both after
+// its transaction commits (guardrails 26, 27). One query at a time on the tx
+// connection (23c).
 //
-// Rows are taken by their stable primary key, never by sessionId: a privilege
-// rotation renames a row's sessionId, so `sessionId != keep` would delete the
-// caller's own row if it was renamed mid-transaction, and a delete keyed on the
-// sessionIds read could miss a renamed row. The caller's row is resolved to its
-// id once, at the start; the rows read are deleted by id. A rename that lands
-// between the read and the delete still deletes the row, but the id returned is
-// the pre-rename one — so callers also markUserForceRevalidate after the commit.
+// Rows are taken by their stable primary key, never by sessionId, so a
+// privilege rotation (which renames a row's sessionId) landing between the read
+// and the delete cannot make the delete miss a row it read. The caller's own
+// row is resolved to its id once, at the start, by `keepSessionId`. If that
+// lookup misses — the row was rotated to a new sessionId before this ran, or
+// is already gone — nothing is kept and the caller's own session is revoked
+// with the rest (fail closed: the device signs in again). The ids returned are
+// the ones read; a row renamed after the read is still deleted, but under an
+// id the caller never sees, which is what markUserForceRevalidate covers.
 export async function revokeOtherUserSessionsInTx(
   tx: Pick<typeof prisma, "authSession">,
   userId: string,

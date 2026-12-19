@@ -345,7 +345,7 @@ export const adminLibraryPaths: OpenApiPaths = {
             "Dry run: { dryRun: true, targetCount, targetsFingerprint, reclaimableBytes, blacklist, items, skipped, hint }. Execute: { dryRun: false, " +
             "deletedCount, partialCount, failedCount, results, skipped } — each results[] item is { tmdbId, mediaType, title, status: " +
             "deleted | partial | failed, deleted: [target label], failed: [{ target, service, instance, error, kind }], blacklisted, " +
-            "uncertain?, bookkeepingError? }. `uncertain: true` when at least one target's delete had an unknown outcome (a timeout, " +
+            "uncertain?, changedSinceConfirmation?, reason?, bookkeepingError? }. `uncertain: true` when at least one target's delete had an unknown outcome (a timeout, " +
             "a network failure, a 502/504) — the arr may have taken it, so that title's cleanup stamps are kept and re-asserted " +
             "(except on an instance that definitely refused), even on a `failed` result; a failed re-assert there is reported as " +
             "that result's `bookkeepingError`.",
@@ -393,6 +393,8 @@ export const adminLibraryPaths: OpenApiPaths = {
               } } },
               blacklisted: { type: "boolean" },
               uncertain: { type: "boolean", enum: [true], description: "Present only when a target's delete had an unknown outcome (timeout, network, 502/504)" },
+              changedSinceConfirmation: { type: "boolean", enum: [true], description: "Present only on a `status: \"failed\"` result the run left alone because the title changed after the confirmation — an admin protected it, or a session started playing it. Nothing was stamped or deleted for it" },
+              reason: { type: "string", description: "Present with `changedSinceConfirmation`: the translated sentence to show" },
               bookkeepingError: { type: "string", description: "Present only when the files went but a request stamp, vote clear or blacklist write failed — or, on a `status: \"failed\"` result with `uncertain: true`, when re-asserting the title's cleanup stamps failed — or, on a `status: \"failed\"` result with nothing deleted, when the pre-delete cleanup stamp could not be written (that title was not deleted) or the un-stamp after every delete was refused failed. Several failures are joined with \"; \"" },
             } } },
           } } } },

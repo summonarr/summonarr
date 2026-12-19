@@ -21,6 +21,7 @@ import { processSingleton } from "@/lib/process-singleton";
 import { trackingStampsFor } from "@/lib/never-watched";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { clearArrSnapshots, isArrConfigKey } from "@/lib/arr-snapshot";
+import { invalidateArrLibraryIndexCache } from "@/lib/library-cleanup-arr";
 import { invalidateMdblistPlanCache } from "@/lib/mdblist";
 import { getSyncableMediaInstances } from "@/lib/media-instance-registry";
 import { isOidcConfigured } from "@/lib/oidc";
@@ -417,9 +418,13 @@ function invalidateCaches(changedKeys: readonly SettingKey[]): void {
   // or the cleanup/never-watched flags change its verdicts (guardrail 14d).
   if (effects.has("neverWatchedReport")) invalidateNeverWatchedReport();
   // A Radarr/Sonarr connection or integration switch changed: the admin arr
-  // pages' snapshots may name an instance that is gone or switched off (5h).
+  // pages' snapshots may name an instance that is gone or switched off (5h),
+  // and the cleanup's Radarr/Sonarr library listing was read from the old one.
   const arrConfigChanged = changedKeys.some(isArrConfigKey);
-  if (arrConfigChanged) clearArrSnapshots();
+  if (arrConfigChanged) {
+    clearArrSnapshots();
+    invalidateArrLibraryIndexCache();
+  }
   // Same for the APNs relay config, which push.ts memoizes for 30s. The admin
   // flow is "save the relay key, then press Send test notification", so a stale
   // read lands on exactly the interaction used to verify the change.

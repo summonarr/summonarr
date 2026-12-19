@@ -316,6 +316,9 @@ export function CleanupResultPanel({ result }: { result: CleanupExecResult | nul
                 list: r.failed.map((f) => arrFailureText(t, f.service ? arrSlugLabel(f.service, f.instance ?? "") : f.target, f)).join("; "),
               })}`
               : ""}
+            {r.changedSinceConfirmation === true && r.reason && (
+              <span style={{ color: "var(--ds-fg-muted)" }}> {r.reason}</span>
+            )}
             {r.uncertain === true && (
               <span style={{ color: "var(--ds-fg-muted)" }}> {t("adminManage.cleanup.result.uncertain")}</span>
             )}

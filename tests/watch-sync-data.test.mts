@@ -409,6 +409,37 @@ test("ECHO: a Plex history entry for an item this sync scrobbled is never a sour
   assert.ok(!marked.some((m) => m.startsWith("jm2@")));
 });
 
+test("a Jellyfin id another title also holds is marked only for the title that OWNS it (guardrail 37)", async () => {
+  // Movie 100's array carries "jx", the canonical id of another title (300).
+  const row = jfLibRows[0];
+  const before = row.jellyfinItemIds;
+  row.jellyfinItemIds = ["jm1", "jx"];
+  jfLibRows.push({ tmdbId: 300, mediaType: "MOVIE", jellyfinItemId: "jx", jellyfinItemIds: [] });
+  try {
+    const r = await runWatchSync();
+    assert.equal(r.pairs[0].toJellyfin?.error, undefined);
+    assert.ok(marked.some((m) => m.startsWith("jm1@")), "movie 100's own copy is marked");
+    assert.ok(!marked.some((m) => m.startsWith("jx@")), "the other title's copy never is");
+    assert.ok(!jfLedger.rows.some((m) => m.key === "jx"));
+  } finally {
+    row.jellyfinItemIds = before;
+    jfLibRows.pop();
+  }
+});
+
+test("a future-dated Plex play never moves the read point past now, and a read point stored in the future is pulled back", async () => {
+  history = [{ type: "movie", ratingKey: "11", viewedAt: S("2099-01-01T00:00:00Z"), accountID: 555 }, ...history];
+  const before = Date.now();
+  await runWatchSync();
+  const at = pairs[0].historyReadTo!;
+  assert.ok(at.getTime() <= Date.now() && at.getTime() >= before, `read point clamped to now, got ${at.toISOString()}`);
+  // A pair that stored a future point before: healed by its next read.
+  pairs[0].historyReadTo = new Date("2099-01-01T00:00:00Z");
+  history = [];
+  await runWatchSync();
+  assert.ok(pairs[0].historyReadTo!.getTime() <= Date.now(), "pulled back to the clock");
+});
+
 // ── Jellyfin → Plex ──────────────────────────────────────────────────────────
 
 const JF_PLAYED = [
@@ -435,6 +466,22 @@ test("Jellyfin → Plex, a SHARED user: marked with their shared_servers token o
   assert.deepEqual(pairs[0].jellyfinReadTo, new Date("2025-03-02T10:00:00Z"));
   assert.ok(!calls.some((c) => c.url.pathname === "/status/sessions/history/all"), "the Plex → Jellyfin read never ran");
   assert.deepEqual(forbidden, []);
+});
+
+test("Jellyfin → Plex: a conflated ratingKey another title owns is never scrobbled for this one (guardrail 37c)", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfPlayed = JF_PLAYED;
+  // "13" sits in movie 200's array, but it is title 300's canonical key.
+  plexLibRows.push({ tmdbId: 300, mediaType: "MOVIE", plexRatingKey: "13", plexRatingKeys: [] });
+  try {
+    const r = await runWatchSync();
+    assert.equal(r.pairs[0].toPlex?.error, undefined);
+    assert.deepEqual(scrobbled.map((x) => x.key).sort(), ["12", "191"], "only movie 200's own copy and the episode");
+    assert.ok(!plexLedger.rows.some((m) => m.key === "13"));
+  } finally {
+    plexLibRows.pop();
+  }
 });
 
 test("Jellyfin → Plex: an item the Plex account already watched is 'already', never scrobbled; a gone item is 'missing'", async () => {
@@ -756,7 +803,9 @@ test("CHECKPOINT: a first run that fails mid-plan keeps every finished chunk —
   // More plays than one chunk, all resolving to movie 11 → jm1, oldest first.
   const n = WATCH_SYNC_PLAN_CHUNK + 50;
   history = Array.from({ length: n }, (_, i) => ({ type: "movie", ratingKey: "11", viewedAt: S("2025-01-01T00:00:00Z") + (n - i) * 60, accountID: 555 }));
-  jfLibFailOnCall = 2; // the second chunk's Jellyfin lookup fails
+  // Each chunk reads the Jellyfin library twice (the titles, then every row
+  // holding their ids — the ownership read): call 3 is the second chunk's.
+  jfLibFailOnCall = 3; // the second chunk's Jellyfin lookup fails
   const r = await runWatchSync();
   assert.ok(r.pairs[0].toJellyfin?.error);
   const firstChunkNewest = new Date((S("2025-01-01T00:00:00Z") + WATCH_SYNC_PLAN_CHUNK * 60) * 1000);

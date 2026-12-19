@@ -22,8 +22,10 @@ export type ManualRunOutcome = "ok" | "error" | "skipped";
  * - A skip is the X-Cron-Skipped header or a literal `skipped: true`, never a
  *   truthy `skipped`: /api/sync/ratings answers `skipped` as a COUNT, and its
  *   best run says `skipped: 0`.
- * - Otherwise an `error` field means a run that finished with failures; `ok`
- *   is not read, because most of these routes don't send it.
+ * - Otherwise the X-Cron-Degraded header, or an `error` field, means a run that
+ *   finished with failures — the run ledger records a degraded run as failed,
+ *   so the table must too. `ok` is not read, because most of these routes don't
+ *   send it.
  */
 export function manualRunOutcome(
   status: number,
@@ -33,5 +35,6 @@ export function manualRunOutcome(
   if (status < 200 || status > 299) return "error";
   const fields = body && typeof body === "object" ? (body as { skipped?: unknown; error?: unknown }) : {};
   if (headers.get(CRON_SKIPPED_HEADER) !== null || fields.skipped === true) return "skipped";
+  if (headers.get(CRON_DEGRADED_HEADER) !== null) return "error";
   return fields.error ? "error" : "ok";
 }

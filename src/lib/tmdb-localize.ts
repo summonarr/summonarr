@@ -146,11 +146,19 @@ export function _resetTranslationRetryForTests(): void {
 // stampede of pages listing the same title shares one fetch) and run through
 // the process-wide limiter. Nothing translated stores {} — a cached answer, not
 // a miss to retry every view — and so does a TMDB 404, for NOT_FOUND_TTL.
-function fetchAndCache<T extends object>(key: string, fetcher: () => Promise<T>): Promise<T> {
+// `opts` serves a payload of another shape (a season's episode list): its own
+// TTL, the value a 404 stands for, and whether an answer is worth storing.
+interface FetchAndCacheOptions<T> {
+  ttlSeconds?: number;
+  notFoundValue?: T;
+  shouldCache?: (value: T) => boolean;
+}
+
+function fetchAndCache<T extends object>(key: string, fetcher: () => Promise<T>, opts: FetchAndCacheOptions<T> = {}): Promise<T> {
   return coalesce(key, () =>
     limited(async () => {
       let value: T;
-      let ttl = TRANSLATIONS_TTL;
+      let ttl = opts.ttlSeconds ?? TRANSLATIONS_TTL;
       try {
         value = await fetcher();
       } catch (err) {
@@ -158,14 +166,39 @@ function fetchAndCache<T extends object>(key: string, fetcher: () => Promise<T>)
           noteTransientFailure(key);
           throw err;
         }
-        value = {} as T;
+        value = opts.notFoundValue ?? ({} as T);
         ttl = NOT_FOUND_TTL;
       }
+      if (opts.shouldCache && !opts.shouldCache(value)) return value;
       // A failed write must not discard the translation just fetched.
       await setCache(key, value, ttl).catch((err) => console.warn("[tmdb-localize] cache write failed:", err instanceof Error ? err.message : err));
       return value;
     }),
   );
+}
+
+/**
+ * One overlay payload outside the title/person/collection shapes (tmdb.ts's
+ * localized season), on the same rails as the rest of this module: the cached
+ * row when there is one; else, unless its key is in a failure backoff or the
+ * limiter is saturated, a coalesced fetch through the process-wide limiter,
+ * waited for at most `budgetMs`. Null means "show English": not cached in time,
+ * backing off, or failed. Never throws.
+ */
+export async function overlayWithinBudget<T extends object>(
+  key: string,
+  fetcher: () => Promise<T>,
+  opts: FetchAndCacheOptions<T> & { budgetMs?: number } = {},
+): Promise<T | null> {
+  try {
+    const cached = await getCacheMany<T>([key]);
+    const hit = cached.get(key);
+    if (hit) return hit;
+    if (inRetryBackoff(key) || limited.waiting() >= MAX_QUEUED_MISSES) return null;
+    return await withinBudget(fetchAndCache(key, fetcher, opts), opts.budgetMs ?? MISS_BUDGET_MS, null);
+  } catch {
+    return null;
+  }
 }
 
 // Waits for `work` at most `budgetMs`, then answers `fallback` and lets the
@@ -423,8 +456,11 @@ export async function localizedCollectionName(
   try {
     const key = collectionKey(collectionId);
     const cached = await getCacheMany<CollectionTranslations>([key]);
+    const hit = cached.get(key);
+    // A recent transient failure: show English instead of asking TMDB again.
+    if (!hit && inRetryBackoff(key)) return englishName;
     const value =
-      cached.get(key) ??
+      hit ??
       (await withinBudget(
         fetchAndCache(key, () => fetchCollectionTranslations(collectionId)),
         opts.budgetMs ?? MISS_BUDGET_MS,
@@ -449,8 +485,11 @@ export async function localizedBiography(
   try {
     const key = personKey(personId);
     const cached = await getCacheMany<PersonTranslations>([key]);
+    const hit = cached.get(key);
+    // A recent transient failure: keep the English biography instead of asking TMDB again.
+    if (!hit && inRetryBackoff(key)) return null;
     const value =
-      cached.get(key) ??
+      hit ??
       (await withinBudget(
         fetchAndCache(key, () => fetchPersonTranslations(personId)),
         opts.budgetMs ?? MISS_BUDGET_MS,

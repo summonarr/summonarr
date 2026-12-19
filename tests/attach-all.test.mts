@@ -41,7 +41,7 @@
 // its exported invalidateBlacklistCache(). TOKEN_ENCRYPTION_KEY is set before
 // prisma.ts enters the module graph, so source imports are dynamic (static
 // imports would hoist above the env assignment).
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, mock } from "node:test";
 import assert from "node:assert/strict";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-crypto
@@ -177,8 +177,12 @@ shadowPrismaModel(prisma, "tmdbCache", {
     return ratingsCache.rows.filter((r) => args.where.key.in.includes(r.key));
   },
 });
+// OMDb has a key only where a test says so (omdb.ts memoizes the read for 30s,
+// so that test steps the clock past the memo).
+let omdbKeyStored = false;
 shadowPrismaModel(prisma, "setting", {
   findUnique: async (args: { where: { key: string } }) => {
+    if (args.where.key === "omdbApiKey" && omdbKeyStored) return { key: "omdbApiKey", value: "test-omdb-key" };
     const v = registry.get(args.where.key);
     return v !== undefined ? { key: args.where.key, value: v } : null;
   },
@@ -477,8 +481,18 @@ test("warm ratings are the merge base: rating fields survive with flags overlaid
   ]);
 });
 
-test("a signed-in viewer's cold titles draw on their cold-lookup budget: once it is spent, nothing is fetched or deferred for them", async () => {
+test("a signed-in viewer's cold titles draw on their cold-lookup budget: once it is spent, nothing is fetched or deferred for them", async (t) => {
   const { admitColdLookup, COLD_LOOKUP_BUDGET } = await import("../src/lib/ratings-cold-budget.ts");
+  // OMDb is configured, so a cold title would go upstream and is charged. With
+  // no provider configured nothing is sent and nothing is charged
+  // (tests/ratings-cold-noop.test.mts). The clock steps past omdb.ts's 30s
+  // key memo so the stored key is read.
+  omdbKeyStored = true;
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 60_000 });
+  t.after(() => {
+    mock.timers.reset();
+    omdbKeyStored = false;
+  });
   // Nothing is cached for this title, so the ratings pass would defer a fetch
   // through after() — which throws here, outside a request scope. That is what
   // an unspent budget does:

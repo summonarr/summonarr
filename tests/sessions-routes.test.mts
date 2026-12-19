@@ -204,6 +204,9 @@ const txObj = {
       return {};
     },
   },
+  // The foothold wipe's per-user push-registration lock (4620), taken before
+  // its push delete.
+  $executeRaw: async () => { rec("tx.pushRegistrationLock", null); return 0; },
   // What a signed-out device could have planted (guardrail 6g) goes in the same tx.
   pushSubscription: { deleteMany: async (args: unknown) => { rec("tx.pushSubscription.deleteMany", args); return { count: 0 }; } },
   discordLinkToken: { deleteMany: async (args: unknown) => { rec("tx.discordLinkToken.deleteMany", args); return { count: 0 }; } },

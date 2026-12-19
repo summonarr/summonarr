@@ -1,5 +1,5 @@
 import "server-only";
-import { prisma } from "@/lib/prisma";
+import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import { Prisma } from "@/generated/prisma";
 import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { processSingleton } from "@/lib/process-singleton";
@@ -339,7 +339,10 @@ class TraktUserClient {
     const first = await traktGet(path, this.cfg.clientId, await this.token());
     if (!first.unauthorized) return first;
     const retried = await traktGet(path, this.cfg.clientId, await refreshTraktToken(this.cfg, this.account));
-    if (retried.unauthorized) throw new TraktTokenRevokedError();
+    // A 401 on a token Trakt JUST issued is not a refused grant (only
+    // invalid_grant on the refresh is, guardrail 34c): transient, retried next
+    // run, never a reason to delete the connection and its history.
+    if (retried.unauthorized) throw new Error(`Trakt answered 401 on ${path.split("?")[0]} with a freshly refreshed token`);
     return retried;
   }
 }
@@ -536,6 +539,16 @@ async function fetchRatings(client: TraktUserClient): Promise<TraktRatingRow[]> 
   return selectTraktRatingRows(rows);
 }
 
+// Lock one user's TraktConnection row (FOR UPDATE). Every transaction that
+// rewrites a user's imported history takes this lock FIRST, before touching any
+// TraktWatchedItem/TraktRating row, so they all acquire locks in one order.
+// One Prisma.sql value, never a tagged template with a fragment (23a).
+async function lockTraktConnectionInTx(tx: PrismaTxClient, userId: string): Promise<Array<{ historySeeds: boolean }>> {
+  return tx.$queryRaw<Array<{ historySeeds: boolean }>>(
+    Prisma.sql`SELECT "historySeeds" FROM "TraktConnection" WHERE "userId" = ${userId} FOR UPDATE`,
+  );
+}
+
 // Replace one user's imported history (newest MAX_TRAKT_HISTORY_ITEMS titles)
 // and ratings. Full replace in one transaction (guardrail 4): an unwatch or an
 // unrate on Trakt drops the row.
@@ -556,10 +569,7 @@ async function replaceTraktHistory(
 ): Promise<boolean> {
   return prisma.$transaction(
     async (tx) => {
-      // One Prisma.sql value, never a tagged template with a fragment (23a).
-      const locked = await tx.$queryRaw<Array<{ historySeeds: boolean }>>(
-        Prisma.sql`SELECT "historySeeds" FROM "TraktConnection" WHERE "userId" = ${userId} FOR UPDATE`,
-      );
+      const locked = await lockTraktConnectionInTx(tx, userId);
       if (locked[0]?.historySeeds !== true) return false;
       // The SAME grant: a reconnect swaps in another account's row, and the
       // history read here belongs to the old one.
@@ -774,6 +784,13 @@ async function storeTraktConnection(
     // users could both read "no owner" and the second upsert's update branch
     // would write its tokens onto the first user's Account row.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(4611, hashtext(${profile.uuid}))`;
+    // Lock the user's connection row BEFORE deleting anything, in the same
+    // order as replaceTraktHistory (connection row first, then the history
+    // rows). Taken the other way round, a history import mid-reconnect
+    // deadlocked against this transaction, or wrote the OLD account's history
+    // back after these deletes. With no row yet there is nothing to race: the
+    // import's own locked read finds no connection and writes nothing.
+    await lockTraktConnectionInTx(tx, userId);
     const owner = await tx.account.findUnique({
       where: { provider_providerAccountId: { provider: "trakt", providerAccountId: profile.uuid } },
       select: { userId: true },
@@ -1064,6 +1081,9 @@ async function markConnection(userId: string, status: "error" | "reauth"): Promi
 async function endRevokedConnection(userId: string, accountId: string, expiresAt: number | null): Promise<void> {
   try {
     await prisma.$transaction(async (tx) => {
+      // Connection row first, as replaceTraktHistory and storeTraktConnection
+      // take it, so a concurrent import or reconnect serializes on it.
+      await lockTraktConnectionInTx(tx, userId);
       // Only the grant this run held: a reconnect of the same Trakt account
       // rewrote the row with a new expiry, and that grant is not the refused one.
       await tx.account.deleteMany({ where: { id: accountId, userId, provider: "trakt", expires_at: expiresAt } });

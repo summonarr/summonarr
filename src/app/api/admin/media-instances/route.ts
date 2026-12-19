@@ -4,7 +4,7 @@ import { withAdmin } from "@/lib/api-auth";
 import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import { readJsonCapped } from "@/lib/body-size";
 import { logAudit, auditContext } from "@/lib/audit";
-import { pingPlexToken, getPlexMachineId, checkPlexServerAccess, PLEX_IDENTITY_TIMEOUT_MS } from "@/lib/plex";
+import { pingPlexToken, getPlexMachineId, getPlexUser, checkPlexServerAccess, PLEX_IDENTITY_TIMEOUT_MS } from "@/lib/plex";
 import { getJellyfinUserCount } from "@/lib/jellyfin";
 import { type MediaServerService, type PlexSettingField, type JellyfinSettingField, DEFAULT_MEDIA_INSTANCE, MEDIA_INSTANCE_NAME_MAX_LEN, isValidMediaInstanceSlug, mediaInstanceSlugCollidesWithDefault, plexSettingKey, jellyfinSettingKey } from "@/lib/media-instances";
 import { settleLimit } from "@/lib/concurrency";
@@ -14,13 +14,15 @@ import { BATCH_TX_TIMEOUT } from "@/lib/batch-write";
 import { validateServerUrl, stripUrlUserinfo, sameServerUrl } from "@/lib/server-url";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
-import { upstreamStatusKey } from "@/lib/never-watched-data";
+import { instanceCoverageStampKey, upstreamStatusKey } from "@/lib/never-watched-data";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { revokeMediaServerGrantsInTx } from "@/lib/instance-grant-prune";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
 import { lockJellyfinUrlInTx, retireRemovedJellyfinInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
 import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
 import { deleteWatchSyncPairsInTx } from "@/lib/watch-sync-data";
+import { withAdvisoryLock, WATCH_SYNC_LOCK_ID } from "@/lib/advisory-lock";
+import { leavesNoSignInInTx } from "@/lib/external-sign-in";
 
 // Admin management surface for the full Plex/Jellyfin instance list (multi-
 // server support): the registry metadata (slug/name — deliberately thin, see
@@ -126,7 +128,10 @@ interface InstancePayload {
   name?: string;
   serverUrl?: string; // Plex
   adminToken?: string; // Plex, secret
-  adminEmail?: string; // Plex
+  // Plex — IGNORED on write: a named server's owner email (its sign-in
+  // allowlist entry) is read from plex.tv with the token whenever the token is
+  // written, so it can never name someone the token doesn't belong to.
+  adminEmail?: string;
   url?: string; // Jellyfin
   apiKey?: string; // Jellyfin, secret
   restrictSignIn?: boolean; // Jellyfin — omit to leave the stored value untouched
@@ -159,6 +164,14 @@ interface SavePayload {
 // The interactive-tx client of the EXTENDED prisma (the generated
 // Prisma.TransactionClient is not assignable to it — see account-lifecycle.ts).
 type TxClient = PrismaTxClient;
+
+// Thrown inside the save's transaction (rolling it back) when the servers it
+// leaves would sign nobody in while local login is off.
+class NoSignInLeftError extends Error {}
+
+// The removal's hold on the watch-sync lock: the save's transaction is bounded
+// by BATCH_TX_TIMEOUT, so this only bounds a wedged one.
+const WATCH_SYNC_LOCK_TIMEOUT_MS = 2 * BATCH_TX_TIMEOUT;
 
 const PLEX_VIEW_FIELDS: PlexSettingField[] = ["ServerUrl", "AdminToken", "AdminEmail", "Libraries", "MoviePathStripPrefix", "TvPathStripPrefix"];
 const JELLYFIN_VIEW_FIELDS: JellyfinSettingField[] = ["Url", "ApiKey", "RestrictSignIn", "WebAddress", "Libraries", "MoviePathStripPrefix", "TvPathStripPrefix"];
@@ -281,12 +294,23 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   // slugs whose server or admin token changed (their cached shared-user list
   // was read from the old one), and Jellyfin slugs pointed at a new address
   // (their server Id is stamped again after the commit, guardrail 34e).
-  const changes: InstanceChanges = { plexMembership: new Set(), jellyfinRestamp: new Set() };
+  const changes: InstanceChanges = { plexMembership: new Set(), jellyfinRestamp: new Set(), coverageReset: new Set() };
   // The server Ids at the addresses a Jellyfin save moves or removes, read
   // before the transaction (network I/O never holds one open). The transaction
   // uses each only while the stored address is still the one read (34e).
   const jellyfinProbes = service === "jellyfin" ? await probeJellyfinSave(instances, nextNamed) : new Map<string, JellyfinAddressProbe>();
-  const outcome = await prisma.$transaction(async (tx) => {
+  // The owner of each Plex token this save writes, read from plex.tv before
+  // the transaction for the same reason.
+  const plexOwners = service === "plex" ? await readPlexOwnerEmails(instances) : new Map<string, string | null>();
+  // A removal deletes the watch-sync pairs on that server (guardrail 19e). A
+  // run in flight would write its read points and ledger rows back for a pair
+  // that is gone, so the removal takes the run's own lock, as the pair DELETE
+  // does. Decided from the registry as read now; a removal the transaction
+  // finds that this read didn't see (a server added meanwhile and dropped by
+  // this stale list) is refused as stale rather than run without it.
+  const plannedRemovals = (await getMediaInstances(service)).some((i) => isNamedSlug(i.slug) && !nextNamed.has(i.slug));
+  let holdsWatchSyncLock = false;
+  const runSave = () => prisma.$transaction(async (tx) => {
     // Which named slugs existed before — so removing one from the list cleans
     // up its rows. The set difference is the only signal that a removal
     // happened, so this read is taken HERE, under the per-service save lock and
@@ -322,6 +346,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
     reservedSlug = instances.find((i) => isNamedSlug(i.slug) && !registered.has(i.slug) && mediaInstanceSlugCollidesWithDefault(i.slug))?.slug ?? null;
     if (reservedSlug !== null) return "reserved" as const;
     removed = before.map((i) => i.slug).filter((slug) => !nextNamed.has(slug));
+    if (removed.length > 0 && !holdsWatchSyncLock) return "stale" as const;
 
     // The registry row is the first WRITE: its row lock is what orders this
     // removal against an upstream watch refresh in flight (stillRegisteredInTx
@@ -333,10 +358,40 @@ export const POST = withAdmin(async (req, _ctx, session) => {
       update: { value: registryWrite.value },
     });
 
-    for (const inst of instances) await writeInstanceSettings(tx, service, inst, changes, jellyfinProbes);
+    for (const inst of instances) await writeInstanceSettings(tx, service, inst, changes, jellyfinProbes, plexOwners);
     for (const slug of removed) removedCounts[slug] = await cleanUpRemovedInstance(tx, service, slug, jellyfinProbes);
+    // With local login switched off, the servers left must still sign someone
+    // in — the predicate the settings PATCH applies before switching it off.
+    // Thrown, so every write above rolls back (guardrail 23: nothing caught here).
+    if (await leavesNoSignInInTx(tx, { service, slugs: [DEFAULT_MEDIA_INSTANCE, ...nextNamed] })) throw new NoSignInLeftError();
     return "saved" as const;
   }, { timeout: BATCH_TX_TIMEOUT });
+  let outcome: Awaited<ReturnType<typeof runSave>> | "watchSyncBusy" | "noSignIn";
+  try {
+    outcome = plannedRemovals
+      ? await withAdvisoryLock(
+          WATCH_SYNC_LOCK_ID,
+          () => {
+            holdsWatchSyncLock = true;
+            return runSave();
+          },
+          () => "watchSyncBusy" as const,
+          { timeoutMs: WATCH_SYNC_LOCK_TIMEOUT_MS },
+        )
+      : await runSave();
+  } catch (err) {
+    if (!(err instanceof NoSignInLeftError)) throw err;
+    outcome = "noSignIn";
+  }
+  if (outcome === "watchSyncBusy") {
+    return NextResponse.json(
+      { error: t("apiAdmin.watchSync.running"), retryAfter: 30 },
+      { status: 409, headers: { "Retry-After": "30" } },
+    );
+  }
+  if (outcome === "noSignIn") {
+    return NextResponse.json({ error: t("apiAdmin.settings.disableLocalLoginNeedsProvider") }, { status: 400 });
+  }
   if (outcome === "reserved") {
     return NextResponse.json({ error: t("apiAdmin.mediaInstances.slugReserved", { slug: reservedSlug ?? "" }) }, { status: 400 });
   }
@@ -348,7 +403,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   }
   // A removal changed the never-watched report's inputs (library rows, evidence,
   // the coverage rows); the cached report must not outlive it (guardrail 14d).
-  if (removed.length > 0) invalidateNeverWatchedReport();
+  if (removed.length > 0 || changes.coverageReset.size > 0) invalidateNeverWatchedReport();
   // A removed or re-pointed Plex server's shared users must stop counting as
   // members now, not when the 30-minute cache lapses. Expired, not dropped:
   // the last-known set is served until the refetch lands (plex-membership.ts).
@@ -413,6 +468,12 @@ function validateSave(
     // last one silently won while the registry kept the first.
     if (seen.has(inst.slug)) return bad(t("apiAdmin.common.duplicateSlug", { slug: inst.slug }));
     seen.add(inst.slug);
+    // The main server's owner token and email are Connect Plex's
+    // (savePlexAdminToken), which clears the per-user sign-in cache with them.
+    // Written here they skipped that, and an email could be typed by hand.
+    if (service === "plex" && inst.slug === DEFAULT_MEDIA_INSTANCE && (inst.adminToken !== undefined || inst.adminEmail !== undefined)) {
+      return bad(t("apiAdmin.mediaInstances.defaultPlexOwnerElsewhere"));
+    }
     // The token/key goes to a String column as sent: anything but a string (a
     // number, null, an object) failed inside the transaction as a 500.
     for (const [field, value] of [["adminToken", inst.adminToken], ["apiKey", inst.apiKey]] as const) {
@@ -477,7 +538,7 @@ const rawString = (v: unknown): string | undefined => (typeof v === "string" ? v
 // sentinel (unchanged); an explicit "" clears the row. Encryption fires in the
 // Prisma extension (isSensitiveSettingKey matches plex<Slug>AdminToken /
 // jellyfin<Slug>ApiKey) — never at this call site (guardrail 7a).
-type InstanceChanges = { plexMembership: Set<string>; jellyfinRestamp: Set<string> };
+type InstanceChanges = { plexMembership: Set<string>; jellyfinRestamp: Set<string>; coverageReset: Set<string> };
 
 // The stored value of `key`, or "" when there is none.
 async function storedValue(tx: TxClient, key: string): Promise<string> {
@@ -500,12 +561,28 @@ async function probeJellyfinSave(instances: readonly InstancePayload[], nextName
   return targets.length > 0 ? probeJellyfinAddressChanges(targets) : new Map();
 }
 
+// A Plex token the save WRITES: typed (not the keep-mask, not left out).
+const writesPlexToken = (inst: InstancePayload): inst is InstancePayload & { adminToken: string } =>
+  inst.adminToken !== undefined && inst.adminToken !== SECRET_MASK_SENTINEL;
+
+// The plex.tv account email of each non-empty token this save writes (null:
+// plex.tv gave none). Bounded like the connection tests (guardrail 31).
+async function readPlexOwnerEmails(instances: readonly InstancePayload[]): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>();
+  const writing = instances.filter(writesPlexToken).filter((i) => i.adminToken.trim() !== "");
+  await settleLimit(writing, 4, async (inst) => {
+    out.set(inst.slug, await getPlexUser(inst.adminToken).then((u) => u.email, () => null));
+  });
+  return out;
+}
+
 async function writeInstanceSettings(
   tx: TxClient,
   service: MediaServerService,
   inst: InstancePayload,
   changes: InstanceChanges,
   jellyfinProbes: ReadonlyMap<string, JellyfinAddressProbe>,
+  plexOwners: ReadonlyMap<string, string | null>,
 ): Promise<void> {
   const set = async (key: string, value: string | undefined, isSecret: boolean) => {
     if (value === undefined) return;
@@ -543,7 +620,15 @@ async function writeInstanceSettings(
     }
     await set(plexSettingKey(inst.slug, "ServerUrl"), nextServerUrl, false);
     await set(plexSettingKey(inst.slug, "AdminToken"), inst.adminToken, true);
-    await set(plexSettingKey(inst.slug, "AdminEmail"), trimmedString(inst.adminEmail), false);
+    // The owner email (the sign-in allowlist's admin entry) follows the token:
+    // the new token's owner, or none when plex.tv named nobody or the token was
+    // cleared. A token left as it is keeps its email; a typed one is ignored.
+    if (writesPlexToken(inst)) {
+      const emailKey = plexSettingKey(inst.slug, "AdminEmail");
+      const owner = plexOwners.get(inst.slug) ?? null;
+      if (owner) await tx.setting.upsert({ where: { key: emailKey }, create: { key: emailKey, value: owner }, update: { value: owner } });
+      else await tx.setting.deleteMany({ where: { key: emailKey } });
+    }
     await set(plexSettingKey(inst.slug, "Libraries"), trimmedString(inst.libraries), false);
     await setStripPrefix(plexSettingKey(inst.slug, "MoviePathStripPrefix"), rawString(inst.moviePathStripPrefix));
     await setStripPrefix(plexSettingKey(inst.slug, "TvPathStripPrefix"), rawString(inst.tvPathStripPrefix));
@@ -555,8 +640,20 @@ async function writeInstanceSettings(
       // reaches ANOTHER server is decided by the server Ids, never by the
       // address string (guardrail 34e — its bindings stay with ITS server Id).
       const storedUrl = await lockJellyfinUrlInTx(tx, inst.slug);
+      const idKey = jellyfinSettingKey(inst.slug, "ServerId");
+      const idBefore = await storedValue(tx, idKey);
       if (await settleJellyfinAddressChangeInTx(tx, inst.slug, storedUrl, nextUrl, jellyfinProbes.get(inst.slug))) {
         changes.jellyfinRestamp.add(inst.slug);
+      }
+      // A new address that is not known to be the same server (its Id stamped
+      // before and unchanged by the settle) may be another server: plays
+      // recorded under the slug so far are not its coverage (guardrail 14d).
+      if (nextUrl !== "" && !sameServerUrl(storedUrl, nextUrl)) {
+        const sameServer = storedUrl !== "" && idBefore !== "" && (await storedValue(tx, idKey)) === idBefore;
+        if (!sameServer) {
+          await stampCoverageReset(tx, service, inst.slug);
+          changes.coverageReset.add(inst.slug);
+        }
       }
     }
     await set(jellyfinSettingKey(inst.slug, "Url"), nextUrl, false);
@@ -567,6 +664,15 @@ async function writeInstanceSettings(
     await setStripPrefix(jellyfinSettingKey(inst.slug, "MoviePathStripPrefix"), rawString(inst.moviePathStripPrefix));
     await setStripPrefix(jellyfinSettingKey(inst.slug, "TvPathStripPrefix"), rawString(inst.tvPathStripPrefix));
   }
+}
+
+// Recording on this slug counts again only from now (never-watched coverage,
+// instanceCoverageStampKey). Kept when the slug is removed: it is what stops
+// a server re-registered under it inheriting the old server's plays.
+async function stampCoverageReset(tx: TxClient, service: MediaServerService, slug: string): Promise<void> {
+  const key = instanceCoverageStampKey(service, slug);
+  const value = new Date().toISOString();
+  await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
 }
 
 type RemovedCounts = { libraryItems: number; activeSessions: number; serverUsersDisabled: number; watchSyncPairs: number; grantsRevoked: number };
@@ -597,6 +703,9 @@ async function cleanUpRemovedInstance(
   // The server's own watch-record snapshot: derived rows its next refresh
   // would rebuild, but nothing ever refreshes a de-registered slug again.
   await tx.upstreamWatchEvidence.deleteMany({ where: { source: service, serverInstance: slug } });
+  // PlayHistory keeps this server's rows under the slug (guardrail 19); a
+  // server later registered under it must not count them as its coverage.
+  await stampCoverageReset(tx, service, slug);
   // Each identity's titles read from this server's own history for For You
   // (guardrail 40c), and how far they were read. Derived from a server that
   // is gone; a server later re-added under this slug starts a fresh import

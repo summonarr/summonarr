@@ -23,6 +23,8 @@
   "settings.cron.runningNamed": "{name} en ejecución",
   "settings.cron.skipped": "Omitido, no se ejecutó nada: {reason}",
   "settings.cron.skippedNoReason": "Omitido, no se ejecutó nada",
+  "settings.cron.degraded": "Terminó con errores",
+  "settings.cron.noAnswer": "Sin respuesta: puede que la tarea siga en ejecución. Vuelve a comprobarlo más tarde.",
   "settings.cron.interval.hourly": "cada hora",
   "settings.cron.interval.daily": "diario",
   "settings.cron.interval.weekly": "semanal",

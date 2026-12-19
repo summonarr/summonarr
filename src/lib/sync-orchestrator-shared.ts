@@ -20,6 +20,47 @@ export async function runConcurrent<T>(
 // tmdbId) — a Plex/Jellyfin hit marks every instance's request for that title AVAILABLE.
 export const vkey = arrRowKey;
 
+// A request's TITLE on its instance: (mediaType, tmdbId, arrInstance).
+export const titleKey = (r: { tmdbId: number; mediaType: string; arrInstance: string }): string =>
+  `${r.mediaType}:${vkey(r.tmdbId, r.arrInstance)}`;
+
+// Bounds one read's `tmdbId IN (…)` list well under Postgres's bind-parameter
+// limit (guardrail 23c); chunks are read one after another.
+const GREENLIT_TITLE_CHUNK = 1000;
+
+/**
+ * The titleKeys among `rows` that are still GREENLIT: some request for the same
+ * title and instance stands as a decision — approvedAt set, APPROVED or
+ * AVAILABLE, not removed by a cleanup (guardrail 14b). A mirror copy (an
+ * APPROVED row with no approvedAt, request-create.ts) vouches for nothing on its
+ * own: once its source is gone (deleted, merged away, rolled back to PENDING,
+ * declined) the title is no longer greenlit. The ONE rule for the re-push
+ * (sync-orchestrator-arr.ts) and the demote (sync-orchestrator-marking.ts), so
+ * a title the re-push won't send is never demoted to APPROVED either.
+ */
+export async function greenlitTitleKeys(rows: ReadonlyArray<{ tmdbId: number; mediaType: string; arrInstance: string }>): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (rows.length === 0) return out;
+  const wanted = new Set(rows.map(titleKey));
+  const tmdbIds = [...new Set(rows.map((r) => r.tmdbId))];
+  for (let i = 0; i < tmdbIds.length; i += GREENLIT_TITLE_CHUNK) {
+    const standing = await prisma.mediaRequest.findMany({
+      where: {
+        tmdbId: { in: tmdbIds.slice(i, i + GREENLIT_TITLE_CHUNK) },
+        status: { in: ["APPROVED", "AVAILABLE"] },
+        approvedAt: { not: null },
+        cleanedUpAt: null,
+      },
+      select: { tmdbId: true, mediaType: true, arrInstance: true },
+    });
+    for (const r of standing) {
+      const key = titleKey(r);
+      if (wanted.has(key)) out.add(key);
+    }
+  }
+  return out;
+}
+
 // Per-instance presence accumulator: tmdbId → the set of server slugs that hold it.
 // The union maps below answer "is this title anywhere", which is no longer a
 // sufficient answer once a restricted instance's library counts as availability

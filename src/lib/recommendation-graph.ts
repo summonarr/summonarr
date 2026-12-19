@@ -944,7 +944,11 @@ async function coWatchDisplay(targets: GraphSource[]): Promise<Map<string, CoWat
 // (User.plexUserId / jellyfinUserId, both unique) is the row's sourceUserId;
 // else the provider identity itself, `source:sourceUserId`, so one plex.tv
 // account seen on two Plex servers is still one person. A row an admin
-// unlinked by hand (pinned, no FK) is its own identity by that same key.
+// unlinked by hand (pinned, no FK) is its own identity by that same key. The
+// one exception is a Plex owner's phantom "1" row (created while plex.tv could
+// not name the owner — session-poll-plex.ts): "1" is every server's LOCAL owner
+// id, so two servers' owners would read as one person. Its key carries the
+// server's slug.
 // Counting each MediaServerUser row as a person let one viewer fill several
 // seats of the distinct-viewer floors.
 //
@@ -978,7 +982,10 @@ async function queryCoWatchEdges(): Promise<CoWatchEdgeRow[]> {
                    m."userId",
                    up."id",
                    uj."id",
-                   m."source" || ':' || m."sourceUserId"
+                   CASE WHEN m."source" = 'plex' AND m."sourceUserId" = '1'
+                        THEN m."source" || ':' || m."serverInstance" || ':' || m."sourceUserId"
+                        ELSE m."source" || ':' || m."sourceUserId"
+                   END
                  ) AS person,
                  w."tmdbId", w."mediaType", MAX(w.at) AS at
           FROM watched w JOIN "MediaServerUser" m ON m."id" = w."mediaServerUserId"
@@ -1067,10 +1074,7 @@ function asMediaType(v: string): MediaType | null {
 async function refreshCoWatchEdges(stats: GraphRefreshResult, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;
   try {
-    if (!(await isFeatureEnabled(FOR_YOU_COWATCH_FEATURE_KEY))) {
-      await prisma.coWatchSuggestion.deleteMany({});
-      return;
-    }
+    if (await clearCoWatchEdgesIfOff()) return;
     const raw = await queryCoWatchEdges();
     if (signal?.aborted) return;
     const targets = new Map<string, GraphSource>();
@@ -1120,6 +1124,14 @@ async function refreshCoWatchEdges(stats: GraphRefreshResult, signal?: AbortSign
     stats.coWatchFailed = true;
     console.warn("[recommendation-graph] co-watch build failed; the previous edges stay:", err instanceof Error ? err.message : err);
   }
+}
+
+// With the switch OFF, delete every co-watch edge and answer true. Its own step
+// so a run that builds nothing else (no TMDB token) still honours the switch.
+async function clearCoWatchEdgesIfOff(): Promise<boolean> {
+  if (await isFeatureEnabled(FOR_YOU_COWATCH_FEATURE_KEY)) return false;
+  await prisma.coWatchSuggestion.deleteMany({});
+  return true;
 }
 
 // Which of `titles` still need a verdict, cheapest-first triage.
@@ -1500,7 +1512,18 @@ async function countCovered(required: GraphSource[]): Promise<number> {
 export async function refreshRecommendationGraph(
   opts: { required?: GraphSource[]; signal?: AbortSignal } = {},
 ): Promise<GraphRefreshResult> {
-  if (!tmdbAuth()) return emptyGraphResult();
+  if (!tmdbAuth()) {
+    // Nothing is built without TMDB, but switching co-watch off must still
+    // delete the shared edges (guardrail 40c) — they are not TMDB data.
+    const stats = emptyGraphResult();
+    try {
+      await clearCoWatchEdgesIfOff();
+    } catch (err) {
+      stats.coWatchFailed = true;
+      console.warn("[recommendation-graph] could not clear the co-watch edges; they stay until a later run:", err instanceof Error ? err.message : err);
+    }
+    return stats;
+  }
 
   const stats: GraphRefreshResult = emptyGraphResult();
 

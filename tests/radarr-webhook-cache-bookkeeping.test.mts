@@ -103,7 +103,7 @@ const wanted = table();
 const available = table();
 const txDelegates = {
   $executeRaw: async () => 0,
-  mediaRequest: { updateMany: async () => ({ count: 0 }) },
+  mediaRequest: { updateMany: async () => ({ count: 0 }), updateManyAndReturn: async () => [] },
   radarrWantedItem: wanted.delegate,
   radarrAvailableItem: available.delegate,
 };

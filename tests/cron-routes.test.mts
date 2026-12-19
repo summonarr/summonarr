@@ -1069,6 +1069,21 @@ test("warm-list-cache: every paged TMDB list that came back incomplete is counte
   __resetTmdbBackoffsForTests();
 });
 
+test("warm-list-cache: a Trakt popular list that came back incomplete is a failed task — the items-only getter used to hide it", async () => {
+  // Trakt has a client id here and answers 503 like every upstream, so its
+  // popular lists settle their pages and come back empty and incomplete.
+  const route = ROUTES.find((r) => r.name === "warm-list-cache")!;
+  const res = await route.POST(authed(route));
+  const body = await res.json() as Record<string, unknown>;
+  for (const name of ["traktPopularMovies", "traktPopularTV"]) {
+    assert.ok(
+      errors.some((e) => e.startsWith(`[warm-list-cache] ${name} failed:`)),
+      `${name} answered empty with Trakt down and was not counted: ${errors.join(" | ")}`,
+    );
+    assert.equal(body[name], 0);
+  }
+});
+
 test("warm-list-cache: a list with titles but a failed page is a failed task too — it was served, not cached", async () => {
   const { __resetTmdbBackoffsForTests } = await import("../src/lib/tmdb.ts");
   __resetTmdbBackoffsForTests();

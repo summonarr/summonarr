@@ -23,6 +23,8 @@
   "settings.cron.runningNamed": "{name} läuft",
   "settings.cron.skipped": "Übersprungen, nichts ausgeführt: {reason}",
   "settings.cron.skippedNoReason": "Übersprungen, nichts ausgeführt",
+  "settings.cron.degraded": "Mit Fehlern beendet",
+  "settings.cron.noAnswer": "Keine Antwort – der Job läuft möglicherweise noch. Später erneut prüfen.",
   "settings.cron.interval.hourly": "stündlich",
   "settings.cron.interval.daily": "täglich",
   "settings.cron.interval.weekly": "wöchentlich",

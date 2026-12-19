@@ -9,6 +9,7 @@ import { isNativeSessionForStepUp, requireStepUp } from "@/lib/step-up-auth";
 import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
 import { generateDiscordMergeCode } from "@/lib/discord-merge-code";
 import { isFeatureEnabled } from "@/lib/features";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { check, v } from "@/lib/validate";
 
 const DISCORD_API = "https://discord.com/api/v10";
@@ -26,6 +27,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
+  // Linking writes the account (a merge, a code), so maintenance refuses it
+  // like the Discord /link command; before any rate limit or step-up, so a
+  // refusal spends nothing. Unlinking stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const parsed = await readJsonCapped<{ discordId?: unknown; confirmPassword?: unknown; secondFactor?: unknown }>(req, 16384);
   if (parsed instanceof NextResponse) return parsed;
   const discordId = String(parsed.discordId ?? "").trim();

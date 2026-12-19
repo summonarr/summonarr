@@ -136,9 +136,10 @@ async function completeWebSignIn(req: NextRequest, authUrl: string): Promise<Nex
     serializeSessionCookie(result.token, { maxAgeSeconds: result.expiresInSeconds }),
   );
   res.headers.append("Set-Cookie", clearOidcStateCookie());
-  // The browser's previous session ends with this sign-in, as on every
-  // sign-in route (buildSignInResponse). Best-effort, never awaited.
-  void endReplacedBrowserSession(req, result);
+  // The browser's previous session ends once this new cookie comes back, as on
+  // every sign-in route (buildSignInResponse) — never before, so a redirect
+  // that never arrives leaves the browser signed in.
+  endReplacedBrowserSession(req, result);
   return res;
 }
 

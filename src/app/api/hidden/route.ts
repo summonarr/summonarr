@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { parsePageParam } from "@/lib/pagination";
 import { readJsonCapped } from "@/lib/body-size";
 import { prisma } from "@/lib/prisma";
@@ -45,6 +46,10 @@ export const GET = withAuth(async (req, _ctx, session) => {
 // instant and never fails on an upstream outage.
 export const POST = withAuth(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
+  // A personal write: refused during maintenance like the watchlist's. GET
+  // stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   if (!checkRateLimit(`hidden:${session.user.id}`, 60, 60_000)) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
@@ -89,6 +94,10 @@ export const POST = withAuth(async (req, _ctx, session) => {
 // idempotent no-op success (toggle-off).
 export const DELETE = withAuth(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
+  // A personal write: refused during maintenance like the watchlist's. GET
+  // stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   if (!checkRateLimit(`hidden-del:${session.user.id}`, 60, 60_000)) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequests") }, { status: 429 });
   }

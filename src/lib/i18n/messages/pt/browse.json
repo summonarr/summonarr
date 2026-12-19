@@ -129,6 +129,8 @@
   "browse.forYou.rebuild.done_other": "{updated} de {count} prateleiras reconstruídas",
   "browse.forYou.rebuild.partial_one": "{updated} de {count} prateleira reconstruída; {failed} com falha",
   "browse.forYou.rebuild.partial_other": "{updated} de {count} prateleiras reconstruídas; {failed} com falha",
+  "browse.forYou.rebuild.historyCut_one": "{updated} de {count} prateleira reconstruída; parte do histórico será carregada na próxima execução",
+  "browse.forYou.rebuild.historyCut_other": "{updated} de {count} prateleiras reconstruídas; parte do histórico será carregada na próxima execução",
   "browse.forYou.rebuild.label": "Reconstruir sugestões",
   "browse.forYou.rebuild.wait": "Aguarde {seconds} s",
   "browse.forYou.rebuild.title": "Executar a montagem das recomendações agora. Reconstrói a prateleira de todos os usuários ativos, não só a sua, e pode levar alguns minutos com o grafo frio.",

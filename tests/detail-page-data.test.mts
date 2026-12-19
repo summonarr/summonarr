@@ -165,15 +165,24 @@ test("a DECLINED request counts for nothing, and another viewer's request is not
 });
 
 // ── the 4K gate ─────────────────────────────────────────────────────────────
-test("a permanent decline is reported for the button that posts to that instance only", async () => {
+test("a permanent decline refuses buttons by the request route's scope: 4K refuses only 4K, any other refuses every button", async () => {
+  // One configured named instance the viewer may request on.
+  settings = {
+    arrRadarrInstances: JSON.stringify([{ slug: "anime", name: "Anime" }]),
+    radarrAnimeUrl: "http://anime:7878",
+    radarrAnimeApiKey: "key",
+  };
   const declined = (arrInstance: string) => ({ ...request(arrInstance, "DECLINED"), permanentlyDeclined: true });
+  const refused = async () => (await loadDetailPageState(USER, MOVIE, "MOVIE")).permanentlyDeclined;
   requests = [declined("")];
-  assert.deepEqual((await loadDetailPageState(USER, MOVIE, "MOVIE")).permanentlyDeclined, { main: true, fourK: false, named: [] });
-  requests = [declined("4k"), declined("anime")];
-  assert.deepEqual((await loadDetailPageState(USER, MOVIE, "MOVIE")).permanentlyDeclined, { main: false, fourK: true, named: ["anime"] });
+  assert.deepEqual(await refused(), { main: true, fourK: true, named: ["anime"] });
+  requests = [declined("anime")];
+  assert.deepEqual(await refused(), { main: true, fourK: true, named: ["anime"] }, "a named-instance decline is not a 4K-only one");
+  requests = [declined("4k")];
+  assert.deepEqual(await refused(), { main: false, fourK: true, named: [] }, "a 4K decline leaves the title requestable elsewhere");
   // An ordinary decline can be requested again, and another viewer's is theirs.
   requests = [request("", "DECLINED"), { ...declined(""), requestedBy: "u_2" }];
-  assert.deepEqual((await loadDetailPageState(USER, MOVIE, "MOVIE")).permanentlyDeclined, { main: false, fourK: false, named: [] });
+  assert.deepEqual(await refused(), { main: false, fourK: false, named: [] });
 });
 
 test("ownRequest follows the vote route: ever requested at any status, or filed for someone else", async () => {
@@ -199,7 +208,9 @@ test("the viewer's rows on the title are read once, and a request filed for some
   assert.equal(viewerRequestReads, 1, "one read answers the requests, the declines and ownRequest");
   assert.equal(state.requested, true);
   assert.equal(state.requested4k, false, "the 4K request belongs to the account it was filed for");
-  assert.deepEqual(state.permanentlyDeclined, { main: false, fourK: false, named: ["anime"] });
+  // No named target is configured here; the anime decline still refuses the
+  // main and 4K buttons, and the decline filed for someone else refuses nothing.
+  assert.deepEqual(state.permanentlyDeclined, { main: true, fourK: true, named: [] });
   assert.equal(state.ownRequest, true);
 });
 
@@ -317,7 +328,11 @@ test("watch links ride the page state for a viewer shown the chip, and are withh
   const plexUser: Session = { ...USER, user: { ...USER.user, mediaServer: "plex" } };
   const shown = await loadDetailPageState(plexUser, MOVIE, "MOVIE");
   assert.deepEqual(shown.watchLinks.map((l) => l.webUrl), ["https://app.plex.tv/desktop/#!/server/abc123/details?key=%2Flibrary%2Fmetadata%2F42"]);
-  // A viewer with no media server of their own is shown no Plex chip.
-  const user = await loadDetailPageState(USER, MOVIE, "MOVIE");
-  assert.deepEqual(user.watchLinks, []);
+  // A viewer pinned to the other server is shown no Plex chip.
+  const jellyfinUser: Session = { ...USER, user: { ...USER.user, mediaServer: "jellyfin" } };
+  const other = await loadDetailPageState(jellyfinUser, MOVIE, "MOVIE");
+  assert.deepEqual(other.watchLinks, []);
+  // An account with no assigned server sees both chips, so it gets the link too.
+  const unassigned = await loadDetailPageState(USER, MOVIE, "MOVIE");
+  assert.deepEqual(unassigned.watchLinks.map((l) => l.server), ["plex"]);
 });

@@ -637,6 +637,15 @@ class PlexEventStreamManager {
     return mediaInstanceLabel("plex", this.instance);
   }
 
+  // warnOnChange keys (guardrail 7b) for the two warnings a reconnect loop repeats.
+  private connectionWarnKey(): string {
+    return `plex-events:connection:${this.instance}`;
+  }
+
+  private bootstrapWarnKey(): string {
+    return `plex-events:bootstrap:${this.instance}`;
+  }
+
   async reconcile(): Promise<void> {
     if (this.disposed) return;
     if (this.reconciling) {
@@ -748,10 +757,13 @@ class PlexEventStreamManager {
         await this.connectAndConsume();
       } catch (err) {
         if (!owns()) break;
-        // Silent first failure; warn on persistent outages so an admin sees something.
+        // Silent first failure; warn on persistent outages so an admin sees
+        // something — once per distinct error, not once per retry for as long
+        // as the same outage lasts (guardrail 7b). A connection that comes up
+        // forgets it, so the next outage warns again.
         if (this.backoffMs >= MAX_BACKOFF_MS) {
           const msg = err instanceof Error ? err.message : String(err);
-          console.warn(`[plex-events] ${this.label()} connection failing repeatedly: ${msg}`);
+          warnOnChange(this.connectionWarnKey(), msg, `[plex-events] ${this.label()} connection failing repeatedly: ${msg}`);
         }
       }
       if (!owns()) break;
@@ -804,6 +816,7 @@ class PlexEventStreamManager {
       // a flapping proxy still delivers one); the finally below resets it only
       // if this connection survives STABLE_CONNECTION_MS.
       connectedAt = Date.now();
+      forgetWarnOnChange(this.connectionWarnKey());
       await readSseFrames(body, (frame) => this.handleFrame(frame), () => this.running);
     } finally {
       clearTimeout(recycleTimer);
@@ -879,10 +892,13 @@ class PlexEventStreamManager {
     } catch (err) {
       // Don't block the SSE connect on a transient Plex or DB hiccup — the 5s
       // poller will reconcile within one tick.
+      // Every reconnect retries this, so an unchanged failure warns once
+      // (guardrail 7b); a success below forgets it.
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[plex-events] ${this.label()} bootstrap reconcile failed: ${msg}`);
+      warnOnChange(this.bootstrapWarnKey(), msg, `[plex-events] ${this.label()} bootstrap reconcile failed: ${msg}`);
       return;
     }
+    forgetWarnOnChange(this.bootstrapWarnKey());
 
     // A successful getPlexSessions() against the local server is authoritative
     // proof Summonarr can reach Plex — mark it reachable. This is the connect-

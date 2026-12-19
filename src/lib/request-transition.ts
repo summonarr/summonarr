@@ -436,18 +436,25 @@ export function followUpDecidedApprovals(
   void announceDecidedApprovals(settled, opts);
 }
 
-// The ids among `ids` whose row is still APPROVED. Throws on a failed read.
+// The statuses in which an approval still stands once its push settled: still
+// APPROVED, or already AVAILABLE (the file was there, so a webhook or the sync
+// flipped it within seconds). The outbox drain's DECISION_STILL_TRUE uses the
+// same pair, so the live path and the drain agree on who is owed "approved".
+export const APPROVAL_STILL_TRUE: readonly RequestStatus[] = ["APPROVED", "AVAILABLE"];
+
+// The ids among `ids` whose approval still stands (APPROVAL_STILL_TRUE). Throws
+// on a failed read.
 async function stillApprovedIds(ids: readonly string[]): Promise<Set<string>> {
   if (ids.length === 0) return new Set();
   const rows = await prisma.mediaRequest.findMany({
-    where: { id: { in: [...ids] }, status: "APPROVED" },
+    where: { id: { in: [...ids] }, status: { in: [...APPROVAL_STILL_TRUE] } },
     select: { id: true },
   });
   return new Set(rows.map((r) => r.id));
 }
 
-// "approved" goes only to an approval that stands AND is still APPROVED once
-// the push settled: the push takes seconds, and another admin may decline the
+// "approved" goes only to an approval that stands AND is still APPROVED (or
+// already AVAILABLE) once the push settled: the push takes seconds, and another admin may decline the
 // row meanwhile (APPROVED → DECLINED is allowed). The decline queued its own
 // notice; the "approved" one the claim queued is taken back (guardrail 14f), as
 // for an approval whose push did not stand. A failed re-read sends nothing and

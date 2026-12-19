@@ -40,6 +40,12 @@ type FixMatchBody = {
   // The item's current id, media type and path come from the stored report —
   // `tmdbId` is ignored, and an item the check didn't flag is refused.
   itemKey?: string;
+  // Title mode only: remap just these copies of `tmdbId` (Plex ratingKeys /
+  // Jellyfin item ids), never the title's other copies. Each must be on the
+  // title's row for that server when the run reads it (else 404, re-sync).
+  // The bad-match fix sends the one key its conflict names. Absent: every
+  // copy, the contract the iOS app pins.
+  onlyKeys?: string[];
   // Background title mode only: the WRONG_MATCH issue this fix answers (the
   // issue dialog). The job closes it when the remap succeeds, with a note
   // naming `issueTitle` (the title picked, display only).
@@ -50,6 +56,22 @@ type FixMatchBody = {
 // Cuid-shaped; the issue itself is read (and bound to the title) at close time.
 const ISSUE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ISSUE_TITLE_MAX = 200;
+// A bad match names one copy; a handful leaves room without inviting a
+// title's whole key list.
+const ONLY_KEYS_MAX = 20;
+
+// A Plex ratingKey / a Jellyfin item id — the same shapes item mode accepts.
+const itemKeyShaped = (server: "plex" | "jellyfin", key: unknown): key is string =>
+  typeof key === "string" && (server === "plex" ? /^\d{1,12}$/ : /^[0-9a-f-]{32,36}$/i).test(key);
+
+// `onlyKeys`, checked: undefined when absent, null when malformed.
+function readOnlyKeys(body: FixMatchBody, server: "plex" | "jellyfin"): string[] | undefined | null {
+  const raw: unknown = body.onlyKeys;
+  if (raw === undefined) return undefined;
+  if (body.itemKey !== undefined || !Array.isArray(raw) || raw.length === 0 || raw.length > ONLY_KEYS_MAX) return null;
+  if (!raw.every((k) => itemKeyShaped(server, k))) return null;
+  return [...new Set(raw as string[])];
+}
 
 const badRequest = (error: string) => NextResponse.json({ error }, { status: 400 });
 
@@ -66,7 +88,12 @@ function validateBody(body: FixMatchBody, t: Translator): FixMatchInput | NextRe
   if (body.serverInstance !== undefined && !isValidMediaInstanceSlug(body.serverInstance)) {
     return badRequest(t("apiAdmin.common.invalidServerInstance", { slug: String(body.serverInstance) }));
   }
-  return { server, tmdbId, mediaType, correctTmdbId, canonicalGuid, serverInstance: body.serverInstance ?? DEFAULT_MEDIA_INSTANCE };
+  const onlyKeys = readOnlyKeys(body, server);
+  if (onlyKeys === null) return badRequest(t("apiAdmin.fixMatch.onlyKeysInvalid"));
+  return {
+    server, tmdbId, mediaType, correctTmdbId, canonicalGuid, serverInstance: body.serverInstance ?? DEFAULT_MEDIA_INSTANCE,
+    ...(onlyKeys ? { onlyKeys } : {}),
+  };
 }
 
 // Item mode (guardrail 37e): the key only NAMES an item the last match check
@@ -75,8 +102,7 @@ function validateBody(body: FixMatchBody, t: Translator): FixMatchInput | NextRe
 async function resolveItemMode(
   input: FixMatchInput, itemKey: unknown, t: Translator,
 ): Promise<{ input: FixMatchInput; flaggedTitle: string | null; currentTmdbIds: number[] } | NextResponse> {
-  const shaped = typeof itemKey === "string" && (input.server === "plex" ? /^\d{1,12}$/ : /^[0-9a-f-]{32,36}$/i).test(itemKey);
-  if (!shaped) return badRequest(t("apiAdmin.fixMatch.itemKeyInvalid"));
+  if (!itemKeyShaped(input.server, itemKey)) return badRequest(t("apiAdmin.fixMatch.itemKeyInvalid"));
   const flag = findMatchFlag(await readLibraryMatchReport(), input.server, input.serverInstance, itemKey);
   if (!flag || flag.mediaType !== input.mediaType) {
     return NextResponse.json({ error: t("apiAdmin.fixMatch.itemNotFlagged") }, { status: 404 });
@@ -115,6 +141,14 @@ async function readIssueClose(
 // correcting a wrong pick while the first fix still polls): refused, never run
 // beside it — two remaps of one item undo each other's match on the server.
 const itemBusy = (t: Translator) => NextResponse.json({ error: t("apiAdmin.fixMatch.itemBusy") }, { status: 409 });
+
+// The job key: the registry's, plus the copies a title-mode run is limited to —
+// a run of one copy and a run of every copy are different remaps, never one
+// joined job (and the overlap check refuses running them side by side).
+function jobKeyOf(input: FixMatchInput): string {
+  const base = fixMatchJobKey(input);
+  return input.onlyKeys ? `${base}:only=${[...input.onlyKeys].sort().join(",")}` : base;
+}
 
 // An item-mode scope also names every title the item sits on now
 // (currentTitlesOfItem), so a title-mode fix of its real title conflicts with
@@ -175,7 +209,7 @@ export const POST = withIssueAdmin(async (request, _ctx, session) => {
 async function startInBackground(
   input: FixMatchInput, scope: FixMatchScope, actor: FixMatchActor, issueClose: IssueClose | null, flaggedTitle: string | null, t: Translator,
 ): Promise<NextResponse> {
-  const key = fixMatchJobKey(input);
+  const key = jobKeyOf(input);
   // `joined: true` tells the client its submission attached to an
   // already-running identical remap — whose candidate selection may differ.
   // A joined job closes this caller's issue too, once it succeeds.
@@ -220,7 +254,7 @@ async function startInBackground(
 async function runSynchronously(
   input: FixMatchInput, scope: FixMatchScope, actor: FixMatchActor, flaggedTitle: string | null, t: Translator,
 ): Promise<NextResponse> {
-  const key = fixMatchJobKey(input);
+  const key = jobKeyOf(input);
   let job;
   try {
     const title = flaggedTitle ?? await libraryTitleFor(input);

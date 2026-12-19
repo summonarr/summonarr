@@ -70,6 +70,18 @@ export function withReadAt(items: NotificationItem[], ids: ReadonlySet<string>, 
   return items.map((n) => (ids.has(n.id) ? { ...n, readAt: at } : n));
 }
 
+// Whether an own inbox frame needs a second, later read. The routes that
+// announce a comment or an issue reply emit the frame and then write the inbox
+// row, so the read the frame triggers can run before the row exists. `shown`
+// is the ids the first read put on screen, or null when it wrote nothing (it
+// failed, or a newer read or a mark-all-read dropped it); `knownBefore` the
+// ids on screen when the frame arrived, null when nothing had loaded yet (any
+// row would look new then). A read that brought any new row has seen the write.
+export function needsLateInboxReload(knownBefore: ReadonlySet<string> | null, shown: readonly string[] | null): boolean {
+  if (knownBefore === null || shown === null) return true;
+  return !shown.some((id) => !knownBefore.has(id));
+}
+
 // "loading" until the first fetch answers; "ready" once any fetch has
 // succeeded; "error" when nothing has ever loaded and the last attempt failed.
 // A failure AFTER a success leaves "ready" alone — the last-known list is
@@ -107,6 +119,10 @@ const NotificationContext = createContext<NotificationStore>({
 });
 
 const POLL_MS = 60_000;
+// The coalescing delay before a live frame's read, and how long after that
+// read a second one runs when the first missed the new row.
+const LIVE_RELOAD_MS = 400;
+const LATE_RELOAD_MS = 3_000;
 
 export function NotificationStoreProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<NotificationItem[]>([]);
@@ -114,6 +130,13 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
   const [status, setStatus] = useState<NotificationStoreStatus>("loading");
   const [readAllGen, setReadAllGen] = useState(0);
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lateReloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Cleared on unmount, so a read still in flight then schedules nothing.
+  const alive = useRef(true);
+  // The ids the last applied read put on screen (null before any did), for
+  // telling whether a later read brought a new row. Set with the items, not
+  // in an effect, so a frame arriving right after a read sees its ids.
+  const shownIds = useRef<ReadonlySet<string> | null>(null);
   // Request sequence. Reloads overlap (poll, tab focus, live events, every
   // list mutation) and can answer out of order; only the LATEST one may write
   // state, so an older, slower GET never overwrites a newer answer. markAllRead
@@ -124,7 +147,9 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
   // dropped has to be asked for again.
   const loaded = useRef(false);
 
-  const reload = useCallback(async () => {
+  // One read of the first page. Resolves the ids it put on screen, or null
+  // when it wrote nothing (a failure, or a newer read took over).
+  const read = useCallback(async (): Promise<string[] | null> => {
     const id = ++seq.current;
     // Only a store that has never loaded flips to "error"; once "ready" it
     // stays "ready" through transient failures (see NotificationStoreStatus).
@@ -138,14 +163,21 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
     });
     if (!res.ok) {
       failed();
-      return;
+      return null;
     }
-    if (id !== seq.current) return;
+    if (id !== seq.current) return null;
+    const ids = res.data.items.map((n) => n.id);
     setItems(res.data.items);
     setUnread(res.data.unreadCount ?? 0);
+    shownIds.current = new Set(ids);
     loaded.current = true;
     setStatus("ready");
+    return ids;
   }, []);
+
+  const reload = useCallback(async () => {
+    await read();
+  }, [read]);
 
   useEffect(() => {
     void reload();
@@ -174,19 +206,39 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
   // viewer's own (`own`). The poll above stays as the missed-event safety net.
   // Bursts (a sync flipping several requests at once) coalesce into one
   // refetch. The event list lives in inbox-live-events.ts.
+  //
+  // A frame can arrive before its row is written (needsLateInboxReload), so
+  // a read that shows nothing new is followed by one more, LATE_RELOAD_MS on.
   useLiveEvents((event) => {
-    if (reloadsInbox(event)) {
-      if (reloadTimer.current) clearTimeout(reloadTimer.current);
-      reloadTimer.current = setTimeout(() => void reload(), 400);
-    }
+    if (!reloadsInbox(event)) return;
+    const knownBefore = shownIds.current;
+    if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    reloadTimer.current = setTimeout(() => {
+      reloadTimer.current = null;
+      void (async () => {
+        const shown = await read();
+        if (!alive.current || !needsLateInboxReload(knownBefore, shown)) return;
+        if (lateReloadTimer.current) clearTimeout(lateReloadTimer.current);
+        lateReloadTimer.current = setTimeout(() => {
+          lateReloadTimer.current = null;
+          void reload();
+        }, LATE_RELOAD_MS);
+      })();
+    }, LIVE_RELOAD_MS);
+  }, {
+    // The stream has no replay: a frame emitted while it was down never
+    // arrives, so re-read once it is back rather than wait for the poll.
+    onReconnect: () => void reload(),
   });
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
       if (reloadTimer.current) clearTimeout(reloadTimer.current);
-    },
-    [],
-  );
+      if (lateReloadTimer.current) clearTimeout(lateReloadTimer.current);
+    };
+  }, []);
 
   const markAllReadConfirmed = useCallback(async (): Promise<boolean> => {
     // Update the screen first ("optimistic"), then tell the server. Clear BOTH
