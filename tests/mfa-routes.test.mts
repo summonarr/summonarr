@@ -1631,6 +1631,37 @@ test("self-deletion of an account with 2FA needs the password AND a fresh second
   assert.ok(u.deactivatedAt instanceof Date, "disabled once both factors are proven");
 });
 
+test("a second-factor refusal offers a passkey only to a session the challenge route serves: an SSO session on a password + 2FA account is not sent to a 403", async () => {
+  const u = await seedUser();
+  seedTotp(u.id as string);
+  seedPasskey(u.id);
+  seedRecoveryCodes(u.id as string, ["AAAA-BBBB-CCCC-DDDD"]);
+  const sessionId = `sess-${++seq}`;
+  sessions.push({ sessionId, userId: u.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  const iat = Math.floor(Date.now() / 1000);
+  const ssoJwt = await signSessionJwt(
+    { id: u.id as string, role: "USER", permissions: "0", provider: "oidc", sessionId, expiresAt: iat + 86_400 },
+    { expiresInSeconds: 7_200, iat },
+  );
+
+  // The challenge route refuses this session (not signed in with the password).
+  const ch = await call(stepUpChallenge.POST as never, "/api/profile/mfa/challenge", { body: {}, headers: bearer(ssoJwt) });
+  assert.equal(ch.status, 403);
+
+  // …so the refusal lists only what the session can complete.
+  const sso = await deleteOwnAccount(ssoJwt, { password: PASSWORD });
+  assert.equal(sso.status, 400);
+  const ssoBody = await sso.json();
+  assert.equal(ssoBody.secondFactorRequired, true);
+  assert.deepEqual(ssoBody.methods, ["totp", "recovery"]);
+
+  // A password session on the same account is still offered the passkey.
+  const pw = await deleteOwnAccount(await sessionFor(u), { password: PASSWORD });
+  assert.equal(pw.status, 400);
+  assert.deepEqual((await pw.json()).methods, ["totp", "webauthn", "recovery"]);
+  assert.equal(u.deactivatedAt ?? null, null);
+});
+
 test("self-deletion from the native app keeps its shipped contract: password only, no second factor asked", async () => {
   const u = await seedUser();
   seedTotp(u.id as string);
@@ -1926,6 +1957,22 @@ test("L2: a target promoted to ADMIN while the reset is in flight is refused —
   assert.equal(res.status, 403);
   assert.ok(rawSql.includes("SELECT pg_advisory_xact_lock(42)"));
   assert.equal(totps.length, 1, "the admin's factor survives");
+});
+
+test("admin reset takes the per-user 2FA lock after lock 42, so an enrollment that commits meanwhile is reset too", async () => {
+  const admin = await seedUser({ role: "ADMIN" });
+  const target = await seedUser();
+  // An enrollment holding the 2FA lock commits its factor just as the reset
+  // gets the lock: the delete must run AFTER it, or the factor survives.
+  onFirstLock(target.id as string, () => { seedTotp(target.id as string); });
+  const res = await call(adminReset.DELETE as never, `/api/admin/users/${target.id}/mfa`, {
+    method: "DELETE", headers: bearer(await sessionFor(admin)), ctx: { params: Promise.resolve({ id: target.id }) },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(totps.filter((r) => r.userId === target.id).length, 0, "the factor that landed under the lock is reset");
+  const roles = rawSql.indexOf("SELECT pg_advisory_xact_lock(42)");
+  const mfa = rawSql.indexOf(MFA_LOCK_SQL(target.id as string));
+  assert.ok(roles >= 0 && mfa > roles, "lock 42 first, then 4610 — no 2FA transaction ever asks for 42, so no deadlock");
 });
 
 test("admin reset: a failed revoke rolls the factor delete back — they share one transaction", async () => {

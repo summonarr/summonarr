@@ -1,7 +1,7 @@
 import { DISCORD_SYNTHETIC_EMAIL_SUFFIX } from "@/lib/user-source";
 import { prisma } from "@/lib/prisma";
 import { escMd } from "@/lib/discord-notify";
-import { editOriginal, truncateText, withinDiscordReadBudget } from "../reply";
+import { editOriginal, replyTitles, truncateText, withinDiscordReadBudget } from "../reply";
 import type { CommandContext } from "../types";
 
 function queueKey(mediaType: string, tmdbId: number, arrInstance: string): string {
@@ -32,7 +32,7 @@ async function queuedApprovedKeys(
 }
 
 export async function handleStatusCommand(ctx: CommandContext): Promise<void> {
-  const { t, appId, token, discordUserId, requireLinked, isExemptByRole } = ctx;
+  const { t, locale, appId, token, discordUserId, requireLinked, isExemptByRole } = ctx;
 
   // One read answers both gates. A disabled account reads nothing (guardrail 33)
   // and is told so, as /recent and /request tell it. A required link refuses a
@@ -69,7 +69,7 @@ export async function handleStatusCommand(ctx: CommandContext): Promise<void> {
     return;
   }
 
-  const queued = await queuedApprovedKeys(requests);
+  const [queued, titleOf] = await Promise.all([queuedApprovedKeys(requests), replyTitles(requests, locale)]);
   const emoji: Record<string, string> = { PENDING: "⏳", APPROVED: "🔄", DECLINED: "❌", AVAILABLE: "📺" };
   const knownStatus = new Set(["PENDING", "DECLINED", "AVAILABLE"]);
   const lines = requests.map((r) => {
@@ -79,7 +79,7 @@ export async function handleStatusCommand(ctx: CommandContext): Promise<void> {
       statusLabel = inQueue ? t("notify.bot.status.APPROVED_QUEUE") : t("notify.bot.status.APPROVED_PENDING");
     }
     const media = r.mediaType === "MOVIE" ? t("notify.bot.status.movie") : t("notify.bot.status.tv");
-    return `${emoji[r.status] ?? "❓"} **${escMd(truncateText(r.title, 80))}** (${media}) — ${statusLabel}`;
+    return `${emoji[r.status] ?? "❓"} **${escMd(truncateText(titleOf(r), 80))}** (${media}) — ${statusLabel}`;
   });
   await editOriginal(appId, token, { content: `${t("notify.bot.status.header")}\n${lines.join("\n")}` });
 }

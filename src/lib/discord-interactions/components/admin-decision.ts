@@ -1,5 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { localizedTitleFor } from "@/lib/tmdb-localize";
+import { displayName } from "@/lib/display-name";
+import { escMd } from "@/lib/discord-notify";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { logAudit } from "@/lib/audit";
 import { getMaintenanceStatus } from "@/lib/maintenance";
@@ -29,10 +31,19 @@ const COLOR_APPROVED = 0x57f287;
 const COLOR_WARNING = 0xfee75c;
 const COLOR_DECLINED = 0xed4245;
 
-// The admin who clicked, as the card and the audit name them.
+// The admin who clicked. `name` is the audit row's actor label; `displayName`
+// is what the SHARED admin-channel card may show — never the email, which every
+// reader of that channel would see (null ⇒ a translated "an admin").
 interface Decider {
   id: string;
   name: string;
+  displayName: string | null;
+}
+
+// The decider as the card's description names them: markdown-escaped (the
+// description renders it), or the generic label when they have no display name.
+function cardAdmin(channelT: Translator, decider: Decider): string {
+  return decider.displayName ? escMd(decider.displayName) : channelT("notify.bot.admin.unnamedAdmin");
 }
 
 // The card's final edit. Every one passes `content: ""`: Discord's edit is a
@@ -100,7 +111,7 @@ async function authorizeDecider(ctx: ComponentContext): Promise<Decider | null> 
     await ephemeralFollowup(appId, token, t("notify.bot.admin.tooMany"));
     return null;
   }
-  return { id: adminUser.id, name: adminUser.name ?? adminUser.email };
+  return { id: adminUser.id, name: adminUser.name ?? adminUser.email, displayName: displayName(adminUser.name) };
 }
 
 // adminNote: a decline here writes none, so the requester is told the note the
@@ -144,7 +155,7 @@ async function approveFromDiscord(channelT: Translator, decider: Decider, reques
 
 // The card after an approve, true to where the request now stands.
 function approvalCard(channelT: Translator, decider: Decider, posterPath: string | null, title: string, outcome: PushOutcome): CardEdit {
-  const admin = decider.name;
+  const admin = cardAdmin(channelT, decider);
   if (outcome.kind === "rolled-back") {
     // Back in the queue: the card says so and KEEPS its buttons (no
     // `components`), so the request can be approved again or declined here.
@@ -183,7 +194,7 @@ async function declineFromDiscord(channelT: Translator, decider: Decider, reques
   void notifyDecided("DECLINED", [request], decider.id, "interactions");
   return {
     content: "",
-    embeds: [cardEmbed(COLOR_DECLINED, channelT("notify.bot.admin.declinedTitle", { title }), channelT("notify.bot.admin.declinedBy", { admin: decider.name }), request.posterPath)],
+    embeds: [cardEmbed(COLOR_DECLINED, channelT("notify.bot.admin.declinedTitle", { title }), channelT("notify.bot.admin.declinedBy", { admin: cardAdmin(channelT, decider) }), request.posterPath)],
     components: [],
   };
 }

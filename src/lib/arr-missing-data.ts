@@ -52,6 +52,21 @@ function recordRows<T>(rows: unknown, maxRead = Infinity): T[] {
   return out;
 }
 
+// One series' episode or episodefile rows, read a bounded prefix deep. A row
+// that names ANOTHER series is dropped: Sonarr (or a proxy in front of it) that
+// ignored the `seriesId` filter answers with the whole library, and planning
+// from that would search every series for one row's Search (guardrails 5e, 5i).
+// The same rule as the title manager's `ownRows` — a row without the field is
+// kept, since the filter is the only thing that put it in this list.
+function seriesRows<T>(rows: unknown, seriesId: number, maxRead: number): T[] {
+  const out: T[] = [];
+  for (const rec of recordRows<Record<string, unknown>>(rows, maxRead)) {
+    const id = rec.seriesId;
+    if (id === undefined || id === null || id === seriesId) out.push(rec as T);
+  }
+  return out;
+}
+
 export type MissingService = "radarr" | "sonarr";
 
 export function parseMissingService(v: string | null | undefined): MissingService | null {
@@ -316,7 +331,7 @@ export async function findSeriesIdOnInstance(instance: string, tvdbId: number): 
 export async function loadMissingEpisodes(instance: string, seriesId: number, now: Date): Promise<MissingEpisode[]> {
   const cfg = await configuredCfg("sonarr", instance);
   const rows = await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${seriesId}`);
-  return missingEpisodes(recordRows<SonarrEpisodeRow>(rows, MAX_EPISODE_ROWS_READ), now.getTime());
+  return missingEpisodes(seriesRows<SonarrEpisodeRow>(rows, seriesId, MAX_EPISODE_ROWS_READ), now.getTime());
 }
 
 export interface MissingSearchResult {
@@ -370,7 +385,7 @@ async function searchMissingMovie(cfg: ArrCfg, instance: string, arrId: number, 
 
 async function searchMissingSeries(cfg: ArrCfg, instance: string, arrId: number, now: Date): Promise<TrackedSearch> {
   const rows = await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${arrId}`);
-  const episodeRows = recordRows<SonarrEpisodeRow>(rows, MAX_EPISODE_ROWS_READ);
+  const episodeRows = seriesRows<SonarrEpisodeRow>(rows, arrId, MAX_EPISODE_ROWS_READ);
   // Sonarr answers an UNKNOWN seriesId's episode list with 200 [] — not a 404 —
   // so an empty list can't tell "nothing to search" from "this series is gone".
   // The series read can: a 404 there propagates (ArrResponseError), which both
@@ -440,8 +455,8 @@ export async function searchCutoffTracked(service: MissingService, instance: str
   ]);
   // Both lists are read a bounded prefix deep, like the Missing search's (guardrail 5i).
   const plan = cutoffSearchPlan(
-    recordRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes, MAX_EPISODE_ROWS_READ),
-    recordRows<SonarrEpisodeFileRow>(files, MAX_EPISODE_ROWS_READ),
+    seriesRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes, arrId, MAX_EPISODE_ROWS_READ),
+    seriesRows<SonarrEpisodeFileRow>(files, arrId, MAX_EPISODE_ROWS_READ),
   );
   const ids = plan.episodeIds;
   if (ids.length === 0) throw new NothingToUpgradeError();

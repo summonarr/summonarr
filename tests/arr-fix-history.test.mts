@@ -294,6 +294,24 @@ test("the page the admin viewed is re-read first: a hit needs no scan, a miss fa
   assert.deepEqual(arrCalls(), []);
 });
 
+test("an arr that ignores pageSize has at most the page asked for judged per read: a record past it is never claimed", async () => {
+  const token = await mintSession();
+  // Every read answers the whole 1,500-record list, whatever page and size were asked.
+  responder = both((c) => {
+    if (c.method !== "GET" || c.path !== "/api/v3/blocklist") return undefined;
+    const records = Array.from({ length: 1_500 }, (_, i) => ({ id: i + 1, movieId: 11, sourceTitle: `Release.${i + 1}` }));
+    return json({ page: Number(c.query.get("page")), pageSize: Number(c.query.get("pageSize")), totalRecords: 1_500, records });
+  }, bulkDelete);
+  // Id 1200 rides past the viewed page's 50 and past each 1,000-record scan page.
+  const res = await call(blocklistRoute.DELETE, token, "/admin/arr/blocklist?service=radarr&ids=1200&page=3&pageSize=50", { method: "DELETE" });
+  assert.equal(res.status, 409);
+  assert.deepEqual(writes(), []);
+  // Inside the page asked for, it is still found.
+  calls = [];
+  assert.equal((await call(blocklistRoute.DELETE, token, "/admin/arr/blocklist?service=radarr&ids=40&page=3&pageSize=50", { method: "DELETE" })).status, 200);
+  assert.deepEqual(writes().map((c) => c.body), [{ ids: [40] }]);
+});
+
 // ── audit ────────────────────────────────────────────────────────────────────
 
 test("the removal audit names each release and its title; a clear records the size the arr reported, and apart the count the admin confirmed", async () => {

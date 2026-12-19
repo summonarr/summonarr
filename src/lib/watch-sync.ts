@@ -103,6 +103,21 @@ export function readBackTo(readTo: Date | null): Date | undefined {
   return readTo === null ? undefined : new Date(readTo.getTime() - WATCH_SYNC_HISTORY_OVERLAP_MS);
 }
 
+// A pair removed and later re-created for the SAME two identities starts with
+// empty ledgers, and the ledgers are the only record of which plays on either
+// side this sync wrote itself (the echo guard, guardrail 19e). Read from the
+// beginning, the new pair would take those marks for the user's own plays and
+// write them back. So it starts reading where the removed pair stopped: at the
+// removal, plus the overlap so `readBackTo` lands exactly ON the removal — every
+// mark the old pair made is dated before it (a Jellyfin mark carries the Plex
+// play's date, a Plex scrobble its own time, and the removal waits out any run
+// in flight). null = never removed: the full backfill, as for any new pair.
+// Plays from before the removal that the old pair never planned are not
+// re-read — the price of never echoing.
+export function readPointAfterRemoval(removedAt: Date | null): Date | null {
+  return removedAt === null ? null : new Date(removedAt.getTime() + WATCH_SYNC_HISTORY_OVERLAP_MS);
+}
+
 // The newest viewedAt in a read — what every pair on that server has now been
 // read to. null when the read had no dated entry (keep the previous mark).
 export function newestViewedAt(entries: readonly PlexHistoryEntry[]): Date | null {

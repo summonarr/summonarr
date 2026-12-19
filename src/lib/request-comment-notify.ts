@@ -96,8 +96,10 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
     const text = a.text.slice(0, 1_000);
     const media = { tmdbId: request.tmdbId, mediaType: request.mediaType };
 
-    // Outbound channels (webhook / ntfy / Gotify) hear about every comment.
-    emitNotificationEvent({
+    // Outbound channels (webhook / ntfy / Gotify) hear about every comment —
+    // emitted only once the recipient read below has answered, so a failed read
+    // (which leaves the whole announcement owed for the drain) emits nothing.
+    const emitAgents = () => emitNotificationEvent({
       event: "request.comment",
       media: { type: request.mediaType, tmdbId: request.tmdbId, title: request.title, posterPath: request.posterPath },
       request: { id: request.id, instance: request.arrInstance },
@@ -120,8 +122,10 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
         })
         .then((row) => ({ row }))
         .catch((err: unknown) => { logFailure("requester lookup")(err); return null; });
-      // The read failed: nobody is told now, and the announcement stays owed.
+      // The read failed: nobody is told now — the agents included — and the
+      // announcement stays owed, so the drain delivers it once, whole.
       if (!requester) return true;
+      emitAgents();
       if (!requester.row || requester.row.deactivatedAt != null) return false;
       const who = requester.row;
       const author = requesterFacingAuthor(a.authorDisplayName, who);
@@ -152,6 +156,7 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
       return false;
     }
 
+    emitAgents();
     if (audience.to === "managers") {
       sends.push(notifyAdminsRequestComment(request.title, a.authorName, text, { excludeUserId: a.authorId, ...media }).catch(logFailure("manager discord")));
       sends.push(notifyAdminsRequestCommentPush({

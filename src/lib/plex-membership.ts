@@ -140,11 +140,12 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
     return emails;
   };
 
-  // getPlexFriendEmails throws on a non-2xx plex.tv response and returns empty
-  // sets when it can't resolve the server's machineId. An empty result would
-  // lock out EVERY user of this instance, so treat both-sets-empty as "couldn't
-  // determine". (The admin email is added only after this guard so an
-  // admin-only server isn't mistaken for a successful-but-empty fetch.)
+  // getPlexFriendEmails throws on a non-2xx plex.tv response or when it can't
+  // resolve the server's machineId (startSlugRefresh's catch reads either as
+  // "indeterminate"). An empty result would lock out EVERY user of this
+  // instance, so treat both-sets-empty as "couldn't determine". (The admin
+  // email is added only after this guard so an admin-only server isn't
+  // mistaken for a successful-but-empty fetch.)
   const members = await getPlexFriendEmails(adminToken, serverUrl);
   if (members.ids.size === 0 && members.emails.size === 0) {
     // With a prior set cached, tell "nobody is shared any more" (the server

@@ -59,3 +59,19 @@ test("--admin sets the ADMIN bitmask WITH the role, and the constant is Permissi
   assert.ok(m);
   assert.equal(BigInt(m[1]), Permission.ADMIN);
 });
+
+// LOWER(email) can match several legacy rows that differ only by case. Every
+// one would take the password (and --admin's promotion) while only the first
+// lost its sessions and footholds, so more than one match is refused: rolled
+// back and a non-zero exit, before COMMIT and before any foothold delete.
+test("reset-password refuses an address that matches more than one account, rolling back first", () => {
+  const guard = RESET.match(
+    /if \(rows\.length > 1\) \{\s+await client\.query\("ROLLBACK"\);[\s\S]*?process\.exit\([1-9]\);\s+\}/,
+  );
+  assert.ok(guard, "a multi-row match rolls back and exits non-zero");
+  const firstRow = RESET.indexOf("const u = rows[0];");
+  const firstDelete = RESET.indexOf('DELETE FROM "AuthSession"');
+  const commit = RESET.indexOf('client.query("COMMIT")');
+  assert.ok(firstRow > guard.index!, "the guard runs before the first row is used");
+  assert.ok(guard.index! < firstDelete && guard.index! < commit);
+});

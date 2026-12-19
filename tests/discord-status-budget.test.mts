@@ -37,6 +37,7 @@ const { handleStatusCommand } = await import("../src/lib/discord-interactions/co
 const ctx = (discordUserId: string, n: number) => ({
   interaction: {} as never,
   t: ((key: string) => key) as never,
+  locale: "en" as const,
   appId: "app",
   token: `tok-${discordUserId}-${n}`,
   interactionId: "i",

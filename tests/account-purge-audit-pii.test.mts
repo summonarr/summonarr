@@ -298,6 +298,8 @@ const record = (op: string) => async () => { purgeOps.push(op); return { count: 
 const purgeTx = {
   account: { deleteMany: record("account.deleteMany") },
   authSession: { deleteMany: record("authSession.deleteMany") },
+  // The per-user 2FA lock the purge takes before deleting the factors.
+  $executeRaw: async () => { purgeOps.push("mfaLock"); return 0; },
   userTotp: { deleteMany: record("userTotp.deleteMany") },
   webAuthnCredential: { deleteMany: record("webAuthnCredential.deleteMany") },
   mfaRecoveryCode: { deleteMany: record("mfaRecoveryCode.deleteMany") },

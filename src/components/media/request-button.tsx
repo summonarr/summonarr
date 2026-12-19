@@ -609,22 +609,28 @@ export function RequestButton({
   }
 
   async function submitRequest() {
+    // Never twice: a POST files a request, so a second click while the first
+    // is in flight changes nothing — the run in flight settles the state.
+    if (action.busy("request")) return;
     setState("loading");
     setErrorMsg("");
     const note_ = note.trim();
-    // Aborted on unmount; a superseded run resolves undefined and applies nothing.
-    const outcome = await action.run("request", (signal) =>
-      submitMediaRequest(
-        {
-          tmdbId,
-          mediaType,
-          ...(note_ ? { note: note_ } : {}),
-          ...(profileId ? { qualityProfileId: profileId } : {}),
-        },
-        requestToken,
-        t,
-        signal,
-      ),
+    // Aborted on unmount; a skipped or dropped run resolves undefined and applies nothing.
+    const outcome = await action.run(
+      "request",
+      (signal) =>
+        submitMediaRequest(
+          {
+            tmdbId,
+            mediaType,
+            ...(note_ ? { note: note_ } : {}),
+            ...(profileId ? { qualityProfileId: profileId } : {}),
+          },
+          requestToken,
+          t,
+          signal,
+        ),
+      { ifBusy: "skip" },
     );
     if (outcome === undefined) return;
     if (outcome === "duplicate") {

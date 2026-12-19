@@ -218,6 +218,10 @@
   --ds-info:    oklch(0.70 0.14 225);
   --ds-on-status: oklch(0.16 0 0); /* re-tuned per theme below */
   --ds-danger-hover: oklch(0.78 0.20 25);
+  /* Text on a FIXED dark layer — a black scrim over a poster/still, or a
+     black-mix badge on one. The layer is dark in both themes, so this is
+     white in both and is never re-tuned per theme (guardrail 42). */
+  --ds-on-scrim: oklch(1 0 0);
 
   /* Provider brand. The raw brand colours are for FILLS and dots only; as
      text on the light surfaces they are 2.0:1 (plex) and 2.5:1 (jellyfin).

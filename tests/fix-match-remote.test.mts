@@ -194,3 +194,14 @@ test("two jobs overlap when they rewrite the same item: the same item, or a titl
   assert.equal(fixMatchScopesOverlap(title, { ...title, tmdbId: 112 }), false);
   assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 0, itemKey: "7" }, { ...title, tmdbId: 0 }), false, "an unmatched item belongs to no title");
 });
+
+test("an item job also overlaps a title job on every title the item sits on NOW, whatever the stored flag says", () => {
+  const title = { server: "plex" as const, serverInstance: "", mediaType: "MOVIE" as const, tmdbId: 111 };
+  const staleItem = { ...title, tmdbId: 9323, itemKey: "7", currentTmdbIds: [111] };
+  assert.equal(fixMatchScopesOverlap(title, staleItem), true, "the flag says 9323, the library rows say 111");
+  assert.equal(fixMatchScopesOverlap(staleItem, title), true, "either order");
+  assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 0, itemKey: "7", currentTmdbIds: [111] }, title), true, "an item unmatched at check time, matched since");
+  assert.equal(fixMatchScopesOverlap({ ...staleItem, currentTmdbIds: [112] }, title), false, "neither the flag's title nor its current one");
+  assert.equal(fixMatchScopesOverlap({ ...staleItem, currentTmdbIds: [111] }, { ...title, itemKey: "8", currentTmdbIds: [111] }), false, "two items of one title still don't overlap");
+  assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 9323, currentTmdbIds: [111] }, title), false, "a title-mode job's scope is its own id only");
+});

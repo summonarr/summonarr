@@ -1165,8 +1165,13 @@ async function verdictWorklist(required: GraphSource[]): Promise<TitleNode[]> {
 // refreshes landing together, on top of whichever cron runs next. Inline, each
 // batch's refresh finishes before the next batch begins, and it stays inside
 // the advisory lock this run holds.
-function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
-  return attachRatingsUnified(
+//
+// `failed` holds the verdictKey of every title whose lookup got no answer in
+// this call (an MDBList page that failed, an OMDb lookup that failed
+// transiently): verdictRowsFor never stamps a null verdict for one of them.
+async function rateTitles(slice: TitleNode[]): Promise<{ rated: TmdbMedia[]; failed: Set<string> }> {
+  const failed = new Set<string>();
+  const rated = await attachRatingsUnified(
     slice.map((c) => ({
       id: c.tmdbId,
       mediaType: toTmdbMediaType(c.mediaType),
@@ -1188,8 +1193,15 @@ function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
       voteAverage: 0,
       voteCount: 0,
     })),
-    { blocking: true, deferToAfter: false, background: true },
+    { blocking: true, deferToAfter: false, background: true, onLookupFailed: (item) => { failed.add(verdictKey(item)); } },
   );
+  return { rated, failed };
+}
+
+// One title's key in a batch's `failed` set. A movie and a show can share a
+// TMDB id, so the media type is part of it.
+export function verdictKey(media: Pick<TmdbMedia, "id" | "mediaType">): string {
+  return `${media.mediaType}:${media.id}`;
 }
 
 // The verdict rows a rated batch earns. A NULL verdict ("nobody answered") can
@@ -1198,19 +1210,41 @@ function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
 // verdicts, and the obscurity penalty would then demote every low-vote title it
 // touched. A real verdict is authoritative however the rest of the batch fared
 // — a provider answered for THIS title. Pure.
+//
+// The same holds per title: a title in `failed` (its own lookup got no answer —
+// an MDBList 5xx or error body, an OMDb lookup that failed transiently) is
+// treated as if nobody were answering, even when the providers as a whole
+// were. Its null is deferred, and a real verdict for it rests on fewer sources
+// than it has, so it is `partial` (see verdictStamp).
+export interface VerdictRow {
+  tmdbId: number;
+  mediaType: MediaType;
+  quality: number | null;
+  evidence: number;
+  partial: boolean;
+}
+
 export function verdictRowsFor(
   rated: TmdbMedia[],
   providersAnswering: boolean,
-): { rows: { tmdbId: number; mediaType: MediaType; quality: number | null; evidence: number }[]; deferred: number } {
-  const rows: { tmdbId: number; mediaType: MediaType; quality: number | null; evidence: number }[] = [];
+  failed: ReadonlySet<string> = new Set(),
+): { rows: VerdictRow[]; deferred: number } {
+  const rows: VerdictRow[] = [];
   let deferred = 0;
   for (const media of rated) {
     const verdict = qualityScoreOf(media);
-    if (verdict === null && !providersAnswering) {
+    const answered = providersAnswering && !failed.has(verdictKey(media));
+    if (verdict === null && !answered) {
       deferred++;
       continue;
     }
-    rows.push({ tmdbId: media.id, mediaType: toDbMediaType(media.mediaType), quality: verdict?.quality ?? null, evidence: verdict?.evidence ?? 0 });
+    rows.push({
+      tmdbId: media.id,
+      mediaType: toDbMediaType(media.mediaType),
+      quality: verdict?.quality ?? null,
+      evidence: verdict?.evidence ?? 0,
+      partial: !answered,
+    });
   }
   return { rows, deferred };
 }
@@ -1245,8 +1279,9 @@ async function refreshQualityVerdicts(required: GraphSource[], stats: GraphRefre
     // Read before the batch, compared after it (see providersAnswering below).
     const mdblistFailuresBefore = mdblistTransportFailureCount();
     let rated: TmdbMedia[];
+    let failed: Set<string>;
     try {
-      rated = await rateTitles(slice);
+      ({ rated, failed } = await rateTitles(slice));
     } catch (err) {
       stats.ratingsFailed += slice.length;
       console.warn("[recommendation-graph] ratings lookup failed for a batch; verdicts unchanged:", err);
@@ -1270,33 +1305,51 @@ async function refreshQualityVerdicts(required: GraphSource[], stats: GraphRefre
     // the plan setting keeps for pages: it stopped asking, so a null is not a verdict.
     //
     // And a key MDBList refused is MDBList not answering either.
+    //
+    // An answer that ARRIVED but failed (an MDBList 5xx after its retry, a 200
+    // error body, an OMDb lookup whose TMDB external_ids resolve was refused)
+    // trips none of the above. rateTitles reports those titles in `failed`,
+    // and verdictRowsFor treats each one as not answered.
     const mdblistFailedInBatch = mdblistTransportFailureCount() !== mdblistFailuresBefore;
     const providersAnswering = !isMdblistQuotaLocked(BACKGROUND_RATINGS) && !isOmdbQuotaLocked() && !mdblistFailedInBatch && !isMdblistKeyRejected();
 
-    const { rows, deferred } = verdictRowsFor(rated, providersAnswering);
+    const { rows, deferred } = verdictRowsFor(rated, providersAnswering, failed);
     stats.verdictsDeferred += deferred;
     if (rows.length === 0) continue;
+    await writeVerdictRows(rows, stats);
+  }
+}
 
-    // ONE statement per batch, in place of an awaited round trip per title.
-    // qualityRatedAt is stamped even when nothing answered — PROVIDED the
-    // providers were reachable (see above). "Asked, nobody answered" is the
-    // state the obscurity damp keys on, and leaving it null would both lose
-    // that verdict and re-ask every run forever. A failed write leaves the
-    // whole batch unrated, so it is re-asked next run.
-    const values = rows.map((r) =>
-      Prisma.sql`(${r.tmdbId}::int, ${r.mediaType}::"MediaType", ${r.quality}::float8, ${r.evidence}::float8)`,
-    );
-    try {
-      stats.titlesRated += await prisma.$executeRaw(Prisma.sql`
-        UPDATE "RecommendationTitle" AS r
-        SET "quality" = v."quality", "evidence" = v."evidence", "qualityRatedAt" = ${verdictStamp(providersAnswering)}
-        FROM (VALUES ${Prisma.join(values)}) AS v("tmdbId", "mediaType", "quality", "evidence")
-        WHERE r."tmdbId" = v."tmdbId" AND r."mediaType" = v."mediaType"
-      `);
-    } catch (err) {
-      stats.ratingsFailed += rows.length;
-      console.error(`[recommendation-graph] verdict write failed for a batch of ${rows.length}; they are re-asked next run:`, err);
-    }
+// ONE statement per stamp in a batch (a full and a partial one at most), in
+// place of an awaited round trip per title.
+async function writeVerdictRows(rows: VerdictRow[], stats: GraphRefreshResult): Promise<void> {
+  for (const partial of [false, true]) {
+    const group = rows.filter((r) => r.partial === partial);
+    if (group.length === 0) continue;
+    await writeVerdictGroup(group, verdictStamp(!partial), stats);
+  }
+}
+
+async function writeVerdictGroup(rows: VerdictRow[], stamp: Date, stats: GraphRefreshResult): Promise<void> {
+  // qualityRatedAt is stamped even when nothing answered — PROVIDED the
+  // providers were reachable and this title's own lookup did not fail (see
+  // refreshQualityVerdicts). "Asked, nobody answered" is the state the
+  // obscurity damp keys on, and leaving it null would both lose that verdict
+  // and re-ask every run forever. A failed write leaves the whole group
+  // unrated, so it is re-asked next run.
+  const values = rows.map((r) =>
+    Prisma.sql`(${r.tmdbId}::int, ${r.mediaType}::"MediaType", ${r.quality}::float8, ${r.evidence}::float8)`,
+  );
+  try {
+    stats.titlesRated += await prisma.$executeRaw(Prisma.sql`
+      UPDATE "RecommendationTitle" AS r
+      SET "quality" = v."quality", "evidence" = v."evidence", "qualityRatedAt" = ${stamp}
+      FROM (VALUES ${Prisma.join(values)}) AS v("tmdbId", "mediaType", "quality", "evidence")
+      WHERE r."tmdbId" = v."tmdbId" AND r."mediaType" = v."mediaType"
+    `);
+  } catch (err) {
+    stats.ratingsFailed += rows.length;
+    console.error(`[recommendation-graph] verdict write failed for a batch of ${rows.length}; they are re-asked next run:`, err);
   }
 }
 

@@ -648,7 +648,7 @@ export const adminLibraryPaths: OpenApiPaths = {
       },
       responses: {
         "201": {
-          description: "{ id } — the first run reads each side's whole history",
+          description: "{ id } — the first run reads each side's whole history (only from the last removal, for two identities paired before)",
           content: { "application/json": { schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } } } },
         },
         "400": { description: "Not an active Plex account and an active Jellyfin user, an id over 64 characters, an unknown direction, or a non-boolean syncProgress" },
@@ -685,11 +685,16 @@ export const adminLibraryPaths: OpenApiPaths = {
     delete: {
       tags: ["Admin – Watch sync"],
       summary: "Remove a pair and its ledgers (ADMIN) — nothing on either server is unmarked",
+      description:
+        "The removal time is remembered for the pair's two identities: a pair re-created for them (and a rescan or full sync " +
+        "of it) reads each side only from that removal on, never the whole history, so the marks the removed pair made are " +
+        "never echoed back.",
       parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
       responses: {
         "200": { description: "{ ok: true }", content: { "application/json": { schema: OK_TRUE } } },
         "403": { description: "Not ADMIN" },
         "404": { description: "Pair not found, or the page is disabled" },
+        "409": { description: "A watch sync run is in progress — { ok: false, error, retryAfter }; nothing was removed (Retry-After: 30)" },
       },
     },
   },

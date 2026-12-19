@@ -85,6 +85,7 @@ import {
   playsForPair,
   playsFromJellyfin,
   readBackTo,
+  readPointAfterRemoval,
   safeWatchSyncError,
   seriesNeeded,
   syncsToward,
@@ -100,6 +101,65 @@ import {
 } from "./watch-sync";
 
 export const WATCH_SYNC_FEATURE_KEY = "feature.admin.watchSync";
+
+// ── A removed pair's echo floor ─────────────────────────────────────────────
+// Deleting a pair cascades its ledgers (nothing on either server is unmarked —
+// 19e). What must outlive it is WHEN it was removed, keyed by the two
+// identities rather than the pair id, so a re-created pair (or a rescan of
+// one) never reads back the marks the removed one made (readPointAfterRemoval).
+
+/** The Setting row that remembers when the pair of these two identities was last removed. */
+export function watchSyncRemovedPairKey(plexUserId: string, jellyfinUserId: string): string {
+  return `watchSync:removedPair:${plexUserId}:${jellyfinUserId}`;
+}
+
+/**
+ * When a pair of these two identities was last removed; null = never. A row
+ * that can't be read as a date answers "now" (fail closed: no history before
+ * it is re-read, so nothing the old pair marked can echo).
+ */
+export async function readPairRemovedAt(plexUserId: string, jellyfinUserId: string): Promise<Date | null> {
+  const row = await prisma.setting.findUnique({ where: { key: watchSyncRemovedPairKey(plexUserId, jellyfinUserId) } });
+  if (!row) return null;
+  const at = new Date(row.value);
+  return Number.isFinite(at.getTime()) ? at : new Date();
+}
+
+/**
+ * Where a NEW pair of these identities starts reading, on both sides: after
+ * the last removal of a pair of them, or null (the full backfill) if none.
+ */
+export async function initialReadPoint(plexUserId: string, jellyfinUserId: string): Promise<Date | null> {
+  return readPointAfterRemoval(await readPairRemovedAt(plexUserId, jellyfinUserId));
+}
+
+/**
+ * Where a RESCAN (or a full sync) of an existing pair sends its read points
+ * back to: the beginning (null), or — for identities paired before — only to
+ * that pair's removal, whose ledgers went with it. null for a missing pair too
+ * (the caller's write then finds nothing to change).
+ */
+export async function rescanReadPoint(pairId: string): Promise<Date | null> {
+  const pair = await prisma.watchSyncPair.findUnique({ where: { id: pairId }, select: { plexUserId: true, jellyfinUserId: true } });
+  return pair ? initialReadPoint(pair.plexUserId, pair.jellyfinUserId) : null;
+}
+
+/**
+ * Removes one pair (its ledgers cascade) and records the removal time for its
+ * two identities in the same transaction. The caller holds the watch-sync lock,
+ * so no run is writing marks past that time. false = no such pair.
+ */
+export async function removeWatchSyncPair(id: string, now: Date = new Date()): Promise<boolean> {
+  const pair = await prisma.watchSyncPair.findUnique({ where: { id }, select: { plexUserId: true, jellyfinUserId: true } });
+  if (!pair) return false;
+  const key = watchSyncRemovedPairKey(pair.plexUserId, pair.jellyfinUserId);
+  const value = now.toISOString();
+  const [deleted] = await prisma.$transaction([
+    prisma.watchSyncPair.deleteMany({ where: { id } }),
+    prisma.setting.upsert({ where: { key }, create: { key, value }, update: { value } }),
+  ]);
+  return deleted.count > 0;
+}
 
 // Ledger inserts are idempotent (skipDuplicates) and need no transaction, so
 // they are chunked here directly rather than through batchCreateMany, whose

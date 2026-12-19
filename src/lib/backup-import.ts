@@ -26,6 +26,7 @@ import {
 import { tokenEncryptionKeyFingerprint } from "@/lib/token-crypto";
 import { invalidateCachedSessionChecks } from "@/lib/session-revocation";
 import { clearArrSnapshots } from "@/lib/arr-snapshot";
+import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
 import { lockSetupInTx } from "@/lib/setup-lock";
 
 // Verbose INSERT-per-row encoding inflates row data 3–5×. The validated
@@ -516,8 +517,9 @@ export type BackupImportResult =
 export type BackupImportMode = "setup" | "admin";
 
 // Options of one restore. `keepSessions` is the first-run transfer opt-in
-// (guardrail 6g): the dump's AuthSession rows and revocation cutoffs are left
-// as they came, so sessions from the old server keep working on a new one. It
+// (guardrail 6g): the dump's AuthSession rows, revocation cutoffs and session
+// footholds (push registrations, pending link/merge/verification codes,
+// calendar feed tokens) are left as they came, so sessions from the old server keep working on a new one. It
 // takes effect ONLY in "setup" mode — an admin restore always wipes sessions,
 // whatever a caller passes.
 export type BackupImportOptions = { keepSessions?: boolean };
@@ -840,6 +842,10 @@ function withConflictTail(stmt: string): string {
   return stmt.startsWith("INSERT") && !HAS_CONFLICT_TAIL_RE.test(stmt) ? `${stmt} ON CONFLICT DO NOTHING` : stmt;
 }
 
+// Every account's pending notification-email verifications ("notif-email:<id>:…"),
+// derived from the per-user prefix so the two can't drift.
+const NOTIF_EMAIL_IDENTIFIER_PREFIX = verifyIdentifierPrefixFor("").slice(0, -1);
+
 type RestoreCounts = { executed: number; conflictSkippedByTable: Record<string, number>; conflictSkippedTotal: number };
 
 // TRUNCATE + replay + session wipe in ONE transaction: a refusal (setup mode
@@ -885,9 +891,23 @@ async function restoreInTransaction(
     // The one exception is a first-run restore onto a NEW server whose operator
     // ticked "keep sessions" (keepsSessions): nothing live exists there to
     // protect, and the point is that the old server's sessions keep working.
+    //
+    // The footholds a "sign out everywhere" or password change clears go too
+    // (session-footholds.ts): the dump also carries the push registrations,
+    // pending Discord link/merge codes, pending notification-email
+    // verifications and calendar feed tokens as of when it was taken, so an
+    // older backup would hand back a channel the owner had cut. Every account,
+    // one statement at a time (guardrail 23c). No PushSubscriptionRemoval
+    // tombstone is written: the owner's own devices re-register on their own.
     if (!keepSessionsOpt) {
       await tx.authSession.deleteMany({});
-      await tx.user.updateMany({ data: { sessionsRevokedAt: new Date() } });
+      await tx.pushSubscription.deleteMany({});
+      await tx.discordLinkToken.deleteMany({});
+      await tx.discordMergeCode.deleteMany({});
+      await tx.verificationToken.deleteMany({ where: { identifier: { startsWith: NOTIF_EMAIL_IDENTIFIER_PREFIX } } });
+      await tx.user.updateMany({
+        data: { sessionsRevokedAt: new Date(), calendarTokenHash: null, calendarTokenCreatedAt: null },
+      });
     }
     return null;
   }, { timeout: restoreTxTimeoutMs(plaintextBytes, spool.count), maxWait: 10_000 });

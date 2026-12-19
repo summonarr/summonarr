@@ -916,6 +916,19 @@ test("revoke all: happy path → 200 {revoked:'all'}, the whole-user mark is set
   assert.equal(auditRows[0].action, "SESSION_REVOKE");
 });
 
+test("revoke all: an account deleted while the revoke waits for lock 42 is a 404, and nothing is written", async () => {
+  const admin = await mintSession("ADMIN");
+  const targetId = seedUser("USER");
+  // The row is gone by the time the transaction re-reads it under the lock.
+  onTxLock = (sql) => { if (sql === "SELECT pg_advisory_xact_lock(42)") usersById.delete(targetId); };
+  const res = await sessionsRevoke(req(`http://localhost:3000/api/admin/users/${targetId}/sessions`, { method: "DELETE", headers: { ...admin.header, "content-type": "application/json" }, body: JSON.stringify({ all: true }) }), ctxFor(targetId));
+  assert.equal(res.status, 404, "a gone account is not found, never an update against nothing (P2025 → 500)");
+  assert.equal(txOps.filter((o) => o.op === "user.update").length, 0, "no write against the missing row");
+  assert.equal(txOps.filter((o) => o.op === "pushSubscription.deleteMany").length, 0);
+  await flush();
+  assert.equal(auditRows.length, 0, "nothing committed, nothing audited");
+});
+
 // ════════════════════════════════════════════════════════════════════════════
 // GUARDRAIL 28 — user-delete leaves MediaServerUser alone (no unlink, no hard delete)
 // ════════════════════════════════════════════════════════════════════════════

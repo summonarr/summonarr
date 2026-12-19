@@ -55,7 +55,7 @@ const { HeadersAdapter } = cjsRequire("next/dist/server/web/spec-extension/adapt
 
 const { NextRequest } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
-const { shadowPrismaModel } = await import("./_helpers.mts");
+const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
@@ -98,6 +98,11 @@ const COOKIE = getSessionCookieName();
 // ── data stubs ───────────────────────────────────────────────────────────────
 const settings = new Map<string, string>();
 shadowPrismaModel(prisma, "setting", {
+  upsert: async (args: { where: { key: string }; create: { value: string }; update: { value: string } }) => {
+    lockEvents.push("remember");
+    settings.set(args.where.key, settings.has(args.where.key) ? args.update.value : args.create.value);
+    return { key: args.where.key, value: settings.get(args.where.key) };
+  },
   findMany: async (args?: { where?: { key?: { in?: string[] } } }) => {
     const keys = args?.where?.key?.in;
     return [...settings.entries()].filter(([k]) => !keys || keys.includes(k)).map(([key, value]) => ({ key, value }));
@@ -110,15 +115,40 @@ shadowPrismaModel(prisma, "setting", {
 shadowPrismaModel(prisma, "auditLog", { create: async () => ({}) });
 type PairWrite = { where: { id: string }; data: Record<string, unknown> };
 const pairWrites: PairWrite[] = [];
+// The stored pairs (id → its two identities); "pair-1" exists in every test.
+const pairs = new Map<string, { plexUserId: string; jellyfinUserId: string }>();
+const pairCreates: Array<Record<string, unknown>> = [];
 shadowPrismaModel(prisma, "watchSyncPair", {
+  findUnique: async (args: { where: { id: string } }) => pairs.get(args.where.id) ?? null,
   updateMany: async (args: PairWrite) => {
     lockEvents.push("write");
     pairWrites.push(args);
-    return { count: args.where.id === "pair-1" ? 1 : 0 };
+    return { count: pairs.has(args.where.id) ? 1 : 0 };
   },
+  deleteMany: async (args: { where: { id: string } }) => {
+    lockEvents.push("delete");
+    return { count: pairs.delete(args.where.id) ? 1 : 0 };
+  },
+  create: async (args: { data: Record<string, unknown> }) => {
+    pairCreates.push(args.data);
+    return { id: "pair-new" };
+  },
+});
+shadowPrismaModel(prisma, "mediaServerUser", {
+  findUnique: async (args: { where: { id: string } }) =>
+    ({ id: args.where.id, source: args.where.id.startsWith("plex") ? "plex" : "jellyfin", active: true }),
+});
+shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
+  if (!Array.isArray(arg)) throw new Error("interactive transaction not expected");
+  const out: unknown[] = [];
+  for (const op of arg) out.push(await op);
+  return out;
 });
 
 const route = await import("../src/app/api/admin/watch-sync/[id]/route.ts");
+const listRoute = await import("../src/app/api/admin/watch-sync/route.ts");
+const { WATCH_SYNC_HISTORY_OVERLAP_MS } = await import("../src/lib/watch-sync.ts");
+const { watchSyncRemovedPairKey } = await import("../src/lib/watch-sync-data.ts");
 
 function inScope<T>(fn: () => Promise<T>): Promise<T> {
   const workStore = { route: "/watch-sync-pair-route.test", forceStatic: false, dynamicShouldError: false, afterContext: { after: () => {} } };
@@ -141,7 +171,25 @@ const patch = (token: string, id: string, body: unknown) =>
     { params: Promise.resolve({ id }) },
   ));
 
+const del = (token: string, id: string) =>
+  inScope(() => (route.DELETE as unknown as (r: unknown, c: unknown) => Promise<Response>)(
+    new NextRequest(`http://localhost:3000/api/admin/watch-sync/${id}`, { method: "DELETE", headers: { cookie: `${COOKIE}=${token}` } }),
+    { params: Promise.resolve({ id }) },
+  ));
+const create = (token: string, body: unknown) =>
+  inScope(() => (listRoute.POST as unknown as (r: unknown, c: unknown) => Promise<Response>)(
+    new NextRequest("http://localhost:3000/api/admin/watch-sync", {
+      method: "POST",
+      headers: { cookie: `${COOKIE}=${token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    undefined,
+  ));
+
 beforeEach(() => {
+  pairs.clear();
+  pairs.set("pair-1", { plexUserId: "plex-a", jellyfinUserId: "jf-a" });
+  pairCreates.length = 0;
   settings.clear();
   settings.set("feature.admin.watchSync", "true");
   invalidateFeatureFlagCache();
@@ -182,4 +230,68 @@ test("an edit without rescan never touches the lock — it saves while a run is 
   assert.equal(res.status, 200);
   assert.deepEqual(lockEvents, ["write"]);
   assert.deepEqual(pairWrites, [{ where: { id: "pair-1" }, data: { enabled: false, syncProgress: true } }]);
+});
+
+// Deleting a pair cascades its ledgers — the only record of which plays the
+// sync wrote itself. A pair re-created for the same two identities must not
+// read those marks back as the user's plays and echo them (guardrail 19e),
+// and removing a pair still unmarks nothing.
+test("DELETE removes the pair under the watch-sync lock and remembers WHEN for its two identities", { timeout: 5_000 }, async () => {
+  const before = Date.now();
+  const res = await del(await mintSession(), "pair-1");
+  assert.equal(res.status, 200);
+  assert.deepEqual(lockEvents, [`try:${WATCH_SYNC_LOCK_ID}`, "delete", "remember", "unlock"]);
+  assert.equal(pairs.has("pair-1"), false);
+  const at = Date.parse(settings.get(watchSyncRemovedPairKey("plex-a", "jf-a")) ?? "");
+  assert.ok(at >= before && at <= Date.now(), "the removal time is recorded");
+});
+
+test("DELETE while a run holds the lock answers 409 and removes nothing — the run could still mark past the recorded time", { timeout: 5_000 }, async () => {
+  lockFree = false;
+  const res = await del(await mintSession(), "pair-1");
+  assert.equal(res.status, 409);
+  assert.equal(pairs.has("pair-1"), true);
+  assert.equal(settings.has(watchSyncRemovedPairKey("plex-a", "jf-a")), false);
+});
+
+test("DELETE of a pair that is gone is a 404 and records nothing", { timeout: 5_000 }, async () => {
+  assert.equal((await del(await mintSession(), "pair-gone")).status, 404);
+  assert.equal([...settings.keys()].some((k) => k.startsWith("watchSync:removedPair:")), false);
+});
+
+test("a pair re-created for the same identities starts reading at the removal, never from the beginning", { timeout: 5_000 }, async () => {
+  const token = await mintSession();
+  assert.equal((await del(token, "pair-1")).status, 200);
+  const removedAt = Date.parse(settings.get(watchSyncRemovedPairKey("plex-a", "jf-a"))!);
+  const res = await create(token, { plexUserId: "plex-a", jellyfinUserId: "jf-a" });
+  assert.equal(res.status, 201);
+  const data = pairCreates[0] as { historyReadTo: Date | null; jellyfinReadTo: Date | null };
+  // readBackTo subtracts the overlap: the first read goes back exactly to the removal.
+  assert.equal(data.historyReadTo?.getTime(), removedAt + WATCH_SYNC_HISTORY_OVERLAP_MS);
+  assert.equal(data.jellyfinReadTo?.getTime(), removedAt + WATCH_SYNC_HISTORY_OVERLAP_MS);
+});
+
+test("control: a pair of identities never paired before gets the full backfill (null read points)", { timeout: 5_000 }, async () => {
+  const res = await create(await mintSession(), { plexUserId: "plex-b", jellyfinUserId: "jf-b" });
+  assert.equal(res.status, 201);
+  const data = pairCreates[0] as { historyReadTo: Date | null; jellyfinReadTo: Date | null };
+  assert.equal(data.historyReadTo, null);
+  assert.equal(data.jellyfinReadTo, null);
+});
+
+test("a rescan of a re-created pair goes back only to the removal, not to null", { timeout: 5_000 }, async () => {
+  const removedAt = new Date("2026-06-01T00:00:00.000Z");
+  settings.set(watchSyncRemovedPairKey("plex-a", "jf-a"), removedAt.toISOString());
+  const res = await patch(await mintSession(), "pair-1", { rescan: true });
+  assert.equal(res.status, 200);
+  const floor = new Date(removedAt.getTime() + WATCH_SYNC_HISTORY_OVERLAP_MS);
+  assert.deepEqual(pairWrites, [{ where: { id: "pair-1" }, data: { historyReadTo: floor, jellyfinReadTo: floor } }]);
+});
+
+test("a full sync of a pair resets its read points through the same removal floor, never to null", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/app/api/admin/watch-sync/run/route.ts", import.meta.url), "utf8");
+  assert.match(src, /const from = await rescanReadPoint\(pairId\);/);
+  assert.match(src, /historyReadTo: from, jellyfinReadTo: from/);
+  assert.doesNotMatch(src, /ReadTo: null/);
 });

@@ -264,6 +264,7 @@
   "notify.bot.admin.tooMany": "Troppi tentativi — attendi.",
   "notify.bot.admin.handled": "Questa richiesta è già stata gestita.",
   "notify.bot.admin.requestFallback": "Richiesta",
+  "notify.bot.admin.unnamedAdmin": "un amministratore",
   "notify.bot.admin.approvedTitle": "✅ Approvata — {title}",
   "notify.bot.admin.approvedArrFailedTitle": "⚠️ Approvata (errore arr) — {title}",
   "notify.bot.admin.approvedBy": "Approvata da **{admin}**",

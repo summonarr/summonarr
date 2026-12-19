@@ -471,8 +471,17 @@ async function sendApns(subscription: PushRow, payload: PushPayload): Promise<bo
 async function sendApnsOutcome(subscription: PushRow, payload: PushPayload): Promise<PushOutcome> {
   if (!subscription.deviceToken) return "rejected";
   const apnsPayload = buildApnsPayload(subscription, payload);
+  // A token that won't decrypt (a rotated TOKEN_ENCRYPTION_KEY, a corrupt row)
+  // fails the same way on every attempt: the server's own state, not an answer
+  // worth repeating.
+  let token: string;
   try {
-    const token = decryptToken(subscription.deviceToken, "PushSubscription.deviceToken");
+    token = decryptToken(subscription.deviceToken, "PushSubscription.deviceToken");
+  } catch (err) {
+    console.error("[push] APNs device token could not be decrypted:", err instanceof Error ? err.name : typeof err);
+    return "rejected";
+  }
+  try {
     const relay = await getApnsRelayConfig();
     const res = await safeFetchAdminConfigured(relay.url, {
       method: "POST",
@@ -639,14 +648,22 @@ async function sendPushOutcome(
 
   // web (VAPID) — needs both the configured keys and the subscription's crypto material
   if (!keys || !subscription.p256dh || !subscription.auth) return "rejected";
+  // Key material that won't decrypt fails identically on every attempt: not
+  // worth repeating (the network failures below are).
+  let p256dh: string;
+  let auth: string;
+  try {
+    p256dh = decryptToken(subscription.p256dh, "PushSubscription.p256dh");
+    auth = decryptToken(subscription.auth, "PushSubscription.auth");
+  } catch (err) {
+    console.error("[push] Web push key material could not be decrypted:", err instanceof Error ? err.name : typeof err);
+    return "rejected";
+  }
   try {
     await sendPushNotification(
       {
         endpoint: subscription.endpoint,
-        keys: {
-          p256dh: decryptToken(subscription.p256dh, "PushSubscription.p256dh"),
-          auth: decryptToken(subscription.auth, "PushSubscription.auth"),
-        },
+        keys: { p256dh, auth },
       },
       JSON.stringify({ title: payload.title, body: payload.body, url: payload.url }),
       { contact: keys.contact, vapidPublicKey: keys.publicKey, vapidPrivateKey: keys.privateKey },
@@ -893,12 +910,17 @@ export async function notifyAdminsIssueMessagePush(data: {
 // - "skipped-disabled": push notifications are switched off. Retrying won't help.
 // - "skipped-no-subs" / "skipped-no-keys": nothing could be sent (no devices,
 //   or only web devices and no VAPID keys). Retrying won't help.
-// - "failed": a send was attempted and failed; the webhook retries later.
+// - "rejected": no device got it and every send was refused for good (a relay
+//   4xx, a revoked subscription, missing or undecryptable key material — see
+//   PushOutcome). Retrying won't help.
+// - "failed": no device got it and at least one send failed in a way worth
+//   repeating (no answer, 429, 5xx); the outbox drain retries later.
 export type AdminGrabPushOutcome =
   | "delivered"
   | "skipped-disabled"
   | "skipped-no-subs"
   | "skipped-no-keys"
+  | "rejected"
   | "failed";
 
 // " S01E02", " Season 1" or "" — the grabbed scope after the title.
@@ -951,9 +973,10 @@ export async function notifyAdminGrabCompletedPush(data: {
       category: "grab_complete",
     }));
 
-    const results = await deliverToSubscriptions(ctx.keys, subs, payloadFor);
-    const anyDelivered = results.some((r) => r.status === "fulfilled" && r.value === true);
-    return anyDelivered ? "delivered" : "failed";
+    const results = await settleLimit(subs, PUSH_FANOUT_CONCURRENCY, (s) => sendPushOutcome(ctx.keys, s, payloadFor(s.user)));
+    const outcomes: PushOutcome[] = results.map((r) => (r.status === "fulfilled" ? r.value : "failed"));
+    if (outcomes.includes("sent")) return "delivered";
+    return outcomes.includes("failed") ? "failed" : "rejected";
   } catch (err) {
     console.error("[push] Failed to notify admin (grab completed):", err);
     return "failed";

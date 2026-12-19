@@ -1295,6 +1295,16 @@ test("getPlexFriendEmails direct contract: a non-2xx /api/users THROWS; valid em
   });
 });
 
+test("getPlexFriendEmails: a server that can't be identified THROWS (a failed read, never an empty member list) and plex.tv is never asked", async () => {
+  const S = "http://plex-friends-noid.test:32400";
+  respond = (url) => {
+    if (url.pathname === "/identity") return okJson({ error: "x" }, 503);
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  await assert.rejects(() => getPlexFriendEmails("admin-tok", S), /could not be identified/);
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0);
+});
+
 // ── getPlexWatchHistory (the never-watched report's upstream evidence) ───────
 // Appended for src/lib/upstream-watch-data.ts. Pins the exact history URL, the
 // newest-first sort, the token header, paging, parse-while-paging, the

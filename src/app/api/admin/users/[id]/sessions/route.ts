@@ -7,7 +7,7 @@ import { clearSessionFootholdsInTx } from "@/lib/session-footholds";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { Permission } from "@/lib/permissions";
-import { assertTargetNotAdminInTx, TargetBecameAdminError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
+import { assertTargetNotAdminInTx, lockTargetInTx, TargetBecameAdminError, TargetGoneError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
 import type { Translator } from "@/lib/i18n/translate";
 import { isIndefiniteDeadline } from "@/lib/session-lifetime";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -124,6 +124,7 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
   } catch (err) {
     if (err instanceof TargetBecameAdminError) return refusalResponse("admin", t);
     if (err instanceof TargetOutranksCallerError) return refusalResponse("outranks", t);
+    if (err instanceof TargetGoneError) return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     throw err;
   }
 
@@ -157,7 +158,9 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
 // that helper without wanting to drop push / pending Discord / the calendar URL.
 async function revokeEverySession(id: string, callerPerms: bigint): Promise<void> {
   await revokeAllUserSessions(id, async (tx) => {
-    await assertTargetNotAdminInTx(tx, id, callerPerms);
+    // A row deleted since the read above is a 404, not an update against
+    // nothing (P2025 → 500) — the MFA reset's rule.
+    if (!(await lockTargetInTx(tx, id, callerPerms))) throw new TargetGoneError();
     await clearSessionFootholdsInTx(tx, id);
     await tx.user.update({
       where: { id },

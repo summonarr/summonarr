@@ -158,6 +158,17 @@ function isKeyRejected(apiKey: string): boolean {
   return rejectedKey.key === apiKey && Date.now() < rejectedKey.until;
 }
 
+// Whether a title with no OMDb row would actually be sent to OMDb now: a key is
+// stored, OMDb hasn't refused it, and the quota lockout is not set. The list
+// path asks before re-offering a title to the OMDb fallback, so an install
+// with no OMDb key never re-reads those titles on every page. A failed
+// settings read answers false: the next call asks again.
+export async function omdbWouldBeAsked(): Promise<boolean> {
+  if (isOmdbQuotaLocked()) return false;
+  const apiKey = await getApiKey().catch(() => null);
+  return apiKey !== null && !isKeyRejected(apiKey);
+}
+
 // The key itself never reaches the log or the dedup map: a short digest tells
 // one rejected key from the next.
 function keyFingerprint(apiKey: string): string {

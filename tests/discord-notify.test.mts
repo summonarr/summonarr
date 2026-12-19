@@ -305,8 +305,27 @@ test("channel path: one targeted post with the <@id> mention allowed explicitly 
   assert.deepEqual(post.body?.allowed_mentions, { parse: [], users: [DID] });
   const embed = (post.body?.embeds as Array<Record<string, unknown>>)[0];
   assert.equal(embed.color, 0x57f287); // COLORS.available
-  // User-controlled title is markdown-escaped so it can't inject formatting.
-  assert.ok(String(embed.title).includes("Dune \\*Part\\* Two"));
+  // An embed TITLE does not render markdown (the one rule, escMd in
+  // discord-notify.ts): the title is passed raw — escaping it would show the
+  // backslashes. Descriptions and fields, which do render it, stay escaped.
+  assert.ok(String(embed.title).includes("Dune *Part* Two"), String(embed.title));
+  assert.ok(!String(embed.title).includes("\\"), String(embed.title));
+});
+
+test("every embed title is written raw, never markdown-escaped, across the senders", async () => {
+  const { readFileSync } = await import("node:fs");
+  const files = [
+    "../src/lib/discord-notify.ts",
+    "../src/lib/discord-interactions/reply.ts",
+    "../src/lib/discord-interactions/components/admin-decision.ts",
+    "../src/lib/discord-interactions/components/watchlist.ts",
+  ];
+  for (const f of files) {
+    const source = readFileSync(new URL(f, import.meta.url), "utf8");
+    // A `….title` / `….titleFromAdmin` catalog heading fed an escMd'd title.
+    const embedTitleEscapes = source.match(/\.title(?:FromAdmin)?",\s*\{\s*title:\s*escMd\(/g) ?? [];
+    assert.deepEqual(embedTitleEscapes, [], `${f}: an embed title passes through escMd`);
+  }
 });
 
 // ── language ────────────────────────────────────────────────────────────────

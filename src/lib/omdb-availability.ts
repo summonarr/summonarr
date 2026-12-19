@@ -3,10 +3,10 @@ import { after } from "next/server";
 import { getCacheStale, getCacheStaleMany } from "@/lib/tmdb-cache";
 import type { TmdbMedia } from "@/lib/tmdb-types";
 import type { OmdbRatings } from "@/lib/omdb";
-import { getOmdbRatingsForTmdb, omdbCacheKey, revalidateOmdbForTmdb } from "@/lib/omdb";
+import { getOmdbRatingsForTmdb, omdbCacheKey, omdbWouldBeAsked, revalidateOmdbForTmdb } from "@/lib/omdb";
 import type { MdblistCallOptions, MdblistRatings, MdblistResult } from "@/lib/mdblist";
 import {
-  getMdblistRatingsForTmdb, fetchMdblistBatch, isMdblistKeyConfigured, isMdblistKeyRejected, isMdblistQuotaLocked,
+  getMdblistRatingsForTmdb, fetchMdblistBatchOutcome, isMdblistKeyConfigured, isMdblistKeyRejected, isMdblistQuotaLocked,
   mdblistCacheKey,
 } from "@/lib/mdblist";
 import { mapLimit } from "@/lib/concurrency";
@@ -247,12 +247,21 @@ async function mdblistWouldBeAsked(mdbOpts: MdblistCallOptions): Promise<boolean
 // be asked) is never charged. It is how a caller holds a user to a budget of
 // cold lookups (ratings-cold-budget.ts): the ratings batch route and every
 // list attachAllAvailability enriches for a signed-in user.
+//
+// `onLookupFailed` (blocking only) is told, once per title, which titles this
+// call asked about and got no answer for: an MDBList page that failed (a 5xx
+// after its retry, an error body, no response), an OMDb fallback that failed
+// transiently (its TMDB external_ids resolve included), or a miss past the
+// inline cap that was only warmed afterwards. Such a title is served from
+// whatever the cache holds, so a null rating on it is NOT "nobody rates this":
+// the For You verdict pass leaves those titles unstamped (guardrail 40).
 export interface AttachRatingsOptions {
   blocking?: boolean;
   deferToAfter?: boolean;
   background?: boolean;
   maxBlockingMisses?: number;
   admitMiss?: () => boolean;
+  onLookupFailed?: (item: TmdbMedia) => void;
 }
 
 // What a page's items need, read off the warm cache.
@@ -263,12 +272,23 @@ interface RatingsPlan {
   staleMdblist: TmdbMedia[];
   // Served from an expired OMDB row with no usable MDBList row; refreshed after the response.
   staleOmdb: TmdbMedia[];
+  // MDBList has answered (a not-found marker, or a row with no rating) but no
+  // OMDb row exists: the OMDb fallback that should have followed never landed
+  // (it failed transiently). Offered to OMDb again, never to MDBList.
+  omdbRetry: TmdbMedia[];
 }
 
 // `admit` is the caller's cold-lookup budget; `mdblistAsked` says whether a
 // title with no MDBList row would be sent to MDBList in this call (it only
-// matters with `admit`).
-function planRatings(items: TmdbMedia[], warm: WarmCache, admit?: () => boolean, mdblistAsked = true): RatingsPlan {
+// matters with `admit`); `omdbAsked` whether a title with no OMDb row would be
+// sent to OMDb (the omdbRetry titles are offered only then).
+function planRatings(
+  items: TmdbMedia[],
+  warm: WarmCache,
+  admit?: () => boolean,
+  mdblistAsked = true,
+  omdbAsked = false,
+): RatingsPlan {
   // Stale routing (both modes): an item whose MDBList entry is stale revalidates via
   // the MDBList batch — the primary source — even when its OMDB entry is stale too.
   // The OMDB path is only for items whose warm data came from OMDB, i.e. with no
@@ -306,7 +326,22 @@ function planRatings(items: TmdbMedia[], warm: WarmCache, admit?: () => boolean,
     if (admit && (mdblistAsked || lacksOmdbRow(item, warm)) && !admit()) continue;
     misses.push(item);
   }
-  return { misses, staleMdblist, staleOmdb };
+
+  // A title MDBList answered for without a rating had its one OMDb fallback in
+  // the call that wrote the MDBList answer. If that fallback failed, nothing
+  // was written, and no later call would ask again: the marker keeps it out of
+  // `misses`, and with no OMDb row it is never stale either. So it is offered
+  // to OMDb until OMDb answers — a rating, or its own not-found sentinel, which
+  // lacksOmdbRow then sees. Every one goes upstream, so each is charged.
+  const omdbRetry: TmdbMedia[] = [];
+  if (omdbAsked) {
+    for (const item of items) {
+      if (!needsOmdbRetry(item, warm)) continue;
+      if (admit && !admit()) continue;
+      omdbRetry.push(item);
+    }
+  }
+  return { misses, staleMdblist, staleOmdb, omdbRetry };
 }
 
 export async function attachRatingsUnified(
@@ -324,10 +359,13 @@ export async function attachRatingsUnified(
   // Only a budgeted call with at least one MDBList miss needs to know whether
   // MDBList would be asked (a settings read, memoized in mdblist.ts).
   const budgeted = opts.admitMiss !== undefined && items.some((item) => isMdblistMiss(item, warm));
-  const plan = planRatings(items, warm, opts.admitMiss, budgeted ? await mdblistWouldBeAsked(mdbOpts) : true);
+  // Only a call holding an omdbRetry candidate asks whether OMDb would be
+  // called (a memoized settings read in omdb.ts).
+  const omdbAsked = items.some((item) => needsOmdbRetry(item, warm)) && (await omdbWouldBeAsked());
+  const plan = planRatings(items, warm, opts.admitMiss, budgeted ? await mdblistWouldBeAsked(mdbOpts) : true, omdbAsked);
 
   if (!opts.blocking) {
-    if (plan.misses.length > 0 || plan.staleMdblist.length > 0 || plan.staleOmdb.length > 0) {
+    if (plan.misses.length > 0 || plan.staleMdblist.length > 0 || plan.staleOmdb.length > 0 || plan.omdbRetry.length > 0) {
       // Non-blocking path: fire background fetches after the response is sent so the user isn't
       // held waiting; the next page load will hit the warm cache. Stale-served entries
       // revalidate here too — never before the response.
@@ -336,7 +374,10 @@ export async function attachRatingsUnified(
     return items.map((item) => mergeWarm(item, warm));
   }
 
-  const inline = await fetchMissesInline(plan.misses, warm, mdbOpts, opts.maxBlockingMisses ?? MAX_BLOCKING_OMDB_MISSES);
+  const inline = await fetchMissesInline(plan, warm, mdbOpts, opts.maxBlockingMisses ?? MAX_BLOCKING_OMDB_MISSES);
+  if (opts.onLookupFailed) {
+    for (const item of items) if (inline.failed.has(fetchedKey(item))) opts.onLookupFailed(item);
+  }
 
   // Stale revalidation never blocks the response — only genuine misses are fetched
   // inline above (capped at maxInline); entries served stale, and the capped-out
@@ -372,13 +413,13 @@ async function fetchPlanInBackground(plan: RatingsPlan, warm: WarmCache, mdbOpts
     // OMDB (no key, a genuine miss, a failed page, or a mid-batch quota trip):
     // the decision is per title, never a sample of one.
     const stillMissing = plan.misses.filter((m) => claimed.has(mdblistKey(m)) && !usableMdblist(ratings, m));
-    await omdbColdFallback(stillMissing, warm);
-  } else if (plan.misses.length > 0) {
+    await omdbColdFallback([...stillMissing, ...plan.omdbRetry], warm);
+  } else if (plan.misses.length > 0 || plan.omdbRetry.length > 0) {
     // Quota-locked: genuine misses have nothing to show, so OMDB is worth the spend.
     // Stale MDBList entries are NOT rerouted to OMDB — their data is stale-but-present,
     // and burning OMDB quota to refresh it is a bad trade; they revalidate once the
     // MDBList lock lifts.
-    await omdbColdFallback(plan.misses, warm);
+    await omdbColdFallback([...plan.misses, ...plan.omdbRetry], warm);
   }
   await refreshStaleOmdb(plan.staleOmdb);
 }
@@ -388,15 +429,21 @@ async function fetchPlanInBackground(plan: RatingsPlan, warm: WarmCache, mdbOpts
 // OMDB for what MDBList could not serve — the first `maxInline` inline, the
 // rest handed back to be warmed after the response.
 async function fetchMissesInline(
-  misses: TmdbMedia[],
+  plan: RatingsPlan,
   warm: WarmCache,
   mdbOpts: MdblistCallOptions,
   maxInline: number,
-): Promise<{ fetched: FetchedRatings; deferredOmdb: TmdbMedia[] }> {
+): Promise<{ fetched: FetchedRatings; deferredOmdb: TmdbMedia[]; failed: Set<string> }> {
+  const { misses, omdbRetry } = plan;
   const fetched: FetchedRatings = new Map();
-  if (misses.length === 0) return { fetched, deferredOmdb: [] };
-  if (!isMdblistQuotaLocked(mdbOpts)) {
-    const { ratings } = await fetchMdblistCoalesced(misses, mdbOpts, true);
+  // The fetchedKey of every title asked about here that got no answer (see
+  // AttachRatingsOptions.onLookupFailed).
+  const failed = new Set<string>();
+  if (misses.length === 0 && omdbRetry.length === 0) return { fetched, deferredOmdb: [], failed };
+  if (misses.length > 0 && !isMdblistQuotaLocked(mdbOpts)) {
+    const answer = await fetchMdblistCoalesced(misses, mdbOpts, true);
+    const ratings = answer.ratings;
+    for (const key of answer.failed) failed.add(key);
     // Only count an MDBList batch row as a hit when it carries a rating. Rows for
     // indexed-but-unscored titles (every score null) would otherwise skip the
     // OMDB fallback, leaving a title OMDB *could* rate showing none. (mergeWarm
@@ -404,11 +451,21 @@ async function fetchMissesInline(
     for (const [key, data] of ratings) if (hasAnyMdblistRating(data)) fetched.set(key, { source: "mdblist", data });
   }
   // A single source being unavailable must not leave the title with no ratings.
-  const candidates = misses.filter((m) => !fetched.has(fetchedKey(m)) && lacksOmdbRow(m, warm));
-  await omdbColdFallback(candidates.slice(0, maxInline), warm, (item, data) => {
-    fetched.set(fetchedKey(item), { source: "omdb", data });
-  });
-  return { fetched, deferredOmdb: candidates.slice(maxInline) };
+  // The omdbRetry titles join the same capped fallback.
+  const candidates = [
+    ...misses.filter((m) => !fetched.has(fetchedKey(m)) && lacksOmdbRow(m, warm)),
+    ...omdbRetry,
+  ];
+  await omdbColdFallback(
+    candidates.slice(0, maxInline),
+    warm,
+    (item, data) => { fetched.set(fetchedKey(item), { source: "omdb", data }); },
+    (item) => { failed.add(fetchedKey(item)); },
+  );
+  const deferredOmdb = candidates.slice(maxInline);
+  // Not asked in this call — warmed after it — so this call has no answer for it.
+  for (const item of deferredOmdb) failed.add(fetchedKey(item));
+  return { fetched, deferredOmdb, failed };
 }
 
 // The blocking path's after-the-response work.
@@ -441,22 +498,32 @@ function mergeFetched(item: TmdbMedia, fetched: FetchedRatings, warm: WarmCache)
 }
 
 // One MDBList batch per media type (the bulk endpoint is type-specific), keyed
-// `${mediaType}:${id}` (fetchedKey). Never rejects: a batch that throws (its
-// key or plan read failing) degrades to "no answer", and the page is served
-// from the warm cache and the OMDB fallback like any other miss.
-async function fetchMdblistByType(items: TmdbMedia[], mdbOpts: MdblistCallOptions): Promise<Map<string, MdblistRatings>> {
+// `${mediaType}:${id}` (fetchedKey), with the titles it got no answer for.
+// Never rejects: a batch that throws (its key or plan read failing) degrades
+// to "no answer" for every title, and the page is served from the warm cache
+// and the OMDB fallback like any other miss.
+interface MdblistAnswer {
+  ratings: Map<string, MdblistRatings>;
+  failed: Set<string>;
+}
+
+async function fetchMdblistByType(items: TmdbMedia[], mdbOpts: MdblistCallOptions): Promise<MdblistAnswer> {
   const movies = items.filter((m) => m.mediaType === "movie");
   const shows = items.filter((m) => m.mediaType === "tv");
-  const out = new Map<string, MdblistRatings>();
+  const out: MdblistAnswer = { ratings: new Map(), failed: new Set() };
+  const none = { ratings: new Map<number, MdblistRatings>(), failed: new Set<number>() };
   try {
-    const [movieRatings, tvRatings] = await Promise.all([
-      movies.length > 0 ? fetchMdblistBatch(movies, "movie", mdbOpts) : Promise.resolve(new Map<number, MdblistRatings>()),
-      shows.length > 0 ? fetchMdblistBatch(shows, "tv", mdbOpts) : Promise.resolve(new Map<number, MdblistRatings>()),
+    const [movieOutcome, tvOutcome] = await Promise.all([
+      movies.length > 0 ? fetchMdblistBatchOutcome(movies, "movie", mdbOpts) : Promise.resolve(none),
+      shows.length > 0 ? fetchMdblistBatchOutcome(shows, "tv", mdbOpts) : Promise.resolve(none),
     ]);
-    for (const [id, data] of movieRatings) out.set(`movie:${id}`, data);
-    for (const [id, data] of tvRatings) out.set(`tv:${id}`, data);
+    for (const [id, data] of movieOutcome.ratings) out.ratings.set(`movie:${id}`, data);
+    for (const [id, data] of tvOutcome.ratings) out.ratings.set(`tv:${id}`, data);
+    for (const id of movieOutcome.failed) out.failed.add(`movie:${id}`);
+    for (const id of tvOutcome.failed) out.failed.add(`tv:${id}`);
   } catch (err) {
     console.warn("[ratings] MDBList batch failed; serving the cache and the OMDB fallback:", err instanceof Error ? err.message : err);
+    for (const item of items) out.failed.add(fetchedKey(item));
   }
   return out;
 }
@@ -471,7 +538,7 @@ async function fetchMdblistByType(items: TmdbMedia[], mdbOpts: MdblistCallOption
 // that stops at the reserve kept for pages.
 const mdblistBatchInflight = processSingleton(
   "omdb-availability:mdblist-batch-answers",
-  () => new Map<string, Promise<MdblistRatings | undefined>>(),
+  () => new Map<string, Promise<{ data: MdblistRatings | undefined; failed: boolean }>>(),
 );
 
 function inflightKey(item: TmdbMedia, mdbOpts: MdblistCallOptions): string {
@@ -487,10 +554,10 @@ async function fetchMdblistCoalesced(
   items: TmdbMedia[],
   mdbOpts: MdblistCallOptions,
   awaitOthers: boolean,
-): Promise<{ claimed: Set<string>; ratings: Map<string, MdblistRatings> }> {
+): Promise<{ claimed: Set<string> } & MdblistAnswer> {
   const claimed = new Set<string>();
   const mine: TmdbMedia[] = [];
-  const others: { item: TmdbMedia; answer: Promise<MdblistRatings | undefined> }[] = [];
+  const others: { item: TmdbMedia; answer: Promise<{ data: MdblistRatings | undefined; failed: boolean }> }[] = [];
   const seen = new Set<string>();
   for (const item of items) {
     const key = inflightKey(item, mdbOpts);
@@ -505,15 +572,24 @@ async function fetchMdblistCoalesced(
     mine.push(item);
   }
   // fetchMdblistByType never rejects, so neither do the per-title answers.
-  const batch = mine.length > 0 ? fetchMdblistByType(mine, mdbOpts) : Promise.resolve(new Map<string, MdblistRatings>());
-  for (const item of mine) mdblistBatchInflight.set(inflightKey(item, mdbOpts), batch.then((m) => m.get(fetchedKey(item))));
+  const batch: Promise<MdblistAnswer> = mine.length > 0
+    ? fetchMdblistByType(mine, mdbOpts)
+    : Promise.resolve({ ratings: new Map(), failed: new Set() });
+  for (const item of mine) {
+    const key = fetchedKey(item);
+    mdblistBatchInflight.set(
+      inflightKey(item, mdbOpts),
+      batch.then((a) => ({ data: a.ratings.get(key), failed: a.failed.has(key) })),
+    );
+  }
   try {
-    const ratings = await batch;
+    const { ratings, failed } = await batch;
     for (const { item, answer } of others) {
-      const data = await answer;
-      if (data) ratings.set(fetchedKey(item), data);
+      const other = await answer;
+      if (other.data) ratings.set(fetchedKey(item), other.data);
+      if (other.failed) failed.add(fetchedKey(item));
     }
-    return { claimed, ratings };
+    return { claimed, ratings, failed };
   } finally {
     for (const item of mine) mdblistBatchInflight.delete(inflightKey(item, mdbOpts));
   }
@@ -529,17 +605,21 @@ function usableMdblist(ratings: Map<string, MdblistRatings>, item: TmdbMedia): b
 
 // The OMDB fallback for titles with no OMDB row at all (lacksOmdbRow: the getter
 // stays on its cold path, whose refresh is awaited, so the limit bounds the
-// upstream calls — guardrail 31a). `onHit` sees each rating found.
+// upstream calls — guardrail 31a). `onHit` sees each rating found, `onFailed`
+// each lookup that failed transiently: no answer about the title, so nothing
+// was cached and a later call asks again.
 async function omdbColdFallback(
   items: TmdbMedia[],
   warm: WarmCache,
   onHit?: (item: TmdbMedia, data: OmdbRatings) => void,
+  onFailed?: (item: TmdbMedia) => void,
 ): Promise<void> {
   const cold = items.filter((item) => lacksOmdbRow(item, warm));
   if (cold.length === 0) return;
   await mapLimit(cold, OMDB_FALLBACK_CONCURRENCY, async (item) => {
     const omdb = await getOmdbRatingsForTmdb(item.id, item.mediaType, item.releaseDate).catch(() => null);
     if (omdb && omdb.found) onHit?.(item, omdb.data);
+    else if (!omdb || omdb.transient) onFailed?.(item);
   });
 }
 
@@ -564,6 +644,15 @@ function fetchedKey(item: TmdbMedia): string { return `${item.mediaType}:${item.
 function lacksOmdbRow(item: TmdbMedia, warm: WarmCache): boolean {
   const key = omdbKey(item);
   return !warm.byOmdb.has(key) && !warm.negativeKeys.has(key);
+}
+
+// MDBList has answered for this title with nothing to show (a not-found marker,
+// or a row with no rating) and OMDb holds no row: its OMDb fallback never
+// landed. See planRatings' omdbRetry.
+function needsOmdbRetry(item: TmdbMedia, warm: WarmCache): boolean {
+  if (isMdblistMiss(item, warm) || !lacksOmdbRow(item, warm)) return false;
+  const mdb = warm.byMdblist.get(mdblistKey(item));
+  return !(mdb && hasAnyMdblistRating(mdb));
 }
 
 // No MDBList state at all for this title: neither a row nor a not-found marker.

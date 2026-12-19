@@ -320,7 +320,7 @@ test("a cancel that loses the race with the command starting is 'no longer queue
     calls = [];
     responder = (c) => {
       if (c.origin !== RADARR) return undefined;
-      if (c.path === "/api/v3/command" && c.method === "GET") return json([{ id: 5, name: "Backup", commandName: "Backup", status: "queued" }]);
+      if (c.path === "/api/v3/command/5" && c.method === "GET") return json({ id: 5, name: "Backup", commandName: "Backup", status: "queued" });
       if (c.path === "/api/v3/command/5" && c.method === "DELETE") return json({ message: "Unable to cancel task" }, upstream);
       return undefined;
     };
@@ -330,6 +330,33 @@ test("a cancel that loses the race with the command starting is 'no longer queue
     assert.match(body.error, /no longer queued/, `upstream ${upstream}`);
     assert.deepEqual(writes().map((c) => [c.method, c.path]), [["DELETE", "/api/v3/command/5"]]);
   }
+});
+
+test("a cancel reads the one command by id: queued past the list's read bound is still queued, an unknown id is 'no longer queued'", async () => {
+  const { MAX_COMMANDS_READ } = await import("../src/lib/arr-system.ts");
+  const token = await mintSession();
+  // The list puts the queued command behind more finished ones than any list read covers.
+  const list = [...Array.from({ length: MAX_COMMANDS_READ }, (_, i) => ({ id: 1_000 + i, commandName: "Rss Sync", status: "completed" })), { id: 5, commandName: "Backup", status: "queued" }];
+  calls = [];
+  responder = (c) => {
+    if (c.origin !== RADARR) return undefined;
+    if (c.path === "/api/v3/command" && c.method === "GET") return json(list);
+    if (c.path === "/api/v3/command/5" && c.method === "GET") return json({ id: 5, commandName: "Backup", status: "Queued" });
+    if (c.path === "/api/v3/command/5" && c.method === "DELETE") return new Response("", { status: 200 });
+    if (c.path === "/api/v3/command/6" && c.method === "GET") return json({ message: "NotFound" }, 404);
+    if (c.path === "/api/v3/command/7" && c.method === "GET") return json({ id: 8, status: "queued" });
+    return undefined;
+  };
+  assert.equal((await call(tasksRoute.DELETE, token, "/admin/arr/tasks?service=radarr&commandId=5", { method: "DELETE" })).status, 200);
+  assert.deepEqual(writes().map((c) => [c.method, c.path]), [["DELETE", "/api/v3/command/5"]]);
+
+  calls = [];
+  for (const id of [6, 7]) {
+    const res = await call(tasksRoute.DELETE, token, `/admin/arr/tasks?service=radarr&commandId=${id}`, { method: "DELETE" });
+    assert.equal(res.status, 409, `command ${id}`);
+    assert.match(((await res.json()) as { error: string }).error, /no longer queued/);
+  }
+  assert.deepEqual(writes(), [], "nothing is cancelled for an unknown id or an answer naming another command");
 });
 
 // ── 5: the providers read ────────────────────────────────────────────────────

@@ -19,6 +19,7 @@
 // and an unstamp on a deleted title re-downloads it. Status and approvedAt are
 // never touched (guardrails 34a, 14b).
 import { prisma } from "./prisma";
+import { processSingleton } from "./process-singleton";
 import { logAudit, type AuditParams } from "./audit";
 import { ArrResponseError, arrErrorKind, arrErrorMessage, arrWriteOutcomeUnknown } from "./arr";
 import type { ArrErrorKind } from "./arr-error-kind";
@@ -92,10 +93,31 @@ export function requestsToUnstamp(stamped: readonly StampedRequest[], outcome: P
   return stamped.filter((r) => outcome.stillHeldOn.has(r.arrInstance)).map((r) => r.id);
 }
 
+// Every title's stamp time is its OWN, distinct from every other stamp this
+// process has written: the unstamp and the re-assert are keyed on it, so a
+// title only ever unstamps rows that still carry ITS stamp. With one shared
+// `now`, two titles of one run whose requests overlap (one TVDB series under
+// two TMDB ids on two Sonarr instances), run side by side, both read request R
+// as theirs; A's delete went through, B's was refused, and B's unstamp — keyed
+// on the shared time — cleared the only stamp on a title that is gone, so the
+// next sync demoted and re-pushed it (guardrail 14b). Postgres keeps the
+// column to the millisecond, so each allocation is at least 1 ms past the last.
+// Process-wide (27a): two concurrent executes are told apart too.
+const stampClock = processSingleton("cleanup:stamp-clock", () => ({ last: 0 }));
+
+/** A stamp time no other title of this process has used, at or after `base`. */
+export function allocateCleanupStamp(base: Date): Date {
+  const at = Math.max(base.getTime(), stampClock.last + 1);
+  stampClock.last = at;
+  return new Date(at);
+}
+
 // Stamp FIRST: if the stamp can't be written the delete must not happen, or the
 // next sync would put the title straight back. Only rows not already stamped
-// are touched, so an unstamp later never clears an older stamp. Throws.
-async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[], now: Date): Promise<StampedRequest[]> {
+// are touched, so an unstamp later never clears an older stamp. Answers the
+// rows THIS call's write stamped — never the rows it merely read: a concurrent
+// title that stamped a row between the read and the write owns it. Throws.
+async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[], stampAt: Date): Promise<StampedRequest[]> {
   const toStamp = await prisma.mediaRequest.findMany({
     where: {
       ...cleanupRequestIdentity(row.tmdbId, row.mediaType, targets.map((e) => e.tvdbId)),
@@ -103,10 +125,13 @@ async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[
     },
     select: { id: true, arrInstance: true },
   });
-  if (toStamp.length > 0) {
-    await prisma.mediaRequest.updateMany({ where: { id: { in: toStamp.map((r) => r.id) }, cleanedUpAt: null }, data: { cleanedUpAt: now } });
-  }
-  return toStamp;
+  if (toStamp.length === 0) return [];
+  const ids = toStamp.map((r) => r.id);
+  const { count } = await prisma.mediaRequest.updateMany({ where: { id: { in: ids }, cleanedUpAt: null }, data: { cleanedUpAt: stampAt } });
+  if (count === toStamp.length) return toStamp;
+  // Some row was stamped by someone else meanwhile: the ones carrying this
+  // call's (unique) time are exactly the ones it stamped.
+  return prisma.mediaRequest.findMany({ where: { id: { in: ids }, cleanedUpAt: stampAt }, select: { id: true, arrInstance: true } });
 }
 
 // The title manager's kept views of a title that is gone would 404 on every
@@ -243,9 +268,12 @@ export async function executeCleanupTitle(
   ctx: CleanupExecuteContext,
 ): Promise<CleanupTitleResult> {
   const { tmdbId, mediaType, title } = row;
+  // This title's own stamp time (allocateCleanupStamp): stamp, unstamp and
+  // re-assert are all keyed on it, never on the run's shared `now`.
+  const stampAt = allocateCleanupStamp(ctx.now);
   let stamped: StampedRequest[];
   try {
-    stamped = await stampRequests(row, targets, ctx.now);
+    stamped = await stampRequests(row, targets, stampAt);
   } catch (err) {
     // This title's failure, not the batch's. Nothing was deleted for it.
     console.error(`[cleanup] stamping ${mediaType}:${tmdbId}'s requests failed — not deleting it:`, err);
@@ -260,7 +288,7 @@ export async function executeCleanupTitle(
 
   const outcome = await deleteTargets(row, targets);
   const { deleted, failed, uncertain } = outcome;
-  const requestsStamped = await reconcileStamps(row, targets, stamped, outcome, ctx.now, note);
+  const requestsStamped = await reconcileStamps(row, targets, stamped, outcome, stampAt, note);
   const status: CleanupTitleResult["status"] = deleted.length === 0 ? "failed" : failed.length === 0 ? "deleted" : "partial";
   const blacklisted = status === "deleted" ? await retireTitle(row, ctx, note) : false;
 

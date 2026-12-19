@@ -199,11 +199,15 @@ function blocklistSearch(cfg: ArrCfg, service: ArrService, ids: readonly number[
     async take(page, pageSize) {
       const raw = (await readBlocklist(cfg, page, pageSize)) as { records?: unknown; totalRecords?: unknown } | null;
       const records: unknown[] = Array.isArray(raw?.records) ? raw.records : [];
-      for (const r of records) {
-        const entry = removedBlocklistEntry(service, r);
+      // At most the page asked for is read: arrFetch bounds an answer only by
+      // size, and an arr that ignored pageSize must not have every record it
+      // sent projected (guardrail 5i). A page cut here counts as a full one.
+      const count = Math.min(records.length, Math.max(pageSize, 0));
+      for (let i = 0; i < count; i++) {
+        const entry = removedBlocklistEntry(service, records[i]);
         if (entry && wanted.delete(entry.id)) found.set(entry.id, entry);
       }
-      return { count: records.length, totalRecords: raw?.totalRecords };
+      return { count, totalRecords: raw?.totalRecords };
     },
   };
 }

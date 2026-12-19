@@ -1,6 +1,6 @@
 import { instanceDefaultLocale, translatorFor } from "@/lib/i18n/server-locale";
 import { discordUserOf, type ComponentContext, type ComponentInteraction } from "../types";
-import { editOriginal, ephemeralFollowup, interactionTranslator, interactionTranslatorSync } from "../reply";
+import { editOriginal, ephemeralFollowup, interactionLocale, interactionTranslatorSync } from "../reply";
 import { handleAdminDecision } from "./admin-decision";
 import { handleIssuePick } from "./issue";
 import { handlePick } from "./pick";
@@ -32,9 +32,10 @@ export async function handleComponent(interaction: ComponentInteraction): Promis
   const discordUserId = discordUser.id;
   // The clicker's language for their own (ephemeral) replies; the admin-channel
   // embed edits use the instance default instead (`channelT`).
-  const t = await interactionTranslator(interaction, discordUserId);
+  const locale = await interactionLocale(interaction, discordUserId);
+  const t = translatorFor(locale);
   const channelT = translatorFor(instanceDefaultLocale());
-  const ctx: ComponentContext = { interaction, t, channelT, appId, token, customId, discordUser, discordUserId };
+  const ctx: ComponentContext = { interaction, t, locale, channelT, appId, token, customId, discordUser, discordUserId };
 
   try {
     const entry = COMPONENT_HANDLERS.find((h) => h.prefixes.some((p) => customId.startsWith(p)));

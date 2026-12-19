@@ -461,7 +461,7 @@ test("the missing list builders keep an honest listing whole, judged row by row"
   assert.deepEqual(series.map((s) => [s.arrId, s.missing]), [[5, 2]]);
 });
 
-test("planSeriesSearch takes a 200k-episode season's missing ids one by one, never a spread push", () => {
+test("planSeriesSearch takes a 200k-episode season's missing ids one by one, at most MAX_TITLE_EPISODES of them, and says the plan was cut", () => {
   const n = 200_000;
   const rows = [
     { id: n + 1, seasonNumber: 1, episodeNumber: 0, hasFile: true, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" },
@@ -469,8 +469,23 @@ test("planSeriesSearch takes a 200k-episode season's missing ids one by one, nev
   ];
   const plan = M.planSeriesSearch(rows, NOW);
   assert.deepEqual(plan.seasons, []);
-  assert.equal(plan.episodeIds.length, n);
-  assert.deepEqual([plan.episodeIds[0], plan.episodeIds.at(-1)], [1, n]);
+  assert.equal(plan.episodeIds.length, T.MAX_TITLE_EPISODES);
+  assert.deepEqual([plan.episodeIds[0], plan.episodeIds.at(-1)], [1, T.MAX_TITLE_EPISODES]);
+  assert.equal(plan.truncated, true);
+
+  // Exactly at the cap is the whole plan: no flag.
+  const atCap = M.planSeriesSearch(rows.slice(0, T.MAX_TITLE_EPISODES + 1), NOW);
+  assert.equal(atCap.episodeIds.length, T.MAX_TITLE_EPISODES);
+  assert.ok(!("truncated" in atCap));
+});
+
+test("planSeriesSearch counts an episode id once: a repeated row is neither searched twice nor a season of two", () => {
+  const on = { id: 9, seasonNumber: 1, episodeNumber: 1, hasFile: true, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" };
+  const gap = { id: 3, seasonNumber: 1, episodeNumber: 2, hasFile: false, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" };
+  assert.deepEqual(M.planSeriesSearch([on, gap, gap, gap], NOW), { seasons: [], episodeIds: [3] });
+  // One missing episode repeated in a season with no file is not a whole-season search.
+  const lone = { ...gap, seasonNumber: 2 };
+  assert.deepEqual(M.planSeriesSearch([lone, lone], NOW), { seasons: [], episodeIds: [3] });
 });
 
 const AIRED = "2020-01-01T00:00:00Z";

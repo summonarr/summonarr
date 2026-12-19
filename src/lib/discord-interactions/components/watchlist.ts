@@ -3,7 +3,7 @@ import { escMd } from "@/lib/discord-notify";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { addToWatchlist, takeWatchlistAddToken } from "@/lib/watchlist-add";
 import { sessionForUser } from "@/lib/auto-request";
-import { TMDB_POSTER_BASE, editOriginal, loadPending, requireLinkedSiteAccount, truncateText } from "../reply";
+import { TMDB_POSTER_BASE, editOriginal, loadPending, replyTitles, requireLinkedSiteAccount, truncateText } from "../reply";
 import { PENDING_WATCHLIST_ADD } from "../pending-schemas";
 import { watchlistListPayload } from "../commands/watchlist";
 import type { ComponentContext } from "../types";
@@ -53,7 +53,7 @@ export async function handleWatchlistAdd(ctx: ComponentContext): Promise<void> {
 
 // `wlrm:<discordUserId>` — the /watchlist list "remove one" select menu.
 export async function handleWatchlistRemove(ctx: ComponentContext): Promise<void> {
-  const { interaction, t, appId, token, customId, discordUserId } = ctx;
+  const { interaction, t, locale, appId, token, customId, discordUserId } = ctx;
   const [, ownerId] = customId.split(":");
   if (discordUserId !== ownerId) return;
   const linked = await requireLinkedSiteAccount(t, discordUserId);
@@ -73,9 +73,10 @@ export async function handleWatchlistRemove(ctx: ComponentContext): Promise<void
     return;
   }
   const where = { userId: linked.user.id, tmdbId: Number(match[2]), mediaType: match[1] as "MOVIE" | "TV" };
-  const row = await prisma.watchlistItem.findFirst({ where, select: { title: true } });
+  const row = await prisma.watchlistItem.findFirst({ where, select: { title: true, tmdbId: true, mediaType: true } });
   // deleteMany: a title already removed elsewhere is a no-op, not an error.
   await prisma.watchlistItem.deleteMany({ where });
-  const notice = row ? t("notify.bot.watchlist.removed", { title: escMd(truncateText(row.title, 80)) }) : null;
-  await editOriginal(appId, token, await watchlistListPayload(t, linked.user.id, discordUserId, notice));
+  // The removed title in the reply's language, cached translations only (40a).
+  const notice = row ? t("notify.bot.watchlist.removed", { title: escMd(truncateText((await replyTitles([row], locale))(row), 80)) }) : null;
+  await editOriginal(appId, token, await watchlistListPayload(t, locale, linked.user.id, discordUserId, notice));
 }

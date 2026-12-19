@@ -51,8 +51,9 @@ export async function claimGrabAndQueuePush(grab: IssueGrab, now: Date): Promise
 
 /**
  * Send a queued grab push and settle its row unless the send is worth
- * repeating ("failed": no device was reached). Never throws; a thrown send
- * leaves the row owed.
+ * repeating ("failed": no device was reached and a send got no answer, a 429
+ * or a 5xx). A refusal ("rejected") settles: the service's verdict repeats
+ * forever (guardrail 14f). Never throws; a thrown send leaves the row owed.
  */
 export async function deliverGrabPush(grabId: string, push: GrabPush, logScope: string): Promise<AdminGrabPushOutcome> {
   let outcome: AdminGrabPushOutcome;
@@ -66,9 +67,10 @@ export async function deliverGrabPush(grabId: string, push: GrabPush, logScope: 
     console.warn(`${logScope} grab notification failed, will retry push`);
     return outcome;
   }
-  // Nothing a retry would change: no subscription or keys (logged, so an
-  // operator can wire up another channel), push switched off, or delivered.
-  if (outcome === "skipped-no-subs" || outcome === "skipped-no-keys") {
+  // Nothing a retry would change: no subscription or keys, or every device
+  // refused (logged, so an operator can wire up another channel), push
+  // switched off, or delivered.
+  if (outcome === "skipped-no-subs" || outcome === "skipped-no-keys" || outcome === "rejected") {
     console.warn(`${logScope} grab push skipped (${outcome}) for user=${push.userId} issue=${push.issueId}`);
   }
   await settleOutbox(OUTBOX_GRAB_KIND, OUTBOX_GRAB_CHANNEL, [grabId]);

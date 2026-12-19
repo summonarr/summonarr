@@ -47,7 +47,7 @@ test("claim: the label and the posted expectation come from the button's own cla
   assert.match(toggle, /setError\(res\.kind === "network" \|\| res\.kind === "timeout" \? t\("adminQueue\.claim\.networkError"\) : res\.error\);/);
 });
 
-test("status and delete: the buttons stay disabled from a successful change until currentStatus moves", () => {
+test("status and delete: the buttons stay disabled from a successful change until currentStatus moves or the refresh lands", () => {
   const src = stripComments(read("src/components/admin/issue-actions.tsx"));
   const actions = functionBody(src, "export function IssueActions(");
   assert.match(actions, /const \[actedFrom, setActedFrom\] = useState<string \| null>\(null\);/);
@@ -61,7 +61,8 @@ test("status and delete: the buttons stay disabled from a successful change unti
     const ok = fn.indexOf("setActedFrom(currentStatus);");
     const refused = fn.indexOf("if (!res.ok");
     assert.ok(refused > 0 && ok > refused, `${name} locks only after the server said yes`);
-    assert.ok(ok < fn.indexOf("requestPageRefresh(() => router.refresh());"), name);
+    const refresh = fn.indexOf("refreshAfterAction();");
+    assert.ok(refresh > 0 && ok < refresh, `${name} locks before it asks for the refresh`);
   }
   // The lock is said on the card while it waits for the refresh, never dead buttons alone.
   assert.match(actions, /\{actedFrom !== null && \(\s*<span role="status"[^>]*>\s*<Loader2[^>]*\/>\s*\{t\("adminQueue\.issueActions\.updating"\)\}/);

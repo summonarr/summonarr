@@ -126,6 +126,7 @@ const { Prisma } = await import("@/generated/prisma");
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { arrSettingKey } = await import("../src/lib/arr-instances.ts");
+const { encryptToken } = await import("../src/lib/token-crypto.ts");
 const { POST: radarrPOST } = await import("../src/app/api/webhooks/radarr/route.ts");
 const { POST: sonarrPOST } = await import("../src/app/api/webhooks/sonarr/route.ts");
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
@@ -494,7 +495,24 @@ type PushSubRow = {
   user: { locale: string | null };
 };
 const pushSubRows: PushSubRow[] = [];
+// A device whose send gets NO ANSWER (the APNs relay, on a loopback literal so
+// there is no DNS, falls to the scripted fetch's refusal): worth repeating.
+const PUSH_RELAY_URL = "http://127.0.0.1:9/push";
 function seedFailedIosPush(userId = "user-1"): void {
+  settings.set("apnsRelayUrl", PUSH_RELAY_URL);
+  pushSubRows.push({
+    userId,
+    platform: "ios",
+    endpoint: `apns:device/unreachable-${userId}`,
+    p256dh: null,
+    auth: null,
+    deviceToken: encryptToken(`device-${userId}`),
+    publicKey: null,
+    user: { locale: null },
+  });
+}
+// A device that can never be reached (no token): a refusal, never repeated.
+function seedRefusedIosPush(userId = "user-1"): void {
   pushSubRows.push({
     userId,
     platform: "ios",
@@ -1576,8 +1594,17 @@ test("a queued grab push is settled by any answer a retry would not change, and 
   assert.equal(outboxRows.has(key), false, "no subscription: settled");
 
   queue();
+  seedRefusedIosPush(grab.triggeredById);
+  assert.equal(await deliverGrabPush(grab.id, grabPushOf(grab as never), "[test]"), "rejected");
+  assert.equal(outboxRows.has(key), false, "every device refused: settled, a retry would be refused again");
+  assert.ok(warns.some((w) => w.includes("grab push skipped (rejected)")));
+
+  queue();
+  pushSubRows.length = 0;
   seedFailedIosPush(grab.triggeredById);
+  const relayBefore = fetchCalls.filter((c) => c.url === PUSH_RELAY_URL).length;
   assert.equal(await deliverGrabPush(grab.id, grabPushOf(grab as never), "[test]"), "failed");
+  assert.equal(fetchCalls.filter((c) => c.url === PUSH_RELAY_URL).length, relayBefore + 1, "the relay was asked and gave no answer");
   assert.equal(outboxRows.has(key), true, "a failed push stays owed");
   assert.equal(grabUpdateManyCalls.length, 0, "the claim is never touched");
 });

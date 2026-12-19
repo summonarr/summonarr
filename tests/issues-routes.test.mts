@@ -154,10 +154,12 @@ type DbUser = {
   locale?: string | null;
 };
 const usersById = new Map<string, DbUser>();
+// User ids whose findUnique throws (a transient read failure).
+const userReadThrows = new Set<string>();
 const sessionRows = new Set<string>();
 
 // No outbound notification channels configured (notify-agents.ts).
-shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => [] });
+shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => { rec("notificationAgent.findMany"); return []; } });
 shadowPrismaModel(prisma, "authSession", {
   findUnique: async (args: { where: { sessionId: string } }) =>
     sessionRows.has(args.where.sessionId)
@@ -170,12 +172,13 @@ shadowPrismaModel(prisma, "user", {
     // Recorded so a test can observe WHICH user rows a handler reads — the
     // self-reply pin keys off the reporter lookup not happening at all.
     rec("user.findUnique", args);
+    if (userReadThrows.has(args.where.id)) throw new Error("connection reset");
     const u = usersById.get(args.where.id);
     return u ? { ...u } : null;
   },
   // The notify fan-out (admin recipients) short-circuits before this, but stub it
   // so an unexpected read returns empty rather than hitting a real delegate.
-  findMany: async () => [],
+  findMany: async (args: unknown) => { rec("user.findMany", args); return []; },
   update: async () => ({}),
 });
 
@@ -2001,4 +2004,52 @@ test("messages POST queues ONE outbox row right after the message insert and set
   for (let i = 0; i < 30; i++) await flushMicrotasks();
   const settled = opsOf("outbox.deleteMany").map((o) => (o.args as { where: { dedupeKey: { in: string[] } } }).where.dedupeKey.in);
   assert.deepEqual(settled, [[`issue.reply:${messageId}:all`]]);
+});
+
+test("a reply whose reporter read FAILS sends nothing — no agent, no admin channel — and stays owed for one whole redelivery", async () => {
+  const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
+  usersById.set("reporter-rf", {
+    role: "USER", permissions: 0n, mediaServer: null, sessionsRevokedAt: null,
+    passwordChangedAt: null, deactivatedAt: null, email: null, notificationEmail: null,
+  });
+  issueRow = { id: "issue-rf", status: "IN_PROGRESS", reportedBy: "reporter-rf", title: "Prisoners", mediaType: "MOVIE", tmdbId: 146233, posterPath: null, issueType: "BAD_VIDEO", claimedBy: null };
+  const admin = await mintSession({ role: "ISSUE_ADMIN" });
+
+  userReadThrows.add("reporter-rf");
+  try {
+    invalidateAgentCache();
+    ops.length = 0;
+    assert.equal((await postMessage(admin.token, "issue-rf", { body: "fixed?" })).status, 201);
+    for (let i = 0; i < 30; i++) await flushMicrotasks();
+    assert.equal(opsOf("outbox.create").length, 1);
+    assert.equal(opsOf("outbox.deleteMany").length, 0, "owed: the drain announces it again");
+    assert.equal(opsOf("notificationAgent.findMany").length, 0, "no agent emit before the reporter read answered");
+    assert.equal(opsOf("user.findMany").length, 0, "no admin-side channel started");
+  } finally {
+    userReadThrows.delete("reporter-rf");
+  }
+
+  // Control: a readable reporter — the agents and the admin side go out, settled.
+  invalidateAgentCache();
+  ops.length = 0;
+  assert.equal((await postMessage(admin.token, "issue-rf", { body: "fixed now" })).status, 201);
+  for (let i = 0; i < 30; i++) await flushMicrotasks();
+  assert.ok(opsOf("notificationAgent.findMany").length > 0, "fixture sanity: the emit reads the agents");
+  assert.ok(opsOf("user.findMany").length > 0, "fixture sanity: an admin-side channel reads its recipients");
+  assert.equal(opsOf("outbox.deleteMany").length, 1);
+});
+
+test("a reply to a DEACTIVATED reporter still reaches the admin side and is settled", async () => {
+  usersById.set("reporter-dz", {
+    role: "USER", permissions: 0n, mediaServer: null, sessionsRevokedAt: null,
+    passwordChangedAt: null, deactivatedAt: new Date(), email: null, notificationEmail: null,
+  });
+  issueRow = { id: "issue-dz", status: "IN_PROGRESS", reportedBy: "reporter-dz", title: "Prisoners", mediaType: "MOVIE", tmdbId: 146233, posterPath: null, issueType: "BAD_VIDEO", claimedBy: null };
+  const admin = await mintSession({ role: "ISSUE_ADMIN" });
+  ops.length = 0;
+  assert.equal((await postMessage(admin.token, "issue-dz", { body: "fixed?" })).status, 201);
+  for (let i = 0; i < 30; i++) await flushMicrotasks();
+  assert.ok(opsOf("user.findMany").length > 0, "the admin side still goes out");
+  assert.equal(opsOf("notification.create").length, 0, "the disabled reporter gets nothing");
+  assert.equal(opsOf("outbox.deleteMany").length, 1, "nobody to wait for: settled");
 });

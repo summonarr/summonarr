@@ -156,8 +156,19 @@ function libraryDelegate(name: "plexLibraryItem" | "jellyfinLibraryItem", rows: 
       rec(`${name}.findFirst`, args);
       return matchRows(rows, args.where)[0] ?? null;
     },
-    findMany: async (args: { where: { tmdbId: number; mediaType: string; serverInstance?: string } }) => {
+    findMany: async (args: { where: { tmdbId: number; mediaType: string; serverInstance?: string; OR?: Array<Record<string, unknown>> } }) => {
       rec(`${name}.findMany`, args);
+      // The fix-match route's "which titles hold this item now" read
+      // (currentTitlesOfItem): by item key, canonical or in the copies' list.
+      if (args.where.OR) {
+        const keyOf = (o: Record<string, unknown>) => (o.plexRatingKey ?? o.jellyfinItemId) as string | undefined;
+        const listOf = (o: Record<string, unknown>) => ((o.plexRatingKeys ?? o.jellyfinItemIds) as { has: string } | undefined)?.has;
+        const key = args.where.OR.map((o) => keyOf(o) ?? listOf(o)).find((k) => k !== undefined);
+        return rows
+          .filter((r) => r.mediaType === args.where.mediaType && r.serverInstance === args.where.serverInstance)
+          .filter((r) => (r.plexRatingKey ?? r.jellyfinItemId) === key || (r.plexRatingKeys ?? r.jellyfinItemIds ?? []).includes(key!))
+          .map((r) => ({ tmdbId: r.tmdbId }));
+      }
       return matchRows(rows, args.where)
         .slice()
         .sort((a, b) => a.serverInstance.localeCompare(b.serverInstance))
@@ -3143,6 +3154,33 @@ test("a second fix of the SAME item to another target is refused with 409 while 
   // Once it finished the item is free again (the row the fake still holds is remapped onward).
   respond = jellyfinRemapResponder(JF_DEFAULT, "aaaaaaaa", 333);
   assert.equal((await fixMatch(postBody({ server: "jellyfin", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 333 }, a.header), undefined)).status, 200);
+});
+
+// The match check's stored id goes stale once a title-mode fix or a sync moves
+// the item: here it says 9323, while the library rows put the item on 111. An
+// item fix of it must still conflict with a running title fix of 111 — both
+// would rewrite the same Jellyfin item.
+test("an item fix whose stored flag is stale is refused 409 while a title fix of the item's CURRENT title runs", async () => {
+  const a = await admin();
+  configureServers();
+  jellyfinRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/m/x.mkv", jellyfinItemId: COPY_WRONG, jellyfinItemIds: [COPY_WRONG] });
+  storeMatchReport([wrongCopyFlag({ serverTmdbId: 9323 })]);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  const base = jellyfinRemapResponder(JF_DEFAULT, COPY_WRONG, 222);
+  respond = (url) => url.pathname === `/Items/${COPY_WRONG}` ? gate.then(() => base(url)) : base(url);
+
+  const title = await fixMatch(postBody({ server: "jellyfin", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, async: true }, a.header), undefined);
+  assert.equal(title.status, 202);
+  const { jobId } = await title.json() as { jobId: string };
+  await until(() => fetchCalls.some((c) => c.url.pathname === `/Items/${COPY_WRONG}`), "the title job's confirmation read");
+
+  for (const extra of [{ async: true }, {}]) {
+    const item = await fixMatch(postBody({ server: "jellyfin", mediaType: "MOVIE", correctTmdbId: 315837, itemKey: COPY_WRONG, ...extra }, a.header), undefined);
+    assert.equal(item.status, 409, JSON.stringify(extra));
+  }
+  release();
+  assert.equal((await settle(jobId, a.header)).status, "done");
 });
 
 test("POST (plex, TV): with a copy left on the old row, only plays of the MOVED copy's show are re-attributed", async () => {

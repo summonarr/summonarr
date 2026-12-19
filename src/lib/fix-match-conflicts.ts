@@ -18,18 +18,35 @@ export type FixMatchScope = {
   tmdbId: number;
   // Item mode: the one item it remaps. Absent: every copy holding `tmdbId`.
   itemKey?: string;
+  // Item mode: every title the item CURRENTLY sits on, read from the library
+  // rows holding its key on this server. `tmdbId` comes from the stored match
+  // check, which goes stale the moment a title-mode fix or a sync moves the
+  // item — so the stored id alone let an item fix and a title fix of the
+  // item's real title run side by side on one item.
+  currentTmdbIds?: readonly number[];
 };
+
+// Every title a job's scope touches: a title-mode job its one id; an item-mode
+// job the flag's id and every title the library rows put the item on now.
+function titlesOf(s: FixMatchScope): number[] {
+  const ids = s.itemKey === undefined ? [s.tmdbId] : [s.tmdbId, ...(s.currentTmdbIds ?? [])];
+  return ids.filter((id) => id > 0);
+}
 
 /**
  * Whether two jobs would rewrite the same server item: the same item, or a
  * title-mode job and any job on that title (a title-mode job remaps every copy
- * holding the id). Two item-mode jobs on different items of one title don't
- * overlap — each moves only its own item, under the library lock.
+ * holding the id) — an item-mode job being "on" the title the check flagged it
+ * under AND every title it sits on now. Two item-mode jobs on different items
+ * of one title don't overlap — each moves only its own item, under the
+ * library lock.
  */
 export function fixMatchScopesOverlap(a: FixMatchScope, b: FixMatchScope): boolean {
   if (a.server !== b.server || a.serverInstance !== b.serverInstance) return false;
   if (a.itemKey !== undefined && b.itemKey !== undefined) return a.itemKey === b.itemKey;
-  return a.mediaType === b.mediaType && a.tmdbId > 0 && a.tmdbId === b.tmdbId;
+  if (a.mediaType !== b.mediaType) return false;
+  const bTitles = new Set(titlesOf(b));
+  return titlesOf(a).some((id) => bTitles.has(id));
 }
 
 // Process-wide like the job registry itself (27a): the job id → its key and scope,

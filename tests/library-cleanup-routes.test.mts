@@ -61,6 +61,8 @@ let radarrMovies: Record<string, unknown[]> = {};
 let sonarrSeries: unknown[] = [];
 let deleteStatus: (origin: string, path: string) => number = () => 200;
 let listingStatus: (origin: string) => number = () => 200;
+// Runs before a DELETE answers — lets a test hold one title's delete back.
+let deleteGate: ((origin: string, path: string) => Promise<void>) | null = null;
 // Runs before a listing answers — lets a test park one listing mid-flight.
 let listingHook: ((origin: string, path: string) => Promise<void>) | null = null;
 
@@ -70,6 +72,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   calls.push({ origin: url.origin, method, path: url.pathname, query: url.search });
   if (method === "DELETE") {
     seq.push(`delete ${url.origin}${url.pathname}`);
+    if (deleteGate) await deleteGate(url.origin, url.pathname);
     const status = deleteStatus(url.origin, url.pathname);
     // Radarr/Sonarr answer a successful delete with an EMPTY body.
     return new Response(status === 200 ? "" : "boom", { status });
@@ -357,6 +360,7 @@ beforeEach(() => {
   deleteStatus = () => 200;
   listingStatus = () => 200;
   listingHook = null;
+  deleteGate = null;
   protectionsGate = null;
   protectionReads = 0;
   protectionUpserts.length = 0;
@@ -751,6 +755,38 @@ test("an unknown-outcome delete re-asserts the stamp too, so a concurrent execut
   assert.equal(body.results[0].status, "failed");
   assert.equal(body.results[0].uncertain, true);
   assert.ok(requests.find((r) => r.id === "r300")!.cleanedUpAt instanceof Date, "Sonarr may have removed the show — it must stay stamped");
+});
+
+// Two titles of ONE execute whose requests overlap — one TVDB series filed
+// under two TMDB ids — run side by side (TITLE_CONCURRENCY 2). Both read the
+// shared request as theirs before either stamps it. The first title's delete
+// goes through; the second's is refused AFTER the first finished, and its
+// unstamp must not clear the stamp on a title that is gone (guardrail 14b).
+test("two titles of one run sharing a request: the refused one can't unstamp what the deleted one stamped", async () => {
+  requests.find((r) => r.id === "r300")!.tvdbId = 3000;
+  plexLib.push({ tmdbId: 301, mediaType: "TV", serverInstance: "", title: "Show 301", year: "2019", addedAt: new Date("2024-01-01T00:00:00.000Z") });
+  votes.push({ tmdbId: 301, mediaType: "TV", n: 2 });
+  sonarrSeries.push({ id: 32, tmdbId: 301, tvdbId: 3000, title: "Show 301", status: "ended", statistics: { sizeOnDisk: 500 } });
+  deleteStatus = (_origin, path) => (path === "/api/v3/series/32" ? 400 : 200);
+  // Show 301's refusal lands only once show 300 has finished (re-assert included).
+  deleteGate = async (_origin, path) => {
+    if (path !== "/api/v3/series/32") return;
+    assert.ok(await settleUntil(() => seq.some((s) => s === "audit LIBRARY_CLEANUP_DELETE cleanup:TV:300")), "show 300 finished first");
+  };
+  const body = await (await execute(await mintSession(), { items: [SHOW_300, { tmdbId: 301, mediaType: "TV" }], confirmTargets: 2 })).json();
+  const byId = new Map(body.results.map((r: { tmdbId: number; status: string }) => [r.tmdbId, r.status]));
+  assert.equal(byId.get(300), "deleted");
+  assert.equal(byId.get(301), "failed");
+  assert.ok(requests.find((r) => r.id === "r300")!.cleanedUpAt instanceof Date, "show 300 is gone from Sonarr — its request must stay stamped");
+});
+
+test("every title's stamp time is its own: no two titles of a process share one", async () => {
+  const { allocateCleanupStamp } = await import("../src/lib/library-cleanup-execute.ts");
+  const base = new Date("2020-01-01T00:00:00.000Z");
+  const a = allocateCleanupStamp(base);
+  const b = allocateCleanupStamp(base);
+  assert.ok(a.getTime() >= base.getTime());
+  assert.ok(b.getTime() > a.getTime(), "a later allocation is at least 1 ms past the last");
 });
 
 test("control: a DEFINITE refusal with nothing deleted re-asserts nothing — the older stamp is left as it was, and this call's own stamps go", async () => {

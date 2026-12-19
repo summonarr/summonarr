@@ -5,11 +5,11 @@ import { readJsonCapped } from "@/lib/body-size";
 import { isFeatureEnabled } from "@/lib/features";
 import { logAudit, auditContext } from "@/lib/audit";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
-import { WATCH_SYNC_FEATURE_KEY } from "@/lib/watch-sync-data";
+import { WATCH_SYNC_FEATURE_KEY, removeWatchSyncPair, rescanReadPoint } from "@/lib/watch-sync-data";
 import { parseWatchSyncDirection } from "@/lib/watch-sync";
 import { withAdvisoryLock, WATCH_SYNC_LOCK_ID } from "@/lib/advisory-lock";
 
-// The rescan's one write is all the lock covers.
+// The rescan's write and the removal are all the lock covers.
 const RESCAN_LOCK_TIMEOUT_MS = 30_000;
 
 // One watch sync pair (ADMIN).
@@ -19,8 +19,13 @@ const RESCAN_LOCK_TIMEOUT_MS = 30_000;
 //     list (titles that reached the other server since are then marked; items
 //     already in a ledger are not re-queued). A rescan is written under the
 //     watch-sync lock and answers 409 while a run is going (nothing is changed).
-//   DELETE — removes the pair and its ledgers. Nothing on either server is
-//     unmarked (guardrail 19e: add-only).
+//     For a pair of identities that were paired before and removed, the read
+//     points go back only to that removal, never to null (readPointAfterRemoval).
+//   DELETE — removes the pair and its ledgers, and remembers WHEN for its two
+//     identities, so a re-created pair never reads back (and echoes) the marks
+//     this one made (guardrail 19e). Nothing on either server is unmarked
+//     (add-only). Under the watch-sync lock, like a rescan: a run in flight
+//     could otherwise still write marks after the recorded time.
 
 export const PATCH = withAdmin(async (req, ctx: { params: Promise<{ id: string }> }, session) => {
   const t = translatorForRequest(req);
@@ -42,15 +47,20 @@ export const PATCH = withAdmin(async (req, ctx: { params: Promise<{ id: string }
     return NextResponse.json({ error: t("apiAdmin.common.invalidBody") }, { status: 400 });
   }
   // updateMany: a concurrent delete answers 404 rather than throwing P2025.
-  const write = () => prisma.watchSyncPair.updateMany({
-    where: { id },
-    data: {
-      ...(enabled !== undefined ? { enabled } : {}),
-      ...(direction !== undefined ? { direction } : {}),
-      ...(syncProgress !== undefined ? { syncProgress } : {}),
-      ...(rescan ? { historyReadTo: null, jellyfinReadTo: null } : {}),
-    },
-  });
+  const write = async () => {
+    // A rescan goes back to the beginning — or, for identities paired before,
+    // only to that pair's removal: the ledgers that knew its marks went with it.
+    const from = rescan ? await rescanReadPoint(id) : null;
+    return prisma.watchSyncPair.updateMany({
+      where: { id },
+      data: {
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(direction !== undefined ? { direction } : {}),
+        ...(syncProgress !== undefined ? { syncProgress } : {}),
+        ...(rescan ? { historyReadTo: from, jellyfinReadTo: from } : {}),
+      },
+    });
+  };
   // A rescan resets the read points under the run's own lock: a run in flight
   // writes its newer read point back as it advances, which would silently undo
   // the reset. Busy answers as "Run now" does and changes nothing. Edits without
@@ -88,9 +98,16 @@ export const DELETE = withAdmin(async (req, ctx: { params: Promise<{ id: string 
     return NextResponse.json({ error: t("apiAdmin.watchSync.disabled") }, { status: 404 });
   }
   const { id } = await ctx.params;
-  // The ledger goes with it (onDelete: Cascade).
-  const deleted = await prisma.watchSyncPair.deleteMany({ where: { id } });
-  if (deleted.count === 0) return NextResponse.json({ error: t("apiAdmin.watchSync.pairNotFound") }, { status: 404 });
+  // The ledger goes with it (onDelete: Cascade); the removal time stays
+  // (removeWatchSyncPair). Busy answers as a rescan does and removes nothing.
+  const removed = await withAdvisoryLock(WATCH_SYNC_LOCK_ID, () => removeWatchSyncPair(id), () => null, { timeoutMs: RESCAN_LOCK_TIMEOUT_MS });
+  if (removed === null) {
+    return NextResponse.json(
+      { ok: false, error: t("apiAdmin.watchSync.running"), retryAfter: 30 },
+      { status: 409, headers: { "Retry-After": "30" } },
+    );
+  }
+  if (!removed) return NextResponse.json({ error: t("apiAdmin.watchSync.pairNotFound") }, { status: 404 });
   void logAudit({
     userId: session.user.id,
     userName: session.user.name ?? session.user.email,

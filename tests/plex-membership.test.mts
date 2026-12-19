@@ -259,7 +259,7 @@ test("whitespace-only token still reads as unconfigured (trim guard) → null, s
   assert.equal(identityCalls.length, 0);
 });
 
-test("unresolvable machineId → refusal (empty set) → null, with the [plex] warn", async () => {
+test("unresolvable machineId → a failed read (thrown, never an empty set) → null, warned under the instance", async () => {
   fakeNow += 6 * MIN;
   configured();
   identityResponder = () => new Response("nope", { status: 500 });
@@ -267,8 +267,8 @@ test("unresolvable machineId → refusal (empty set) → null, with the [plex] w
   assert.equal(identityCalls.length, 1);
   assert.equal(usersCalls.length, 0); // refused before the friend enumeration
   assert.ok(
-    warns.some((w) => w.includes("[plex]") && w.includes("machineId")),
-    "the machineId refusal must warn with the [plex] scope",
+    warns.some((w) => w.includes("[plex-membership] allowlist fetch failed") && w.includes("could not be identified")),
+    "the unidentified server must be warned as a failed fetch",
   );
 });
 

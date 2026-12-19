@@ -176,6 +176,21 @@ test("searchCutoff sends one capped EpisodeSearch and answers partial when the c
   assert.deepEqual(await missingData.searchCutoff("sonarr", "", 7), { commands: 1, seasons: [], episodes: 1 });
 });
 
+test("searchCutoff plans only the series' own episodes and files: another series' rows from an unfiltered answer are dropped", async () => {
+  answers.clear();
+  posted = [];
+  // Episode 3 is this series' but points at another series' below-cutoff file.
+  answers.set(`${SONARR}/api/v3/episode`, () => [
+    { ...upgradable(1, 10), seriesId: 7 },
+    { ...upgradable(2, 20), seriesId: 8 },
+    { ...upgradable(3, 20), seriesId: 7 },
+  ]);
+  answers.set(`${SONARR}/api/v3/episodefile`, () => [{ id: 10, seriesId: 7, qualityCutoffNotMet: true }, { id: 20, seriesId: 8, qualityCutoffNotMet: true }]);
+  answers.set(`${SONARR}/api/v3/command`, () => ({ id: 77 }));
+  assert.deepEqual(await missingData.searchCutoff("sonarr", "", 7), { commands: 1, seasons: [], episodes: 1 });
+  assert.deepEqual((posted[0] as { episodeIds: number[] }).episodeIds, [1]);
+});
+
 // ── Manual Import ────────────────────────────────────────────────────────────
 
 test("one manualimport row's rejections stop at MAX_MESSAGES and read a bounded prefix of blanks", () => {

@@ -97,6 +97,18 @@ const fakeTx = {
       return { count: 0 };
     },
   },
+  // The session footholds (guardrail 6g) the restore clears with the sessions.
+  ...Object.fromEntries(
+    ["pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"].map((model) => [
+      model,
+      {
+        deleteMany: async (args: unknown) => {
+          txOps.push(`${model}.deleteMany(${JSON.stringify(args ?? {})})`);
+          return { count: 0 };
+        },
+      },
+    ]),
+  ),
 };
 
 // The live Setting table the process memos read from (outside the restore's
@@ -430,15 +442,22 @@ test("setup mode on a genuinely fresh server proceeds to the full restore", asyn
 
 // ── keep sessions (guardrail 6g exception: first-run transfer only) ─────────
 
-const SESSION_WIPE = ["authSession.deleteMany({})", "user.updateMany(sessionsRevokedAt)"];
+const SESSION_WIPE = [
+  "authSession.deleteMany({})",
+  "pushSubscription.deleteMany({})",
+  "discordLinkToken.deleteMany({})",
+  "discordMergeCode.deleteMany({})",
+  'verificationToken.deleteMany({"where":{"identifier":{"startsWith":"notif-email:"}}})',
+  "user.updateMany(sessionsRevokedAt,calendarTokenHash,calendarTokenCreatedAt)",
+];
 
-test("a setup restore with keepSessions skips BOTH session writes and nothing else", async () => {
+test("a setup restore with keepSessions skips EVERY session and foothold write and nothing else", async () => {
   const kept = expectSuccess(await runImport([new Uint8Array(HAPPY_ENC)], { mode: "setup", keepSessions: true }));
   const keptOps = [...txOps];
   for (const w of SESSION_WIPE) assert.ok(!keptOps.includes(w), `${w} must not run`);
   assert.match(kept.warning ?? "", /^Sessions from the backup were KEPT/);
 
-  // Same restore without it: identical except for the two wipe writes.
+  // Same restore without it: identical except for the wipe writes.
   txOps.length = 0;
   expectSuccess(await runImport([new Uint8Array(HAPPY_ENC)], { mode: "setup" }));
   assert.deepEqual(txOps, [...keptOps, ...SESSION_WIPE]);
@@ -652,8 +671,12 @@ test("happy path: exact op order (lock → full TRUNCATE → dump order), ON CON
     // AuthSession rows go, and every account's cutoff moves to now, so no token
     // from before the restore (a device signed out since the backup was taken)
     // works again — in the SAME transaction as the data.
-    "authSession.deleteMany({})",
-    "user.updateMany(sessionsRevokedAt)",
+    //
+    // The footholds a sign-out-everywhere clears go with them, or an older
+    // backup would hand back a push registration, a pending link or merge
+    // code, a pending notification-email verification or a calendar feed URL
+    // the owner had cut since — one statement at a time, every account.
+    ...SESSION_WIPE,
   ]);
 
   // One transaction, with the restore-sized timeout options.

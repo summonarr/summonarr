@@ -147,7 +147,7 @@ const EpisodeCard = memo(function EpisodeCard({
             borderRadius: 3,
             fontSize: 9.5,
             fontWeight: 700,
-            color: "#fff",
+            color: "var(--ds-on-scrim)",
             background: "color-mix(in oklab, black 70%, transparent)",
           }}
         >

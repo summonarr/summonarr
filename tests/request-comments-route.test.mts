@@ -66,7 +66,7 @@ type DbUser = {
 const usersById = new Map<string, DbUser>();
 const sessionRows = new Set<string>();
 
-shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => [] });
+shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => { rec("notificationAgent.findMany"); return []; } });
 shadowPrismaModel(prisma, "authSession", {
   findUnique: async (args: { where: { sessionId: string } }) =>
     sessionRows.has(args.where.sessionId) ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId } : null,
@@ -436,6 +436,7 @@ test("a failed audit write never breaks a committed comment (guardrail 26)", asy
 // The outbox row is written in the comment's own transaction and deleted once
 // the channels have returned; the drain announces what a dead process left.
 
+const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const settle = async () => { for (let i = 0; i < 30; i++) await flush(); };
 const outboxKeyOf = (o: { args?: unknown }) => (o.args as { where: { dedupeKey: { in: string[] } } }).where.dedupeKey.in;
 
@@ -478,11 +479,23 @@ test("a DISABLED requester's announcement is settled (dropped); a recipient read
   ops.length = 0;
   usersById.get(owner.userId)!.deactivatedAt = null;
   userReadThrows.add(owner.userId);
+  invalidateAgentCache();
   assert.equal((await post(manager.token, "req-1", { body: "hello again" })).status, 201);
   await settle();
   assert.equal(opsOf("outbox.create").length, 1);
   assert.equal(opsOf("notification.create").length, 0);
   assert.equal(opsOf("outbox.deleteMany").length, 0, "the read failed: the row stays for the drain");
+  // The drain redelivers the WHOLE announcement, so nothing may have gone out
+  // now — the outbound agents included, or they would hear it twice.
+  assert.equal(opsOf("notificationAgent.findMany").length, 0, "no agent emit before a failed recipient read");
+
+  // Control: a readable recipient does reach the agents.
+  ops.length = 0;
+  userReadThrows.delete(owner.userId);
+  invalidateAgentCache();
+  assert.equal((await post(manager.token, "req-1", { body: "third" })).status, 201);
+  await settle();
+  assert.ok(opsOf("notificationAgent.findMany").length > 0, "fixture sanity: the emit reads the agents");
 });
 
 test("a comment whose insert fails queues nothing", async () => {

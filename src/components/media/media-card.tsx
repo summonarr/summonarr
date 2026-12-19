@@ -313,7 +313,7 @@ function RequestOverlay({
   // always dark-compatible. With no poster the placeholder is a flat surface
   // that is near-white in light mode, so the gradient (a black smear there) is
   // dropped and the translucent-white ghost button reads off the theme instead.
-  const overlayFg = onPoster ? "#fff" : "var(--ds-fg)";
+  const overlayFg = onPoster ? "var(--ds-on-scrim)" : "var(--ds-fg)";
   const overlayGhostBg = onPoster ? "rgba(255,255,255,0.14)" : "var(--ds-bg-2)";
   const overlayGhostBorder = onPoster
     ? "1px solid rgba(255,255,255,0.28)"

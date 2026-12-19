@@ -1411,7 +1411,7 @@ test("sendAppUpdateNoticeToAllIos: every iOS device across users, {sent, failed}
   assert.equal(relayCalls[0].body.collapseId, "app_update");
 });
 
-test("grab-completed outcome mapping: skipped-no-subs / delivered / failed (a token-less iOS row fails with zero network)", async () => {
+test("grab-completed outcome mapping: skipped-no-subs / delivered / rejected (a token-less iOS row is refused with zero network)", async () => {
   const data = { userId: "u-grab", title: "Dune Part Two", scope: "SEASON", seasonNumber: 2, issueId: "iss-7" };
 
   // No subscriptions at all → the caller is told to backstop via another channel.
@@ -1431,13 +1431,51 @@ test("grab-completed outcome mapping: skipped-no-subs / delivered / failed (a to
   });
 
   // An iOS row with no deviceToken can never deliver: sendApns refuses before
-  // any network call and the helper reports the send as failed.
+  // any network call, and a refusal is not worth repeating (guardrail 14f).
   const broken = iosSub("u-grab", "grab-broken");
   broken.deviceToken = null;
   subRows = [broken];
   const fetchesBefore = fetchUrls.length;
-  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+  assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
   assert.equal(fetchUrls.length, fetchesBefore);
+});
+
+test("grab-completed: only a send worth repeating reads as failed — every device refusing (relay 4xx, undecryptable token or web keys) is rejected", async () => {
+  const data = { userId: "u-grab", title: "Dune", scope: "MOVIE", issueId: "iss-8" };
+
+  // The relay refuses the payload (400): the verdict repeats forever.
+  subRows = [iosSub("u-grab", "grab-400")];
+  relayRespond = () => jsonResponse({ ok: false, error: "bad payload" }, 400);
+  assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
+
+  // A 5xx and a 429 are worth repeating.
+  relayRespond = () => jsonResponse({ ok: false }, 503);
+  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+  relayRespond = () => jsonResponse({ ok: false }, 429);
+  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+
+  // One refused device beside one that got no answer: still worth repeating.
+  let n = 0;
+  subRows = [iosSub("u-grab", "grab-a"), iosSub("u-grab", "grab-b")];
+  relayRespond = () => (n++ === 0 ? jsonResponse({ ok: false }, 400) : jsonResponse({ ok: false }, 502));
+  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+
+  // A device token that will not decrypt fails the same way every time.
+  relayRespond = () => jsonResponse({ ok: true });
+  const corrupt = iosSub("u-grab", "grab-corrupt");
+  corrupt.deviceToken = "enc:v1:not-a-real-ciphertext";
+  subRows = [corrupt];
+  const before = relayCalls.length;
+  assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
+  assert.equal(relayCalls.length, before, "nothing is sent for a token that won't decrypt");
+
+  // Likewise a web subscription whose key material won't decrypt.
+  seedWebPushKeys();
+  const web = webSub("u-grab", "grab-web-corrupt");
+  web.auth = "enc:v1:not-a-real-ciphertext";
+  subRows = [web];
+  assert.equal(await notifyAdminGrabCompletedPush(data), "rejected");
+  assert.equal(webCalls.length, 0);
 });
 
 // ── VAPID contact (RFC 8292 `sub` must be a URI) ────────────────────────────

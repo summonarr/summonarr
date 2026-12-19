@@ -36,8 +36,10 @@ const DISCORD_FETCH_TIMEOUT_MS = 15_000;
 const DISCORD_HOSTS = ["discord.com"];
 
 // Escapes Discord markdown in user/upstream text interpolated into message
-// CONTENT (embed titles don't render markdown). Shared with the interactions
-// route — every title, query and display name that reaches Discord goes through it.
+// CONTENT, embed DESCRIPTIONS and field values — the parts that render it.
+// Shared with the interactions route. The one rule for every Discord sender:
+// an embed TITLE does not render markdown, so text placed there is passed RAW
+// (escaping it would show the backslashes); everywhere else it goes through here.
 export function escMd(text: string): string {
   return text.replace(/([*_`~|\\>[\]()@#])/g, "\\$1");
 }
@@ -431,7 +433,7 @@ export async function notifyAdminsNewRequestDiscord(data: {
     const localTitle = await localizedTitleFor(data, null); // the channel's language
     const embed = adminCardEmbed(
       COLORS.pending,
-      t("notify.discord.newRequest.title", { title: escMd(localTitle) }),
+      t("notify.discord.newRequest.title", { title: localTitle }),
       t("notify.discord.newRequest.description", { media: mediaLabelT(t, data.mediaType), user: escMd(data.requestedBy) }),
       data.note,
       data.posterPath,
@@ -471,7 +473,7 @@ export async function notifyAdminsNewIssueDiscord(data: {
     const localTitle = await localizedTitleFor(data, null); // the channel's language
     const embed = adminCardEmbed(
       COLORS.issue,
-      t("notify.discord.newIssue.title", { title: escMd(localTitle) }),
+      t("notify.discord.newIssue.title", { title: localTitle }),
       t("notify.discord.newIssue.description", { media: mediaLabelT(t, data.mediaType), issue: escMd(typeLabel), user: escMd(data.reportedBy) }),
       data.note,
       data.posterPath,
@@ -672,7 +674,7 @@ async function notifyUser(
 function approvedEmbed(t: Translator, title: string, mediaType: string): Embed {
   return {
     color: COLORS.approved,
-    title: t("notify.discord.approved.title", { title: escMd(title) }),
+    title: t("notify.discord.approved.title", { title }),
     description: t("notify.discord.approved.description", { media: mediaLabelT(t, mediaType) }),
     timestamp: new Date().toISOString(),
   };
@@ -681,7 +683,7 @@ function approvedEmbed(t: Translator, title: string, mediaType: string): Embed {
 function availableEmbed(t: Translator, title: string, mediaType: string): Embed {
   return {
     color: COLORS.available,
-    title: t("notify.discord.available.title", { title: escMd(title) }),
+    title: t("notify.discord.available.title", { title }),
     description: t("notify.discord.available.description", { media: mediaLabelT(t, mediaType) }),
     timestamp: new Date().toISOString(),
   };
@@ -698,7 +700,7 @@ function declinedEmbed(t: Translator, title: string, mediaType: string, adminNot
       : `${base}\n\n${t("notify.discord.declined.note", { note: escMd(adminNote) })}`;
   return {
     color: COLORS.declined,
-    title: t("notify.discord.declined.title", { title: escMd(title) }),
+    title: t("notify.discord.declined.title", { title }),
     description,
     timestamp: new Date().toISOString(),
   };
@@ -707,7 +709,7 @@ function declinedEmbed(t: Translator, title: string, mediaType: string, adminNot
 export async function notifyUserDownloadPending(userId: string, title: string, mediaType: string, tmdbId?: number | null): Promise<void> {
   await notifyUser(userId, (t, _locale, local) => ({
     color: COLORS.pending,
-    title: t("notify.discord.downloadPending.title", { title: escMd(local) }),
+    title: t("notify.discord.downloadPending.title", { title: local }),
     description: t("notify.discord.downloadPending.description", { media: mediaLabelT(t, mediaType) }),
     timestamp: new Date().toISOString(),
   }), "notifyOnApproved", { title, tmdbId, mediaType });
@@ -731,7 +733,7 @@ export async function notifyUserAwaitingRelease(userId: string, title: string, m
       : "";
     return {
       color: COLORS.pending,
-      title: t("notify.discord.awaiting.title", { title: escMd(local) }),
+      title: t("notify.discord.awaiting.title", { title: local }),
       description: t("notify.discord.awaiting.description", { media: mediaLabelT(t, mediaType), expected }),
       timestamp: new Date().toISOString(),
     };
@@ -749,7 +751,7 @@ export async function notifyUserIssueMessage(
   // carries the message, a post in the shared channel only pings the reporter.
   await notifyUser(userId, (t, _locale, local, shared) => ({
     color: COLORS.message,
-    title: t("notify.discord.userIssueMessage.title", { title: escMd(local) }),
+    title: t("notify.discord.userIssueMessage.title", { title: local }),
     description: shared
       ? t("notify.discord.userIssueMessage.descriptionShared", { user: escMd(adminName) })
       : `${t("notify.discord.userIssueMessage.description", { user: escMd(adminName) })}\n\n${quoteMd(body)}`,
@@ -813,8 +815,8 @@ export async function notifyAdminsIssueMessage(
     const embed: Embed = {
       color: COLORS.pending,
       title: opts.fromAdmin
-        ? t("notify.discord.adminIssueMessage.titleFromAdmin", { title: escMd(localTitle) })
-        : t("notify.discord.adminIssueMessage.title", { title: escMd(localTitle) }),
+        ? t("notify.discord.adminIssueMessage.titleFromAdmin", { title: localTitle })
+        : t("notify.discord.adminIssueMessage.title", { title: localTitle }),
       // A name-less author is described by role, never by email.
       description: displayName
         ? opts.fromAdmin
@@ -850,7 +852,7 @@ export async function notifyUserRequestComment(
 ): Promise<void> {
   await notifyUser(userId, (t, _locale, local, shared) => ({
     color: COLORS.message,
-    title: t("notify.discord.userRequestComment.title", { title: escMd(local) }),
+    title: t("notify.discord.userRequestComment.title", { title: local }),
     description: shared
       ? t("notify.discord.userRequestComment.descriptionShared", { user: escMd(authorName) })
       : `${t("notify.discord.userRequestComment.description", { user: escMd(authorName) })}\n\n${quoteMd(body)}`,
@@ -883,7 +885,7 @@ export async function notifyAdminsRequestComment(
     const localTitle = await localizedTitleFor({ title, tmdbId: opts.tmdbId, mediaType: opts.mediaType }, null);
     const embed: Embed = {
       color: COLORS.pending,
-      title: t("notify.discord.adminRequestComment.title", { title: escMd(localTitle) }),
+      title: t("notify.discord.adminRequestComment.title", { title: localTitle }),
       description: `${t("notify.discord.adminRequestComment.description", { user: escMd(userName) })}\n\n${quoteMd(body)}`,
       timestamp: new Date().toISOString(),
     };
@@ -909,7 +911,7 @@ export async function notifyUserIssueResolved(userId: string, title: string, med
         : `\n\n${t("notify.discord.issueResolved.resolution", { resolution: escMd(resolution) })}`;
     return {
       color: COLORS.available,
-      title: t("notify.discord.issueResolved.title", { title: escMd(local) }),
+      title: t("notify.discord.issueResolved.title", { title: local }),
       description: `${t("notify.discord.issueResolved.description", { media: mediaLabelT(t, mediaType) })}${resolutionPart}`,
       timestamp: new Date().toISOString(),
     };

@@ -315,8 +315,9 @@ export interface SeriesSearchPlan {
   episodeIds: number[];
   /**
    * Present (true) only when a cap cut the plan: rows past MAX_EPISODE_ROWS_READ
-   * were never judged, or more than MAX_SEARCH_SEASONS seasons qualified and
-   * the rest were left out. What is planned is still right; it is not everything.
+   * were never judged, more than MAX_SEARCH_SEASONS seasons qualified, or more
+   * than MAX_TITLE_EPISODES episode ids did, and the rest were left out. What is
+   * planned is still right; it is not everything.
    */
   truncated?: true;
 }
@@ -336,6 +337,9 @@ export const MAX_SEARCH_SEASONS = 200;
 export function planSeriesSearch(rows: readonly SonarrEpisodeRow[], nowMs: number): SeriesSearchPlan {
   const missingBySeason = new Map<number, number[]>();
   const seasonsWithFile = new Set<number>();
+  // An episode id counts once: a repeated row must not make one missing
+  // episode read as a season of two, nor be searched twice.
+  const seen = new Set<number>();
   const scan = Math.min(rows.length, MAX_EPISODE_ROWS_READ);
   for (let i = 0; i < scan; i++) {
     const r = rows[i];
@@ -343,7 +347,8 @@ export function planSeriesSearch(rows: readonly SonarrEpisodeRow[], nowMs: numbe
     if (season !== null && r.hasFile === true) seasonsWithFile.add(season);
     const m = missingEpisodeParts(r, nowMs);
     const id = posInt(r?.id);
-    if (!m || id === null) continue;
+    if (!m || id === null || seen.has(id)) continue;
+    seen.add(id);
     const list = missingBySeason.get(m.seasonNumber);
     if (list) list.push(id);
     else missingBySeason.set(m.seasonNumber, [id]);
@@ -358,8 +363,17 @@ export function planSeriesSearch(rows: readonly SonarrEpisodeRow[], nowMs: numbe
       if (plan.seasons.length < MAX_SEARCH_SEASONS) plan.seasons.push(season);
       else cut = true;
     }
-    // One by one: a spread of an upstream-sized season throws RangeError (guardrail 5i).
-    else for (const id of ids) plan.episodeIds.push(id);
+    // One by one: a spread of an upstream-sized season throws RangeError, and
+    // the ids go back as ONE command body, so at most MAX_TITLE_EPISODES (guardrail 5i).
+    else {
+      for (const id of ids) {
+        if (plan.episodeIds.length >= MAX_TITLE_EPISODES) {
+          cut = true;
+          break;
+        }
+        plan.episodeIds.push(id);
+      }
+    }
   }
   if (cut) plan.truncated = true;
   return plan;

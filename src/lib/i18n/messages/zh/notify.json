@@ -264,6 +264,7 @@
   "notify.bot.admin.tooMany": "尝试次数过多——请稍候。",
   "notify.bot.admin.handled": "此请求已被处理。",
   "notify.bot.admin.requestFallback": "请求",
+  "notify.bot.admin.unnamedAdmin": "一位管理员",
   "notify.bot.admin.approvedTitle": "✅ 已批准——{title}",
   "notify.bot.admin.approvedArrFailedTitle": "⚠️ 已批准（arr 失败）——{title}",
   "notify.bot.admin.approvedBy": "由 **{admin}** 批准",

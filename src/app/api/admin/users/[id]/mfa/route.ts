@@ -7,7 +7,7 @@ import { clearSessionFootholdsInTx } from "@/lib/session-footholds";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { Permission } from "@/lib/permissions";
-import { clearMfaLockoutInTx, deleteAllMfaInTx, getMfaState } from "@/lib/mfa/mfa-store";
+import { clearMfaLockoutInTx, deleteAllMfaInTx, getMfaState, lockUserMfaInTx } from "@/lib/mfa/mfa-store";
 import { notifyMfaSecurityEvent } from "@/lib/mfa/notify";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { lockTargetInTx, TargetBecameAdminError, TargetGoneError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
@@ -74,6 +74,12 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
       // a write against nothing (which would 500 on the update below).
       const fresh = await lockTargetInTx(tx, id, session.user.permissions);
       if (!fresh) throw new TargetGoneError();
+      // The per-user 2FA lock (4610) every enrollment transaction takes: without
+      // it a setup, confirm or passkey registration in flight could commit after
+      // this delete and leave a factor on the account the reset just cleared.
+      // Taken AFTER lock 42: no transaction holding 4610 ever asks for 42, so
+      // this order can't deadlock against an enrollment.
+      await lockUserMfaInTx(tx, id);
       await deleteAllMfaInTx(tx, id);
       // A lost phone is exactly when an owner locks themselves out guessing.
       await clearMfaLockoutInTx(tx, id);

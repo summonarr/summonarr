@@ -900,6 +900,13 @@ export interface MdblistBatchOutcome {
   failedIds: number;
 }
 
+// The walk's own outcome also names the ids it failed for, so a caller can
+// tell WHICH titles got no answer: the For You verdict pass must not stamp a
+// verdict for one of them (guardrail 40).
+export interface MdblistBatchWalkOutcome extends MdblistBatchOutcome {
+  failed: Set<number>;
+}
+
 export async function fetchMdblistBatch(
   items: { id: number; releaseDate?: string | null }[],
   mediaType: "movie" | "tv",
@@ -912,13 +919,17 @@ export async function fetchMdblistBatchOutcome(
   items: { id: number; releaseDate?: string | null }[],
   mediaType: "movie" | "tv",
   opts: MdblistBatchOptions = {},
-): Promise<MdblistBatchOutcome> {
-  const outcome: MdblistBatchOutcome = { ratings: new Map(), failedIds: 0 };
+): Promise<MdblistBatchWalkOutcome> {
+  const outcome: MdblistBatchWalkOutcome = { ratings: new Map(), failedIds: 0, failed: new Set() };
+  const fail = (list: { id: number }[]): void => {
+    outcome.failedIds += list.length;
+    for (const item of list) outcome.failed.add(item.id);
+  };
   if (items.length === 0) return outcome;
 
   const read = await readApiKey();
   if (!read.ok) {
-    outcome.failedIds = items.length;
+    fail(items);
     return outcome;
   }
   const apiKey = read.key;
@@ -932,12 +943,12 @@ export async function fetchMdblistBatchOutcome(
   const breaker = opts.breaker ?? newMdblistBatchBreaker();
   // A refused key fails every page the same way: the walk (and a caller walking
   // page by page through its breaker) stops at once.
-  const refused = (): MdblistBatchOutcome => {
+  const refused = (): MdblistBatchWalkOutcome => {
     breaker.tripped = true;
     return outcome;
   };
   if (isKeyRejected(apiKey)) {
-    outcome.failedIds = items.length;
+    fail(items);
     return refused();
   }
 
@@ -952,7 +963,7 @@ export async function fetchMdblistBatchOutcome(
     // must stop later pages.
     if (isMdblistQuotaLocked(opts)) break;
     if (breaker.tripped) {
-      outcome.failedIds += items.length - offset;
+      fail(items.slice(offset));
       break;
     }
     const page = items.slice(offset, offset + MDBLIST_BATCH_SIZE);
@@ -960,11 +971,11 @@ export async function fetchMdblistBatchOutcome(
     if (result.kind === "paused") break;
     if (result.kind === "keyRejected") {
       noteKeyRejected(apiKey);
-      outcome.failedIds += items.length - offset;
+      fail(items.slice(offset));
       return refused();
     }
     if (result.kind === "failed") {
-      outcome.failedIds += page.length;
+      fail(page);
       if (++breaker.consecutiveFailures >= MDBLIST_BATCH_MAX_CONSECUTIVE_FAILURES) {
         breaker.tripped = true;
         console.warn(`[mdblist] batch ${mediaType}: ${breaker.consecutiveFailures} consecutive page failures — stopping the walk`);
@@ -972,7 +983,7 @@ export async function fetchMdblistBatchOutcome(
       continue;
     }
     breaker.consecutiveFailures = 0;
-    if (result.empty) outcome.failedIds += page.length;
+    if (result.empty) fail(page);
     for (const [id, ratings] of result.ratings) outcome.ratings.set(id, ratings);
   }
   return outcome;

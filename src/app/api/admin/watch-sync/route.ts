@@ -6,7 +6,7 @@ import { isFeatureEnabled } from "@/lib/features";
 import { logAudit, auditContext } from "@/lib/audit";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { getMediaInstances } from "@/lib/media-instance-registry";
-import { WATCH_SYNC_FEATURE_KEY, markCountsByPair, watchSyncRunState } from "@/lib/watch-sync-data";
+import { WATCH_SYNC_FEATURE_KEY, initialReadPoint, markCountsByPair, watchSyncRunState } from "@/lib/watch-sync-data";
 import { compareServerUsers, parseWatchSyncDirection } from "@/lib/watch-sync";
 import { serverUserOut, splitServerUsers, watchSyncSuggestions, type ServerNames, type ServerUserRow } from "@/lib/watch-sync-view";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
@@ -119,9 +119,13 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   if (!plex || plex.source !== "plex" || !plex.active || !jellyfin || jellyfin.source !== "jellyfin" || !jellyfin.active) {
     return NextResponse.json({ error: t("apiAdmin.watchSync.pairInvalid") }, { status: 400 });
   }
+  // Identities paired before start where that pair was removed, never at the
+  // beginning: its ledgers — the record of what the sync itself marked — went
+  // with it, and a full re-read would echo those marks back (guardrail 19e).
+  const readFrom = await initialReadPoint(plexUserId, jellyfinUserId);
   try {
     const pair = await prisma.watchSyncPair.create({
-      data: { plexUserId, jellyfinUserId, direction, syncProgress, createdById: session.user.id },
+      data: { plexUserId, jellyfinUserId, direction, syncProgress, createdById: session.user.id, historyReadTo: readFrom, jellyfinReadTo: readFrom },
       select: { id: true },
     });
     void logAudit({

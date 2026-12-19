@@ -305,11 +305,12 @@ export async function getPlexFriendEmails(adminToken: string, serverUrl?: string
   // Short timeout: this runs once per configured instance inside a SEQUENTIAL
   // loop on the Plex sign-in path, and is followed by a 15s plex.tv fetch — at
   // the 60s default a single dead server stalls sign-in for ~75s.
+  // An unidentified server is a FAILED read, never an empty one: it throws
+  // like a plex.tv failure, so sign-in records `membership_check_failed` (not
+  // `invalid_credentials`) and the membership cache reads it as indeterminate
+  // (serve-stale, else "no opinion"), exactly as it read the old empty answer.
   const machineId = await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS);
-  if (!machineId) {
-    console.warn("[plex] getPlexFriendEmails: unable to resolve machineId for server; refusing.");
-    return { ids: new Set<string>(), emails: new Set<string>() };
-  }
+  if (!machineId) throw new Error("Plex server could not be identified (no machineIdentifier)");
 
   const answer = await fetchPlexTvUsers(adminToken);
   if (!("users" in answer)) throw new Error(`Failed to fetch Plex users: ${answer.status}`);

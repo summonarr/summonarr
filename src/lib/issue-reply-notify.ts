@@ -85,59 +85,75 @@ export async function announceIssueReply(a: IssueReplyAnnouncement): Promise<voi
 }
 
 // Starts every channel (pushed onto `sends`). True ⇒ still owed: the reporter
-// could not be read.
+// could not be read. The reporter is read FIRST, before any channel starts: a
+// failed read sends nothing at all, so the drain's redelivery (which repeats
+// the WHOLE announcement, guardrail 14f) is the one delivery — admins and the
+// outbound agents are never told twice.
 async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unknown>>): Promise<boolean> {
-  {
-    const { issue, text } = a;
-    const media = { tmdbId: issue.tmdbId, mediaType: issue.mediaType };
+  const { issue, text } = a;
+  const media = { tmdbId: issue.tmdbId, mediaType: issue.mediaType };
 
-    emitNotificationEvent({
-      event: "issue.reply",
-      media: { type: issue.mediaType === "MOVIE" ? "MOVIE" : "TV", tmdbId: issue.tmdbId, title: issue.title, posterPath: issue.posterPath ?? null },
-      issue: { id: issue.id, type: issue.issueType },
-      actor: { name: a.authorName },
-      text: text.slice(0, 1_000),
-    });
-
-    let owed = false;
-    if (a.fromIssueAdmin && issue.reportedBy !== a.authorId) {
-      owed = !(await notifyReporter(a, sends));
-    }
-
-    // The admin side, whoever wrote: every issue admin but the author — or only
-    // the claimer, whom the other admins are deliberately kept out of the
-    // conversation for.
-    const adminOpts = {
-      excludeUserId: a.authorId,
-      fromAdmin: a.fromIssueAdmin,
-      ...(issue.claimedBy ? { restrictToUserId: issue.claimedBy } : {}),
-    };
-    // Discord posts this one to the SHARED channel, so it gets the display name
-    // only; the push and email below go to each admin and keep the email fallback.
-    sends.push(notifyAdminsIssueMessage(issue.title, a.authorDisplayName, text, { ...adminOpts, ...media }).catch(warnChannel("admin discord")));
-    sends.push(notifyAdminsIssueMessagePush({ title: issue.title, ...media, userName: a.authorName, body: text, issueId: issue.id, ...adminOpts }).catch(warnChannel("admin push")));
-    sends.push(notifyAdminsIssueMessageEmail({ issueTitle: issue.title, ...media, userName: a.authorName, body: text, issueId: issue.id, ...adminOpts }).catch(warnChannel("admin email")));
-    return owed;
+  let reporter: ReporterRow | null = null;
+  if (a.fromIssueAdmin && issue.reportedBy !== a.authorId) {
+    const read = await readReporter(issue.reportedBy);
+    if (!read) return true;
+    // A missing or deactivated reporter is a decision — nobody is told — and
+    // the rest of the announcement still goes out.
+    if (read.row && read.row.deactivatedAt == null) reporter = read.row;
   }
+
+  emitNotificationEvent({
+    event: "issue.reply",
+    media: { type: issue.mediaType === "MOVIE" ? "MOVIE" : "TV", tmdbId: issue.tmdbId, title: issue.title, posterPath: issue.posterPath ?? null },
+    issue: { id: issue.id, type: issue.issueType },
+    actor: { name: a.authorName },
+    text: text.slice(0, 1_000),
+  });
+
+  if (reporter) notifyReporter(a, reporter, sends);
+
+  // The admin side, whoever wrote: every issue admin but the author — or only
+  // the claimer, whom the other admins are deliberately kept out of the
+  // conversation for.
+  const adminOpts = {
+    excludeUserId: a.authorId,
+    fromAdmin: a.fromIssueAdmin,
+    ...(issue.claimedBy ? { restrictToUserId: issue.claimedBy } : {}),
+  };
+  // Discord posts this one to the SHARED channel, so it gets the display name
+  // only; the push and email below go to each admin and keep the email fallback.
+  sends.push(notifyAdminsIssueMessage(issue.title, a.authorDisplayName, text, { ...adminOpts, ...media }).catch(warnChannel("admin discord")));
+  sends.push(notifyAdminsIssueMessagePush({ title: issue.title, ...media, userName: a.authorName, body: text, issueId: issue.id, ...adminOpts }).catch(warnChannel("admin push")));
+  sends.push(notifyAdminsIssueMessageEmail({ issueTitle: issue.title, ...media, userName: a.authorName, body: text, issueId: issue.id, ...adminOpts }).catch(warnChannel("admin email")));
+  return false;
 }
 
-// False ⇒ the reporter could not be READ (the announcement stays owed). A
-// missing or deactivated reporter is a decision — nobody is told — and is true.
-async function notifyReporter(a: IssueReplyAnnouncement, sends: Array<Promise<unknown>>): Promise<boolean> {
-  const { issue, text } = a;
-  // The same read gives the deactivatedAt check, the email preferences and the
-  // language the reply is labelled in.
-  const read = await prisma.user
+type ReporterRow = {
+  deactivatedAt: Date | null;
+  email: string;
+  notificationEmail: string | null;
+  notifyOnIssue: boolean;
+  locale: string | null;
+};
+
+// Null ⇒ the reporter could not be READ (the announcement stays owed); `row`
+// null ⇒ no such account. The same read gives the deactivatedAt check, the
+// email preferences and the language the reply is labelled in.
+function readReporter(id: string): Promise<{ row: ReporterRow | null } | null> {
+  return prisma.user
     .findUnique({
-      where: { id: issue.reportedBy },
+      where: { id },
       select: { deactivatedAt: true, email: true, notificationEmail: true, notifyOnIssue: true, locale: true },
     })
     .then((row) => ({ row }))
-    .catch(() => null);
-  if (!read) return false;
-  const reporter = read.row;
-  if (!reporter || reporter.deactivatedAt != null) return true;
+    .catch((err: unknown) => {
+      warnChannel("reporter lookup")(err);
+      return null;
+    });
+}
 
+function notifyReporter(a: IssueReplyAnnouncement, reporter: ReporterRow, sends: Array<Promise<unknown>>): void {
+  const { issue, text } = a;
   const author = reporterFacingAuthor(a.authorDisplayName, reporter);
   const media = { tmdbId: issue.tmdbId, mediaType: issue.mediaType };
   sends.push(notifyUserIssueMessage(issue.reportedBy, issue.title, author, text, media).catch(warnChannel("reporter discord")));
@@ -158,5 +174,4 @@ async function notifyReporter(a: IssueReplyAnnouncement, sends: Array<Promise<un
       sends.push(notifyUserIssueMessageEmail({ toEmail, issueTitle: issue.title, ...media, authorName: author, body: text, locale: reporter.locale }).catch(warnChannel("reporter email")));
     }
   }
-  return true;
 }

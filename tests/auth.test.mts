@@ -1246,6 +1246,25 @@ test("plex multi-instance: when every server's member list fails to load the ref
   assert.ok(!users.some((u) => u.email === "member@example.com"));
 });
 
+test("plex sign-in: a server that can't be identified (/identity down) is a failed membership check, audited membership_check_failed — never invalid_credentials", async () => {
+  const ua = chromeUa("plex-identity-down");
+  seedTwoPlexInstances();
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") {
+      return jsonResponse({ id: 4848, email: "member@example.com", username: "Member", thumb: "" });
+    }
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const result = await authorizeWithPlex({ plexToken: "plex-tok-identity-down" }, makeReq(ua));
+  assert.equal(result, null, "fails closed: an unidentified server admits nobody");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0, "plex.tv is never asked for an unscoped list");
+  assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
 test("plex multi-instance: a blank-config default (token without URL) is skipped, not fatal — the named instance still admits", async () => {
   const ua = chromeUa("plex-multi-skip");
   // The pre-generalization "tab shows but every attempt refuses" deployment

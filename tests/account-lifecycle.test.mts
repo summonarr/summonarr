@@ -98,10 +98,21 @@ const baseTx = {
     ops.push({ op: "$executeRawUnsafe", args: { sql, params } });
     return 0;
   },
-  // $executeRaw is invoked as a TAGGED TEMPLATE — first arg is the strings
-  // array, the rest are the interpolated bind values.
-  $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    lastCas = { sql: strings.join(" $bind "), values };
+  // $executeRaw is invoked as a TAGGED TEMPLATE (strings array + bind values)
+  // or with ONE Prisma.Sql (guardrail 23a). The per-user 2FA lock is the
+  // latter and is recorded as its own op, never as a CAS.
+  $executeRaw: async (strings: TemplateStringsArray | { text: string; values: unknown[] }, ...values: unknown[]) => {
+    if (!Array.isArray(strings)) {
+      const q = strings as { text: string; values: unknown[] };
+      if (q.text.includes("pg_advisory_xact_lock")) {
+        ops.push({ op: "mfaLock", args: { values: q.values } });
+        return 0;
+      }
+      lastCas = { sql: q.text, values: q.values };
+      ops.push({ op: "$executeRaw", args: lastCas });
+      return casRows;
+    }
+    lastCas = { sql: (strings as TemplateStringsArray).join(" $bind "), values };
     ops.push({ op: "$executeRaw", args: lastCas });
     return casRows;
   },
@@ -211,7 +222,9 @@ const PURGE_OPS = [
   "user.findUnique",
   "account.deleteMany",
   "authSession.deleteMany",
-  // Two-factor credentials (guardrail 6d) — deleteAllMfaInTx's write set.
+  // Two-factor credentials (guardrail 6d) — deleteAllMfaInTx's write set, under
+  // the per-user 2FA lock every enrollment takes, so none can commit past it.
+  "mfaLock",
   "userTotp.deleteMany",
   "webAuthnCredential.deleteMany",
   "mfaRecoveryCode.deleteMany",
@@ -387,7 +400,7 @@ test("purge of a disabled account issues the full scrub set, in order", async ()
   await purgeUserDataInTx(purgeTx, ID, NOW);
   assert.deepEqual(opNames(), PURGE_OPS);
   // The Plex token cache has no user id column; its own tests pin its filter.
-  for (const op of PURGE_OPS.slice(1, 11).filter((name) => name !== "plexTokenCache.deleteMany")) {
+  for (const op of PURGE_OPS.slice(1, 12).filter((name) => name !== "plexTokenCache.deleteMany" && name !== "mfaLock")) {
     assert.deepEqual(opArgs(op), { where: { userId: ID } }, op);
   }
   // Scoped to THIS account: the ledger rows of everyone else stay.
