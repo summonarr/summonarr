@@ -106,6 +106,10 @@ const authSessionsById = new Map<string, { userId: string }>();
 function makeTx() {
   return {
     setting: {
+      findUnique: async (args: { where: { key: string } }) => {
+        const value = settings.get(args.where.key);
+        return value === undefined ? null : { key: args.where.key, value };
+      },
       upsert: async (args: UpsertArgs) => {
         upsertCalls.push(args);
         // create.value === update.value in this route; store either so a later
@@ -163,6 +167,12 @@ const fakePrisma = {
     findUnique: async (args: { where: { key: string } }) => {
       const value = settings.get(args.where.key);
       return value === undefined ? null : { key: args.where.key, value };
+    },
+    // The post-commit server Id stamp (media-server-identity.ts) writes on the
+    // top-level client.
+    upsert: async (args: UpsertArgs) => {
+      settings.set(args.where.key, args.create.value);
+      return { key: args.where.key, value: args.create.value };
     },
   },
   $transaction: async (arg: unknown, _opts?: { timeout?: number }) => {
@@ -775,6 +785,72 @@ test("machine-session: enabling alongside a non-empty allowlist in the SAME patc
   );
   assert.equal(res.status, 200);
   assert.equal(settings.get("enableMachineSession"), "true");
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// PATCH — the default Jellyfin server re-addressed (guardrail 34e). Identities
+// first seen on the old server keep ITS server Id: the move retires that Id for
+// sign-in and drops the stamp, then the new address is stamped after the commit
+// — the /api/admin/media-instances rule for named slugs, applied to the default.
+// ════════════════════════════════════════════════════════════════════════════
+
+const NEW_JELLYFIN_SERVER_ID = "0123456789abcdef0123456789abcdef";
+
+async function patchDefaultJellyfinUrl(url: string) {
+  // Each case writes the same key; the cooldown it arms is released after, so
+  // the Jellyfin probe tests below still reach their probe.
+  const { processSingleton } = await import("../src/lib/process-singleton.ts");
+  const cooldowns = processSingleton("settings:lastKeyWriteAt", () => new Map<string, number>());
+  cooldowns.delete("jellyfinUrl");
+  const host = new URL(url).hostname;
+  respond = (u) => {
+    if (u.hostname === host && u.pathname === "/Library/MediaFolders") return okJson({ Items: [{ Id: "lib-1", Name: "Movies", CollectionType: "movies" }] });
+    if (u.hostname === host && u.pathname === "/System/Info/Public") return okJson({ Id: NEW_JELLYFIN_SERVER_ID });
+    throw new Error(`unexpected fetch ${u}`);
+  };
+  const admin = await mintSession("ADMIN");
+  try {
+    return await PATCH(patchReq(JSON.stringify({ jellyfinUrl: url, jellyfinApiKey: "working-key" }), admin.header), undefined);
+  } finally {
+    cooldowns.delete("jellyfinUrl");
+  }
+}
+
+test("PATCH: moving the default Jellyfin URL to another server retires the old server Id, drops its stamp in the save's transaction, and stamps the new server", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  settings.set("jellyfinServerId", "old-server-id");
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.5:8096");
+  assert.equal(res.status, 200);
+  const retired = JSON.parse(settings.get("jellyfinRetiredServers:") ?? "null") as Array<{ serverId: string | null }> | null;
+  assert.deepEqual(retired?.map((r) => r.serverId), ["old-server-id"], "the old server's Id is on the default slug's retired list");
+  assert.ok(upsertFor("jellyfinRetiredServers:").length === 1, "recorded inside the save's transaction");
+  assert.ok(deleteManyCalls.some((c) => c.where.key === "jellyfinServerId"), "the old stamp is deleted in the transaction");
+  assert.ok(fetchCalls.some((c) => c.url.hostname === "10.0.0.5" && c.url.pathname === "/System/Info/Public"), "the new address is identified after the commit");
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID, "the new server's Id is stamped");
+  assert.equal(settings.get("jellyfinUrl"), "http://10.0.0.5:8096");
+});
+
+test("PATCH: an edit of the default Jellyfin URL that stays on the same server retires nothing and keeps the stamp", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.6:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  settings.set("jellyfinServerId", "same-server-id");
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.6:8096/");
+  assert.equal(res.status, 200);
+  assert.equal(upsertFor("jellyfinUrl").length, 1, "the edit itself is saved");
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined, "no retirement recorded");
+  assert.equal(deleteManyCalls.length, 0, "the stamp is kept");
+  assert.equal(settings.get("jellyfinServerId"), "same-server-id");
+  assert.ok(!fetchCalls.some((c) => c.url.pathname === "/System/Info/Public"), "no re-stamp");
+});
+
+test("PATCH: a first default Jellyfin URL retires nothing and stamps the server", async () => {
+  settings.set("jellyfinApiKey", "working-key");
+  const res = await patchDefaultJellyfinUrl("http://10.0.0.7:8096");
+  assert.equal(res.status, 200);
+  assert.equal(settings.get("jellyfinRetiredServers:"), undefined, "nothing was retired");
+  assert.equal(deleteManyCalls.length, 0);
+  assert.equal(settings.get("jellyfinServerId"), NEW_JELLYFIN_SERVER_ID);
 });
 
 // ════════════════════════════════════════════════════════════════════════════

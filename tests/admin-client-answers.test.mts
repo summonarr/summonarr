@@ -41,12 +41,19 @@ test("fix-match: adding the wrong title as a request reads alreadyAvailable as i
   for (const l of LOCALES) assert.ok(catalog(l, "adminQueue")["adminQueue.fixMatch.alreadyInLibrary"], l);
 });
 
-test("cache panel: the TMDB refetch is a polled background job; no answer is not a failure", () => {
+test("cache panel: every source's refetch is a polled background job; no answer is not a failure", () => {
   const src = read("src/components/settings/forms/cache-management-panel.tsx");
   const tmdb = between(src, 'id: "tmdb"', "},");
   assert.match(tmdb, /warmUrl: "\/api\/admin\/library-warm",\s*background: true,/);
-  // The synchronous warms stay synchronous: their routes take no `async`.
-  for (const id of ["mdblist", "omdb"]) assert.doesNotMatch(between(src, `id: "${id}"`, "},"), /background/);
+  // The ratings warms walk every cached title too, past a proxy's hold: their
+  // routes take `async` (guardrail 37a), and MDBList keeps its force flag.
+  assert.match(between(src, 'id: "mdblist"', "\n  },"), /warmUrl: "\/api\/admin\/mdblist-warm",\s*warmBody: \{ force: true \},\s*background: true,/);
+  assert.match(between(src, 'id: "omdb"', "\n  },"), /warmUrl: "\/api\/admin\/omdb-warm",\s*background: true,/);
+  for (const route of ["mdblist-warm", "omdb-warm"]) {
+    const r = read(`src/app/api/admin/${route}/route.ts`);
+    assert.match(r, /export const GET = withAdmin\(async \(req, _ctx, session\) =>\s*libraryJobResponse\(/);
+    assert.match(r, /if \(wantsBackgroundRun\(body\)\) return startLibraryJob\(session\.user\.id, /);
+  }
 
   const fn = between(src, "async function warmSource(", "\n}\n");
   assert.match(fn, /if \(source\.background\) \{[\s\S]*runReplaceFileJob\(fetch, withBasePath\(source\.warmUrl\)/);
@@ -59,6 +66,17 @@ test("cache panel: the TMDB refetch is a polled background job; no answer is not
     const c = catalog(l, "settingsForms");
     assert.ok(c["settings.form.cache.noAnswer"] && c["settings.form.cache.noAnswerLower"], l);
   }
+});
+
+test("ratings warm button: both warms are polled background jobs; no answer is not a failure", () => {
+  const src = read("src/components/settings/forms/ratings-warm-button.tsx");
+  const fn = between(src, "async function runWarm(", "\n  }\n");
+  assert.match(fn, /runReplaceFileJob\(fetch, withBasePath\(url\), body,/);
+  assert.match(fn, /isAlive: \(\) => !signal\.aborted,/);
+  assert.match(fn, /job\("\/api\/admin\/omdb-warm", \{\}\), job\("\/api\/admin\/mdblist-warm", \{ force \}\)/);
+  assert.doesNotMatch(src, /fetchJson\(/, "no synchronous warm call left");
+  const line = between(src, "function sourceLine(", "\n  }\n");
+  assert.match(line, /if \(isNoAnswer\(answer\)\) return \{ text: t\("settings\.form\.cache\.noAnswer"\), kind: "pending" \};/);
 });
 
 test("webhook secret: a save clears the field only when it still holds the saved value", () => {

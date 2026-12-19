@@ -209,8 +209,9 @@ function indexBy<T>(items: readonly T[], keysOf: (item: T) => string[]): Map<str
 
 export interface AccountMediaIdentity {
   // Every MediaServerUser row the account owns under linkedIdentityBranches —
-  // exactly the set resolveLinkedMediaServerUserIds returns, plus each row's source.
-  linked: { id: string; source: string }[];
+  // exactly the set resolveLinkedMediaServerUserIds returns, plus each row's
+  // source and the server instance it belongs to (guardrail 35).
+  linked: { id: string; source: string; serverInstance: string }[];
   // Media servers the account holds a provider SUBJECT for (User.plexUserId /
   // jellyfinUserId) that an admin has not pinned to a different account. A
   // subject makes the account's watches observable before any MediaServerUser row
@@ -249,7 +250,7 @@ export async function resolveAccountMediaIdentities(
   }
   const rows = await prisma.mediaServerUser.findMany({
     where: { OR: where },
-    select: { id: true, source: true, sourceUserId: true, userId: true, manualUserLink: true },
+    select: { id: true, source: true, serverInstance: true, sourceUserId: true, userId: true, manualUserLink: true },
   });
 
   const rowsByKey = indexBy(rows, rowKeys);
@@ -257,7 +258,11 @@ export async function resolveAccountMediaIdentities(
     // Rows in their read order, each once (a row can meet two of one account's branches).
     const matched = new Set<number>();
     for (const b of branchesByUser.get(u.id)!) for (const i of rowsByKey.get(branchKey(b)) ?? []) matched.add(i);
-    const linked = [...matched].sort((a, b) => a - b).map((i) => ({ id: rows[i].id, source: rows[i].source }));
+    const linked = [...matched].sort((a, b) => a - b).map((i) => ({
+      id: rows[i].id,
+      source: rows[i].source,
+      serverInstance: rows[i].serverInstance,
+    }));
     const subjects: ("plex" | "jellyfin")[] = [];
     const subjectPairs: ["plex" | "jellyfin", string | null][] = [
       ["plex", u.plexUserId],

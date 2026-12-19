@@ -592,6 +592,84 @@ test("library-warm { async: true } answers 202 { job } at once, and the poll ret
   assert.notEqual(sync.status, 202);
 });
 
+// ── the ratings warms as background jobs (Cache Management's Refetch) ────────
+
+// A warm of every cached title outlasts a reverse proxy's hold too, so the
+// MDBList and OMDB warms take the same `{ async: true }` job mode (guardrail
+// 37a), polled with GET ?job= on the same route.
+const RATING_WARM_GETS: Record<string, (req: InstanceType<typeof NextRequest>, ctx: undefined) => Promise<Response>> = {
+  "mdblist-warm": mdblistWarm.GET,
+  "omdb-warm": omdbWarm.GET,
+};
+
+async function pollToEnd(w: WarmRoute, token: string, job: string): Promise<Response> {
+  const poll = () => inScope(() => RATING_WARM_GETS[w.name](
+    new NextRequest(`http://localhost:3000${w.path}?job=${job}`, { method: "GET", headers: { cookie: `${COOKIE}=${token}` } }),
+    undefined,
+  ));
+  let res = await poll();
+  // A bounded wait on the job's own state, never a fixed sleep.
+  for (let i = 0; i < 500 && res.status === 202; i++) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    res = await poll();
+  }
+  return res;
+}
+
+for (const name of Object.keys(RATING_WARM_GETS)) {
+  test(`${name} { async: true } answers 202 { job } at once, and the poll returns the warm's own answer`, async () => {
+    const w = WARMS.find((x) => x.name === name)!;
+    const t = await mintSession();
+    const start = await callWarm(w, t, JSON.stringify({ async: true }));
+    assert.equal(start.status, 202);
+    const { job } = await start.json() as { job: string };
+    assert.match(job, /^[0-9a-f]{32}$/);
+    const res = await pollToEnd(w, t, job);
+    assert.equal(res.status, 200, "the warm's own answer");
+    assert.equal(opsOf("auditLog.create").length, 1, "the background warm is audited like a synchronous one");
+    assert.ok(pgLockCalls.some((c) => c.op === "try" && c.lockId === w.lockId), "it still takes its cron twin's lock");
+  });
+
+  test(`${name}: with no async flag the answer is the synchronous one, unchanged (cron and native callers)`, async () => {
+    const w = WARMS.find((x) => x.name === name)!;
+    const t = await mintSession();
+    for (const body of [undefined, "{}", JSON.stringify({ async: false }), JSON.stringify({ async: "true" })]) {
+      ops = [];
+      settings.clear();
+      const res = await callWarm(w, t, body);
+      assert.equal(res.status, 200, `body ${String(body)} runs synchronously`);
+      assert.equal(opsOf("auditLog.create").length, 1, "the warm ran before the answer");
+    }
+  });
+
+  test(`${name}: a background warm's answer is its starter's only`, async () => {
+    const w = WARMS.find((x) => x.name === name)!;
+    const t = await mintSession();
+    const start = await callWarm(w, t, JSON.stringify({ async: true }));
+    const { job } = await start.json() as { job: string };
+    await pollToEnd(w, t, job);
+    const other = await mintSession();
+    const res = await inScope(() => RATING_WARM_GETS[name](
+      new NextRequest(`http://localhost:3000${w.path}?job=${job}`, { method: "GET", headers: { cookie: `${COOKIE}=${other}` } }),
+      undefined,
+    ));
+    assert.equal(res.status, 404);
+  });
+}
+
+test("mdblist { async: true, force: true } keeps force in the background run: the CAS is skipped, the slot still stamped", async () => {
+  const w = WARMS.find((x) => x.name === "mdblist-warm")!;
+  const t = await mintSession();
+  casClaims = 0; // a CAS would refuse — force must not take it
+  const start = await callWarm(w, t, JSON.stringify({ async: true, force: true }));
+  assert.equal(start.status, 202);
+  const { job } = await start.json() as { job: string };
+  const res = await pollToEnd(w, t, job);
+  assert.equal(res.status, 200, "force bypasses the cooldown in the job too");
+  assert.equal(opsOf("$executeRaw").length, 0, "no CAS on a forced run");
+  assert.ok(settings.has(w.cooldownKey), "the slot is still stamped");
+});
+
 // ── backfill-playtime: dry run by default ────────────────────────────────────
 
 test("backfill defaults to a DRY RUN and writes nothing", async () => {

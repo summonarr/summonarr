@@ -4,8 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { CheckCircle, Loader2, RefreshCw } from "@/components/icons";
 import { withBasePath } from "@/lib/base-path";
-import { fetchJson, jsonInit, LONG_RUN_TIMEOUT_MS, type FetchJsonResult } from "@/lib/client/fetch-json";
-import { v, type Infer } from "@/lib/validate";
+import { isNoAnswer, jobAnswerError } from "@/lib/client/library-sync";
+import { runReplaceFileJob, type ReplaceJobAnswer } from "@/lib/client/replace-file-job";
+import { check, v } from "@/lib/validate";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { useT } from "@/components/i18n/i18n-provider";
 
@@ -17,13 +18,19 @@ const WarmAnswer = v.object({
   error: v.optional(v.nullable(v.string())),
 });
 
-// Both warms walk every cached title against an upstream API: no client
-// timeout of our own (a slow success must not read as a failure).
-const WARM_TIMEOUT_MS = LONG_RUN_TIMEOUT_MS;
+// Both warms walk every cached title against an upstream API, past a reverse
+// proxy's hold, so each runs as a background job polled every 3 s for up to
+// 30 minutes (guardrail 37a); running out, or a proxy's own 5xx, is "no
+// answer" — the warm may still be running — never a failure.
+const WARM_POLL_MS = 3_000;
+const WARM_MAX_POLLS = 600;
+
+type SourceLine = { text: string; kind: "ok" | "pending" | "error" };
 
 export function RatingsWarmButton() {
   const t = useT();
-  const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
+  // "pending": no answer came from at least one warm (and neither failed).
+  const [status, setStatus] = useState<"idle" | "loading" | "done" | "pending" | "error">("idle");
   const [results, setResults] = useState<{ omdb?: string; mdblist?: string } | null>(null);
   // Unmount aborts both requests; a second click while they run does nothing.
   const action = useAsyncAction();
@@ -35,22 +42,23 @@ export function RatingsWarmButton() {
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (resetTimer.current) clearTimeout(resetTimer.current); }, []);
 
-  // One source's line: its own error, or its counts. A network failure, or a
-  // reply that isn't JSON (e.g. a reverse proxy's timeout page on a long warm),
-  // is an error for THAT source only — the other source's real outcome is
-  // still shown.
-  function sourceLine(res: FetchJsonResult<Infer<typeof WarmAnswer>>): { text: string; ok: boolean } {
-    if (!res.ok) {
-      if (res.kind === "http") return { text: res.error || t("settings.form.common.requestFailedHttp", { status: res.status }), ok: false };
-      return { text: t("settings.form.common.requestFailed"), ok: false };
-    }
-    const data = res.data;
-    if (data.error) return { text: data.error, ok: false };
+  // One source's line: its own error, its counts, or "no answer yet". A start
+  // request that got no answer, or a reply that isn't the route's own (e.g. a
+  // reverse proxy's error page), is about THAT source only — the other
+  // source's real outcome is still shown.
+  function sourceLine(answer: ReplaceJobAnswer | "unreached"): SourceLine {
+    if (answer === "unreached") return { text: t("settings.form.common.requestFailed"), kind: "error" };
+    if (isNoAnswer(answer)) return { text: t("settings.form.cache.noAnswer"), kind: "pending" };
+    const error = jobAnswerError(answer);
+    if (error) return { text: error, kind: "error" };
+    if (answer.status < 200 || answer.status >= 300) return { text: t("settings.form.common.requestFailedHttp", { status: answer.status }), kind: "error" };
+    const read = check(WarmAnswer, answer.data);
+    const data = read.ok ? read.value : {};
     return {
       text: (data.purged ?? 0) > 0
         ? t("settings.form.ratingsWarm.summaryPurged", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0, purged: data.purged ?? 0 })
         : t("settings.form.ratingsWarm.summary", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0 }),
-      ok: true,
+      kind: "ok",
     };
   }
 
@@ -59,17 +67,25 @@ export function RatingsWarmButton() {
     setStatus("loading");
     setResults(null);
     // Both at once, each with its own outcome: one source's failure must not
-    // blank the other source's result (fetchJson never throws).
-    const answers = await action.run("warm", (signal) => Promise.all([
-      fetchJson(withBasePath("/api/admin/omdb-warm"), { init: { method: "POST" }, schema: WarmAnswer, signal, timeoutMs: WARM_TIMEOUT_MS }),
-      fetchJson(withBasePath("/api/admin/mdblist-warm"), { init: jsonInit("POST", { force }), schema: WarmAnswer, signal, timeoutMs: WARM_TIMEOUT_MS }),
-    ]), { ifBusy: "skip" });
-    if (!answers) return;
-    const [omdb, mdblist] = answers.map(sourceLine);
-    const allOk = omdb.ok && mdblist.ok;
-    setStatus(allOk ? "done" : "error");
+    // blank the other source's result. Leaving the page stops the polls (the
+    // warms themselves go on).
+    const answers = await action.run("warm", (signal) => {
+      const job = (url: string, body: Record<string, unknown>) =>
+        runReplaceFileJob(fetch, withBasePath(url), body, {
+          intervalMs: WARM_POLL_MS,
+          maxPolls: WARM_MAX_POLLS,
+          isAlive: () => !signal.aborted,
+        }).catch(() => "unreached" as const);
+      return Promise.all([job("/api/admin/omdb-warm", {}), job("/api/admin/mdblist-warm", { force })]);
+    }, { ifBusy: "skip" });
+    // Unmounted (or superseded) mid-poll: nobody is left to tell.
+    if (!answers || answers[0] === null || answers[1] === null) return;
+    const [omdb, mdblist] = [sourceLine(answers[0]), sourceLine(answers[1])];
+    const lines = [omdb, mdblist];
+    const next = lines.some((l) => l.kind === "error") ? "error" : lines.some((l) => l.kind === "pending") ? "pending" : "done";
+    setStatus(next);
     setResults({ omdb: omdb.text, mdblist: mdblist.text });
-    if (allOk) resetTimer.current = setTimeout(() => { setStatus("idle"); setResults(null); }, 10000);
+    if (next === "done") resetTimer.current = setTimeout(() => { setStatus("idle"); setResults(null); }, 10000);
   }
 
   return (

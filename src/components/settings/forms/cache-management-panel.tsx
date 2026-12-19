@@ -32,8 +32,8 @@ interface CacheSourceDef {
   // delete its saved "not found" markers first, so those titles are retried.
   warmBody?: Record<string, unknown>;
   // The warm route takes `{ async: true }` and answers a job polled with
-  // GET ?job= (guardrail 37a). Only the TMDB library warm does today; the
-  // MDBList and OMDB warms still answer synchronously.
+  // GET ?job= (guardrail 37a). Every source's warm does: each walks the whole
+  // library, past a reverse proxy's hold.
   background?: boolean;
 }
 
@@ -51,12 +51,14 @@ const CACHE_SOURCES: CacheSourceDef[] = [
     descriptionKey: "settings.form.cache.desc.mdblist",
     warmUrl: "/api/admin/mdblist-warm",
     warmBody: { force: true },
+    background: true,
   },
   {
     id: "omdb",
     label: "OMDB",
     descriptionKey: "settings.form.cache.desc.omdb",
     warmUrl: "/api/admin/omdb-warm",
+    background: true,
   },
 ];
 

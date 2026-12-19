@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { readJsonCapped } from "@/lib/body-size";
 import { withAdmin, type SummonarrSession } from "@/lib/api-auth";
 import { invalidateSessionDurationsCache } from "@/lib/auth";
-import { prisma } from "@/lib/prisma";
+import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import { arrErrorMessage, testRadarrConnection, testSonarrConnection } from "@/lib/arr";
 import { getJellyfinMediaFolders } from "@/lib/jellyfin";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
@@ -31,7 +31,10 @@ import { storedKeyWouldMoveServers, storedRelayKeyWouldMoveServers, storedSecret
 import { getPlexMachineId, getPlexResources } from "@/lib/plex";
 import { parsePlexResources } from "@/lib/plex-resources";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
-import { DEFAULT_MEDIA_INSTANCE } from "@/lib/media-instances";
+import { DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey } from "@/lib/media-instances";
+import { sameServerUrl } from "@/lib/server-url";
+import { recordJellyfinServerRetiredInTx } from "@/lib/jellyfin-identity";
+import { stampMediaServerIdentities } from "@/lib/media-server-identity";
 import {
   DISCORD_SNOWFLAKE_RE,
   MASKED_VALUE,
@@ -331,13 +334,34 @@ async function runProbes(
   return { testResults, failed };
 }
 
-/** The settings rows, the tracking stamps and the audit row, in one transaction. */
+// The default Jellyfin server's address moved (or was cleared): the server it
+// pointed at is retired for sign-in (guardrail 34e — identities first seen
+// there keep ITS server Id), and its stamped Id goes so the new address is read
+// afresh. The /api/admin/media-instances rule for a named slug, applied to the
+// default one, whose URL is saved here. The stored URL is re-read inside the
+// transaction, one query at a time (23c). True when the new address needs its
+// Id stamped after the commit.
+async function retireMovedDefaultJellyfinInTx(tx: PrismaTxClient, nextUrl: string | undefined): Promise<boolean> {
+  if (nextUrl === undefined) return false;
+  const storedUrl = (await tx.setting.findUnique({ where: { key: "jellyfinUrl" }, select: { value: true } }))?.value ?? "";
+  const moved = storedUrl !== "" && !sameServerUrl(storedUrl, nextUrl);
+  if (moved) {
+    await recordJellyfinServerRetiredInTx(tx, DEFAULT_MEDIA_INSTANCE);
+    await tx.setting.deleteMany({ where: { key: jellyfinSettingKey(DEFAULT_MEDIA_INSTANCE, "ServerId") } });
+  }
+  return nextUrl !== "" && (storedUrl === "" || moved);
+}
+
+/**
+ * The settings rows, the tracking stamps and the audit row, in one transaction.
+ * Answers whether the default Jellyfin server needs its Id stamped now.
+ */
 async function persistSettings(
   entries: ReadonlyArray<[SettingKey, string]>,
   stored: ReadonlyMap<string, string>,
   session: SummonarrSession,
   req: NextRequest,
-): Promise<void> {
+): Promise<{ jellyfinRestamp: boolean }> {
   const changedKeys = entries.map(([k]) => k);
   const oldValues: Record<string, string> = {};
   for (const key of changedKeys) {
@@ -351,7 +375,10 @@ async function persistSettings(
   // never-watched verdict trusts recording only from the moment a switch last
   // came back on (guardrail 14d). Stamped in the same transaction as the flip.
   const stampEntries = trackingStampsFor(entries, stored, new Date());
-  await prisma.$transaction(async (tx) => {
+  const nextJellyfinUrl = entries.find(([key]) => key === "jellyfinUrl")?.[1];
+  return prisma.$transaction(async (tx) => {
+    // Before the URL row is written: the retirement compares the stored URL.
+    const jellyfinRestamp = await retireMovedDefaultJellyfinInTx(tx, nextJellyfinUrl);
     // Sequential, not Promise.all: an interactive tx runs on one pinned
     // connection (guardrail 23c). Entries are bounded by the registry.
     for (const [key, value] of entries) {
@@ -375,6 +402,7 @@ async function persistSettings(
       userAgent: req.headers.get("user-agent")?.slice(0, 512) ?? null,
       provider: session.user.provider ?? null,
     });
+    return { jellyfinRestamp };
   });
 }
 
@@ -595,14 +623,21 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
     return NextResponse.json({ ok: true, ...testResults, ...extra });
   }
 
+  let persisted: { jellyfinRestamp: boolean };
   try {
-    await persistSettings(entries, stored, session, req);
+    persisted = await persistSettings(entries, stored, session, req);
   } catch (err) {
     releaseCooldown();
     console.error("[audit] Settings transaction failed:", err);
     return NextResponse.json({ error: t("apiAdmin.settings.auditFailed") }, { status: 500 });
   }
   invalidateCaches(changedKeys);
+  // A re-addressed default Jellyfin server's Id is read now rather than at the
+  // next library sync: until it is known, identities from its previous server
+  // are refused (34e). Best-effort and never throws.
+  if (persisted.jellyfinRestamp) {
+    await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [{ slug: DEFAULT_MEDIA_INSTANCE }] });
+  }
   // Only on a real CHANGE to the registration inputs: the Discord form posts
   // every field on every save, and a presence gate fired this bulk-overwrite PUT
   // on a Channels/Roles-tab save that touched neither.

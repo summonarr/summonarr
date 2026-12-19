@@ -44,7 +44,7 @@ import {
 //   1 MediaRequest read (the fulfilled requests in the window) + 1 approval
 //   lookup per APPROVAL_TITLE_CHUNK titles among them with no approval of their own
 //   2 identity reads (resolveAccountMediaIdentities — the shared linkage rule)
-//   ≤2 point reads for when each tracked source's history begins
+//   1 grouped read for when each tracked server's history begins
 //   1 play aggregate + 1 episode-count aggregate per REQUEST_CHUNK requests
 //   other viewers (unless turned off): 1 audience aggregate per REQUEST_CHUNK
 //   requests that are scored and short of full credit + 2 owner reads
@@ -170,17 +170,29 @@ function chunk<T>(items: T[], size: number): T[][] {
 }
 
 // Which identity the grader sees for an account. Sources come from the linked
-// rows AND the provider subjects; only currently-tracked sources count, and
-// coverage starts when recording began on the LATEST of them (its first play, or
-// a later tracking switch-on — loadHistoryStart) — a request fulfilled
-// before every server the user watches on was being recorded may have been
-// watched where nothing was looking, so it stays unscored. A tracked source with
-// no history at all doesn't hold coverage back: nobody has watched anything
-// there yet.
+// rows AND the provider subjects; only currently-tracked sources count.
+// Coverage starts when recording began on the LATEST of the user's servers
+// (loadHistoryStart: a server's first play, or a later tracking switch-on) — a
+// request fulfilled before every server the user watches on was being recorded
+// may have been watched where nothing was looking, so it stays unscored.
+//
+// Per SERVER, not per source: a user whose only Plex login is on a server
+// registered last week must not borrow another Plex server's year-old first
+// play. And the LATEST server, even within one source: with logins on an old
+// and a new Plex server, a request from before the new one was registered may
+// have been watched on it (the server can predate its registration here), so
+// taking the earliest would score that watch as missing. The cost is only that
+// such a request goes unscored.
+//
+// A source the user is known on only by a provider subject (no row on any of
+// its servers yet — the Plex row is created at the first recorded play), or
+// whose servers of theirs have no recorded play at all, falls back to that
+// source's earliest start. A source with no history anywhere doesn't hold
+// coverage back: nobody has watched anything there yet.
 function identityFor(
   identity: AccountMediaIdentity | undefined,
   trackedSources: MediaSource[],
-  historyStart: Map<MediaSource, Date | null>,
+  historyStart: HistoryStart,
 ): WatchGradeIdentity {
   if (!identity || (identity.linked.length === 0 && identity.subjects.length === 0)) {
     return { kind: "unlinked" };
@@ -188,12 +200,16 @@ function identityFor(
   const sources = new Set<string>([...identity.linked.map((l) => l.source), ...identity.subjects]);
   const inUse = trackedSources.filter((s) => sources.has(s));
   if (inUse.length === 0) return { kind: "untracked" };
-  let coverageStart: Date | null = null;
+  const starts: (Date | null)[] = [];
   for (const source of inUse) {
-    const start = historyStart.get(source) ?? null;
-    if (start && (!coverageStart || start > coverageStart)) coverageStart = start;
+    const serverStarts = identity.linked
+      .filter((l) => l.source === source)
+      .map((l) => historyStart.byServer.get(serverKey(source, l.serverInstance)) ?? null)
+      .filter((d): d is Date => d !== null);
+    if (serverStarts.length > 0) starts.push(...serverStarts);
+    else starts.push(historyStart.bySource.get(source) ?? null);
   }
-  return { kind: "tracked", coverageStart };
+  return { kind: "tracked", coverageStart: latestDate(...starts) };
 }
 
 interface PlayUnitRow {
@@ -351,24 +367,33 @@ async function loadLibraryEpisodes(tmdbIds: number[]): Promise<Map<number, Map<n
   return out;
 }
 
-// When recording of each source can be trusted from: the later of its earliest
+interface HistoryStart {
+  // Per (source, server instance), keyed by serverKey.
+  byServer: Map<string, Date>;
+  // Per source: its earliest server's start.
+  bySource: Map<MediaSource, Date | null>;
+}
+
+function serverKey(source: string, serverInstance: string): string {
+  return `${source}\u0000${serverInstance}`;
+}
+
+// When recording of each server can be trusted from: the later of its earliest
 // recorded play and the last time tracking (globally, or for that source) was
-// switched back on — the same clamp never-watched's coverage applies (14d). A
-// play while a switch was off was never recorded, so a request fulfilled in a
-// tracking gap must stay unscored rather than read as unwatched. A source with
-// no recorded play stays null (nobody has watched anything there yet).
-async function loadHistoryStart(sources: MediaSource[]): Promise<Map<MediaSource, Date | null>> {
-  if (sources.length === 0) return new Map();
+// switched back on — the same clamp never-watched's per-server coverage applies
+// (14d). A play while a switch was off was never recorded, so a request
+// fulfilled in a tracking gap must stay unscored rather than read as unwatched.
+// A server with no recorded play has no entry; a source with none stays null
+// (nobody has watched anything there yet). One grouped read for every server.
+async function loadHistoryStart(sources: MediaSource[]): Promise<HistoryStart> {
+  const out: HistoryStart = { byServer: new Map(), bySource: new Map() };
+  if (sources.length === 0) return out;
   const [starts, stampRows] = await Promise.all([
-    Promise.all(
-      sources.map((source) =>
-        prisma.playHistory.findFirst({
-          where: { source },
-          orderBy: { startedAt: "asc" },
-          select: { startedAt: true },
-        }),
-      ),
-    ),
+    prisma.playHistory.groupBy({
+      by: ["source", "serverInstance"],
+      where: { source: { in: sources } },
+      _min: { startedAt: true },
+    }),
     prisma.setting.findMany({
       where: { key: { in: Object.values(TRACKING_STAMP_KEYS) } },
       select: { key: true, value: true },
@@ -381,12 +406,17 @@ async function loadHistoryStart(sources: MediaSource[]): Promise<Map<MediaSource
     plex: stamp(TRACKING_STAMP_KEYS.playHistoryPlexEnabled),
     jellyfin: stamp(TRACKING_STAMP_KEYS.playHistoryJellyfinEnabled),
   };
-  return new Map(
-    sources.map((source, i) => {
-      const first = starts[i]?.startedAt ?? null;
-      return [source, first ? latestDate(first, globalSince, sourceSince[source]) : null];
-    }),
-  );
+  for (const source of sources) out.bySource.set(source, null);
+  for (const row of starts) {
+    const source = row.source as MediaSource;
+    const first = row._min.startedAt ?? null;
+    if (!first || !out.bySource.has(source)) continue;
+    const start = latestDate(first, globalSince, sourceSince[source])!;
+    out.byServer.set(serverKey(source, row.serverInstance), start);
+    const prior = out.bySource.get(source) ?? null;
+    if (!prior || start < prior) out.bySource.set(source, start);
+  }
+  return out;
 }
 
 export interface WatchGradeComputation {
