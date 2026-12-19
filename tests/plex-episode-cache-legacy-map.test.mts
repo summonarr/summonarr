@@ -23,7 +23,9 @@ test("the tv-episodes route builds its whole-table show map with legacy shows re
 test("the Plex resync's episode walk reuses its legacy-resolved map, and recentOnly merges instead of rewriting", () => {
   const plex = read("src/app/api/sync/plex/route.ts");
   assert.match(plex, /mergeResolvedLegacyItems\(resolvedTv\.items, tvIds, ratingKeyToTmdb\)/);
-  assert.match(plex, /walkPlexEpisodes\(server, fetched\.sections, async \(\) => fetched\.ratingKeyToTmdb/);
+  // The walk's map is that map minus the titles the ratingKey dedupe took off a key.
+  assert.match(plex, /showKeys: withoutLostShowKeys\(fetched\.ratingKeyToTmdb, /);
+  assert.match(plex, /walkPlexEpisodes\(server, fetched\.sections, async \(\) => showKeys, signal/);
   assert.match(plex, /recentOnly \? mergeRecentEpisodesForSource\("plex", episodes\) : replaceEpisodeCacheForSource\("plex", episodes\)/);
   assert.doesNotMatch(plex, /recentOnly \? undefined : ratingKeyToTmdb/);
 });

@@ -51,6 +51,7 @@ type UserRow = {
   role: string;
   jellyfinUserId: string | null;
   jellyfinInstance: string | null;
+  createdAt?: Date;
 };
 type MsuRow = { source: string; serverInstance: string; sourceUserId: string; active: boolean; createdAt: Date };
 type AuditRow = { action: string; provider: string | null; details: string | null };
@@ -269,4 +270,69 @@ test("first-seen create (34e): with no MediaServerUser evidence the sign-in serv
   assert.equal(users[0].jellyfinUserId, "jf-no-evidence");
   assert.equal(users[0].jellyfinInstance, "remote");
   assert.equal(users[0].email, "jellyfin-jf-no-evidence@jellyfin.local");
+});
+
+// ── A slug later reused by a DIFFERENT server (guardrail 34e) ───────────────
+// De-registering "remote" (or pointing it at another address) records the
+// server Id it had (jellyfinRetiredServers:<slug>). An identity whose trace on
+// the slug predates that belongs to the retired server: it signs in through the
+// slug only while the slug's stamped Id is that same one.
+const RETIRED_AT = "2026-06-01T00:00:00.000Z";
+function retire(slug: string, serverId: string | null): void {
+  settings.set(`jellyfinRetiredServers:${slug}`, JSON.stringify([{ serverId, at: RETIRED_AT }]));
+}
+function boundAdmin(): void {
+  users.push({
+    id: "admin-1", email: "admin@example.com", name: "Admin", role: "ADMIN",
+    jellyfinUserId: "jf-admin", jellyfinInstance: "remote", createdAt: new Date("2026-02-01T00:00:00Z"),
+  });
+  // The old server reported the admin long ago; the row is reused (same
+  // unique key) when the new server's sync lists the minted twin.
+  msu("remote", "jf-admin", "2026-02-01T00:00:00Z");
+}
+
+test("reused slug (34e): a different server under the slug cannot sign in as an account bound to the old one", async () => {
+  boundAdmin();
+  retire("remote", "server-a");
+  settings.set("jellyfinRemoteServerId", "server-b");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Twin", "remote")), "instance_mismatch");
+  assert.ok(warns.some((w) => w.startsWith("[auth]") && w.includes("before it was removed or re-addressed")));
+});
+
+test("reused slug (34e): re-adding the SAME server lets the bound account back in once its Id is stamped; before that it is refused", async () => {
+  boundAdmin();
+  retire("remote", "server-a");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch", "unknown current Id fails closed");
+  settings.set("jellyfinRemoteServerId", "server-a");
+  const ok = await findOrCreateJellyfinUser("jf-admin", "Admin", "remote");
+  assert.equal(refusalReason(ok), null);
+  assert.equal((ok as { id: string }).id, "admin-1");
+});
+
+test("reused slug (34e): the old server's evidence alone blocks a new account on a different server; a user first seen after the change is created", async () => {
+  retire("remote", "server-a");
+  settings.set("jellyfinRemoteServerId", "server-b");
+  msu("remote", "jf-old-member", "2026-03-01T00:00:00Z", false);
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-old-member", "Twin", "remote")), "instance_mismatch");
+  assert.equal(userCreates, 0);
+
+  msu("remote", "jf-new-member", "2026-07-01T00:00:00Z");
+  const created = await findOrCreateJellyfinUser("jf-new-member", "New", "remote");
+  assert.equal(refusalReason(created), null, "the new server's own users are unaffected");
+  assert.equal(userCreates, 1);
+});
+
+test("reused slug (34e): a retired server whose Id was never stamped can't be vouched for, and an unreadable record fails closed", async () => {
+  boundAdmin();
+  settings.set("jellyfinRemoteServerId", "server-a");
+  retire("remote", null);
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
+  settings.set("jellyfinRetiredServers:remote", "{not json");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
+});
+
+test("reused slug (34e): a slug with no retirement on record is judged exactly as before", async () => {
+  boundAdmin();
+  settings.set("jellyfinRemoteServerId", "server-b");
+  assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), null);
 });

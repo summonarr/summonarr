@@ -27,7 +27,11 @@ import { isOidcConfigured } from "@/lib/oidc";
 import { databaseKnowsTimeZone, invalidateStatsTimeZone } from "@/lib/stats-time-zone-data";
 import { clearActivityCache, invalidatePlayHistorySettings } from "@/lib/play-history";
 import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
-import { storedKeyWouldMoveServers, storedSecretWouldMoveHosts } from "@/lib/settings-key-rebind";
+import { storedKeyWouldMoveServers, storedRelayKeyWouldMoveServers, storedSecretWouldMoveHosts } from "@/lib/settings-key-rebind";
+import { getPlexMachineId, getPlexResources } from "@/lib/plex";
+import { parsePlexResources } from "@/lib/plex-resources";
+import { expirePlexMembershipCache } from "@/lib/plex-membership";
+import { DEFAULT_MEDIA_INSTANCE } from "@/lib/media-instances";
 import {
   DISCORD_SNOWFLAKE_RE,
   MASKED_VALUE,
@@ -163,6 +167,10 @@ async function readStoredSettings(
   // The stored SMTP password is read with a submitted host: it must not follow
   // the host to another server (settings-key-rebind).
   if (readKeys.has("smtpHost")) readKeys.add("smtpPassword");
+  // Likewise the Plex owner token with the server address, and the relay key
+  // with the relay address.
+  if (readKeys.has("plexServerUrl")) readKeys.add("plexAdminToken");
+  if (readKeys.has("apnsRelayUrl")) readKeys.add("apnsRelayKey");
   if (readKeys.has("enableMachineSession") || readKeys.has("machineSessionAllowedIps")) {
     readKeys.add("enableMachineSession");
     readKeys.add("machineSessionAllowedIps");
@@ -407,6 +415,30 @@ function invalidateCaches(changedKeys: readonly SettingKey[]): void {
   if (effects.has("watchGradeSettings")) invalidateWatchGradeSettings();
   if (effects.has("sessionDurations")) invalidateSessionDurationsCache();
   if (effects.has("discordPublicKey")) invalidatePublicKeyCache();
+  // The default server's 30-minute shared-user cache holds the OLD server's
+  // members; expire it so the next check reads the new server's.
+  if (effects.has("plexMembership")) expirePlexMembershipCache(DEFAULT_MEDIA_INSTANCE);
+}
+
+// The stored Plex token is the plex.tv OWNER token, and it can't be resent here
+// (Connect Plex alone writes it), so a new server address must be one of that
+// account's own servers before the token may follow it. The address is
+// identified WITHOUT the token (/identity answers anonymously) through the
+// admin-configured safe-fetch path, and the account's owned servers come from
+// plex.tv — the list Connect Plex's server picker offers.
+const PLEX_REBIND_IDENTITY_TIMEOUT_MS = 5_000;
+
+async function plexAddressOnTokenAccount(url: string, token: string): Promise<"ok" | "notOnAccount" | "accountUnreadable"> {
+  const machineId = await getPlexMachineId(url, "", PLEX_REBIND_IDENTITY_TIMEOUT_MS);
+  if (!machineId) return "notOnAccount";
+  let servers;
+  try {
+    servers = parsePlexResources(await getPlexResources(token));
+  } catch (err) {
+    console.warn("[settings] plex.tv resources failed while checking a new Plex address:", err instanceof Error ? err.message : String(err));
+    return "accountUnreadable";
+  }
+  return servers.some((s) => s.machineId === machineId) ? "ok" : "notOnAccount";
 }
 
 // Re-registers the slash commands from the STORED config (the write is durable
@@ -505,6 +537,30 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
       { error: t("apiAdmin.settings.keyRequiredForNewServer"), smtpError: t("apiAdmin.settings.keyRequiredForNewServer") },
       { status: 400 },
     );
+  }
+  // The relay key follows the relay address the same way.
+  if (
+    storedRelayKeyWouldMoveServers(
+      stored.get("apnsRelayUrl"),
+      submitted.get("apnsRelayUrl"),
+      stored.get("apnsRelayKey"),
+      submitted.get("apnsRelayKey"),
+    )
+  ) {
+    return NextResponse.json({ error: t("apiAdmin.settings.relayKeyRequiredForNewRelay") }, { status: 400 });
+  }
+  // The Plex owner token can't be resent with the address (connect-only), so a
+  // different server must prove it belongs to the token's account instead.
+  const plexToken = stored.get("plexAdminToken");
+  const plexUrl = submitted.get("plexServerUrl");
+  if (plexToken && plexUrl && storedKeyWouldMoveServers(stored.get("plexServerUrl"), plexUrl, plexToken, undefined)) {
+    const verdict = await plexAddressOnTokenAccount(plexUrl, plexToken);
+    if (verdict === "accountUnreadable") {
+      return NextResponse.json({ error: t("apiAdmin.plexServers.loadFailed") }, { status: 502 });
+    }
+    if (verdict === "notOnAccount") {
+      return NextResponse.json({ error: t("apiAdmin.settings.plexServerNotOnAccount") }, { status: 400 });
+    }
   }
   const entries = changedSettings(submitted, stored);
   const changedKeys = entries.map(([k]) => k);

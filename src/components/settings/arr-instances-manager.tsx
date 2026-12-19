@@ -10,6 +10,7 @@ import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { apiErrorText } from "@/lib/client/api-error";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
 import { MINIMUM_AVAILABILITY_OPTIONS, readArrOptions, type ArrOptions } from "./arr-options";
@@ -84,6 +85,13 @@ function ServiceInstances({ service }: { service: ArrService }) {
   // otherwise land last and overwrite the fresh one.
   const optionsSeq = useRef<Record<string, number>>({});
   const saving = status === "saving";
+  // One load at a time: a newer Refresh aborts the older one, so an older
+  // answer can never land over a newer one.
+  const action = useAsyncAction();
+  const refreshing = action.busy("load");
+  // A load's answer replaces every draft just as a save's does, so the editors
+  // lock for either — anything typed meanwhile would be silently discarded.
+  const locked = saving || refreshing;
 
   // Fetch an instance's real root folders + quality profiles from Radarr/Sonarr
   // (the same endpoint the main config uses). That endpoint reads the saved URL
@@ -116,7 +124,9 @@ function ServiceInstances({ service }: { service: ArrService }) {
   }, [fetchOptions]);
 
   const load = useCallback(async () => {
-    const res = await fetchJson(withBasePath("/api/admin/arr-instances"));
+    const res = await action.run("load", (signal) => fetchJson(withBasePath("/api/admin/arr-instances"), { signal }));
+    // Superseded by a newer load, or unmounted.
+    if (res === undefined) return;
     const list = res.ok ? readInstancesGet(res.data, service) : null;
     if (list) {
       applyList(list);
@@ -135,7 +145,7 @@ function ServiceInstances({ service }: { service: ArrService }) {
     }
     setConfirmRefresh(false);
     setLoaded(true);
-  }, [service, applyList]);
+  }, [service, applyList, action]);
 
   useEffect(() => {
     void load();
@@ -225,10 +235,10 @@ function ServiceInstances({ service }: { service: ArrService }) {
 
       {drafts.length === 0 && <p className="text-sm text-zinc-500">{t("settings.arr.none", { label })}</p>}
 
-      {/* Disabled while a save is in flight: its response replaces every
-          draft, so anything typed meanwhile would be silently discarded. */}
+      {/* Disabled while a save or a reload is in flight: its answer replaces
+          every draft, so anything typed meanwhile would be silently discarded. */}
       {drafts.length > 0 && (
-      <fieldset disabled={saving} className="min-w-0 space-y-4">
+      <fieldset disabled={locked} className="min-w-0 space-y-4">
       {drafts.map((d, idx) => (
         <InstanceCard
           key={d.id}
@@ -249,10 +259,10 @@ function ServiceInstances({ service }: { service: ArrService }) {
       )}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <Button type="button" variant="outline" onClick={addInstance} disabled={saving} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
+        <Button type="button" variant="outline" onClick={addInstance} disabled={locked} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
           {t("settings.arr.add", { label })}
         </Button>
-        <Button type="button" onClick={save} disabled={saving || loadFailed} className="h-8 px-3 text-xs">
+        <Button type="button" onClick={save} disabled={locked || loadFailed} className="h-8 px-3 text-xs">
           {saving ? <><Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />{t("settings.common.saving")}</> : t("settings.instances.saveAndTest")}
         </Button>
         {/* Refresh replaces every draft with the server copy, so with unsaved
@@ -261,11 +271,11 @@ function ServiceInstances({ service }: { service: ArrService }) {
         {confirmRefresh ? (
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
             {t("settings.media.discardPrompt")}
-            <button type="button" onClick={() => void load()} disabled={saving} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
+            <button type="button" onClick={() => void load()} disabled={locked} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
             <button type="button" onClick={() => setConfirmRefresh(false)} className="min-h-8 px-2 text-zinc-500 hover:text-zinc-100">{t("settings.common.cancel")}</button>
           </span>
         ) : (
-          <button type="button" onClick={() => (dirty ? setConfirmRefresh(true) : load())} disabled={saving} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50"><RefreshCw className="w-3 h-3" />{t("settings.common.refresh")}</button>
+          <button type="button" onClick={() => (dirty ? setConfirmRefresh(true) : load())} disabled={locked} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50">{refreshing ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}{t("settings.common.refresh")}</button>
         )}
       </div>
       {/* On its own line so a long save error wraps instead of running off

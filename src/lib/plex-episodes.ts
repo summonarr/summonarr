@@ -53,7 +53,21 @@ function episodeAddedAt(ep: PlexEpisode): Date | null {
 /** getPlexTVEpisodes' optional inputs and outputs. */
 export interface PlexTVEpisodeOptions {
   signal?: AbortSignal;
+  /**
+   * The precomputed map names ONLY the shows to refresh (a recent-only Resync's
+   * window, a file-path patch of the shows just written), not a whole library.
+   * When it holds at most PLEX_PER_SHOW_EPISODE_MAX shows each one is read
+   * through its own allLeaves instead of paging every show section's type=4
+   * listing and filtering it here. Never set by the full sync, which wants
+   * every show anyway.
+   */
+  showsOnly?: boolean;
 }
+
+// The most shows a `showsOnly` walk reads one by one; past it the section
+// listing is fewer requests. The twin of the Jellyfin Resync's
+// PER_SERIES_EPISODE_REFRESH_MAX.
+export const PLEX_PER_SHOW_EPISODE_MAX = 50;
 
 export async function getPlexTVEpisodes(
   serverUrl: string,
@@ -74,6 +88,15 @@ export async function getPlexTVEpisodes(
   opts: PlexTVEpisodeOptions = {},
 ): Promise<PlexTVEpisodeData[]> {
   const { signal } = opts;
+  if (opts.showsOnly && precomputedRatingKeyToTmdb && precomputedRatingKeyToTmdb.size <= PLEX_PER_SHOW_EPISODE_MAX) {
+    // At most 3 shows at once, like the section walk below. Each read checks the
+    // envelope (plexFetchAllPages) and REJECTS at its next page once `signal`
+    // aborts (guardrail 41), so a lost lock never yields a partial list.
+    const perShow = await mapLimit(Array.from(precomputedRatingKeyToTmdb), 3, ([showKey, tmdbIds]) =>
+      walkShowEpisodes(serverUrl, token, showKey, tmdbIds, episodeFilePathsOut, signal),
+    );
+    return mergeEpisodeCopies(perShow.flat());
+  }
   const allSections = sections ?? await getPlexLibrarySections(serverUrl, token, signal);
   const showSections = allSections.filter(
     (s) => s.type === "show" && (!selectedKeys?.size || selectedKeys.has(s.key))
@@ -135,6 +158,40 @@ async function walkSectionEpisodes(
       }
     }
   }, signal);
+  return episodes;
+}
+
+// One show's episodes through its allLeaves, mapped exactly as the section
+// walk maps them (every tmdb id the show answers to, the first file path).
+async function walkShowEpisodes(
+  serverUrl: string,
+  token: string,
+  showKey: string,
+  tmdbIds: readonly number[],
+  episodeFilePathsOut: Map<string, string> | undefined,
+  signal?: AbortSignal,
+): Promise<PlexTVEpisodeData[]> {
+  const episodes: PlexTVEpisodeData[] = [];
+  if (tmdbIds.length === 0) return episodes;
+  await plexFetchAllPages(
+    plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(showKey)}/allLeaves`),
+    token,
+    (raw) => {
+      for (const ep of parseEach(PlexEpisodeSchema, raw)) {
+        if (episodeFilePathsOut && !episodeFilePathsOut.has(showKey)) {
+          const file = firstPartFile(ep);
+          if (file) episodeFilePathsOut.set(showKey, file);
+        }
+        const numbered = regularEpisode(ep);
+        if (!numbered) continue;
+        const addedAt = episodeAddedAt(ep);
+        for (const tmdbId of tmdbIds) {
+          episodes.push({ tmdbId, seasonNumber: numbered.season, episodeNumber: numbered.episode, addedAt });
+        }
+      }
+    },
+    signal,
+  );
   return episodes;
 }
 

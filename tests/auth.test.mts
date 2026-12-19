@@ -1265,6 +1265,30 @@ test("plex sign-in: a server that can't be identified (/identity down) is a fail
   assert.ok(!users.some((u) => u.email === "member@example.com"));
 });
 
+test("plex sign-in: with /identity down the server OWNER (the stored admin email) still signs in; a member is still refused membership_check_failed", async () => {
+  const ua = chromeUa("plex-identity-down-owner");
+  seedTwoPlexInstances();
+  settings.set("plexAdminEmail", "  Owner@Example.com ");
+  let account: Record<string, unknown> = { id: 4949, email: "owner@example.com", username: "Owner", thumb: "" };
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-identity-down" }, makeReq(ua));
+  assert.ok(owner, "the owner's stored admin email admits them even when the friend list can't be read");
+  assert.equal(owner.email, "owner@example.com");
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0, "plex.tv is never asked for an unscoped list");
+
+  account = { id: 5050, email: "member@example.com", username: "Member", thumb: "" };
+  const member = await authorizeWithPlex({ plexToken: "plex-tok-member-identity-down" }, makeReq(ua));
+  assert.equal(member, null, "everyone else still fails closed");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
+  assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
 test("plex multi-instance: a blank-config default (token without URL) is skipped, not fatal — the named instance still admits", async () => {
   const ua = chromeUa("plex-multi-skip");
   // The pre-generalization "tab shows but every attempt refuses" deployment

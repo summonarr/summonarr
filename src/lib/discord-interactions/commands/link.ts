@@ -1,7 +1,7 @@
 import { DISCORD_SYNTHETIC_EMAIL_SUFFIX } from "@/lib/user-source";
 import { prisma } from "@/lib/prisma";
 import { assignDiscordRolesForUser, escMd } from "@/lib/discord-notify";
-import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
+import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, DiscordIdentityDisabledError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
 import { hashDiscordLinkToken, isWellFormedDiscordLinkToken, normalizeDiscordLinkToken } from "@/lib/discord-link-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import type { Translator } from "@/lib/i18n/translate";
@@ -53,6 +53,9 @@ async function mergeFailureReply(t: Translator, err: unknown, row: LinkTokenRow,
   // The pre-check ran outside the transaction; another account claimed this
   // Discord id in between.
   if (err instanceof DiscordAlreadyLinkedError) return t("notify.bot.link.alreadyLinked");
+  // The Discord id's own shadow account was deactivated by an admin; folding it
+  // into this account would lift that.
+  if (err instanceof DiscordIdentityDisabledError) return t("notify.bot.link.deactivated");
   if (err instanceof DiscordCodeAlreadyUsedError) {
     // Lost the claim. The same Discord account submitting twice already
     // has its link, so tell it so; any other account gets "invalid".

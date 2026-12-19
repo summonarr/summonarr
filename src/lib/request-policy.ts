@@ -11,6 +11,8 @@ import { exceedsCap } from "@/lib/content-rating";
 import { canAutoApproveInstance, canRequestInstance, hasPermission, Permission, type InstanceAccess, type InstanceGrants } from "@/lib/permissions";
 import { resolveUserQuota, parseQuotaLimit, quotaUsageWhere, type ResolvedQuota } from "@/lib/quota";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { displayName } from "@/lib/display-name";
+import { instanceDefaultLocale, translatorFor } from "@/lib/i18n/server-locale";
 
 // The policy steps every request-creation path shares — the web/auto-request
 // chokepoint (request-create.ts), the bulk route (request-bulk.ts) and, through
@@ -279,6 +281,16 @@ export type AfterResponse = (task: () => Promise<void>) => void;
 // queue lists the rest.
 export const ADMIN_ALERT_BUDGET = 30;
 export const ADMIN_ALERT_WINDOW_MS = 60 * 60 * 1000;
+
+/**
+ * How an admin alert (email, push, Discord card, outbound agents) names the
+ * account that requested or reported something: its display name, else a
+ * generic label in the instance language — NEVER its email or id. The Discord
+ * channel and the outbound agents can be read by people who are not admins.
+ */
+export function requesterLabel(name: string | null | undefined): string {
+  return displayName(name) ?? translatorFor(instanceDefaultLocale())("notify.user.unnamed");
+}
 
 /**
  * The admin "new request" alert for one PENDING request: the outbound channels

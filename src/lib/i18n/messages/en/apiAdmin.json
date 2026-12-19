@@ -196,6 +196,8 @@
   "apiAdmin.settings.test.email": "Email test failed. Check your email settings.",
   "apiAdmin.settings.test.radarr": "Radarr connection failed",
   "apiAdmin.settings.keyRequiredForNewServer": "Enter the API key again when you change the server address.",
+  "apiAdmin.settings.relayKeyRequiredForNewRelay": "Enter the relay key again (or remove it) when you change the relay address.",
+  "apiAdmin.settings.plexServerNotOnAccount": "That address isn't one of the connected Plex account's servers. Use Connect Plex to pick a server, or reconnect Plex with the account that owns it.",
   "apiAdmin.settings.test.radarr4k": "Radarr 4K connection failed",
   "apiAdmin.settings.test.sonarr": "Sonarr connection failed",
   "apiAdmin.settings.test.sonarr4k": "Sonarr 4K connection failed",

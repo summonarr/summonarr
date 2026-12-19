@@ -196,6 +196,8 @@
   "apiAdmin.settings.test.email": "Falló la prueba de correo electrónico. Revisa la configuración del correo.",
   "apiAdmin.settings.test.radarr": "Falló la conexión con Radarr",
   "apiAdmin.settings.keyRequiredForNewServer": "Vuelve a introducir la clave de API al cambiar la dirección del servidor.",
+  "apiAdmin.settings.relayKeyRequiredForNewRelay": "Vuelve a introducir la clave del relé (o quítala) al cambiar la dirección del relé.",
+  "apiAdmin.settings.plexServerNotOnAccount": "Esa dirección no es uno de los servidores de la cuenta de Plex conectada. Usa Conectar Plex para elegir un servidor o vuelve a conectar Plex con la cuenta propietaria.",
   "apiAdmin.settings.test.radarr4k": "Falló la conexión con Radarr 4K",
   "apiAdmin.settings.test.sonarr": "Falló la conexión con Sonarr",
   "apiAdmin.settings.test.sonarr4k": "Falló la conexión con Sonarr 4K",

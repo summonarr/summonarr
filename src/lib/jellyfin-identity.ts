@@ -1,5 +1,6 @@
 import type { Prisma } from "@/generated/prisma";
-import { prisma } from "@/lib/prisma";
+import { prisma, type PrismaTxClient } from "@/lib/prisma";
+import { jellyfinSettingKey } from "@/lib/media-instances";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 
 // Which Jellyfin server a Summonarr account's Jellyfin identity belongs to
@@ -164,4 +165,111 @@ async function backfillFirstSeenInstances(): Promise<number> {
     }
   }
   return bound;
+}
+
+// ── A slug reused by a DIFFERENT Jellyfin server ────────────────────────────
+// The binding above names a slug, and a slug outlives its server: de-register
+// "remote", register another server under "remote", and every account bound to
+// the first one — and every soft-deleted MediaServerUser row (first-seen
+// evidence, guardrail 28) — would read as the new server's. Its operator could
+// mint a user carrying a bound account's id (an ADMIN's) and sign in as it.
+//
+// So each time a slug stops pointing at a server — the server is de-registered
+// (media-instances route), or its address is changed to another one — the
+// server Id it had (`jellyfin<Slug>ServerId`, stamped by the library sync) is
+// appended here with the time. An identity whose evidence on the slug PREDATES
+// such a retirement belongs to the server retired then, and signs in through
+// the slug only while the slug's current server Id is that same Id. Re-adding
+// the SAME server (or moving it to a new address) therefore keeps working once
+// its Id is stamped again; identities first seen after the change are the new
+// server's own and are not affected. The record is never deleted: the bindings
+// it protects never are either.
+//
+// What it does NOT prove: a server's Id is public (`/System/Info/Public`, and
+// it rides every Swiftfin link), so a hostile server that knows the old Id can
+// report it. This stops a different server inheriting the bindings by default;
+// it is not a cryptographic identity.
+
+/** The Setting row listing the servers a Jellyfin slug has pointed at before. */
+export function jellyfinRetiredServersKey(slug: string): string {
+  return `jellyfinRetiredServers:${slug}`;
+}
+
+// Retirements kept per slug. Each one is an admin action, so this bounds a
+// pathological history, not a real one; an identity older than the oldest kept
+// entry is judged by that entry (and refused unless its Id matches).
+const MAX_RETIRED_SERVERS = 50;
+
+type RetiredServer = { serverId: string | null; at: string };
+
+// null = unreadable: the caller fails closed (34e: an unreadable value refuses).
+function parseRetiredServers(value: string): RetiredServer[] | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return null;
+    const out: RetiredServer[] = [];
+    for (const entry of parsed) {
+      if (entry === null || typeof entry !== "object") return null;
+      const { serverId, at } = entry as Record<string, unknown>;
+      if ((serverId !== null && typeof serverId !== "string") || typeof at !== "string" || !Number.isFinite(Date.parse(at))) return null;
+      out.push({ serverId, at });
+    }
+    return out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Records that `slug` no longer points at the server whose Id is stamped for it
+ * (null when none was ever stamped), in the caller's transaction, one query at
+ * a time (guardrail 23c). Call it BEFORE the stamp is deleted or replaced.
+ */
+export async function recordJellyfinServerRetiredInTx(tx: PrismaTxClient, slug: string, now: Date = new Date()): Promise<void> {
+  const stamp = await tx.setting.findUnique({ where: { key: jellyfinSettingKey(slug, "ServerId") }, select: { value: true } });
+  const key = jellyfinRetiredServersKey(slug);
+  const stored = await tx.setting.findUnique({ where: { key }, select: { value: true } });
+  // An unreadable list is replaced by the new entry rather than kept: its
+  // entries can't be judged, and the new one is at least true. Identities older
+  // than it are then judged by it (refused unless the Id matches).
+  const list = (stored ? parseRetiredServers(stored.value) : null) ?? [];
+  list.push({ serverId: stamp?.value ? stamp.value : null, at: now.toISOString() });
+  const value = JSON.stringify(list.slice(-MAX_RETIRED_SERVERS));
+  await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+}
+
+/**
+ * True when a sign-in of `jellyfinUserId` through `instance` rests on evidence
+ * or a binding from a server that slug no longer points at (see above): the
+ * identity's oldest trace on the slug predates a retirement whose server Id is
+ * not the slug's current one, or either Id is unknown (fail closed; the next
+ * library sync stamps the current Id). False with no retirement on record.
+ */
+export async function jellyfinIdentityFromRetiredServer(
+  jellyfinUserId: string,
+  instance: string,
+  bound: { createdAt?: Date | null; jellyfinInstance: string | null } | null,
+): Promise<boolean> {
+  const record = await prisma.setting.findUnique({ where: { key: jellyfinRetiredServersKey(instance) }, select: { value: true } });
+  if (!record) return false;
+  const evidence = await prisma.mediaServerUser.findFirst({
+    where: { source: "jellyfin", serverInstance: instance, sourceUserId: jellyfinUserId },
+    orderBy: [{ createdAt: "asc" }],
+    select: { createdAt: true },
+  });
+  const traces = [evidence?.createdAt, bound?.jellyfinInstance === instance ? bound.createdAt : undefined]
+    .filter((d): d is Date => d instanceof Date && Number.isFinite(d.getTime()))
+    .map((d) => d.getTime());
+  // A bound row with no readable creation time still predates nothing we can
+  // place: judge it by the oldest retirement.
+  const boundWithoutTime = bound?.jellyfinInstance === instance && !(bound.createdAt instanceof Date);
+  if (traces.length === 0 && !boundWithoutTime) return false;
+  const retired = parseRetiredServers(record.value);
+  if (retired === null) return true;
+  const since = traces.length > 0 ? Math.min(...traces) : Number.NEGATIVE_INFINITY;
+  const era = retired.find((r) => Date.parse(r.at) > since);
+  if (!era) return false;
+  if (era.serverId === null) return true;
+  const current = await prisma.setting.findUnique({ where: { key: jellyfinSettingKey(instance, "ServerId") }, select: { value: true } });
+  return !current?.value || current.value !== era.serverId;
 }

@@ -103,7 +103,7 @@ let upstreamEvidence: EvidenceRow[] = [];
 // ledgers (WatchSyncMark / WatchSyncPlexMark) go with the pair by the schema's
 // onDelete: Cascade, which a fake can't model — the pair delete is what's pinned.
 type PairIdentity = { source: string; serverInstance: string };
-type WatchSyncPairRow = { id: string; plexUser: PairIdentity; jellyfinUser: PairIdentity };
+type WatchSyncPairRow = { id: string; plexUser: PairIdentity; jellyfinUser: PairIdentity; plexUserId?: string; jellyfinUserId?: string };
 let watchSyncPairs: WatchSyncPairRow[] = [];
 const auditRows: Array<Record<string, unknown>> = [];
 
@@ -250,6 +250,12 @@ function makeClient(txId: number | null) {
     // Filtered through a relation (`{ plexUser: {...} }`); like whereMatches, an
     // empty where matches every pair, so an unscoped delete fails loudly.
     watchSyncPair: {
+      findMany: async (args?: { where?: Record<string, Where> }) => {
+        record("watchSyncPair", "findMany", args?.where);
+        const hit = (p: WatchSyncPairRow) =>
+          Object.entries(args?.where ?? {}).every(([rel, cond]) => whereMatches(p[rel as "plexUser" | "jellyfinUser"] ?? {}, cond));
+        return watchSyncPairs.filter(hit).map((p) => ({ id: p.id, plexUserId: p.plexUserId ?? `plex-of-${p.id}`, jellyfinUserId: p.jellyfinUserId ?? `jf-of-${p.id}` }));
+      },
       deleteMany: async (args?: { where?: Record<string, Where> }) => {
         record("watchSyncPair", "deleteMany", args?.where);
         const hit = (p: WatchSyncPairRow) =>
@@ -1270,4 +1276,110 @@ test("baseVersion must be a string when sent", async () => {
     assert.equal(res.status, 400);
   }
   assert.equal(txOptions.length, 0);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// What a save changes outside the transaction, and what a removal leaves behind
+// for the next server under the same slug
+// ════════════════════════════════════════════════════════════════════════════
+
+const { processSingleton } = await import("../src/lib/process-singleton.ts");
+const { watchSyncRemovedPairKey } = await import("../src/lib/watch-sync-data.ts");
+const { jellyfinRetiredServersKey } = await import("../src/lib/jellyfin-identity.ts");
+
+// plex-membership.ts's per-slug cache state (a processSingleton, guardrail 27a).
+// expirePlexMembershipCache bumps `generation`, which is what these pin.
+type MembershipState = { generation: number; cache: { fetchedAt: number } | null };
+const membershipStates = processSingleton("plex-membership:slugStates", () => new Map<string, MembershipState>());
+function seedMembership(...slugs: string[]): void {
+  membershipStates.clear();
+  for (const slug of slugs) {
+    membershipStates.set(slug, {
+      cache: { fetchedAt: Date.now() }, lastAttemptAt: Date.now(), inflight: null, lastOutcome: null,
+      generation: 0, emptyStreak: 0, cacheReadStartedAt: Date.now(), failingSince: 0,
+    } as unknown as MembershipState);
+  }
+}
+const generationOf = (slug: string) => membershipStates.get(slug)?.generation;
+
+test("Plex membership: a named server whose address or admin token changed has its shared-user cache expired after the commit; an unchanged one is left alone", async () => {
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  seedMembership("remote", "keep");
+  const save = (remote: Record<string, unknown>) =>
+    POST(postReq({ service: "plex", instances: [
+      { slug: "remote", name: "Remote", serverUrl: "http://10.0.0.5:32400", adminToken: MASK, ...remote },
+      { slug: "keep", name: "Keep", serverUrl: "http://10.0.0.6:32400", adminToken: MASK },
+    ] }, admin.header), undefined);
+
+  assert.equal((await save({})).status, 200);
+  assert.equal(generationOf("remote"), 0, "an unchanged save expires nothing");
+  assert.equal(generationOf("keep"), 0);
+
+  assert.equal((await save({ serverUrl: "http://10.0.0.50:32400", adminToken: "new-token" })).status, 200);
+  assert.equal(generationOf("remote"), 1, "a new server: its old members must not keep signing in");
+  assert.equal(generationOf("keep"), 0, "the untouched server keeps its cache");
+
+  assert.equal((await save({ serverUrl: "http://10.0.0.50:32400", adminToken: "another-token" })).status, 200);
+  assert.equal(generationOf("remote"), 2, "a new admin token alone expires it too");
+});
+
+test("Plex membership: removing a named server expires its shared-user cache", async () => {
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  seedMembership("remote", "keep");
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+  assert.equal(generationOf("remote"), 1);
+  assert.equal(generationOf("keep"), 0);
+});
+
+test("WATCH SYNC (19e): removing an instance records each deleted pair's removal for its two identities, in the save's transaction", async () => {
+  const admin = await mintSession("ADMIN");
+  seedPlexRemote();
+  watchSyncPairs = [
+    { id: "wp-remote", plexUserId: "su-remote", jellyfinUserId: "su-jf-default", plexUser: { source: "plex", serverInstance: "remote" }, jellyfinUser: { source: "jellyfin", serverInstance: "" } },
+    { id: "wp-default", plexUserId: "su-default", jellyfinUserId: "su-jf-default", plexUser: { source: "plex", serverInstance: "" }, jellyfinUser: { source: "jellyfin", serverInstance: "" } },
+  ];
+  const before = Date.now();
+  assert.equal((await POST(postReq(removeAll, admin.header), undefined)).status, 200);
+  const key = watchSyncRemovedPairKey("su-remote", "su-jf-default");
+  const at = Date.parse(settings.get(key) ?? "");
+  assert.ok(at >= before && at <= Date.now(), "the removed pair's identities remember when");
+  assert.equal(settings.has(watchSyncRemovedPairKey("su-default", "su-jf-default")), false, "a surviving pair records nothing");
+  const marker = ops.find((o) => o.model === "setting" && o.op === "upsert" && (o.where as { key?: string })?.key === key);
+  const pairDelete = opsFor("watchSyncPair", "deleteMany")[0];
+  assert.ok(marker && marker.txId !== null && marker.txId === pairDelete.txId, "the marker commits with the delete");
+});
+
+test("GUARDRAIL 34e: removing a Jellyfin server records its stamped server Id under the slug, and the record survives the cleanup", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  settings.set("jellyfinRemoteUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinRemoteApiKey", "jf-key");
+  settings.set("jellyfinRemoteServerId", "server-a");
+  assert.equal((await POST(postReq({ service: "jellyfin", instances: [] }, admin.header), undefined)).status, 200);
+  assert.equal(settings.has("jellyfinRemoteServerId"), false, "the stamp itself goes with the instance");
+  const record = JSON.parse(settings.get(jellyfinRetiredServersKey("remote")) ?? "[]") as Array<{ serverId: string | null }>;
+  assert.deepEqual(record.map((r) => r.serverId), ["server-a"]);
+});
+
+test("GUARDRAIL 34e: pointing a Jellyfin slug at a different address retires its server Id and drops the stamp; the same address does neither", async () => {
+  const admin = await mintSession("ADMIN");
+  respond = () => okJson({}, 503); // connection test + re-stamp read: both unusable
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  settings.set("jellyfinRemoteUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinRemoteApiKey", "jf-key");
+  settings.set("jellyfinRemoteServerId", "server-a");
+  const save = (url: string, apiKey = MASK) =>
+    POST(postReq({ service: "jellyfin", instances: [{ slug: "remote", name: "Remote", url, apiKey }] }, admin.header), undefined);
+
+  assert.equal((await save("http://10.0.0.9:8096/")).status, 200);
+  assert.equal(settings.has(jellyfinRetiredServersKey("remote")), false);
+  assert.equal(settings.get("jellyfinRemoteServerId"), "server-a");
+
+  assert.equal((await save("http://10.0.0.77:8096", "new-key")).status, 200);
+  const record = JSON.parse(settings.get(jellyfinRetiredServersKey("remote")) ?? "[]") as Array<{ serverId: string | null }>;
+  assert.deepEqual(record.map((r) => r.serverId), ["server-a"]);
+  assert.equal(settings.has("jellyfinRemoteServerId"), false, "the new address's Id is read afresh");
+  assert.ok(fetchUrls.includes("http://10.0.0.77:8096/System/Info/Public"), "the new server's Id is read right after the save");
 });

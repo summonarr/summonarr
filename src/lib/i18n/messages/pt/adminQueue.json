@@ -268,6 +268,7 @@
   "adminQueue.fixMatch.adding": "Adicionando…",
   "adminQueue.fixMatch.added": "Adicionado como nova solicitação",
   "adminQueue.fixMatch.alreadyRequested": "Já existe como solicitação.",
+  "adminQueue.fixMatch.alreadyInLibrary": "Já está em uma biblioteca — nenhuma solicitação foi criada.",
   "adminQueue.fixMatch.addFailed": "Falha ao adicionar — tente novamente.",
   "adminQueue.fixMatch.plexCandidatesFor": "Candidatos do Plex para TMDB #{id} · {count} encontrados",
   "adminQueue.fixMatch.onInstance": "em {instance}",

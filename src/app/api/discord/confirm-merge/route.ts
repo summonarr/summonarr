@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
-import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
+import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, DiscordIdentityDisabledError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
 import { assignDiscordRolesForUser } from "@/lib/discord-notify";
 import { isFeatureEnabled } from "@/lib/features";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -92,6 +92,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
       // The expected refusal, told only now that the caller has proven control
       // of the Discord account (initiate-merge deliberately doesn't check).
       return NextResponse.json({ error: t("apiUser.discord.merge.alreadyLinked") }, { status: 409 });
+    }
+    if (err instanceof DiscordIdentityDisabledError) {
+      // The Discord account's own (shadow) user was deactivated by an admin:
+      // linking it would lift that. The claim rolled back; nothing changed.
+      return NextResponse.json({ error: t("notify.bot.link.deactivated") }, { status: 403 });
     }
     // Anything else (a DB outage, a transaction timeout) is the server failing,
     // not a conflict the user can resolve: the claim rolled back with it, so the

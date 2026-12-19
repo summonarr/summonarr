@@ -1076,6 +1076,16 @@ test("a Discord id already linked to a REAL other account blocks the redemption"
   assert.equal(linkTokens.length, 1, "the token must survive a blocked redemption");
 });
 
+test("a @discord.local SHADOW account an admin DEACTIVATED is refused — the link would lift the deactivation", async () => {
+  seedLinkToken();
+  appUsers = [{ id: "shadow", email: "123456789012345678@discord.local", discordId: "123456789012345678", role: "USER", deactivatedAt: new Date() }];
+  await post(command("link", [{ name: "token", value: LINK_CODE }], "123456789012345678"));
+  await waitFor(() => discordEdits.length > 0);
+  assert.equal(discordEdits[0].content, "Could not link account: This account has been deactivated.");
+  assert.equal(opsOf("user.delete").length, 0, "the disabled shadow is never folded in");
+  assert.equal(opsOf("user.update").length, 0, "nothing is linked");
+});
+
 test("a @discord.local SHADOW account does NOT block the redemption", async () => {
   // Merging the shadow account is the whole point of linking.
   seedLinkToken();

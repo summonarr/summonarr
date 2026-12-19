@@ -14,7 +14,7 @@ import { BATCH_TX_TIMEOUT, batchCreateMany } from "@/lib/batch-write";
 import { mergeRecentEpisodesForSource, replaceEpisodeCacheForSource } from "@/lib/episode-cache";
 import { lockLibraryInTx, patchPlexShowFilePaths, replacePlexLibraryForInstances, type PlexLibraryRow } from "@/lib/library-staging";
 import { markResyncedLibrary } from "@/lib/available-marking";
-import { deduplicatePlexRowsByRatingKey } from "@/lib/plex-dedupe";
+import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "@/lib/plex-dedupe";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { PLEX_RESYNC_LOCK_ID } from "@/lib/advisory-lock";
 import { libraryJobResponse, startLibraryJob, wantsBackgroundRun } from "@/lib/library-sync-jobs";
@@ -154,6 +154,9 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   if (signal.aborted) return resyncWindDownResponse(t);
 
   noteEpisodeCacheOwner("plex", plexInstances.length);
+  // Deduped BEFORE the episode walk starts: the walk reads each show's tmdb ids
+  // from `showKeys`, which no longer names a title on a conflated key it lost.
+  const { finalMovieRows, finalTvRows, droppedMovieIds, droppedTvIds, showKeys } = await dedupedPlexRows(fetched, instance);
   // As the only Plex server this resync also maintains the shared episode
   // cache: a full resync rewrites it, a recentOnly one merges in the episodes of
   // the shows its window returned (insert-only, guardrail 13) — never a crawl
@@ -161,22 +164,24 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   // and is HELD: the lock stays taken until it has written
   // (runResyncHoldingLock). It captures the show file paths on the way.
   const cacheWalk = ownsCache
-    ? walkPlexEpisodes(server, fetched.sections, async () => fetched.ratingKeyToTmdb, signal)
+    // recentOnly: `showKeys` is only the window's shows, so a small window reads
+    // each show directly instead of paging every show section.
+    ? walkPlexEpisodes(server, fetched.sections, async () => showKeys, signal, recentOnly)
     : null;
   if (cacheWalk) hold(cacheWalk.then(({ episodes }) => writePlexEpisodeCache(episodes, recentOnly, signal)));
 
-  const { finalMovieRows, finalTvRows, droppedMovieIds, droppedTvIds } = await dedupedPlexRows(fetched, instance);
   const writtenShows = recentOnly
     ? await insertRecentPlexRows(instance, finalMovieRows, finalTvRows)
     : await replaceInstanceRows(instance, finalMovieRows, finalTvRows);
 
   // The TV rows just written carry no file path (a show item has none); the
   // type=4 episode listing does. The cache crawl captures them when it runs;
-  // otherwise a walk of only the shows this run wrote reads them — never one
-  // request per show. Registered AFTER the awaited library write above — that
+  // otherwise a walk of only the shows this run wrote reads them: the section's
+  // type=4 listing, or — for a recent-only window of a few shows — each show's
+  // own allLeaves (getPlexTVEpisodes' `showsOnly`). Registered AFTER the awaited library write above — that
   // ordering is what guarantees the full replace can't delete the patched rows.
   const pathWalk = cacheWalk ?? (writtenShows.size > 0
-    ? walkPlexEpisodes(server, fetched.sections, async () => onlyShows(fetched.ratingKeyToTmdb, writtenShows), signal)
+    ? walkPlexEpisodes(server, fetched.sections, async () => onlyShows(showKeys, writtenShows), signal, recentOnly)
     : null);
   if (pathWalk) hold(pathWalk.then(({ episodes, filePaths }) => patchShowFilePaths(instance, episodes, onlyShows(filePaths, writtenShows), signal)));
 
@@ -258,7 +263,8 @@ async function fetchPlexLibrary(
 // its server-local ratingKeys into the default's namespace, where a later
 // fix-match would address the wrong server. The row shape is shared with the
 // orchestrator (library-rows.ts); the ratingKey dedupe too (guardrail 37b).
-async function dedupedPlexRows({ movieIds, tvIds }: PlexFetch, instance: MediaInstanceKey) {
+async function dedupedPlexRows(fetched: PlexFetch, instance: MediaInstanceKey) {
+  const { movieIds, tvIds } = fetched;
   const movieRows = Array.from(movieIds.entries()).map(([tmdbId, d]) => plexLibraryRow(tmdbId, d, "MOVIE", instance));
   const tvRows    = Array.from(tvIds.entries()).map(([tmdbId, d])    => plexLibraryRow(tmdbId, d, "TV", instance));
   const finalMovieRows = await deduplicatePlexRowsByRatingKey(movieRows, "MOVIE", instance, "sync/plex");
@@ -272,6 +278,9 @@ async function dedupedPlexRows({ movieIds, tvIds }: PlexFetch, instance: MediaIn
     finalTvRows,
     droppedMovieIds: dropped(movieRows, finalMovieRows),
     droppedTvIds: dropped(tvRows, finalTvRows),
+    // The show walk's map without the titles the dedupe took off a key, for
+    // the episode walk (the orchestrator's arm does the same).
+    showKeys: withoutLostShowKeys(fetched.ratingKeyToTmdb, lostCanonicalKeys(tvRows, finalTvRows)),
   };
 }
 
@@ -426,12 +435,15 @@ async function walkPlexEpisodes(
   sections: PlexSection[],
   showKeys: () => Promise<Map<string, number[]>>,
   signal: AbortSignal,
+  // The map names only the shows to read (not the whole library): a small one is
+  // read show by show (getPlexTVEpisodes' `showsOnly`).
+  showsOnly: boolean,
 ): Promise<PlexEpisodeWalk> {
   const filePaths = new Map<string, string>();
   try {
     const keys = await showKeys();
     if (signal.aborted) return { episodes: null, filePaths };
-    const episodes = await getPlexTVEpisodes(serverUrl, token, selectedKeys, sections, keys, filePaths, { signal });
+    const episodes = await getPlexTVEpisodes(serverUrl, token, selectedKeys, sections, keys, filePaths, { signal, showsOnly });
     return { episodes, filePaths };
   } catch (err) {
     if (!signal.aborted) console.error("[sync/plex] Episode walk failed:", err);

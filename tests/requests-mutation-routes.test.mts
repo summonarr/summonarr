@@ -242,6 +242,7 @@ let reqRows: ReqRow[] = [];
 // never carry tvdbId), so a test can prove that write is outside the rollback try.
 let failTvdbBookkeeping = false;
 let failDeclineNoticeRead = false;
+let failApprovalRead = false;
 
 function matchReq(r: ReqRow, where: Record<string, unknown> | undefined): boolean {
   if (!where) return true;
@@ -280,6 +281,7 @@ shadowPrismaModel(prisma, "mediaRequest", {
   findMany: async (args: { where?: Record<string, unknown>; select?: Record<string, boolean> } = {}) => {
     rec("mediaRequest.findMany", args.where);
     if (failDeclineNoticeRead && args.where?.status === "DECLINED") throw new Error("P2024 pool timeout");
+    if (failApprovalRead && args.where?.status === "APPROVED") throw new Error("P2024 pool timeout");
     return reqRows
       .filter((r) => matchReq(r, args.where))
       .map((r) => (args.select ? Object.fromEntries(Object.entries(r).filter(([k]) => args.select![k] === true)) : { ...r }));
@@ -473,6 +475,7 @@ beforeEach(() => {
   radarrMovies = null;
   failTvdbBookkeeping = false;
   failDeclineNoticeRead = false;
+  failApprovalRead = false;
   agentRows.length = 0;
   invalidateAgentCache();
 });
@@ -806,6 +809,22 @@ test("batch decline: a failed read of the decline notices leaves the committed d
   const res = await doBatch(token, { ids: ["r-1"], status: "DECLINED" });
   assert.equal(res.status, 200);
   assert.equal(reqRows[0].status, "DECLINED");
+});
+
+test("batch approve: a failed read of the claimed rows leaves the committed approval a 200, unpushed but audited", async () => {
+  const { token } = await manager();
+  const owner = await mintSession();
+  reqRows = [reqRow({ id: "r-1", requestedBy: owner.userId })];
+  failApprovalRead = true;
+
+  const res = await doBatch(token, { ids: ["r-1"], status: "APPROVED" });
+  await drainAfter();
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+  assert.equal(reqRows[0].status, "APPROVED", "the approval stands; the sync's re-push sends it");
+  assert.deepEqual(fetchCalls.filter((c) => c.method === "POST"), [], "nothing was pushed this time");
+  const audits = opsOf("auditLog.create").map((o) => (o.args as { data: { action: string } }).data.action);
+  assert.deepEqual(audits, ["REQUEST_APPROVE"]);
 });
 
 // The batch decline is the single decline's fan-out for many rows: the same

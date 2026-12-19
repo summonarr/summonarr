@@ -2,7 +2,7 @@
 // rebuilds a source's namespace from a union of servers: the sync orchestrator
 // (sync-orchestrator-libraries.ts) and POST /api/sync/tv-episodes.
 import { prisma } from "./prisma";
-import { getMediaInstances } from "./media-instance-registry";
+import { getMediaInstancesChecked } from "./media-instance-registry";
 import { DEFAULT_MEDIA_INSTANCE } from "./media-instances";
 import { warnOnChange } from "./log-dedup";
 
@@ -13,7 +13,9 @@ import { warnOnChange } from "./log-dedup";
 // rows: its episodes stay until it is reconfigured or de-registered. The same
 // predicate as the demote veto (libraryCoverage); the synthesized default ("")
 // is excluded for the same reason. A failed read holds too — never rewrite on a
-// guess.
+// guess. So does an UNREADABLE registry: it lists only the default server,
+// which would hide every named server's rows from the check — then any library
+// row on a server other than the default and the ones read holds the rewrite.
 //
 // `readSlugs` are the servers whose episodes ARE in the union being written.
 // `logScope` is the caller's log prefix (guardrail 7).
@@ -24,19 +26,24 @@ export async function unconfiguredNamedServerHoldsRows(
 ): Promise<boolean> {
   try {
     const read = new Set(readSlugs);
-    const registered = await getMediaInstances(source);
+    const { instances: registered, readable } = await getMediaInstancesChecked(source);
     const missing = registered.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !read.has(i.slug)).map((i) => i.slug);
-    if (missing.length === 0) return false;
-    const where = { serverInstance: { in: missing } };
+    if (readable && missing.length === 0) return false;
+    const where = readable
+      ? { serverInstance: { in: missing } }
+      : { serverInstance: { notIn: [...new Set([DEFAULT_MEDIA_INSTANCE, ...readSlugs])] } };
     const held = source === "plex"
       ? await prisma.plexLibraryItem.findFirst({ where, select: { tmdbId: true } })
       : await prisma.jellyfinLibraryItem.findFirst({ where, select: { tmdbId: true } });
     if (!held) return false;
     warnOnChange(
       `episode-cache-held:${source}`,
-      missing.join(","),
-      `[${logScope}] ${source} episode cache not rewritten: ${missing.length} registered server(s) are not configured but still hold library rows, ` +
-        "so their episodes would be wiped. Reconfigure or remove them to resume.",
+      readable ? missing.join(",") : "registry-unreadable",
+      readable
+        ? `[${logScope}] ${source} episode cache not rewritten: ${missing.length} registered server(s) are not configured but still hold library rows, ` +
+          "so their episodes would be wiped. Reconfigure or remove them to resume."
+        : `[${logScope}] ${source} episode cache not rewritten: the server registry could not be read and another server still holds library rows, ` +
+          "so its episodes would be wiped.",
     );
     return true;
   } catch (err) {

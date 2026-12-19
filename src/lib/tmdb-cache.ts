@@ -188,18 +188,30 @@ export async function getCacheStaleMany<T>(
   return out;
 }
 
-// Upsert a JSON-serialised value under `key`, valid for `ttlSeconds`.
+// Upsert a JSON-serialised value under `key`, valid for `ttlSeconds` — a fresh
+// fetch, so the row's `cachedAt` is stamped now.
 export async function setCache<T>(key: string, data: T, ttlSeconds: number): Promise<void> {
-  await setCacheUntil(key, data, new Date(Date.now() + ttlSeconds * 1000));
+  const now = new Date();
+  const serialised = JSON.stringify(data);
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  await prisma.tmdbCache.upsert({
+    where: { key },
+    update: { data: serialised, cachedAt: now, expiresAt },
+    create: { key, data: serialised, cachedAt: now, expiresAt },
+  });
 }
 
 // Upsert a JSON-serialised value under `key`, valid until `expiresAt` — an
-// in-place upgrade of a row read through getCacheEntry keeps the row's own expiry.
+// in-place upgrade of a row read through getCacheEntry keeps the row's own
+// expiry AND its `cachedAt`: the prewarm triage reads the row's original TTL as
+// `expiresAt - cachedAt`, so restamping `cachedAt` on an upgrade made the row
+// look short-lived and delayed its re-warm. A row that vanished meanwhile is
+// created stamped now.
 export async function setCacheUntil<T>(key: string, data: T, expiresAt: Date): Promise<void> {
   const serialised = JSON.stringify(data);
   await prisma.tmdbCache.upsert({
     where: { key },
-    update: { data: serialised, cachedAt: new Date(), expiresAt },
+    update: { data: serialised, expiresAt },
     create: { key, data: serialised, cachedAt: new Date(), expiresAt },
   });
 }

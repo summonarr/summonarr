@@ -585,14 +585,23 @@ function noteBlockHtml(note: string | null | undefined, label: string): SafeHtml
  * Whether sending this mail again later could work. Not worth repeating: the
  * provider's verdict on THIS message (Resend 4xx other than 429, an SMTP 5xx
  * reply) and this server's own configuration (no host, a refused host, a bad
- * port). Everything else — no connection, a timeout, an SMTP 4xx, a provider
- * 5xx — is.
+ * port, a server without the TLS or AUTH support the configuration demands).
+ * Everything else — no connection, a timeout, an SMTP 4xx, a provider 5xx — is.
  */
 export function isTransientEmailFailure(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return true;
-  const { httpStatus, responseCode, message } = err as { httpStatus?: unknown; responseCode?: unknown; message?: unknown };
+  const { httpStatus, responseCode, message, name, code, permanent } = err as {
+    httpStatus?: unknown; responseCode?: unknown; message?: unknown; name?: unknown; code?: unknown; permanent?: unknown;
+  };
   if (typeof httpStatus === "number") return httpStatus === 429 || httpStatus >= 500;
   if (typeof responseCode === "number") return responseCode < 500;
+  // The in-repo SMTP client (smtp.ts) names the reply code `code`, and marks
+  // its own policy refusals (TLS/AUTH the configuration demands, a bad
+  // address) `permanent`.
+  if (name === "SmtpError") {
+    if (permanent === true) return false;
+    if (typeof code === "number") return code < 500;
+  }
   if (typeof message === "string" && /not configured|^Refusing SMTP host|^Invalid SMTP port/.test(message)) return false;
   return true;
 }

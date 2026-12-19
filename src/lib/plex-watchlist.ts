@@ -1,3 +1,4 @@
+import type { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { PLEX_CLIENT_ID, parseTmdbGuid } from "@/lib/plex";
@@ -22,6 +23,7 @@ import {
 } from "@/lib/plex-friends-watchlist";
 import {
   WATCHLIST_AUTO_REQUEST_FEATURE_KEY,
+  currentAutoRequestUser,
   fileAutoRequestTitles,
   hasAutoRequestBit,
   type AutoRequestCronUser,
@@ -635,7 +637,11 @@ async function syncServerUser(user: CronUser, target: ServerTarget, run: ServerU
       console.error(`[plex-watchlist] server-path sync for user ${user.id}: ${read.lookups.failed} of ${read.lookups.attempted} metadata lookup(s) failed and nothing on the watchlist could be resolved`);
       return true;
     }
-    await fileAutoRequestTitles(user, read.items, WATCHLIST_SOURCE, result, signal);
+    // Filed only under what holds NOW (consent, the toggle, the permission,
+    // the account itself) — the eligibility read was at the run's start.
+    const current = await currentAutoRequestUser(user.id, await serverConsentWhere());
+    if (!current) return true;
+    await fileAutoRequestTitles(current, read.items, WATCHLIST_SOURCE, result, signal);
     statuses[user.id] = "ok";
     return true;
   } catch (err) {
@@ -654,18 +660,26 @@ async function syncServerUser(user: CronUser, target: ServerTarget, run: ServerU
   }
 }
 
+// Who the server path may file for: the profile toggle on and, unless the
+// admin auto-enrolls, explicit consent. Read fresh by each caller.
+async function serverConsentWhere(): Promise<Prisma.UserWhereInput> {
+  const autoEnroll = await settingIsTrue(PLEX_WATCHLIST_SERVER_AUTO_ENROLL_KEY);
+  return {
+    plexWatchlistAutoRequest: true,
+    // Consent: the toggle defaults ON, so it alone is not consent to read a
+    // watchlist for someone who may never have opened Summonarr.
+    ...(autoEnroll ? {} : { plexWatchlistOptInAt: { not: null } }),
+  };
+}
+
 // The consenting, permitted users among those the targets resolved to.
 async function consentingServerUsers(userIds: string[]): Promise<CronUser[]> {
-  const autoEnroll = await settingIsTrue(PLEX_WATCHLIST_SERVER_AUTO_ENROLL_KEY);
   const rows = await prisma.user.findMany({
     where: {
+      ...(await serverConsentWhere()),
       id: { in: userIds },
       deactivatedAt: null,
       purgedAt: null,
-      plexWatchlistAutoRequest: true,
-      // Consent: the toggle defaults ON, so it alone is not consent to read a
-      // watchlist for someone who may never have opened Summonarr.
-      ...(autoEnroll ? {} : { plexWatchlistOptInAt: { not: null } }),
     },
     select: { id: true, role: true, permissions: true, name: true, email: true },
   });
@@ -755,7 +769,11 @@ async function syncOneUser(user: CronUser, result: PlexWatchlistSyncResult, sign
   if (metadataLookupsDefeatedRead(items, lookups)) {
     throw new Error(`${lookups.failed} of ${lookups.attempted} metadata lookup(s) failed and nothing on the watchlist could be resolved`);
   }
-  await fileAutoRequestTitles(user, items, WATCHLIST_SOURCE, result, signal);
+  // Filed only under what holds NOW (the toggle, the permission, the account
+  // itself) — the candidate read was at the run's start.
+  const current = await currentAutoRequestUser(user.id, { plexWatchlistAutoRequest: true });
+  if (!current) return;
+  await fileAutoRequestTitles(current, items, WATCHLIST_SOURCE, result, signal);
 }
 
 // Both paths file under one source string, so switching a user between them

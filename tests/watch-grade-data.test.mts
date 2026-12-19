@@ -658,6 +658,30 @@ test("coverage starts at the LATEST history start among the user's tracked sourc
   assert.equal(g2.verdicts.find((v) => v.requestId === old.id)!.scoring, "scored");
 });
 
+test("coverage never reaches back past a tracking gap: a source or global switch turned back on moves the start (14d's clamp)", async () => {
+  // Plays recorded for over a year, but Plex tracking was switched back on
+  // 100 days ago — a request fulfilled during the gap may have been watched
+  // while nothing was recording.
+  setSettings({ ...TRACKING_ON, playHistoryPlexTrackedSince: daysAgo(100).toISOString() });
+  historySince("plex", 400);
+  user("u", { plexUserId: "p-u" });
+  const inGap = request("u", 200);
+  const after = request("u", 50);
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "untracked");
+  assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
+
+  // The master switch's stamp applies to every source.
+  setSettings({ ...TRACKING_ON, playHistoryTrackedSince: daysAgo(100).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "untracked");
+
+  // The other source's stamp doesn't hold Plex back; an unparseable stamp is ignored.
+  setSettings({ ...TRACKING_ON, playHistoryJellyfinTrackedSince: daysAgo(100).toISOString(), playHistoryPlexTrackedSince: "garbage" });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "scored");
+});
+
 test("a tracked source with no history at all yet doesn't block coverage from the other", async () => {
   historySince("plex", 300);
   user("u", { plexUserId: "p-u", jellyfinUserId: "j-u" }); // Jellyfin: tracked, zero plays anywhere

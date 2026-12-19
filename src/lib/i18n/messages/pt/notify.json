@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Filme",
   "notify.media.tv": "Série",
+  "notify.user.unnamed": "Usuário sem nome",
   "notify.issueType.BAD_VIDEO": "VÍDEO RUIM",
   "notify.issueType.WRONG_AUDIO": "ÁUDIO ERRADO",
   "notify.issueType.MISSING_SUBTITLES": "LEGENDAS AUSENTES",

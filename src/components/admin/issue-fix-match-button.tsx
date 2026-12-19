@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Wrench, Search, X, ChevronLeft, Loader2 } from "@/components/icons";
 import { Dialog, DialogBackdrop, DialogClose, DialogPopup, DialogPortal, DialogTitle } from "@/components/ui/dialog";
 import { withBasePath } from "@/lib/base-path";
-import { postMediaRequest } from "@/lib/client/media-request";
+import { submitMediaRequest } from "@/lib/client/media-request";
 import { runFixMatch, fixMatchErrorMessage, fixMatchWarningMessage, type FixMatchOutcome } from "@/lib/client/fix-match";
 import { apiErrorText } from "@/lib/client/api-error";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
@@ -382,20 +382,20 @@ export function IssueFixMatchButton({
   async function addWrongItemAsRequest() {
     const gen = ++addGen.current;
     setAddWrongState("adding");
-    let next: "done" | "conflict" | "error";
-    try {
-      // A failed token fetch is returned as its own non-ok answer (nothing is
-      // posted).
-      const res = await postMediaRequest({
-        tmdbId,
-        mediaType,
-        // Stored on the MediaRequest and rendered in the queue — translated.
-        note: t("adminQueue.fixMatch.autoRequestNote"),
-      });
-      next = res.status === 409 ? "conflict" : res.ok ? "done" : "error";
-    } catch {
-      next = "error";
-    }
+    // The shared reader: the route's 200 `{ alreadyAvailable: true }` creates
+    // NOTHING (the title is still in a library), and a redirected 2xx came from
+    // something in front of the app — neither is "added".
+    const outcome = await submitMediaRequest({
+      tmdbId,
+      mediaType,
+      // Stored on the MediaRequest and rendered in the queue — translated.
+      note: t("adminQueue.fixMatch.autoRequestNote"),
+    }, undefined, t);
+    const next: AddWrongState =
+      outcome === "created" ? "done"
+      : outcome === "duplicate" ? "conflict"
+      : outcome === "alreadyAvailable" ? "available"
+      : "error";
     // The dialog was closed (reset) meanwhile: this answer belongs to that session.
     if (gen === addGen.current) setAddWrongState(next);
   }

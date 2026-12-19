@@ -1156,6 +1156,42 @@ test("pure: a grab is interactive when any grab of its download says releaseSour
   assert.equal(replace.isInteractiveGrab("sonarr", 21, null, grab), false);
 });
 
+test("pure: the interactive-grab index reads at most MAX_REPLACE_HISTORY records ONCE, and each mark is then a lookup with no history read (guardrail 5i)", () => {
+  const { MAX_REPLACE_HISTORY } = replace;
+  const [grab] = projectHistoryRecords("sonarr", "", [SERIES_HISTORY[3]]);
+  const filler = { id: 1, seriesId: 21, eventType: "grabbed", downloadId: "F", data: { releaseSource: "Rss" } };
+  const backing = Array.from({ length: MAX_REPLACE_HISTORY * 2 }, () => filler);
+  let reads = 0;
+  const raw = new Proxy(backing, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const index = replace.indexInteractiveGrabs("sonarr", 21, raw);
+  assert.ok(reads <= MAX_REPLACE_HISTORY, `read ${reads} records of ${backing.length}`);
+  assert.equal(index.complete, false);
+  const afterIndex = reads;
+  for (let i = 0; i < 1_000; i++) replace.interactiveGrabIn(index, grab);
+  assert.equal(reads, afterIndex, "a mark never re-reads the history");
+  // Past the cap a grab the read prefix doesn't hold counts as interactive: one
+  // extra search beats none.
+  assert.equal(replace.interactiveGrabIn(index, grab), true);
+});
+
+test("pure: a complete index answers exactly as the per-grab rule — by download id, else by record id", () => {
+  const [withDl] = projectHistoryRecords("sonarr", "", [SERIES_HISTORY[3]]);
+  const noDl = { ...withDl, downloadId: null };
+  const interactive = { ...SERIES_HISTORY[3], data: { releaseSource: "InteractiveSearch" } };
+  const index = replace.indexInteractiveGrabs("sonarr", 21, [interactive]);
+  assert.equal(index.complete, true);
+  assert.equal(replace.interactiveGrabIn(index, withDl), true);
+  assert.equal(replace.interactiveGrabIn(index, noDl), true, "a grab with no download id matches its own record id");
+  assert.equal(replace.interactiveGrabIn(index, { ...noDl, id: withDl.id + 1000 }), false);
+  assert.equal(replace.interactiveGrabIn(index, { ...withDl, downloadId: "other" }), false);
+  assert.equal(replace.interactiveGrabIn(replace.indexInteractiveGrabs("sonarr", 99, [interactive]), withDl), false, "another title's record never counts");
+});
+
 test("pure: a download id longer than the projection keeps is still matched — the raw record is compared as the projection stored it", async () => {
   const { DOWNLOAD_ID_MAX } = await import("../src/lib/arr-history.ts");
   // A torrent client's id can be long (a magnet's info hash plus a tracker suffix).

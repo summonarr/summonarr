@@ -20,6 +20,7 @@ import {
 } from "@/lib/plex-events";
 import {
   continuingUpdateFields,
+  capPolledSessions,
   finalizeAbsentSessions,
   forceFinalizeSession,
   isJitterBackstep,
@@ -188,9 +189,9 @@ export async function syncPlexSessions(instance: MediaInstanceKey, serverUrl: st
   // Reported PER INSTANCE: setPlexReachable writes that instance's own
   // plexSettingKey(instance, "ServerReachable"), so a named server's outage
   // shows up for that server instead of being hidden.
-  let sessions: PlexSessionData[];
+  let reported: PlexSessionData[];
   try {
-    sessions = await getPlexSessions(serverUrl, token);
+    reported = await getPlexSessions(serverUrl, token);
   } catch (err) {
     void setPlexReachable(false, instance);
     throw err;
@@ -207,11 +208,16 @@ export async function syncPlexSessions(instance: MediaInstanceKey, serverUrl: st
   // be blocked. The set holds this server's BARE sessionKeys — the helper only
   // touches ledger entries whose parsed id belongs to `instance`, so instance
   // A's (possibly empty) snapshot can never release instance B's entries.
+  // Built from the WHOLE list, cap or not: a key cut off below is still being
+  // reported, so its ledger entry must not be released (a ghost would come back).
   const allReportedKeys = new Set<string>();
-  for (const s of sessions) {
+  for (const s of reported) {
     if (s.sessionKey) allReportedKeys.add(s.sessionKey);
   }
   clearFinalizedNotInCurrentSnapshot(instance, allReportedKeys);
+
+  // Bounded work per tick; a cut list is incomplete, so no absence sweep below.
+  const { sessions, truncated } = capPolledSessions("plex", instance, reported);
 
   // Filter sessions with required identifiers up front so prefetch sets are accurate.
   // Skip sessions Plex is still reporting after we've already finalized them via
@@ -246,14 +252,15 @@ export async function syncPlexSessions(instance: MediaInstanceKey, serverUrl: st
   const existing = new Map(existingRows.map((r) => [r.id, r]));
   const resolved = await resolvePlexSessions(valid, instance, plexAdminId, existing);
   const posters = await lookupSessionPosters(resolved.filter((r) => !r.posterStored));
-  releaseGoneDlnaSessions(instance, valid);
+  // A DLNA session cut off a truncated list is not gone.
+  if (!truncated) releaseGoneDlnaSessions(instance, valid);
 
   const tick: PlexTick = {
     instance, serverUrl, token, now, nowMs, plexAdminId,
     existing,
     posters,
   };
-  // Run per-session writes in parallel; one failing is skipped, not fatal.
+  // Per-session writes, bounded; one failing is skipped, not fatal.
   const outcomes = await writeEachSession(resolved, (r) => r.sessionId, (r) => writePlexSession(tick, r));
 
   // Grace window: only finalize sessions that have been missing from
@@ -262,12 +269,14 @@ export async function syncPlexSessions(instance: MediaInstanceKey, serverUrl: st
   // PlayHistory row and ledger-lock the sessionKey. Real stops linger up to
   // 60s as "Now Playing" before finalize, but the SSE feed catches them in
   // real-time as long as it's connected; this is the fallback when SSE is down.
-  // Nothing is selected when the boot re-anchor failed (guardrail 21).
+  // Nothing is selected when the boot re-anchor failed (guardrail 21), or when
+  // the list was cut (sessions past the cap were not seen, not absent).
   const sweptEnded = await finalizeAbsentSessions({
     source: "plex",
     instance,
     seen: seenSessionKeys,
     reanchored,
+    complete: !truncated,
     nowMs,
     // Ledger AFTER the write commits (guardrail 27): gate re-create against a racey
     // Plex reappearance only once the PlayHistory row exists, so a failed

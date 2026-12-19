@@ -14,7 +14,7 @@ import { replaceEpisodeCacheForSource } from "./episode-cache";
 import { unconfiguredNamedServerHoldsRows } from "./episode-cache-hold";
 import { withAdvisoryLock, DOWNLOAD_POLICIES_LOCK_ID } from "./advisory-lock";
 import { parseLibrarySelection, stampLibrarySyncSuccess } from "./library-resync";
-import { deduplicatePlexRowsByRatingKey } from "./plex-dedupe";
+import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "./plex-dedupe";
 import { plexLibraryRow, jellyfinLibraryRow } from "./library-rows";
 import { warnOnChange, forgetWarnOnChange } from "./log-dedup";
 import { plexHoldNeedsCounts, plexHoldReason } from "./plex-sync-guard";
@@ -313,6 +313,7 @@ async function syncPlexLibraries(
             finalTvRows,
             droppedMovieIds: droppedTmdbIds(movieRows, finalMovieRows),
             droppedTvIds:    droppedTmdbIds(tvRows, finalTvRows),
+            lostTvKeys:      lostCanonicalKeys(tvRows, finalTvRows),
           };
         }),
       );
@@ -322,6 +323,14 @@ async function syncPlexLibraries(
       for (const { slug, droppedMovieIds, droppedTvIds } of rowsByInstance) {
         for (const tmdbId of droppedMovieIds) removePresence(arm.movieSlugs, arm.movieIds, tmdbId, slug);
         for (const tmdbId of droppedTvIds)    removePresence(arm.tvSlugs,    arm.tvIds,    tmdbId, slug);
+      }
+      // The episode walk below reads each show's tmdb ids from ratingKeyToTmdb:
+      // a title the dedupe took off a conflated key must not get that key's
+      // episodes (a dropped title has no library row at all; a re-pointed one
+      // keeps its own clean copy's).
+      for (const entry of writable) {
+        const done = rowsByInstance.find((r) => r.slug === entry.slug);
+        if (done && done.lostTvKeys.length > 0) entry.ratingKeyToTmdb = withoutLostShowKeys(entry.ratingKeyToTmdb, done.lostTvKeys);
       }
       // Staged swap (replacePlexLibraryForInstances): the rows are bulk-loaded
       // into PlexLibraryItemStaging OUTSIDE any transaction, then swapped across

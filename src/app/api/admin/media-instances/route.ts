@@ -17,6 +17,10 @@ import type { Translator } from "@/lib/i18n/translate";
 import { upstreamStatusKey } from "@/lib/never-watched-data";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { revokeMediaServerGrantsInTx } from "@/lib/instance-grant-prune";
+import { expirePlexMembershipCache } from "@/lib/plex-membership";
+import { recordJellyfinServerRetiredInTx } from "@/lib/jellyfin-identity";
+import { stampMediaServerIdentities } from "@/lib/media-server-identity";
+import { deleteWatchSyncPairsInTx } from "@/lib/watch-sync-data";
 
 // Admin management surface for the full Plex/Jellyfin instance list (multi-
 // server support): the registry metadata (slug/name — deliberately thin, see
@@ -273,6 +277,11 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   let reservedSlug: string | null = null;
   let secretRebindSlug: string | null = null;
   const removedCounts: Record<string, RemovedCounts> = {};
+  // What the committed save changed that lives outside the transaction: Plex
+  // slugs whose server or admin token changed (their cached shared-user list
+  // was read from the old one), and Jellyfin slugs pointed at a new address
+  // (their server Id is stamped again after the commit, guardrail 34e).
+  const changes: InstanceChanges = { plexMembership: new Set(), jellyfinRestamp: new Set() };
   const outcome = await prisma.$transaction(async (tx) => {
     // Which named slugs existed before — so removing one from the list cleans
     // up its rows. The set difference is the only signal that a removal
@@ -320,7 +329,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
       update: { value: registryWrite.value },
     });
 
-    for (const inst of instances) await writeInstanceSettings(tx, service, inst);
+    for (const inst of instances) await writeInstanceSettings(tx, service, inst, changes);
     for (const slug of removed) removedCounts[slug] = await cleanUpRemovedInstance(tx, service, slug);
     return "saved" as const;
   }, { timeout: BATCH_TX_TIMEOUT });
@@ -336,6 +345,19 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   // A removal changed the never-watched report's inputs (library rows, evidence,
   // the coverage rows); the cached report must not outlive it (guardrail 14d).
   if (removed.length > 0) invalidateNeverWatchedReport();
+  // A removed or re-pointed Plex server's shared users must stop counting as
+  // members now, not when the 30-minute cache lapses. Expired, not dropped:
+  // the last-known set is served until the refetch lands (plex-membership.ts).
+  if (service === "plex") {
+    for (const slug of [...changes.plexMembership, ...removed]) expirePlexMembershipCache(slug);
+  }
+  // A re-addressed Jellyfin server's Id is read now rather than at the next
+  // library sync: until it is known, identities from the slug's previous server
+  // are refused (guardrail 34e), and re-adding the same server should not wait
+  // an hour to let them back in. Best-effort and never throws.
+  if (service === "jellyfin" && changes.jellyfinRestamp.size > 0) {
+    await stampMediaServerIdentities({ plexInstances: [], jellyfinInstances: [...changes.jellyfinRestamp].map((slug) => ({ slug })) });
+  }
 
   // Connection tests run outside the transaction: network I/O must never hold
   // a DB transaction open.
@@ -451,7 +473,14 @@ const rawString = (v: unknown): string | undefined => (typeof v === "string" ? v
 // sentinel (unchanged); an explicit "" clears the row. Encryption fires in the
 // Prisma extension (isSensitiveSettingKey matches plex<Slug>AdminToken /
 // jellyfin<Slug>ApiKey) — never at this call site (guardrail 7a).
-async function writeInstanceSettings(tx: TxClient, service: MediaServerService, inst: InstancePayload): Promise<void> {
+type InstanceChanges = { plexMembership: Set<string>; jellyfinRestamp: Set<string> };
+
+// The stored value of `key`, or "" when there is none.
+async function storedValue(tx: TxClient, key: string): Promise<string> {
+  return (await tx.setting.findUnique({ where: { key }, select: { value: true } }))?.value ?? "";
+}
+
+async function writeInstanceSettings(tx: TxClient, service: MediaServerService, inst: InstancePayload, changes: InstanceChanges): Promise<void> {
   const set = async (key: string, value: string | undefined, isSecret: boolean) => {
     if (value === undefined) return;
     if (isSecret && value === SECRET_MASK_SENTINEL) return;
@@ -474,14 +503,38 @@ async function writeInstanceSettings(tx: TxClient, service: MediaServerService, 
     else await tx.setting.upsert({ where: { key }, create: { key, value: trimmed }, update: { value: trimmed } });
   };
   if (service === "plex") {
-    await set(plexSettingKey(inst.slug, "ServerUrl"), trimmedString(inst.serverUrl), false);
+    // The membership cache is keyed by slug and was read with this server and
+    // token: a change to either is noted for the post-commit expiry.
+    const nextServerUrl = trimmedString(inst.serverUrl);
+    if (nextServerUrl !== undefined && nextServerUrl !== (await storedValue(tx, plexSettingKey(inst.slug, "ServerUrl")))) {
+      changes.plexMembership.add(inst.slug);
+    }
+    if (
+      inst.adminToken !== undefined && inst.adminToken !== SECRET_MASK_SENTINEL &&
+      inst.adminToken !== (await storedValue(tx, plexSettingKey(inst.slug, "AdminToken")))
+    ) {
+      changes.plexMembership.add(inst.slug);
+    }
+    await set(plexSettingKey(inst.slug, "ServerUrl"), nextServerUrl, false);
     await set(plexSettingKey(inst.slug, "AdminToken"), inst.adminToken, true);
     await set(plexSettingKey(inst.slug, "AdminEmail"), trimmedString(inst.adminEmail), false);
     await set(plexSettingKey(inst.slug, "Libraries"), trimmedString(inst.libraries), false);
     await setStripPrefix(plexSettingKey(inst.slug, "MoviePathStripPrefix"), rawString(inst.moviePathStripPrefix));
     await setStripPrefix(plexSettingKey(inst.slug, "TvPathStripPrefix"), rawString(inst.tvPathStripPrefix));
   } else {
-    await set(jellyfinSettingKey(inst.slug, "Url"), trimmedString(inst.url), false);
+    const nextUrl = trimmedString(inst.url);
+    if (nextUrl !== undefined) {
+      const storedUrl = await storedValue(tx, jellyfinSettingKey(inst.slug, "Url"));
+      if (storedUrl !== "" && !sameServerUrl(storedUrl, nextUrl)) {
+        // The slug now points somewhere else: the server it pointed at is
+        // retired for sign-in (guardrail 34e — its bindings stay with ITS
+        // server Id), and the stamp goes so the new address is read afresh.
+        await recordJellyfinServerRetiredInTx(tx, inst.slug);
+        await tx.setting.deleteMany({ where: { key: { in: [jellyfinSettingKey(inst.slug, "ServerId")] } } });
+      }
+      if (nextUrl !== "" && (storedUrl === "" || !sameServerUrl(storedUrl, nextUrl))) changes.jellyfinRestamp.add(inst.slug);
+    }
+    await set(jellyfinSettingKey(inst.slug, "Url"), nextUrl, false);
     await set(jellyfinSettingKey(inst.slug, "ApiKey"), inst.apiKey, true);
     await set(jellyfinSettingKey(inst.slug, "RestrictSignIn"), typeof inst.restrictSignIn === "boolean" ? String(inst.restrictSignIn) : undefined, false);
     await setStripPrefix(jellyfinSettingKey(inst.slug, "WebAddress"), rawString(inst.webAddress));
@@ -495,6 +548,11 @@ type RemovedCounts = { libraryItems: number; activeSessions: number; serverUsers
 
 // Clean up everything a removed named instance owned, in the save's transaction.
 async function cleanUpRemovedInstance(tx: TxClient, service: MediaServerService, slug: string): Promise<RemovedCounts> {
+  // Accounts bound to this slug, and its users' first-seen evidence, outlive
+  // it (guardrails 28, 34e). Record which server they belong to BEFORE its
+  // stamped Id is deleted below, so a different server later registered under
+  // this slug can't sign in as them; re-adding this same server still can.
+  if (service === "jellyfin") await recordJellyfinServerRetiredInTx(tx, slug);
   // The connection/ancillary keys AND the upstream watch-record status
   // (guardrail 14d). A status left behind is inherited by a server later
   // registered under the same slug: it reads "ok" for up to 7 days before
@@ -517,12 +575,16 @@ async function cleanUpRemovedInstance(tx: TxClient, service: MediaServerService,
   // read points and ledgers (Plex ratingKeys are per server) describe a
   // server that is gone, and a server later registered under this slug
   // would inherit them. The ledgers go with the pair (onDelete: Cascade).
-  // Nothing is unmarked on either server.
-  const watchSyncPairs = await tx.watchSyncPair.deleteMany({
-    where: service === "plex"
+  // Nothing is unmarked on either server. Each removal is recorded for its two
+  // identities exactly as a pair DELETE records it (removeWatchSyncPair), so
+  // pairing them again after the server returns reads from the removal on, not
+  // the whole history.
+  const watchSyncPairs = await deleteWatchSyncPairsInTx(
+    tx,
+    service === "plex"
       ? { plexUser: { source: "plex", serverInstance: slug } }
       : { jellyfinUser: { source: "jellyfin", serverInstance: slug } },
-  });
+  );
 
   // Library rows: a pure derived cache, rebuilt from scratch if the server is
   // ever re-added. Leaving them is the headline bug this cleanup exists for.

@@ -120,6 +120,10 @@ const pairs = new Map<string, { plexUserId: string; jellyfinUserId: string }>();
 const pairCreates: Array<Record<string, unknown>> = [];
 shadowPrismaModel(prisma, "watchSyncPair", {
   findUnique: async (args: { where: { id: string } }) => pairs.get(args.where.id) ?? null,
+  findMany: async (args: { where: { id: string } }) => {
+    const pair = pairs.get(args.where.id);
+    return pair ? [{ id: args.where.id, ...pair }] : [];
+  },
   updateMany: async (args: PairWrite) => {
     lockEvents.push("write");
     pairWrites.push(args);
@@ -139,7 +143,9 @@ shadowPrismaModel(prisma, "mediaServerUser", {
     ({ id: args.where.id, source: args.where.id.startsWith("plex") ? "plex" : "jellyfin", active: true }),
 });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
-  if (!Array.isArray(arg)) throw new Error("interactive transaction not expected");
+  // The pair DELETE runs as one interactive transaction (deleteWatchSyncPairsInTx).
+  if (typeof arg === "function") return (arg as (tx: unknown) => Promise<unknown>)(prisma);
+  if (!Array.isArray(arg)) throw new Error("unexpected transaction argument");
   const out: unknown[] = [];
   for (const op of arg) out.push(await op);
   return out;
@@ -240,7 +246,7 @@ test("DELETE removes the pair under the watch-sync lock and remembers WHEN for i
   const before = Date.now();
   const res = await del(await mintSession(), "pair-1");
   assert.equal(res.status, 200);
-  assert.deepEqual(lockEvents, [`try:${WATCH_SYNC_LOCK_ID}`, "delete", "remember", "unlock"]);
+  assert.deepEqual(lockEvents, [`try:${WATCH_SYNC_LOCK_ID}`, "remember", "delete", "unlock"]);
   assert.equal(pairs.has("pair-1"), false);
   const at = Date.parse(settings.get(watchSyncRemovedPairKey("plex-a", "jf-a")) ?? "");
   assert.ok(at >= before && at <= Date.now(), "the removal time is recorded");

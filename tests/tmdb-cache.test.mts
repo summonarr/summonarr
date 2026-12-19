@@ -47,13 +47,14 @@ const {
   getCacheEntry, setCacheUntil, tmdbDetailsKey, isServeStaleKey,
   SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE,
 } = await import("../src/lib/tmdb-cache.ts");
+const { triagePrewarmPage } = await import("../src/lib/tmdb-prewarm.ts");
 
 // ── in-memory tmdbCache delegate ────────────────────────────────────────────
 type CacheRow = { key: string; data: string; cachedAt: Date; expiresAt: Date };
 type DeleteWhere = { key?: string | { in: string[] }; expiresAt?: { lt: Date } };
 type UpsertArgs = {
   where: { key: string };
-  update: { data: string; cachedAt: Date; expiresAt: Date };
+  update: { data: string; cachedAt?: Date; expiresAt: Date };
   create: CacheRow;
 };
 
@@ -78,8 +79,10 @@ shadowPrismaModel(prisma, "tmdbCache", {
   },
   upsert: async (args: UpsertArgs): Promise<CacheRow> => {
     upsertCalls.push(args);
-    rows.set(args.where.key, args.create);
-    return args.create;
+    const prior = rows.get(args.where.key);
+    const row = prior ? { ...prior, ...args.update } : args.create;
+    rows.set(args.where.key, row);
+    return row;
   },
 });
 
@@ -219,6 +222,25 @@ test("getCacheEntry/setCacheUntil: a row's own expiry round-trips; an expired en
   assert.equal(await getCacheEntry("gone"), null);
 });
 
+test("setCacheUntil (an in-place upgrade) keeps the row's cachedAt, so the prewarm triage still reads its original TTL", async () => {
+  const key = tmdbDetailsKey("MOVIE", 7);
+  const cachedAt = new Date(Date.now() - 5 * DAY * 1000);
+  const expiresAt = new Date(Date.now() + 1 * DAY * 1000); // 7-day row, 1 day left
+  rows.set(key, { key, data: JSON.stringify({ v: 1 }), cachedAt, expiresAt });
+  await setCacheUntil(key, { v: 2 }, expiresAt);
+  const row = rows.get(key)!;
+  assert.equal(row.cachedAt.getTime(), cachedAt.getTime());
+  assert.equal(row.data, JSON.stringify({ v: 2 }));
+  // 1 day left of 6 ⇒ under a quarter of its life: stale, re-warmed now.
+  const triage = triagePrewarmPage([{ tmdbId: 7, mediaType: "MOVIE" }], [row]);
+  assert.equal(triage.stale.length, 1);
+  assert.equal(triage.fresh.length, 0);
+
+  // A fresh fetch (setCache) stamps cachedAt now.
+  await setCache(key, { v: 3 }, 7 * DAY);
+  assert.ok(rows.get(key)!.cachedAt.getTime() > cachedAt.getTime());
+});
+
 // ── getCacheMany ────────────────────────────────────────────────────────────
 
 test("getCacheMany: empty key list resolves to an empty Map without touching the DB", async () => {
@@ -323,7 +345,7 @@ test("setCache: upsert keyed on `key`, identical serialised data on both branche
         branch.expiresAt.getTime() <= after + HOUR * 1000,
       "expiresAt must be now + ttlSeconds",
     );
-    assert.ok(branch.cachedAt.getTime() >= before && branch.cachedAt.getTime() <= after);
+    assert.ok(branch.cachedAt && branch.cachedAt.getTime() >= before && branch.cachedAt.getTime() <= after, "setCache stamps cachedAt now on both branches");
   }
 });
 

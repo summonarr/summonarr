@@ -15,6 +15,7 @@ import {
   resolveMediaServerUserOwners,
   type AccountMediaIdentity,
 } from "@/lib/my-watch-history";
+import { TRACKING_STAMP_KEYS, latestDate, parseStampDate } from "@/lib/never-watched";
 import {
   emptyWatchGradeSummary,
   gradeUser,
@@ -170,7 +171,8 @@ function chunk<T>(items: T[], size: number): T[][] {
 
 // Which identity the grader sees for an account. Sources come from the linked
 // rows AND the provider subjects; only currently-tracked sources count, and
-// coverage starts when history began on the LATEST of them — a request fulfilled
+// coverage starts when recording began on the LATEST of them (its first play, or
+// a later tracking switch-on — loadHistoryStart) — a request fulfilled
 // before every server the user watches on was being recorded may have been
 // watched where nothing was looking, so it stays unscored. A tracked source with
 // no history at all doesn't hold coverage back: nobody has watched anything
@@ -349,17 +351,42 @@ async function loadLibraryEpisodes(tmdbIds: number[]): Promise<Map<number, Map<n
   return out;
 }
 
+// When recording of each source can be trusted from: the later of its earliest
+// recorded play and the last time tracking (globally, or for that source) was
+// switched back on — the same clamp never-watched's coverage applies (14d). A
+// play while a switch was off was never recorded, so a request fulfilled in a
+// tracking gap must stay unscored rather than read as unwatched. A source with
+// no recorded play stays null (nobody has watched anything there yet).
 async function loadHistoryStart(sources: MediaSource[]): Promise<Map<MediaSource, Date | null>> {
-  const starts = await Promise.all(
-    sources.map((source) =>
-      prisma.playHistory.findFirst({
-        where: { source },
-        orderBy: { startedAt: "asc" },
-        select: { startedAt: true },
-      }),
+  if (sources.length === 0) return new Map();
+  const [starts, stampRows] = await Promise.all([
+    Promise.all(
+      sources.map((source) =>
+        prisma.playHistory.findFirst({
+          where: { source },
+          orderBy: { startedAt: "asc" },
+          select: { startedAt: true },
+        }),
+      ),
     ),
+    prisma.setting.findMany({
+      where: { key: { in: Object.values(TRACKING_STAMP_KEYS) } },
+      select: { key: true, value: true },
+    }),
+  ]);
+  const stamps = new Map(stampRows.map((r) => [r.key, r.value]));
+  const stamp = (key: string) => parseStampDate(stamps.get(key));
+  const globalSince = stamp(TRACKING_STAMP_KEYS.playHistoryEnabled);
+  const sourceSince: Record<MediaSource, Date | null> = {
+    plex: stamp(TRACKING_STAMP_KEYS.playHistoryPlexEnabled),
+    jellyfin: stamp(TRACKING_STAMP_KEYS.playHistoryJellyfinEnabled),
+  };
+  return new Map(
+    sources.map((source, i) => {
+      const first = starts[i]?.startedAt ?? null;
+      return [source, first ? latestDate(first, globalSince, sourceSince[source]) : null];
+    }),
   );
-  return new Map(sources.map((source, i) => [source, starts[i]?.startedAt ?? null]));
 }
 
 export interface WatchGradeComputation {

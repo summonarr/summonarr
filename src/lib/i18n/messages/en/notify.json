@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Movie",
   "notify.media.tv": "TV Show",
+  "notify.user.unnamed": "Unnamed user",
   "notify.issueType.BAD_VIDEO": "BAD VIDEO",
   "notify.issueType.WRONG_AUDIO": "WRONG AUDIO",
   "notify.issueType.MISSING_SUBTITLES": "MISSING SUBTITLES",

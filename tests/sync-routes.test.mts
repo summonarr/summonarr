@@ -210,6 +210,7 @@ function recordingDelegate(rec: TxRecord, model: string) {
 // the staging table, and every staging deleteMany (the stale sweep + this run's
 // cleanup). Both happen outside the swap transaction by design.
 const episodeStagingLoads: number[] = [];
+const episodeStagingRows: Array<Record<string, unknown>> = [];
 const episodeStagingDeletes: (Record<string, unknown> | undefined)[] = [];
 // The library twins (replacePlexLibraryForInstances / replaceJellyfinLibraryForInstances),
 // which the full-mode branch of both routes now goes through: every staged load
@@ -378,6 +379,7 @@ const fakePrisma = {
   tVEpisodeCacheStaging: {
     createMany: async (args: { data: unknown[] }) => {
       episodeStagingLoads.push(args.data.length);
+      for (const row of args.data) episodeStagingRows.push(row as Record<string, unknown>);
       return { count: args.data.length };
     },
     deleteMany: async (args?: { where?: Record<string, unknown> }) => {
@@ -639,6 +641,7 @@ beforeEach(() => {
   libraryStagingLoads.length = 0;
   libraryStagingDeletes.length = 0;
   episodeStagingLoads.length = 0;
+  episodeStagingRows.length = 0;
   episodeStagingDeletes.length = 0;
   pendingRequests = [];
   requesterRows = [];
@@ -1221,10 +1224,9 @@ test("plex recentOnly merges ONLY the window's shows into the episode cache — 
     if (url.pathname === "/library/sections/2/recentlyAdded") {
       return okJson({ MediaContainer: { totalSize: 1, Metadata: [{ ratingKey: "show-new", type: "show", title: "New Show", Guid: [{ id: "tmdb://1399" }] }] } });
     }
-    if (url.pathname === "/library/sections/2/all" && url.searchParams.get("type") === "4") {
-      return okJson({ MediaContainer: { totalSize: 2, Metadata: [
+    if (url.pathname === "/library/metadata/show-new/allLeaves") {
+      return okJson({ MediaContainer: { totalSize: 1, Metadata: [
         { grandparentRatingKey: "show-new", parentIndex: 1, index: 1, Media: [{ Part: [{ file: "/tv/new/s01e01.mkv" }] }] },
-        { grandparentRatingKey: "show-old", parentIndex: 4, index: 9, Media: [{ Part: [{ file: "/tv/old/s04e09.mkv" }] }] },
       ] } });
     }
     throw new Error(`unexpected Plex fetch ${url}`);
@@ -1233,6 +1235,11 @@ test("plex recentOnly merges ONLY the window's shows into the episode cache — 
   const res = await postPlexSync(plexReq({ headers: AS_CRON })); // no body ⇒ recentOnly
   assert.equal(res.status, 200);
   await settleFireAndForget();
+
+  assert.ok(
+    !fetchCalls.some((c) => c.url.pathname === "/library/sections/2/all" && c.url.searchParams.get("type") === "4"),
+    "a one-show window reads that show's allLeaves, never the whole section's episode listing",
+  );
 
   assert.ok(
     !fetchCalls.some((c) => c.url.pathname === "/library/sections/2/all" && c.url.searchParams.get("type") === "2"),
@@ -2169,8 +2176,12 @@ function plexShows(
       await opts.onEpisodePage?.(start);
       return okJson({ MediaContainer: { totalSize: episodes.length, Metadata: episodes.slice(start, start + 1) } });
     }
-    if (url.pathname.endsWith("/allLeaves")) {
-      return okJson({ MediaContainer: { Metadata: [{ Media: [{ Part: [{ file: "/from/the/probe.mkv" }] }] }] } });
+    // One show's own episode listing: the recent-only per-show read.
+    const leaves = /^\/library\/metadata\/([^/]+)\/allLeaves$/.exec(url.pathname);
+    if (leaves) {
+      const show = shows.find((s) => s.ratingKey === decodeURIComponent(leaves[1]));
+      const Metadata = show ? [{ grandparentRatingKey: show.ratingKey, parentIndex: 1, index: 1, Media: [{ Part: [{ file: show.file }] }] }] : [];
+      return okJson({ MediaContainer: { totalSize: Metadata.length, Metadata } });
     }
     throw new Error(`unexpected Plex fetch ${url}`);
   };
@@ -2227,8 +2238,6 @@ function patchedShowPaths(): Array<[unknown, unknown]> {
 for (const [label, full, multi] of [
   ["a full resync of the only Plex server", true, false],
   ["a full resync with a second Plex server registered", true, true],
-  ["a recent-only resync of the only Plex server", false, false],
-  ["a recent-only resync with a second Plex server registered", false, true],
 ] as const) {
   test(`${label} sends no per-show allLeaves request and lands the show file paths from the episode listing`, async () => {
     configurePlex();
@@ -2239,11 +2248,85 @@ for (const [label, full, multi] of [
     assert.equal(res.status, 200);
     await untilUnlocked(2111);
 
-    assert.deepEqual(allLeavesFetches().map((c) => c.url.pathname), [], "one request per show is gone from every sync path");
+    assert.deepEqual(allLeavesFetches().map((c) => c.url.pathname), [], "a full resync reads every show from the section listing");
     assert.equal(episodeListings().length, 1, "the paths come from ONE type=4 listing of the show section");
     assert.deepEqual(patchedShowPaths(), [["show-a", SHOW_A.file], ["show-b", SHOW_B.file]]);
   });
 }
+
+// A recent-only window names only a few shows: each is read through its own
+// allLeaves rather than paging every show section's type=4 listing and
+// filtering it client-side — the same episodes and file paths.
+for (const [label, multi] of [
+  ["a recent-only resync of the only Plex server", false],
+  ["a recent-only resync with a second Plex server registered", true],
+] as const) {
+  test(`${label} reads a small window's shows one by one, never the section's whole episode listing, and lands their file paths`, async () => {
+    configurePlex();
+    if (multi) registerSecondPlexServer();
+    respond = plexShows([SHOW_A, SHOW_B]);
+
+    const res = await postPlexSync(plexReq({ headers: AS_CRON }));
+    assert.equal(res.status, 200);
+    await untilUnlocked(2111);
+
+    assert.deepEqual(
+      allLeavesFetches().map((c) => c.url.pathname).sort(),
+      ["/library/metadata/show-a/allLeaves", "/library/metadata/show-b/allLeaves"],
+      "one listing per windowed show",
+    );
+    assert.equal(episodeListings().length, 0, "the whole section's type=4 listing is not paged for a small window");
+    assert.deepEqual(patchedShowPaths(), [["show-a", SHOW_A.file], ["show-b", SHOW_B.file]]);
+  });
+}
+
+test("guardrail 37b: a full resync writes a conflated show item's episodes for the key's winner only — never for the title the dedupe dropped", async () => {
+  configurePlex();
+  respond = (url) => {
+    if (url.pathname === "/library/sections") {
+      return okJson({ MediaContainer: { Directory: [
+        { key: "1", title: "Movies", type: "movie" },
+        { key: "2", title: "TV", type: "show" },
+      ] } });
+    }
+    if (url.pathname === "/library/sections/1/all") return okJson({ MediaContainer: { totalSize: 0, Metadata: [] } });
+    if (url.pathname === "/library/sections/2/all" && url.searchParams.get("type") === "2") {
+      return okJson({ MediaContainer: { totalSize: 1, Metadata: [
+        { ratingKey: "70", type: "show", title: "Conflated", Guid: [{ id: "tmdb://100" }, { id: "tmdb://200" }] },
+      ] } });
+    }
+    if (url.pathname === "/library/sections/2/all" && url.searchParams.get("type") === "4") {
+      return okJson({ MediaContainer: { totalSize: 1, Metadata: [
+        { grandparentRatingKey: "70", parentIndex: 1, index: 1, Media: [{ Part: [{ file: "/tv/r/s01e01.mkv" }] }] },
+      ] } });
+    }
+    throw new Error(`unexpected Plex fetch ${url}`);
+  };
+
+  const res = await postPlexSync(plexReq({ headers: AS_CRON, body: JSON.stringify({ full: true }) }));
+  assert.equal(res.status, 200);
+  await untilUnlocked(2111);
+
+  assert.deepEqual(
+    episodeStagingRows.map((r) => [r.tmdbId, r.seasonNumber, r.episodeNumber]),
+    [[100, 1, 1]],
+    "200 lost key 70 to 100 and has no library row, so it must get no TVEpisodeCache rows either",
+  );
+});
+
+test("a recent-only window past the per-show cap falls back to ONE section episode listing", async () => {
+  const { PLEX_PER_SHOW_EPISODE_MAX } = await import("../src/lib/plex-episodes.ts");
+  configurePlex();
+  const many = Array.from({ length: PLEX_PER_SHOW_EPISODE_MAX + 1 }, (_, i) => ({ ratingKey: `show-${i}`, tmdbId: 5000 + i, file: `/tv/${i}/s01e01.mkv` }));
+  respond = plexShows(many);
+
+  const res = await postPlexSync(plexReq({ headers: AS_CRON }));
+  assert.equal(res.status, 200);
+  await untilUnlocked(2111);
+
+  assert.deepEqual(allLeavesFetches(), [], "past the cap the section listing is fewer requests");
+  assert.equal(episodeListings().length, 1);
+});
 
 test("a recent-only resync fills the path of the shows it INSERTED only — a stored show row stays as the run found it", async () => {
   for (const multi of [false, true]) {

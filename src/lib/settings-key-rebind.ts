@@ -57,3 +57,29 @@ export function storedSecretWouldMoveHosts(
   if (!storedHost) return true;
   return normalizeHost(storedHost) !== normalizeHost(submittedHost);
 }
+
+/**
+ * The APNs relay twin. Unlike a connection URL, a BLANK relay URL is a real
+ * address: push falls back to the default relay, so clearing a custom relay
+ * moves the stored key to the default one, and a first custom URL moves it off
+ * the default. Sending the key field at all — a new key, or "" to remove it —
+ * says what the key is for the new relay, so nothing is carried over.
+ */
+export function storedRelayKeyWouldMoveServers(
+  storedUrl: string | undefined,
+  submittedUrl: string | undefined,
+  storedKey: string | undefined,
+  submittedKey: string | undefined,
+): boolean {
+  if (submittedUrl === undefined || submittedKey !== undefined || !storedKey) return false;
+  const before = storedUrl?.trim() ?? "";
+  const after = submittedUrl.trim();
+  if (before === "" && after === "") return false;
+  // One side is the default relay, whose address this module doesn't know:
+  // treat it as a different server (the admin resends the key).
+  if (before === "" || after === "") return true;
+  const b = originOf(before);
+  const a = originOf(after);
+  if (b === null || a === null) return true;
+  return b !== a;
+}

@@ -65,7 +65,7 @@ const opNames = () => ops.filter((o) => !o.op.startsWith("top.") && o.op !== "au
 type ReqRow = { id: string; tmdbId: number; mediaType: string; arrInstance: string; status?: string; cleanedUpAt?: Date | null };
 type VoteRow = { id: string; tmdbId: number; mediaType: string };
 
-let existingUser: { id: string; email: string } | null = null;
+let existingUser: { id: string; email: string; deactivatedAt?: Date | null } | null = null;
 // The web user's own row, read inside the tx for its CURRENT discordId (the
 // id a re-link supersedes). Null discordId = not linked yet.
 let webRow: { id: string; discordId: string | null } = { id: WEB, discordId: null };
@@ -191,7 +191,7 @@ async function settle(turns = 40): Promise<void> {
   for (let i = 0; i < turns; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
-const { mergeDiscordIntoWebAccount, DiscordCodeAlreadyUsedError, DiscordAlreadyLinkedError } = await import("../src/lib/discord-merge.ts");
+const { mergeDiscordIntoWebAccount, DiscordCodeAlreadyUsedError, DiscordAlreadyLinkedError, DiscordIdentityDisabledError } = await import("../src/lib/discord-merge.ts");
 
 // Every link spends a one-time code (MergeOptions.claimCode). Most tests here
 // are about the merge itself, so their claim always wins and issues no op; the
@@ -300,6 +300,29 @@ test("a discordId owned by ANOTHER real web account refuses the merge before any
   // Lock + lookup only — the throw precedes every mutation, so the real
   // transaction rolls back having changed nothing.
   assert.deepEqual(opNames(), ["$executeRaw", "user.findUnique"]);
+});
+
+test("a DEACTIVATED shadow account is never folded in: refused before any write, the code claim rolled back with it", async () => {
+  // Folding it in would delete the disabled row and bind its Discord id to an
+  // active account — lifting an admin's deactivation with no trace (guardrail 33).
+  existingUser = { id: SHADOW, email: `${DISCORD_ID}@discord.local`, deactivatedAt: new Date() };
+  await assert.rejects(
+    () => mergeDiscordIntoWebAccount(WEB, DISCORD_ID, {
+      claimCode: async () => { ops.push({ op: "claimCode" }); return true; },
+    }),
+    (err: unknown) => err instanceof DiscordIdentityDisabledError,
+  );
+  // The claim ran inside the transaction, so the throw rolls it back: the code
+  // is not consumed. Nothing after the lookup ran.
+  assert.deepEqual(opNames(), ["$executeRaw", "claimCode", "user.findUnique"]);
+  await settle();
+  assert.equal(ops.filter((o) => o.op === "auditLog.create").length, 0, "no link is audited");
+});
+
+test("an ACTIVE shadow account still merges (deactivatedAt null)", async () => {
+  existingUser = { id: SHADOW, email: `${DISCORD_ID}@discord.local`, deactivatedAt: null };
+  await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  assert.ok(opNames().includes("user.delete"));
 });
 
 test("the double-click guard: a per-discordUserId transaction lock, hashed in the two-key space, taken FIRST", async () => {

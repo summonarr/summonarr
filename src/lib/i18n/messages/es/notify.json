@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Película",
   "notify.media.tv": "Serie",
+  "notify.user.unnamed": "Usuario sin nombre",
   "notify.issueType.BAD_VIDEO": "Mala calidad de vídeo",
   "notify.issueType.WRONG_AUDIO": "Audio incorrecto",
   "notify.issueType.MISSING_SUBTITLES": "Faltan subtítulos",

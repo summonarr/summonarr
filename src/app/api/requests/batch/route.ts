@@ -126,7 +126,15 @@ function parseBatchDecision(raw: Record<string, unknown>, t: Translator): BatchD
 async function approveClaimed(claimedIds: string[], session: SummonarrSession, t: Translator): Promise<ApprovalReport> {
   // The full rows for just the ids THIS call claimed and that are still
   // APPROVED, so an already-approved row is never re-pushed.
-  const approved = await prisma.mediaRequest.findMany({ where: { id: { in: claimedIds }, status: "APPROVED" } });
+  // The approvals already committed: a failed read here must not turn them into
+  // a 500 with no audit row. Nothing is pushed this time; the rows stay
+  // APPROVED, the sync's re-push sends them to Radarr/Sonarr, and their queued
+  // "approved" notices go out through the outbox drain.
+  const approved = await prisma.mediaRequest.findMany({ where: { id: { in: claimedIds }, status: "APPROVED" } }).catch((err) => {
+    console.error("[requests/batch] approval read failed; push left to the sync:", err instanceof Error ? err.message : String(err));
+    return null;
+  });
+  if (approved === null) return { failures: [], rolledBackIds: [], rollbackMissedIds: [], outcomeUnknownIds: [] };
   const settled = await pushApprovals(approved, "Batch approve");
   followUpDecidedApprovals(settled, { actorId: session.user.id, checkName: "requests/batch:90s-download-check", logScope: "requests/batch" });
 

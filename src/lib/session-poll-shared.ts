@@ -6,6 +6,7 @@
 import { prisma } from "@/lib/prisma";
 import type { ActiveSession } from "@/generated/prisma";
 import { mapLimit } from "@/lib/concurrency";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import {
   applyFinalTick,
@@ -57,28 +58,66 @@ export function playheadMovedFrom(fromMs: number, toMs: number): boolean {
   return toMs !== fromMs && !isJitterBackstep(fromMs, toMs);
 }
 
+// The most sessions one server's tick processes. Each one costs a resolve (an
+// advisory-lock transaction when cold), a slot in the existing-row `id IN (...)`
+// read and a write, so the list a server returns is what bounds the tick: a
+// broken or hostile server answering with tens of thousands of entries would
+// otherwise tie up the pool every 5 s and push that read past Postgres's bind
+// limit. The Plex SSE path caps the same input at 256 (plex-events.ts). No real
+// server has this many concurrent streams.
+export const MAX_POLLED_SESSIONS = 256;
+
+/**
+ * The first MAX_POLLED_SESSIONS of a server's session list, and whether any were
+ * cut. A truncated snapshot is INCOMPLETE: the sessions past the cap were not
+ * looked at, so they must never read as absent — the caller skips its absence
+ * sweep (finalizeAbsentSessions' `complete`) on such a tick. Warned once per
+ * change (guardrail 7b) per source and instance.
+ */
+export function capPolledSessions<T>(
+  source: "plex" | "jellyfin",
+  instance: string,
+  sessions: readonly T[],
+): { sessions: readonly T[]; truncated: boolean } {
+  const key = `play-history:session-cap:${source}:${instance || "default"}`;
+  if (sessions.length <= MAX_POLLED_SESSIONS) {
+    forgetWarnOnChange(key);
+    return { sessions, truncated: false };
+  }
+  warnOnChange(
+    key,
+    "truncated",
+    `[play-history] ${source} server ${instance || "default"} reported more than ${MAX_POLLED_SESSIONS} sessions; processing the first ${MAX_POLLED_SESSIONS} and skipping the absence sweep while it does`,
+  );
+  return { sessions: sessions.slice(0, MAX_POLLED_SESSIONS), truncated: true };
+}
+
+// Session writes in flight at once: below the max:5 pool, which the Plex and
+// Jellyfin passes share with web requests (guardrail 31).
+export const SESSION_WRITE_CONCURRENCY = 4;
+
 // One session's failed write (a title too long for its column, a transient DB
 // error) must not reject the whole instance tick: every other session's result
 // would be lost and the absence sweep after the writes would never run, so ended
 // sessions stayed "playing". The failure is warned and the session skipped; the
-// next tick retries it. `write` is called synchronously in item order, so a write
-// whose synchronous prefix claims shared state (Jellyfin's single-use fallback row)
-// keeps that order.
+// next tick retries it. At most SESSION_WRITE_CONCURRENCY writes run at once.
+// `write` is still called in item order with nothing in between the claim and
+// the call: mapLimit's workers take indexes from one increasing cursor and call
+// `fn` synchronously right after taking one, so a write whose synchronous prefix
+// claims shared state (Jellyfin's single-use fallback row) keeps that order.
 export function writeEachSession<T, R>(
   items: readonly T[],
   idOf: (item: T) => string,
   write: (item: T) => Promise<R>,
 ): Promise<Array<R | "skipped">> {
-  return Promise.all(
-    items.map(async (item): Promise<R | "skipped"> => {
-      try {
-        return await write(item);
-      } catch (err) {
-        console.warn(`[play-history] session write failed for ${idOf(item)}:`, err);
-        return "skipped";
-      }
-    }),
-  );
+  return mapLimit(items, SESSION_WRITE_CONCURRENCY, async (item): Promise<R | "skipped"> => {
+    try {
+      return await write(item);
+    } catch (err) {
+      console.warn(`[play-history] session write failed for ${idOf(item)}:`, err);
+      return "skipped";
+    }
+  });
 }
 
 /** The tick's counts from its write outcomes, plus the sessions its sweep ended. */
@@ -154,9 +193,13 @@ export async function finalizeAbsentSessions(opts: {
   instance: string;
   seen: ReadonlySet<string>;
   reanchored: boolean;
+  // false when the tick's snapshot was cut (capPolledSessions): sessions past the
+  // cap were not seen, so nothing may be judged absent this tick.
+  complete: boolean;
   nowMs: number;
   afterFinalize?: (session: ActiveSession) => void;
 }): Promise<number> {
+  if (!opts.complete) return 0;
   const rows = await prisma.activeSession.findMany({ where: { source: opts.source, serverInstance: opts.instance } });
   const stale = selectStaleSessions(rows, opts.seen, opts.reanchored, opts.nowMs);
   const finalized = await mapLimit(stale, STALE_FINALIZE_CONCURRENCY, (session) =>

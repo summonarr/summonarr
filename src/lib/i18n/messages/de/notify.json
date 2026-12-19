@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Film",
   "notify.media.tv": "Serie",
+  "notify.user.unnamed": "Benutzer ohne Namen",
   "notify.issueType.BAD_VIDEO": "SCHLECHTES VIDEO",
   "notify.issueType.WRONG_AUDIO": "FALSCHE TONSPUR",
   "notify.issueType.MISSING_SUBTITLES": "FEHLENDE UNTERTITEL",

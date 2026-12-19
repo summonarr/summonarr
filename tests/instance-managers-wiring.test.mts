@@ -56,10 +56,11 @@ for (const [label, path] of [["arr", ARR_UI], ["media", MEDIA_UI]] as const) {
   test(`${label} manager: the editors, Add and Refresh are disabled while a save is in flight, and edits can't clear "saving"`, () => {
     const src = read(path);
     assert.match(src, /const saving = status === "saving";/);
-    // The media manager also locks while a reload is in flight (its answer
+    // Both managers also lock while a reload is in flight (its answer
     // replaces every draft too): `locked` is saving or refreshing.
-    const lock = label === "media" ? "locked" : "saving";
-    if (label === "media") assert.match(src, /const locked = saving \|\| refreshing;/);
+    const lock = "locked";
+    assert.match(src, /const refreshing = action\.busy\("load"\);/);
+    assert.match(src, /const locked = saving \|\| refreshing;/);
     assert.match(src, new RegExp(`<fieldset disabled=\\{${lock}( \\|\\| loadFailed)?\\} className="min-w-0 space-y-4">\\s*\\{drafts\\.map\\(`), "the draft cards sit in a disabled fieldset");
     assert.match(src, new RegExp(`onClick=\\{addInstance\\} disabled=\\{${lock}( \\|\\| loadFailed)?\\}`));
     assert.match(src, new RegExp(`onClick=\\{\\(\\) => \\(dirty \\? setConfirmRefresh\\(true\\) : load\\(\\)\\)\\} disabled=\\{${lock}\\}`));

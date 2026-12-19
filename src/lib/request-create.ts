@@ -32,6 +32,7 @@ import {
   hasEarlierPending,
   quotaUsed,
   ratingCapVerdict,
+  requesterLabel,
   resolveTargetInstance,
   type AfterResponse,
 } from "@/lib/request-policy";
@@ -297,7 +298,7 @@ export async function createMediaRequest(
       title: meta.title,
       posterPath: meta.posterPath ?? null,
       releaseYear: meta.releaseYear ?? null,
-      requestedBy: session.user.name ?? session.user.email ?? session.user.id,
+      requestedBy: requesterLabel(session.user.name),
       note: sanitizedNote ?? null,
       excludeUserId: session.user.id,
     }, opts.afterResponse ?? after);

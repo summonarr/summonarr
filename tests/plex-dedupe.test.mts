@@ -245,3 +245,73 @@ test("indexPlexRowsByKey: every key a row answers to, each mapped to its one own
     );
   }
 });
+
+// ═══ a losing candidate with its own clean copy keeps its row (37b) ════════
+//
+// The writer's shape: the conflated 4K item R claims X and Y, and Y also has a
+// clean HD copy S in another section. prefersPlexCopy picks the newer R as Y's
+// canonical copy, so R is canonical on BOTH rows and S rides Y's keys.
+
+type FRow = { tmdbId: number; plexRatingKey: string | null; plexRatingKeys: string[]; filePath: string | null };
+const frow = (tmdbId: number, plexRatingKey: string, plexRatingKeys: string[], filePath: string | null): FRow =>
+  ({ tmdbId, plexRatingKey, plexRatingKeys, filePath });
+const shape = (rows: FRow[]) =>
+  rows.map((r) => [r.tmdbId, r.plexRatingKey, r.plexRatingKeys, r.filePath]).sort((a, b) => Number(a[0]) - Number(b[0]));
+
+test("a loser whose canonical copy is conflated but which has its own clean copy keeps its row, re-pointed — in either arrival order", async () => {
+  const batch = () => [frow(10, "R", ["R"], "/4k/x.mkv"), frow(20, "R", ["R", "S"], "/4k/x.mkv")];
+  for (const rows of [batch(), batch().reverse()]) {
+    reset([]);
+    const kept = await deduplicatePlexRowsByRatingKey(rows, "MOVIE", "", "sync");
+    assert.deepEqual(
+      shape(kept),
+      [[10, "R", ["R"], "/4k/x.mkv"], [20, "S", ["R", "S"], null]],
+      "20 is on the server through S: it keeps its row on S (R's file cleared, R kept in its keys — 37c), instead of vanishing",
+    );
+  }
+});
+
+test("the conflated key goes to a candidate with NO clean copy, so re-pointing never costs another title its row", async () => {
+  // 5 is the lowest tmdbId but has a clean copy; 10 has none. The old rule gave
+  // R to 5 and dropped 10 outright.
+  for (const order of [0, 1]) {
+    reset([]);
+    const rows = [frow(5, "R", ["R", "S"], null), frow(10, "R", ["R"], null)];
+    const kept = await deduplicatePlexRowsByRatingKey(order ? rows.reverse() : rows, "TV", "", "sync");
+    assert.deepEqual(shape(kept), [[5, "S", ["R", "S"], null], [10, "R", ["R"], null]]);
+  }
+});
+
+test("a pin on a candidate that has a clean copy yields to one that has none; when every candidate has one, the pin holds", async () => {
+  reset([{ tmdbId: 5, plexRatingKey: "R" }]);
+  let kept = await deduplicatePlexRowsByRatingKey([frow(5, "R", ["R", "S"], null), frow(10, "R", ["R"], null)], "TV", "", "sync");
+  assert.deepEqual(shape(kept).map((r) => r.slice(0, 2)), [[5, "S"], [10, "R"]]);
+  reset([{ tmdbId: 10, plexRatingKey: "R" }]);
+  kept = await deduplicatePlexRowsByRatingKey([frow(5, "R", ["R", "S"], null), frow(10, "R", ["R", "T"], null)], "TV", "", "sync");
+  assert.deepEqual(shape(kept).map((r) => r.slice(0, 2)), [[5, "S"], [10, "R"]], "37b's pin decides among candidates that all have a copy of their own");
+});
+
+test("a key another row also answers to is not a clean copy: that loser is dropped", async () => {
+  // S rides both 20's and 30's keys, so it is not 20's own copy.
+  reset([]);
+  const kept = await deduplicatePlexRowsByRatingKey(
+    [frow(10, "R", ["R"], null), frow(20, "R", ["R", "S"], null), frow(30, "T", ["T", "S"], null)],
+    "TV", "", "sync",
+  );
+  assert.deepEqual(shape(kept).map((r) => r.slice(0, 2)), [[10, "R"], [30, "T"]]);
+});
+
+const { lostCanonicalKeys, withoutLostShowKeys } = await import("../src/lib/plex-dedupe.ts");
+
+test("lostCanonicalKeys names every title taken off its canonical key — dropped or re-pointed — and withoutLostShowKeys strips exactly those", async () => {
+  reset([]);
+  const rows = [frow(10, "R", ["R"], null), frow(20, "R", ["R", "S"], null), frow(30, "R", ["R"], null), frow(40, "U", ["U"], null)];
+  const kept = await deduplicatePlexRowsByRatingKey(rows, "TV", "", "sync");
+  const lost = lostCanonicalKeys(rows, kept);
+  assert.deepEqual(lost.map((l) => [l.key, l.tmdbId]).sort(), [["R", 20], ["R", 30]]);
+  const input = new Map([["R", [10, 20, 30]], ["S", [20]], ["U", [40]], ["V", [30]]]);
+  const out = withoutLostShowKeys(input, lost);
+  assert.deepEqual([...out], [["R", [10]], ["S", [20]], ["U", [40]], ["V", [30]]], "only the lost key loses the title; 20 keeps S");
+  assert.deepEqual(input.get("R"), [10, 20, 30], "the input map is not changed");
+  assert.equal(withoutLostShowKeys(new Map([["R", [20]]]), [{ key: "R", tmdbId: 20 }]).has("R"), false, "a key left with no title leaves the map");
+});

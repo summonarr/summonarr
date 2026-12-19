@@ -606,26 +606,56 @@ const isGrabRecord = (eventType: unknown) =>
   eventType === 1 || (typeof eventType === "string" && eventType.toLowerCase() === "grabbed");
 
 /**
- * Whether the arr will treat a Mark failed of `grab` as an INTERACTIVE grab,
- * from the title's raw history (`/history/movie` or `/history/series`, which
- * carry `data.releaseSource`). The arr reads the source off a grab record of
- * the same download, and which one is not pinned down — a torrent re-grabbed
- * after a failure shares its info hash — so ANY grab of the download marked
- * "InteractiveSearch" counts: the cost of being wrong that way is one extra
- * search, the other way nothing searches at all. Records naming another title
- * are ignored (guardrail 5e).
+ * The title's interactive grabs, indexed ONCE from its raw history
+ * (`/history/movie` or `/history/series`, which carry `data.releaseSource`), so
+ * each mark is a Set lookup instead of a scan of the whole history (guardrail
+ * 5i). Reads at most MAX_REPLACE_HISTORY records; past that the index is
+ * incomplete and a grab it doesn't hold counts as interactive (see
+ * interactiveGrabIn). Records naming another title are ignored (guardrail 5e).
  */
-export function isInteractiveGrab(service: ArrService, arrId: number, rawHistory: unknown, grab: ArrHistoryEvent): boolean {
-  if (!Array.isArray(rawHistory)) return false;
+export interface InteractiveGrabIndex {
+  /** Projected download ids (as arr-history.ts stores them) of interactive grabs. */
+  downloadIds: ReadonlySet<string>;
+  /** Record ids of interactive grabs, for a grab with no download id. */
+  recordIds: ReadonlySet<number>;
+  /** False when the history was past MAX_REPLACE_HISTORY and only a prefix was read. */
+  complete: boolean;
+}
+
+export function indexInteractiveGrabs(service: ArrService, arrId: number, rawHistory: unknown): InteractiveGrabIndex {
+  const downloadIds = new Set<string>();
+  const recordIds = new Set<number>();
+  if (!Array.isArray(rawHistory)) return { downloadIds, recordIds, complete: true };
   const mediaKey = service === "radarr" ? "movieId" : "seriesId";
-  return rawHistory.some((x) => {
+  const n = Math.min(rawHistory.length, MAX_REPLACE_HISTORY);
+  for (let i = 0; i < n; i++) {
+    const x: unknown = rawHistory[i];
     const r = x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : null;
-    if (!r || !isGrabRecord(r.eventType)) return false;
-    if (typeof r[mediaKey] === "number" && r[mediaKey] !== arrId) return false;
+    if (!r || !isGrabRecord(r.eventType)) continue;
+    if (typeof r[mediaKey] === "number" && r[mediaKey] !== arrId) continue;
+    if ((releaseSourceOf(r) ?? "").toLowerCase() !== "interactivesearch") continue;
     // Compared as the projection stored it (truncated — arr-history.ts).
-    const same = grab.downloadId !== null
-      ? projectDownloadId(r.downloadId) === grab.downloadId
-      : r.id === grab.id;
-    return same && (releaseSourceOf(r) ?? "").toLowerCase() === "interactivesearch";
-  });
+    const downloadId = projectDownloadId(r.downloadId);
+    if (downloadId !== null) downloadIds.add(downloadId);
+    if (typeof r.id === "number") recordIds.add(r.id);
+  }
+  return { downloadIds, recordIds, complete: rawHistory.length <= MAX_REPLACE_HISTORY };
+}
+
+/**
+ * Whether the arr will treat a Mark failed of `grab` as an INTERACTIVE grab.
+ * The arr reads the source off a grab record of the same download, and which
+ * one is not pinned down — a torrent re-grabbed after a failure shares its info
+ * hash — so ANY grab of the download marked "InteractiveSearch" counts: the cost
+ * of being wrong that way is one extra search, the other way nothing searches at
+ * all. For the same reason a grab an incomplete index doesn't hold counts.
+ */
+export function interactiveGrabIn(index: InteractiveGrabIndex, grab: ArrHistoryEvent): boolean {
+  const found = grab.downloadId !== null ? index.downloadIds.has(grab.downloadId) : index.recordIds.has(grab.id);
+  return found || !index.complete;
+}
+
+/** One grab against the raw history (indexInteractiveGrabs + interactiveGrabIn). */
+export function isInteractiveGrab(service: ArrService, arrId: number, rawHistory: unknown, grab: ArrHistoryEvent): boolean {
+  return interactiveGrabIn(indexInteractiveGrabs(service, arrId, rawHistory), grab);
 }

@@ -318,6 +318,9 @@ function recordingDelegate(rec: TxRecord, model: string) {
 // the staging table, and every staging deleteMany (the stale sweep + this run's
 // cleanup). Both happen outside the swap transaction by design.
 const episodeStagingLoads: number[] = [];
+// Every staged episode row, for tests that read WHICH titles got episodes.
+// Not reset per test: a reader clears it first.
+const episodeStagingRows: Array<Record<string, unknown>> = [];
 const episodeStagingDeletes: (Record<string, unknown> | undefined)[] = [];
 // The library twins (replacePlexLibraryForInstances / replaceJellyfinLibraryForInstances):
 // every staged load with its rows, and every staging deleteMany (stale sweep +
@@ -591,6 +594,7 @@ const fakePrisma = {
   tVEpisodeCacheStaging: {
     createMany: async (args: { data: unknown[] }) => {
       episodeStagingLoads.push(args.data.length);
+      for (const row of args.data) episodeStagingRows.push(row as Record<string, unknown>);
       return { count: args.data.length };
     },
     deleteMany: async (args?: { where?: Record<string, unknown> }) => {
@@ -2244,6 +2248,56 @@ function plexShowResponder(shows: Array<{ ratingKey: string; tmdbId: number; fil
     throw new Error(`unexpected Plex fetch ${url.pathname}?${url.searchParams}`);
   };
 }
+
+// A conflated show item R claims tmdb 100, 200 and 300; 300 also has its own
+// clean copy S (older, so the newer R is its canonical copy — prefersPlexCopy).
+// 37b keeps R for 100 (lowest of the candidates with no clean copy), drops 200,
+// and keeps 300 re-pointed onto S. The episode walk then writes R's episodes for
+// 100 only and S's for 300 — never any for 200, and never R's for 300.
+test("guardrail 37b: a conflated canonical key keeps a title that has its own clean copy, and only the key's winner gets its episodes", async () => {
+  episodeStagingRows.length = 0;
+  settings.set("plexServerUrl", PLEX_BASE);
+  settings.set("plexAdminToken", "plex-admin-token-1");
+  respond = (url) => {
+    if (url.pathname === "/library/sections") {
+      return okJson({ MediaContainer: { Directory: [
+        { key: "1", title: "Movies", type: "movie" },
+        { key: "2", title: "TV", type: "show" },
+      ] } });
+    }
+    if (url.pathname === "/library/sections/1/all") return okJson({ MediaContainer: { totalSize: 0, Metadata: [] } });
+    if (url.pathname === "/library/sections/2/all" && url.searchParams.get("type") === "2") {
+      return okJson({ MediaContainer: { totalSize: 2, Metadata: [
+        { ratingKey: "70", type: "show", title: "Conflated", addedAt: 2_000_000_000, Guid: [{ id: "tmdb://100" }, { id: "tmdb://200" }, { id: "tmdb://300" }] },
+        { ratingKey: "50", type: "show", title: "Clean", addedAt: 1_000_000_000, Guid: [{ id: "tmdb://300" }] },
+      ] } });
+    }
+    if (url.pathname === "/library/sections/2/all" && url.searchParams.get("type") === "4") {
+      return okJson({ MediaContainer: { totalSize: 2, Metadata: [
+        { grandparentRatingKey: "70", parentIndex: 1, index: 1, Media: [{ Part: [{ file: "/tv/r/s01e01.mkv" }] }] },
+        { grandparentRatingKey: "50", parentIndex: 1, index: 2, Media: [{ Part: [{ file: "/tv/s/s01e02.mkv" }] }] },
+      ] } });
+    }
+    throw new Error(`unexpected Plex fetch ${url.pathname}?${url.searchParams}`);
+  };
+
+  const res = await POST(syncReq({ headers: AS_CRON }));
+  assert.equal(res.status, 200);
+  await settle();
+
+  const tvRows = stagedLibraryRows<{ mediaType: string; tmdbId: number; plexRatingKey: string; plexRatingKeys: string[] }>("plexLibraryItemStaging")
+    .filter((r) => r.mediaType === "TV")
+    .map((r) => [r.tmdbId, r.plexRatingKey, [...r.plexRatingKeys].sort()])
+    .sort((a, b) => Number(a[0]) - Number(b[0]));
+  assert.deepEqual(tvRows, [[100, "70", ["70"]], [300, "50", ["50", "70"]]],
+    "300 keeps its row on its clean copy (the conflated key stays in its keys, 37c); 200 has no copy of its own and is dropped");
+
+  const eps = episodeStagingRows
+    .map((r) => [r.tmdbId, r.seasonNumber, r.episodeNumber])
+    .sort((a, b) => Number(a[0]) - Number(b[0]) || Number(a[2]) - Number(b[2]));
+  assert.deepEqual(eps, [[100, 1, 1], [300, 1, 2]],
+    "the conflated item's episodes belong to its winner only; 300 keeps its clean copy's");
+});
 
 test("show file-path patch: ONE VALUES-joined UPDATE per instance (never one updateMany per show), serverInstance-scoped and filePath-IS-NULL-guarded", async () => {
   settings.set("plexServerUrl", PLEX_BASE);

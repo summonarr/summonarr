@@ -127,7 +127,7 @@ type DbUser = {
 function matchesUserWhere(u: DbUser, where: Record<string, unknown> = {}): boolean {
   for (const [k, v] of Object.entries(where)) {
     if (k === "accounts") { if (!plexTokens.has(u.id)) return false; continue; }
-    if (k === "id") { if (!(v as { in: string[] }).in.includes(u.id)) return false; continue; }
+    if (k === "id") { if (typeof v === "string" ? v !== u.id : !(v as { in: string[] }).in.includes(u.id)) return false; continue; }
     if (k === "plexUserId") { if (!u.plexUserId || !(v as { in: string[] }).in.includes(u.plexUserId)) return false; continue; }
     if (k === "deactivatedAt" || k === "purgedAt") { if (u[k] !== null) return false; continue; }
     if (k === "plexWatchlistAutoRequest") { if (u.plexWatchlistAutoRequest !== v) return false; continue; }
@@ -137,6 +137,8 @@ function matchesUserWhere(u: DbUser, where: Record<string, unknown> = {}): boole
   return true;
 }
 const users = new Map<string, DbUser>();
+// Set to make the per-user re-read before filing fail.
+let userReadFails = false;
 const sessionRows = new Set<string>();
 shadowPrismaModel(prisma, "authSession", {
   findUnique: async (args: { where: { sessionId: string } }) =>
@@ -146,6 +148,12 @@ shadowPrismaModel(prisma, "authSession", {
 shadowPrismaModel(prisma, "user", {
   findUnique: async (args: { where: { id: string } }) => {
     const u = users.get(args.where.id);
+    return u ? { ...u } : null;
+  },
+  findFirst: async (args: { where?: Record<string, unknown> }) => {
+    rec("user.findFirst", args.where);
+    if (userReadFails) throw new Error("user read failed");
+    const u = [...users.values()].find((x) => matchesUserWhere(x, args.where));
     return u ? { ...u } : null;
   },
   findMany: async (args: { where?: Record<string, unknown> }) => {
@@ -386,6 +394,7 @@ async function addToWatchlist(u: DbUser, tmdbId = 603, mediaType = "MOVIE"): Pro
 }
 
 beforeEach(() => {
+  userReadFails = false;
   ops.length = 0;
   fetchCalls.length = 0;
   warns.length = 0;
@@ -778,6 +787,37 @@ test("cron: an aborted lock signal stops before the next user (guardrail 41) and
 // friend's watchlist (GraphQL), and resolves node ids to TMDB through the
 // metadata lookup. Node ids here are `n<tmdb>` so the metadata stub can answer.
 
+// The Plex cron reads its users at the run's start too: both paths must file
+// only under the user's state when their list has been read.
+for (const [what, change] of [
+  ["the auto-request permission was removed", (u: DbUser) => { u.permissions = Permission.REQUEST; }],
+  ["the account was deactivated", (u: DbUser) => { u.deactivatedAt = new Date(); }],
+  ["the user switched the Plex auto-request off", (u: DbUser) => { u.plexWatchlistAutoRequest = false; }],
+  ["the re-read of the user failed", () => { userReadFails = true; }],
+] as const) {
+  test(`plex token path: nothing is filed when ${what} after the run started`, async () => {
+    settings.set(FLAG, "true");
+    const u = addUser();
+    plexTokens.set(u.id, "tok-mid");
+    const inner = plexWatchlistResponder({ "tok-mid": [{ ratingKey: "a", type: "movie", tmdb: 603 }] });
+    respond = (url, token) => { change(u); return inner(url, token); };
+    const r = await inScope(() => plexWatchlist.syncPlexWatchlists());
+    assert.equal(r.requested, 0);
+    assert.equal(opsOf("mediaRequest.create").length, 0);
+  });
+}
+
+test("plex token path: files under the permissions held at filing time, not the run-start copy", async () => {
+  settings.set(FLAG, "true");
+  const u = addUser({ permissions: Permission.REQUEST | Permission.AUTO_REQUEST });
+  plexTokens.set(u.id, "tok-narrow");
+  const inner = plexWatchlistResponder({ "tok-narrow": [{ ratingKey: "a", type: "movie", tmdb: 603 }, { ratingKey: "b", type: "show", tmdb: 1399 }] });
+  respond = (url, token) => { u.permissions = Permission.REQUEST | Permission.AUTO_REQUEST_TV; return inner(url, token); };
+  await inScope(() => plexWatchlist.syncPlexWatchlists());
+  const filed = opsOf("mediaRequest.create").map((o) => (o.args as { data: { mediaType: string } }).data.mediaType);
+  assert.deepEqual(filed, ["TV"]);
+});
+
 type Friend = { uuid: string; id: string; list: number[] | "private" };
 type ServerSpec = { owner?: string; ownerList?: number[]; friends: Friend[]; unbridged?: string[]; reject?: "list" | "watchlist" };
 function serverResponder(servers: Record<string, ServerSpec>, userLists: Record<string, Array<{ ratingKey: string; type: string; tmdb: number }>> = {}) {
@@ -850,6 +890,29 @@ test("server path: files a consenting friend's titles with the ADMIN token (uuid
   assert.ok([...ledger.values()].every((row) => row.source === "plex-watchlist"));
   assert.deepEqual(serverStatus().users, { [friend.id]: "ok" });
 });
+
+for (const [what, change] of [
+  ["withdrew consent", (u: DbUser) => { u.plexWatchlistOptInAt = null; }],
+  ["switched the Plex auto-request off", (u: DbUser) => { u.plexWatchlistAutoRequest = false; }],
+  ["lost the auto-request permission", (u: DbUser) => { u.permissions = Permission.REQUEST; }],
+  ["was deactivated", (u: DbUser) => { u.deactivatedAt = new Date(); }],
+] as const) {
+  test(`server path: nothing is filed for a friend who ${what} while their watchlist was being read`, async () => {
+    settings.set(FLAG, "true");
+    settings.set(SERVER_SOURCE, "true");
+    configurePlex("", "admin-1");
+    const friend = addUser({ plexUserId: "501", plexWatchlistOptInAt: new Date() });
+    const inner = serverResponder({ "admin-1": { owner: "1", friends: [{ uuid: "uuid-501", id: "501", list: [603] }] } });
+    respond = (url, token, body) => {
+      if (url.hostname === "community.plex.tv" && String((body as { query?: string })?.query).includes("userV2")) change(friend);
+      return inner(url, token, body);
+    };
+    const r = await inScope(() => plexWatchlist.syncPlexWatchlists());
+    assert.equal(r.server?.users, 1, "the friend was eligible at the run's start");
+    assert.equal(r.requested, 0);
+    assert.equal(opsOf("mediaRequest.create").length, 0);
+  });
+}
 
 test("server path: a user's OWN token takes precedence — their watchlist is never read through the admin token", async () => {
   settings.set(FLAG, "true");

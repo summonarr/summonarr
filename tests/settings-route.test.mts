@@ -1639,3 +1639,185 @@ test("PATCH: the Discord re-registration refuses a stored client id the PATCH it
     dns.lookup = realLookup;
   }
 });
+
+// ════════════════════════════════════════════════════════════════════════════
+// PATCH — the stored Plex owner token and APNs relay key never follow an address
+// ════════════════════════════════════════════════════════════════════════════
+
+// plex.tv is reached through safeFetchTrusted, which resolves the host first;
+// a public answer keeps the check off the network.
+async function withPublicDns<T>(fn: () => Promise<T>): Promise<T> {
+  const dns = (await import("node:dns/promises")).default as { lookup: unknown };
+  const realLookup = dns.lookup;
+  dns.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  try {
+    return await fn();
+  } finally {
+    dns.lookup = realLookup;
+  }
+}
+
+// Every request's X-Plex-Token header, by host and path.
+function recordPlexTokens(): Array<{ where: string; token: string | null }> {
+  const seen: Array<{ where: string; token: string | null }> = [];
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    seen.push({ where: `${url.hostname}${url.pathname}`, token: new Headers(init?.headers).get("x-plex-token") });
+    return inner(input, init);
+  }) as typeof fetch;
+  restorePlexFetch = () => { globalThis.fetch = inner; };
+  return seen;
+}
+let restorePlexFetch: () => void = () => {};
+
+const OWNED_SERVER = (machineId: string, uri: string) => ({
+  name: "Home", provides: "server", owned: true, clientIdentifier: machineId, connections: [{ uri, local: true }],
+});
+
+function plexRespond(identities: Record<string, string | null>, owned: unknown[]): (url: URL) => Response {
+  return (url) => {
+    if (url.pathname === "/identity") {
+      const id = identities[url.hostname];
+      return id ? okJson({ MediaContainer: { machineIdentifier: id } }) : new Response("bad gateway", { status: 502 });
+    }
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/resources") return okJson(owned);
+    throw new Error(`unexpected fetch ${url}`);
+  };
+}
+
+test("PATCH: a new Plex address is saved only when it is one of the owner token's own servers — identified WITHOUT the token", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexAdminToken", "owner-plex-token");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  const tokens = recordPlexTokens();
+  try {
+    await withPublicDns(async () => {
+      // Another machine answering at the new address: refused, nothing written,
+      // and the owner token never went to it.
+      respond = plexRespond({ "192.168.1.66": "someone-elses-server" }, [OWNED_SERVER("machine-home", "http://192.168.1.10:32400")]);
+      const foreign = await patchLater({ plexServerUrl: "http://192.168.1.66:32400" }, admin.header);
+      assert.equal(foreign.status, 400);
+      assert.match(((await foreign.json()) as { error: string }).error, /Connect Plex/);
+      assert.equal(settings.get("plexServerUrl"), "http://192.168.1.10:32400");
+      assert.equal(upsertCalls.length, 0);
+      const toNewHost = tokens.filter((t) => t.where.startsWith("192.168.1.66"));
+      assert.ok(toNewHost.length > 0, "the new address was identified");
+      assert.ok(toNewHost.every((t) => !t.token), "the stored owner token is never sent to the new address");
+
+      // An address that doesn't answer is refused the same way.
+      respond = plexRespond({}, [OWNED_SERVER("machine-home", "http://192.168.1.10:32400")]);
+      const dead = await patchLater({ plexServerUrl: "http://192.168.1.77:32400" }, admin.header);
+      assert.equal(dead.status, 400);
+      assert.equal(upsertCalls.length, 0);
+
+      // The account's own (other) server: saved.
+      respond = plexRespond({ "192.168.1.20": "machine-new" }, [
+        OWNED_SERVER("machine-home", "http://192.168.1.10:32400"),
+        OWNED_SERVER("machine-new", "http://192.168.1.20:32400"),
+      ]);
+      const own = await patchLater({ plexServerUrl: "http://192.168.1.20:32400" }, admin.header);
+      assert.equal(own.status, 200);
+      assert.equal(settings.get("plexServerUrl"), "http://192.168.1.20:32400");
+      assert.ok(tokens.filter((t) => t.where.startsWith("192.168.1.20")).every((t) => !t.token));
+    });
+  } finally {
+    restorePlexFetch();
+  }
+});
+
+test("PATCH: a same-origin Plex address edit, or one with no stored token, needs no check", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexAdminToken", "owner-plex-token");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  const sameOrigin = await patchLater({ plexServerUrl: "http://192.168.1.10:32400/" }, admin.header);
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(fetchCalls.length, 0);
+
+  settings.delete("plexAdminToken");
+  const noToken = await patchLater({ plexServerUrl: "http://192.168.1.99:32400" }, admin.header);
+  assert.equal(noToken.status, 200);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(settings.get("plexServerUrl"), "http://192.168.1.99:32400");
+});
+
+test("PATCH: plex.tv unreadable while checking a new Plex address is a 502, nothing written", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexAdminToken", "owner-plex-token");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  await withPublicDns(async () => {
+    respond = (url) => {
+      if (url.pathname === "/identity") return okJson({ MediaContainer: { machineIdentifier: "machine-new" } });
+      return new Response("down", { status: 503 });
+    };
+    const res = await patchLater({ plexServerUrl: "http://192.168.1.20:32400" }, admin.header);
+    assert.equal(res.status, 502);
+    assert.equal(upsertCalls.length, 0);
+  });
+});
+
+test("PATCH: a saved Plex address change expires the shared-user cache so the next check reads the new server", async () => {
+  const { getCachedPlexAllowlist } = await import("../src/lib/plex-membership.ts");
+  const admin = await mintSession("ADMIN");
+  settings.set("plexAdminToken", "owner-plex-token");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  const usersXml = (email: string, machine: string) =>
+    new Response(
+      `<?xml version="1.0"?><MediaContainer size="1"><User id="7" email="${email}"><Server id="1" machineIdentifier="${machine}"/></User></MediaContainer>`,
+      { status: 200, headers: { "content-type": "application/xml" } },
+    );
+  await withPublicDns(async () => {
+    respond = (url) => {
+      if (url.pathname === "/identity") {
+        return okJson({ MediaContainer: { machineIdentifier: url.hostname === "192.168.1.20" ? "machine-new" : "machine-home" } });
+      }
+      if (url.hostname === "plex.tv" && url.pathname === "/api/v2/resources") {
+        return okJson([OWNED_SERVER("machine-home", "http://192.168.1.10:32400"), OWNED_SERVER("machine-new", "http://192.168.1.20:32400")]);
+      }
+      if (url.hostname === "plex.tv" && url.pathname === "/api/users") return usersXml("old@example.com", "machine-home");
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const before = await getCachedPlexAllowlist();
+    assert.ok(before?.emails.has("old@example.com"), "the old server's members are cached");
+    const userReads = () => fetchCalls.filter((c) => c.url.pathname === "/api/users").length;
+    const readsBefore = userReads();
+
+    const res = await patchLater({ plexServerUrl: "http://192.168.1.20:32400" }, admin.header);
+    assert.equal(res.status, 200);
+    await getCachedPlexAllowlist();
+    for (let i = 0; i < 50 && userReads() === readsBefore; i++) await new Promise((r) => setTimeout(r, 0));
+    assert.equal(userReads(), readsBefore + 1, "the cached set was expired and refetched at once");
+  });
+});
+
+test("PATCH: a stored APNs relay key never follows the relay address to another host", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("apnsRelayUrl", "https://relay.example.com/push");
+  settings.set("apnsRelayKey", "stored-relay-key");
+
+  const moved = await patchLater({ apnsRelayUrl: "https://evil.example.net/push" }, admin.header);
+  assert.equal(moved.status, 400);
+  assert.match(((await moved.json()) as { error: string }).error, /relay key/);
+  assert.equal(settings.get("apnsRelayUrl"), "https://relay.example.com/push");
+
+  // Back to the default relay is another host too.
+  const cleared = await patchLater({ apnsRelayUrl: "" }, admin.header);
+  assert.equal(cleared.status, 400);
+
+  // Same origin, a new key, or removing the key: saved.
+  assert.equal((await patchLater({ apnsRelayUrl: "https://relay.example.com/v2/push" }, admin.header)).status, 200);
+  assert.equal((await patchLater({ apnsRelayUrl: "https://new.example.org/push", apnsRelayKey: "new-relay-key-1" }, admin.header)).status, 200);
+  assert.equal((await patchLater({ apnsRelayUrl: "", apnsRelayKey: "" }, admin.header)).status, 200);
+  assert.ok(!settings.get("apnsRelayKey"), "the key was removed");
+});
+
+test("storedRelayKeyWouldMoveServers: a blank address is the default relay", async () => {
+  const { storedRelayKeyWouldMoveServers } = await import("../src/lib/settings-key-rebind.ts");
+  assert.equal(storedRelayKeyWouldMoveServers(undefined, "", "k", undefined), false);
+  assert.equal(storedRelayKeyWouldMoveServers(undefined, "https://r.example/push", "k", undefined), true);
+  assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://r.example/b", "k", undefined), false);
+  assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://s.example/a", "k", undefined), true);
+  assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://s.example/a", "k", ""), false);
+  assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://s.example/a", undefined, undefined), false);
+  assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", undefined, "k", undefined), false);
+});

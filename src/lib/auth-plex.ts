@@ -297,6 +297,11 @@ async function findPlexMembership(
       allowed = await getPlexFriendEmails(inst.token, inst.url);
     } catch (err) {
       console.warn(`[plex auth] membership check failed for ${mediaInstanceLabel("plex", inst.slug)}:`, err instanceof Error ? err.message : String(err));
+      // The instance's admin email is a stored Setting, not part of the
+      // fetched list: a failed friend-list read (plex.tv down, or the
+      // server's /identity unreadable) must not lock the server OWNER out.
+      // Everyone else on this instance still fails closed.
+      if (inst.adminEmail && normalizeEmail(inst.adminEmail) === identity.email) return { matched: true, fetchFailed };
       fetchFailed = true;
       continue;
     }

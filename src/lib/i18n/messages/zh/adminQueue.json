@@ -268,6 +268,7 @@
   "adminQueue.fixMatch.adding": "正在添加…",
   "adminQueue.fixMatch.added": "已添加为新请求",
   "adminQueue.fixMatch.alreadyRequested": "已存在相应的请求。",
+  "adminQueue.fixMatch.alreadyInLibrary": "已在媒体库中，未创建请求。",
   "adminQueue.fixMatch.addFailed": "添加失败——请重试。",
   "adminQueue.fixMatch.plexCandidatesFor": "TMDB #{id} 的 Plex 候选项 · 找到 {count} 个",
   "adminQueue.fixMatch.onInstance": "在 {instance} 上",

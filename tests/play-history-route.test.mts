@@ -2074,6 +2074,66 @@ test("back-to-back ticks with the same outcome write the run ledger once, not on
   assert.equal(settingUpserts.filter((u) => u.key === "cron:lastRun:play-history-sync").length, 1);
 });
 
+// ═══ A server reporting more sessions than the poller processes (guardrail 31) ═
+
+// cleanupStaleSessions(30) reads Date.now, which earlier tests' settings-cache
+// busts have pushed ahead; these two run on the real clock so only the absence
+// sweep can finalize anything (the settings cache stays as it was).
+async function onRealClock(fn: () => Promise<void>): Promise<void> {
+  const saved = clockOffsetMs;
+  clockOffsetMs = 0;
+  try { await fn(); } finally { clockOffsetMs = saved; }
+}
+
+test("a plex list past MAX_POLLED_SESSIONS is cut: only the cap is resolved and written, and NO absent session is finalized on that tick", () => onRealClock(async () => {
+  const { MAX_POLLED_SESSIONS } = await import("../src/lib/session-poll-shared.ts");
+  const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+  resetLogDedup();
+  // Absent past the grace — and maybe only cut off the list, so it must stay.
+  seed(makeRow("cap-absent", { lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000) }));
+  plexSnapshot = Array.from({ length: MAX_POLLED_SESSIONS + 50 }, (_, i) => plexSnap(`cap-${i}`, { viewOffset: 1_000 }));
+
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).plex, { started: MAX_POLLED_SESSIONS, updated: 0, ended: 0 });
+  await settle();
+
+  const idReads = dbCalls
+    .filter((c) => c.model === "activeSession" && c.op === "findMany")
+    .map((c) => (c.args as { where?: { id?: { in?: unknown[] } } }).where?.id?.in)
+    .filter((ids): ids is unknown[] => Array.isArray(ids));
+  assert.ok(idReads.length >= 1 && idReads.every((ids) => ids.length <= MAX_POLLED_SESSIONS), "the existing-row read never names more than the cap");
+  assert.equal(activeCreatesFor(`plex:cap-${MAX_POLLED_SESSIONS}`).length, 0, "a session past the cap is not written");
+  assert.equal(historyRows().length, 0, "a truncated tick finalizes nothing");
+  assert.ok(activeStore.has("plex:cap-absent"), "the absent row waits for a complete snapshot");
+  assert.equal(warns.filter((w) => w.includes(`more than ${MAX_POLLED_SESSIONS} sessions`)).length, 1);
+
+  // The next complete snapshot sweeps it as usual.
+  plexSnapshot = [];
+  await POST(phReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(activeStore.has("plex:cap-absent"), false, "a complete snapshot finalizes the absent row");
+  resetLogDedup();
+}));
+
+test("a jellyfin list past MAX_POLLED_SESSIONS is cut the same way: no absence sweep on that tick", () => onRealClock(async () => {
+  const { MAX_POLLED_SESSIONS } = await import("../src/lib/session-poll-shared.ts");
+  const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+  resetLogDedup();
+  seed(makeRow("jf-cap-absent", {
+    id: "jellyfin:jf-cap-absent", source: "jellyfin", sessionKey: "jf-cap-absent",
+    lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000),
+  }));
+  jfSnapshot = Array.from({ length: MAX_POLLED_SESSIONS + 10 }, (_, i) => jfSnap(`jf-cap-${i}`, { positionTicks: 300_000_000 }));
+
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).jellyfin, { started: MAX_POLLED_SESSIONS, updated: 0, ended: 0 });
+  await settle();
+  assert.equal(activeCreatesFor(`jellyfin:jf-cap-${MAX_POLLED_SESSIONS}`).length, 0, "a session past the cap is not written");
+  assert.ok(activeStore.has("jellyfin:jf-cap-absent"), "the absent row waits for a complete snapshot");
+  assert.equal(historyRows().length, 0);
+  resetLogDedup();
+}));
+
 test("the route never console.errors across every path exercised in this file (guardrail 7)", () => {
   assert.deepEqual(errors, []);
 });

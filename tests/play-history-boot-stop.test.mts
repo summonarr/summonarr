@@ -151,12 +151,12 @@ test("the poller's absence sweep records a row never seen since boot as stopping
   sweepRows = [row];
   // Inside the grace measured from the re-anchor: nothing finalizes yet.
   const early = await finalizeAbsentSessions({
-    source: "plex", instance: "", seen: new Set(), reanchored: true, nowMs: anchor!.getTime() + SESSION_ABSENCE_GRACE_MS - 1,
+    source: "plex", instance: "", seen: new Set(), reanchored: true, complete: true, nowMs: anchor!.getTime() + SESSION_ABSENCE_GRACE_MS - 1,
   });
   assert.equal(early, 0, "the grace runs from the re-anchor, not from the pre-boot time");
 
   const n = await finalizeAbsentSessions({
-    source: "plex", instance: "", seen: new Set(), reanchored: true, nowMs: anchor!.getTime() + SESSION_ABSENCE_GRACE_MS,
+    source: "plex", instance: "", seen: new Set(), reanchored: true, complete: true, nowMs: anchor!.getTime() + SESSION_ABSENCE_GRACE_MS,
   });
   assert.equal(n, 1);
   const h = recorded(row.id);

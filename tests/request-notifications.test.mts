@@ -257,6 +257,16 @@ shadowPrismaModel(prisma, "outbox", {
     return outboxDeleteImpl(args);
   },
 });
+// The drain re-reads each owed request's status. null: every request exists
+// and is AVAILABLE (the state a "now available" claim leaves it in).
+let requestStatus: Record<string, string> | null = null;
+shadowPrismaModel(prisma, "mediaRequest", {
+  findMany: async (args: { where: { id: { in: string[] } } }) =>
+    args.where.id.in.flatMap((id) => {
+      const status = requestStatus === null ? "AVAILABLE" : requestStatus[id];
+      return status ? [{ id, status }] : [];
+    }),
+});
 const settledKeys = () => outboxDeletes.flatMap((d) => d.where.dedupeKey?.in ?? []).sort();
 const droppedIds = () => outboxDeletes.flatMap((d) => d.where.id?.in ?? []).sort();
 // Outbound notification channels (notify-agents.ts): none unless a test seeds
@@ -373,6 +383,7 @@ beforeEach(() => {
   agentRows.length = 0;
   agentPosts.length = 0;
   invalidateAgentCache(); // notify-agents caches the agent list for 30s
+  requestStatus = null;
 });
 
 // ── notifyAvailablePerServer: per-server split ──────────────────────────────
@@ -1086,11 +1097,7 @@ test("outbox: an approve/decline fan-out settles every channel under its OWN kin
 });
 
 test("outbox drain: an 'approved' notice is sent only while the request is still APPROVED; a stale one is dropped", async () => {
-  const requestStatus: Record<string, string> = { still: "APPROVED", back: "PENDING" };
-  shadowPrismaModel(prisma, "mediaRequest", {
-    findMany: async (args: { where: { id: { in: string[] } } }) =>
-      args.where.id.in.flatMap((id) => (requestStatus[id] ? [{ id, status: requestStatus[id] }] : [])),
-  });
+  requestStatus = { still: "APPROVED", back: "PENDING" };
   claimImpl = async () => [
     owed("still", "inbox", { kind: "request.approved" }),
     owed("back", "inbox", { kind: "request.approved" }),
@@ -1109,11 +1116,7 @@ test("outbox drain: an 'approved' notice is sent only while the request is still
 });
 
 test("outbox drain: an 'approved' notice still goes out once the request has moved on to AVAILABLE; a declined one does not follow a reopen", async () => {
-  const requestStatus: Record<string, string> = { fast: "AVAILABLE", reopened: "PENDING" };
-  shadowPrismaModel(prisma, "mediaRequest", {
-    findMany: async (args: { where: { id: { in: string[] } } }) =>
-      args.where.id.in.flatMap((id) => (requestStatus[id] ? [{ id, status: requestStatus[id] }] : [])),
-  });
+  requestStatus = { fast: "AVAILABLE", reopened: "PENDING" };
   claimImpl = async () => [
     owed("fast", "inbox", { kind: "request.approved" }),
     owed("reopened", "inbox", { kind: "request.declined" }),
@@ -1125,6 +1128,19 @@ test("outbox drain: an 'approved' notice still goes out once the request has mov
   assert.deepEqual(res, { delivered: 1, dropped: 1 });
   assert.deepEqual(droppedIds(), ["ob-reopened-inbox"]);
   assert.deepEqual(createManyCalls[0].data.map((d) => [d.userId, d.type]), [["user-fast", "REQUEST_APPROVED"]]);
+});
+
+test("outbox drain: a 'now available' notice for a deleted request, or one no longer AVAILABLE, is dropped unsent", async () => {
+  requestStatus = { here: "AVAILABLE", demoted: "APPROVED" };
+  claimImpl = async () => [owed("here", "inbox"), owed("demoted", "inbox"), owed("deleted", "inbox")] as never;
+
+  const res = await drainOutbox("test");
+  await quiesce();
+
+  assert.deepEqual(res, { delivered: 1, dropped: 2 });
+  assert.deepEqual(droppedIds(), ["ob-deleted-inbox", "ob-demoted-inbox"]);
+  assert.deepEqual(createManyCalls[0].data.map((d) => d.userId), ["user-here"]);
+  assert.deepEqual(settledKeys(), ["request.available:here:inbox"]);
 });
 
 test("outbox drain: a row that fails its schema is deleted, not re-locked forever", async () => {
@@ -1180,6 +1196,20 @@ test("isTransientEmailFailure: no connection, a provider 5xx/429 and an SMTP 4xx
   assert.equal(isTransientEmailFailure(new Error("SMTP host not configured")), false);
   assert.equal(isTransientEmailFailure(new Error("Refusing SMTP host mail.example — address is not allowed")), false);
   assert.equal(isTransientEmailFailure(new Error("Invalid SMTP port: 0")), false);
+});
+
+test("isTransientEmailFailure reads the in-repo SMTP client's own error: its reply code and its policy refusals", async () => {
+  const { SmtpError } = await import("../src/lib/smtp.ts");
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 550: no such user", 550)), false);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 535: bad credentials", 535)), false);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 451: try later", 451)), true);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP connection closed unexpectedly")), true);
+  assert.equal(
+    isTransientEmailFailure(new SmtpError("Server does not advertise STARTTLS but requireTLS is set", undefined, { permanent: true })),
+    false,
+  );
+  // A plain Error carrying a `code` is not the SMTP client's and is not read as a reply.
+  assert.equal(isTransientEmailFailure(Object.assign(new Error("x"), { code: 550 })), true);
 });
 
 const mailable = (id: string) => ({ id: `user-${id}`, email: `${id}@example.com`, notificationEmail: null, emailOnAvailable: true, locale: null });

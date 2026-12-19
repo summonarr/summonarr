@@ -273,13 +273,19 @@ function overlay<T extends LocalizableMedia>(
 }
 
 // A title in the viewer's own language often has no translation entry at all:
-// TMDB's original title IS the localized one there.
+// TMDB's original title IS the localized one there. Not for Chinese: TMDB's
+// original_language "zh" says nothing about the script, so a Taiwanese or Hong
+// Kong original title would be Traditional shown to a Simplified reader (the
+// region-less poster rule, 40a). Without a zh-CN/zh-SG translation it stays
+// English, as the notification senders' cached titles do.
 function localizedTitle(
   item: { originalLanguage?: string | null; originalTitle?: string | null },
   translated: string | undefined,
   locale: Exclude<Locale, "en">,
 ): string | undefined {
-  return translated || (item.originalLanguage === locale && item.originalTitle ? item.originalTitle : undefined);
+  if (translated) return translated;
+  if (locale === "zh") return undefined;
+  return item.originalLanguage === locale && item.originalTitle ? item.originalTitle : undefined;
 }
 
 async function genreNamesFor(items: LocalizableMedia[], language: string): Promise<Map<number, string> | undefined> {

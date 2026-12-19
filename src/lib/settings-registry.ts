@@ -61,7 +61,8 @@ export type SettingEffect =
   | "watchGradeSettings"
   | "sessionDurations"
   | "discordPublicKey"
-  | "discordCommands";
+  | "discordCommands"
+  | "plexMembership";
 
 export interface SettingDef {
   readonly type: SettingType;
@@ -215,7 +216,9 @@ const BASE_SETTINGS = {
   // sign-in allow list.
   plexAdminToken: { type: SECRET, sensitive: true, connectOnly: true },
   plexAdminEmail: { type: TEXT, connectOnly: true },
-  plexServerUrl: { type: SERVER_URL },
+  // A new address is another server: the shared-user cache (plex-membership.ts,
+  // 30 minutes) holds the OLD server's members and must be refetched at once.
+  plexServerUrl: { type: SERVER_URL, effects: ["plexMembership"] },
   // Comma-separated Plex section keys / Jellyfin item ids, interpolated into
   // upstream query strings: only id characters are stored.
   plexLibraries: { type: LIBRARY_IDS, clearable: true },

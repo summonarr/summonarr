@@ -29,7 +29,7 @@ import "server-only";
 // Every phase observes the lock's AbortSignal and RETURNS on abort (guardrail 41).
 
 import type { Prisma } from "@/generated/prisma";
-import { prisma } from "./prisma";
+import { prisma, type PrismaTxClient } from "./prisma";
 import { mapLimit } from "./concurrency";
 import { getPlexConfig } from "./plex-config";
 import { getJellyfinConfig } from "./jellyfin-config";
@@ -150,15 +150,32 @@ export async function rescanReadPoint(pairId: string): Promise<Date | null> {
  * so no run is writing marks past that time. false = no such pair.
  */
 export async function removeWatchSyncPair(id: string, now: Date = new Date()): Promise<boolean> {
-  const pair = await prisma.watchSyncPair.findUnique({ where: { id }, select: { plexUserId: true, jellyfinUserId: true } });
-  if (!pair) return false;
-  const key = watchSyncRemovedPairKey(pair.plexUserId, pair.jellyfinUserId);
+  const { count } = await prisma.$transaction((tx) => deleteWatchSyncPairsInTx(tx, { id }, now));
+  return count > 0;
+}
+
+/**
+ * Deletes the pairs matching `where` (their ledgers cascade) and records, in
+ * the caller's transaction, the removal time for each one's two identities —
+ * the one way a pair is removed: by the pair DELETE (removeWatchSyncPair) and
+ * by de-registering a media server (the media-instances route). One query at a
+ * time (guardrail 23c).
+ */
+export async function deleteWatchSyncPairsInTx(
+  tx: PrismaTxClient,
+  where: Prisma.WatchSyncPairWhereInput,
+  now: Date = new Date(),
+): Promise<{ count: number }> {
+  const pairs = await tx.watchSyncPair.findMany({ where, select: { id: true, plexUserId: true, jellyfinUserId: true } });
   const value = now.toISOString();
-  const [deleted] = await prisma.$transaction([
-    prisma.watchSyncPair.deleteMany({ where: { id } }),
-    prisma.setting.upsert({ where: { key }, create: { key, value }, update: { value } }),
-  ]);
-  return deleted.count > 0;
+  for (const pair of pairs) {
+    const key = watchSyncRemovedPairKey(pair.plexUserId, pair.jellyfinUserId);
+    await tx.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
+  }
+  // The same filter, not the ids just read: a pair committed in between still
+  // goes (without a marker, so re-pairing it reads the whole history again —
+  // never a pair left on a removed server).
+  return tx.watchSyncPair.deleteMany({ where });
 }
 
 // Ledger inserts are idempotent (skipDuplicates) and need no transaction, so

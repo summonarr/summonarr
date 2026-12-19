@@ -21,7 +21,7 @@ import { getMediaInstanceAccessLists, visibleInstancesFor } from "@/lib/media-vi
 import { mapLimit } from "@/lib/concurrency";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclinedMany, restoreThread } from "@/lib/request-comment-carry";
-import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict } from "@/lib/request-policy";
+import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict, requesterLabel } from "@/lib/request-policy";
 import { downloadChecksFor, pushApprovals, type FollowUpRow } from "@/lib/request-transition";
 
 // The phases of POST /api/requests/bulk (the collection "Request all" button and
@@ -828,7 +828,7 @@ export async function pushAutoApproved(
       title: firstAwaiting.title,
       posterPath: firstAwaiting.posterPath ?? null,
       releaseYear: firstAwaiting.releaseYear ?? null,
-      requestedBy: target.name ?? target.email ?? targetUserId,
+      requestedBy: requesterLabel(target.name),
       note: null,
       excludeUserId: session.user.id,
     });

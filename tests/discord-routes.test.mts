@@ -1098,6 +1098,20 @@ test("a Discord id already linked to ANOTHER real account is a 409 saying so —
   assert.ok(!errors.some((e) => e.startsWith("[discord/confirm-merge]")));
 });
 
+test("a Discord id whose @discord.local shadow an admin DEACTIVATED is refused 403 — the merge would lift the deactivation", async () => {
+  const { token, userId } = await mintSession();
+  appUsers.push({
+    id: "shadow", email: `${VALID_SNOWFLAKE}@discord.local`, role: "USER",
+    discordId: VALID_SNOWFLAKE, permissions: 0n, deactivatedAt: new Date(),
+  });
+  seedCode(userId);
+  const res = await doConfirm(token, { code: "ABCDEF123456" });
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error, "Could not link account: This account has been deactivated.");
+  assert.ok(!errors.some((e) => e.startsWith("[discord/confirm-merge]")), "the expected refusal is not logged as a failure");
+  assert.equal(appUsers.find((u) => u.id === userId)?.discordId ?? null, null, "nothing was linked");
+});
+
 test("confirm-merge grants roles from the account's own row: a local-password account gets no Plex role", async () => {
   settings.set("discordPlexRoleId", "777777777777777777");
   const { token, userId } = await mintSession({ passwordHash: "scrypt:2:stub" });

@@ -196,6 +196,8 @@
   "apiAdmin.settings.test.email": "E-Mail-Test fehlgeschlagen. Überprüfen Sie Ihre E-Mail-Einstellungen.",
   "apiAdmin.settings.test.radarr": "Verbindung zu Radarr fehlgeschlagen",
   "apiAdmin.settings.keyRequiredForNewServer": "Gib den API-Schlüssel erneut ein, wenn du die Serveradresse änderst.",
+  "apiAdmin.settings.relayKeyRequiredForNewRelay": "Gib den Relay-Schlüssel erneut ein (oder entferne ihn), wenn du die Relay-Adresse änderst.",
+  "apiAdmin.settings.plexServerNotOnAccount": "Diese Adresse gehört zu keinem Server des verbundenen Plex-Kontos. Wähle über „Plex verbinden“ einen Server aus oder verbinde Plex mit dem Konto, dem er gehört.",
   "apiAdmin.settings.test.radarr4k": "Verbindung zu Radarr 4K fehlgeschlagen",
   "apiAdmin.settings.test.sonarr": "Verbindung zu Sonarr fehlgeschlagen",
   "apiAdmin.settings.test.sonarr4k": "Verbindung zu Sonarr 4K fehlgeschlagen",

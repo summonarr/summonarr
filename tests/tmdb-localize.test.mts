@@ -196,6 +196,20 @@ test("a title in the viewer's own language uses the original title and drops the
   assert.deepEqual([de.title, de.originalTitle], ["Amelie", "Le Fabuleux"]);
 });
 
+test("zh never falls back to a Chinese original title (its script is unknown): English stays; a Simplified translation still wins", async () => {
+  seed("movie:4:i18n:v2", {});
+  const [zh] = await localizeMedia([movie(4, { title: "Infernal Affairs", originalTitle: "無間道", originalLanguage: "zh" })], "zh");
+  assert.deepEqual([zh.title, zh.originalTitle], ["Infernal Affairs", "無間道"]);
+  // Other locales keep the original-title fallback.
+  seed("movie:5:i18n:v2", {});
+  const [it] = await localizeMedia([movie(5, { title: "Life Is Beautiful", originalTitle: "La vita è bella", originalLanguage: "it" })], "it");
+  assert.equal(it.title, "La vita è bella");
+  // A cached zh translation still overlays.
+  seed("movie:6:i18n:v2", { zh: { title: "无间道" } });
+  const [tr] = await localizeMedia([movie(6, { title: "Infernal Affairs", originalTitle: "無間道", originalLanguage: "zh" })], "zh");
+  assert.equal(tr.title, "无间道");
+});
+
 test("a miss is fetched once (details + translations + posters), trimmed with region preference, and cached (even when empty)", async () => {
   respond = (url) => {
     if (url.pathname === "/3/movie/10") {

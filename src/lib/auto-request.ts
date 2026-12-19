@@ -1,3 +1,4 @@
+import type { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
 import { AUTO_REQUEST_MASK, Permission, canAutoRequest, effectivePermissions } from "@/lib/permissions";
@@ -273,6 +274,24 @@ export type AutoRequestCronUser = { id: string; role: string; permissions: bigin
 export function hasAutoRequestBit(u: { role: string; permissions: bigint }): boolean {
   const perms = effectivePermissions(u.role, u.permissions);
   return (perms & (AUTO_REQUEST_MASK | Permission.ADMIN)) !== 0n;
+}
+
+// A polled source reads its users once at the start of a run, and a user's turn
+// (plus their list read) can come minutes later. Re-read the user just before
+// filing: still active, still matching the source's own opt-in (`where`), still
+// holding an AUTO_REQUEST* bit — and file under THESE permissions, never the
+// run-start copy. Null means file nothing for them this run. A failed read
+// throws to the caller's per-user error handling, so it files nothing either
+// (fail closed).
+export async function currentAutoRequestUser(
+  userId: string,
+  where: Prisma.UserWhereInput = {},
+): Promise<AutoRequestCronUser | null> {
+  const user = await prisma.user.findFirst({
+    where: { ...where, id: userId, deactivatedAt: null, purgedAt: null },
+    select: { id: true, role: true, permissions: true, name: true, email: true },
+  });
+  return user && hasAutoRequestBit(user) ? user : null;
 }
 
 export interface AutoRequestTally {

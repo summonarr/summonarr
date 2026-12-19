@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "电影",
   "notify.media.tv": "剧集",
+  "notify.user.unnamed": "未命名用户",
   "notify.issueType.BAD_VIDEO": "画质差",
   "notify.issueType.WRONG_AUDIO": "音轨错误",
   "notify.issueType.MISSING_SUBTITLES": "缺少字幕",

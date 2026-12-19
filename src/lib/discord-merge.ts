@@ -53,6 +53,18 @@ export class DiscordAlreadyLinkedError extends Error {
   }
 }
 
+// Thrown inside the merge transaction, before any write, when the Discord id
+// belongs to a @discord.local shadow account an admin DEACTIVATED. Folding it in
+// would delete the disabled row and bind the Discord id to an active account —
+// lifting the ban with no trace (guardrail 33: deactivation is undone only by an
+// admin). The throw rolls the code claim back with the rest (guardrail 23).
+export class DiscordIdentityDisabledError extends Error {
+  constructor() {
+    super("This Discord account has been deactivated.");
+    this.name = "DiscordIdentityDisabledError";
+  }
+}
+
 // An admin already said yes to it: APPROVED, or AVAILABLE and not a cleanup
 // removal (guardrail 14b — a stamped row records a deliberate delete).
 function isGreenlit(r: { status: RequestStatus; cleanedUpAt: Date | null }): boolean {
@@ -167,7 +179,8 @@ async function migrateShadowVotes(tx: MergeTx, shadowId: string, webUserId: stri
 }
 
 // The merge itself, inside its transaction: lock, claim the code, refuse a real
-// account holding the Discord id, then fold a shadow account into the web user.
+// account holding the Discord id or a deactivated shadow, then fold a shadow
+// account into the web user.
 async function mergeInTx(
   tx: MergeTx,
   webUserId: string,
@@ -186,6 +199,9 @@ async function mergeInTx(
   // bot-created shadow — refuse the merge before any read of the web row or write.
   if (existing && existing.id !== webUserId && !existing.email.endsWith(DISCORD_SYNTHETIC_EMAIL_SUFFIX)) {
     throw new DiscordAlreadyLinkedError();
+  }
+  if (existing && existing.id !== webUserId && existing.deactivatedAt) {
+    throw new DiscordIdentityDisabledError();
   }
 
   // The web user's CURRENT link, read inside the tx: a re-link (generate-link

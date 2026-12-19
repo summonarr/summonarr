@@ -1269,7 +1269,9 @@ export async function getTVCalendarInfo(tmdbId: number): Promise<TvCalendarInfo>
           }
         : null,
     };
-    await setCache(key, info, TV_CALENDAR_TTL);
+    // A 200 with no `seasons` array is a degraded answer, not a show with no
+    // seasons: serve it, but never cache it for two days.
+    if (Array.isArray(r.seasons)) await setCache(key, info, TV_CALENDAR_TTL);
     return info;
   });
 }
@@ -1398,7 +1400,10 @@ export async function getPersonDetails(id: number): Promise<PersonDetails> {
       credits: personCredits(r.combined_credits?.cast),
     };
 
-    await setCache(key, result, TTL.PERSON);
+    // A 200 with no `combined_credits.cast` array is a degraded answer (the
+    // appended credits failed), not a person with no credits: serve it, but
+    // never cache an empty filmography for a week.
+    if (Array.isArray(r.combined_credits?.cast)) await setCache(key, result, TTL.PERSON);
     return result;
   });
 }

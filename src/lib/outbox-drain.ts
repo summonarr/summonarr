@@ -258,16 +258,22 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
       owed.push({ rowId: row.id, kind: row.kind, channel: row.channel as NoticeChannel, payload: payload.value });
     }
 
-    // Decisions: drop what is no longer true (see DECISION_STATUS).
-    const decisionIds = [...new Set(owed.filter((o) => isDecisionKind(o.kind)).map((o) => o.payload.id))];
+    // Drop what is no longer true: a decision per DECISION_STATUS, and a "now
+    // available" whose request was deleted (or is no longer AVAILABLE — every
+    // claim leaves it AVAILABLE, so anything else means it was taken back).
+    const noticeIds = [...new Set(owed.map((o) => o.payload.id))];
     const statusById = new Map<string, string>();
-    if (decisionIds.length > 0) {
-      const current = await prisma.mediaRequest.findMany({ where: { id: { in: decisionIds } }, select: { id: true, status: true } });
+    if (noticeIds.length > 0) {
+      const current = await prisma.mediaRequest.findMany({ where: { id: { in: noticeIds } }, select: { id: true, status: true } });
       for (const r of current) statusById.set(r.id, r.status);
     }
+    const stillTrue = (o: Owed) => {
+      const status = statusById.get(o.payload.id) ?? "";
+      return isDecisionKind(o.kind) ? DECISION_STILL_TRUE[o.kind].includes(status) : status === "AVAILABLE";
+    };
     const byGroup = new Map<string, { kind: string; channel: NoticeChannel; payloads: Owed["payload"][] }>();
     for (const o of owed) {
-      if (isDecisionKind(o.kind) && !DECISION_STILL_TRUE[o.kind].includes(statusById.get(o.payload.id) ?? "")) {
+      if (!stillTrue(o)) {
         drop.push(o.rowId);
         continue;
       }
