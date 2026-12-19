@@ -44,8 +44,8 @@ const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
 const {
   TTL, getCache, getCacheMany, getCacheStale, getCacheStaleMany, setCache,
-  getCacheEntry, setCacheUntil, tmdbDetailsKey, isServeStaleKey,
-  SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE,
+  getCacheEntry, setCacheUntil, tmdbDetailsKey, isServeStaleKey, isStaleCalendarKey,
+  SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE, STALE_CALENDAR_KEY_SHAPES,
 } = await import("../src/lib/tmdb-cache.ts");
 const { triagePrewarmPage } = await import("../src/lib/tmdb-prewarm.ts");
 
@@ -180,14 +180,57 @@ test("getCache: an expired serve-stale row is a miss but is NOT deleted — its 
   assert.deepEqual(deleteManyCalls.map((c) => c.where.key), ["movie:1:credits", "movie:1:details:missing", "search:matrix", "mdblist:list:9"]);
 });
 
+const CALENDAR_KEYS = ["movie:603:release-info:v2", "tv:1399:calendar:v1", "tv:1399:season:8", "tv:1399:season:12"];
+const NOT_CALENDAR_KEYS = [
+  "tv:1399:season:8:es-ES", "tv:1399:season:8:pt-BR", "movie:603:release-info", "tv:1399:calendar:v0",
+  "tv:1399:credits", "movie:603:details:missing", "movie:1:season:3", "search:season:1",
+];
+
+test("getCache/getCacheEntry: an expired calendar-feed blob is a miss but is NOT deleted — the purge keeps it for the feed", async () => {
+  for (const key of CALENDAR_KEYS) {
+    seed(key, JSON.stringify({ date: "2026-01-01" }), -1_000);
+    assert.equal(await getCache(key), null, key);
+    assert.equal(await getCacheEntry(key), null, key);
+  }
+  assert.equal(deleteManyCalls.length, 0);
+  for (const key of CALENDAR_KEYS) assert.ok(rows.has(key), key);
+  // The season language overlay sharing the prefix still expires on read.
+  seed("tv:1399:season:8:es-ES", JSON.stringify(1), -1_000);
+  assert.equal(await getCache("tv:1399:season:8:es-ES"), null);
+  assert.deepEqual(deleteManyCalls.map((c) => c.where.key), ["tv:1399:season:8:es-ES"]);
+});
+
+// The subset of Prisma's string `where` the purge's calendar shapes use.
+type ShapeWhere = { key?: { startsWith?: string; endsWith?: string; contains?: string }; OR?: ShapeWhere[] };
+function shapeMatches(key: string, w: ShapeWhere): boolean {
+  const k = w.key;
+  if (k?.startsWith !== undefined && !key.startsWith(k.startsWith)) return false;
+  if (k?.endsWith !== undefined && !key.endsWith(k.endsWith)) return false;
+  if (k?.contains !== undefined && !key.includes(k.contains)) return false;
+  if (w.OR && !w.OR.some((o) => shapeMatches(key, o))) return false;
+  return true;
+}
+
+test("isStaleCalendarKey and the purge's calendar shapes describe exactly the same keys", () => {
+  const shapes = STALE_CALENDAR_KEY_SHAPES as readonly ShapeWhere[];
+  for (const key of [...CALENDAR_KEYS, ...NOT_CALENDAR_KEYS]) {
+    const byShape = shapes.some((w) => shapeMatches(key, w));
+    assert.equal(isStaleCalendarKey(key), byShape, key);
+    assert.equal(isServeStaleKey(key), byShape, key);
+  }
+  for (const key of CALENDAR_KEYS) assert.ok(isStaleCalendarKey(key), key);
+  for (const key of NOT_CALENDAR_KEYS) assert.ok(!isStaleCalendarKey(key), key);
+});
+
 test("getCacheMany: expired serve-stale rows are left out of the batch delete", async () => {
   seed("movie:5:details", JSON.stringify({ v: 1 }), -1_000);
   seed("omdb:tmdb:movie:5", JSON.stringify({ v: 2 }), -1_000);
   seed("tv:5:season:1", JSON.stringify({ v: 3 }), -1_000);
-  const out = await getCacheMany(["movie:5:details", "omdb:tmdb:movie:5", "tv:5:season:1"]);
+  seed("tv:5:credits", JSON.stringify({ v: 4 }), -1_000);
+  const out = await getCacheMany(["movie:5:details", "omdb:tmdb:movie:5", "tv:5:season:1", "tv:5:credits"]);
   assert.equal(out.size, 0);
   assert.equal(deleteManyCalls.length, 1);
-  assert.deepEqual((deleteManyCalls[0].where.key as { in: string[] }).in, ["tv:5:season:1"]);
+  assert.deepEqual((deleteManyCalls[0].where.key as { in: string[] }).in, ["tv:5:credits"]);
 });
 
 test("tmdbDetailsKey: one builder for both type spellings; the purge shapes and the lazy-delete predicate agree", () => {

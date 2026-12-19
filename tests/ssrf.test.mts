@@ -305,6 +305,14 @@ test("isSafeAddrForAdmin: cloud metadata the private carve-out would let through
   assert.equal(isSafeAddrForAdmin("64:ff9b:1::a9fe:a9fe"), false); // 169.254.169.254
   assert.equal(isSafeAddrForAdmin("64:ff9b:1:0:0:0:a9fe:a9fe"), false);
   assert.equal(isSafeAddrForAdmin("64:ff9b:1::6464:64c8"), false); // 100.100.100.200
+  // Oracle Cloud metadata sits in 192.0.0.0/24, which admins may otherwise reach.
+  for (const addr of [
+    "192.0.0.192", "::ffff:192.0.0.192", "::ffff:c000:c0", "0:0:0:0:0:ffff:c000:00c0",
+    "64:ff9b::192.0.0.192", "64:ff9b::c000:c0", "64:ff9b:1::c000:c0",
+  ]) {
+    assert.equal(isSafeAddrForAdmin(addr), false, addr);
+  }
+  assert.equal(isSafeAddrForAdmin("192.0.0.193"), true);
   assert.equal(isSafeAddrForAdmin("64:ff9b:1::0:0"), false); // 0.0.0.0
   assert.equal(isSafeAddrForAdmin("64:ff9b:1::a00:1"), true); // 10.0.0.1 — a LAN server
   // Any other layout of the range can't be unwrapped reliably: blocked.

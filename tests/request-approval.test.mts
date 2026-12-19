@@ -216,6 +216,9 @@ const READERS = [
   "src/app/(app)/admin/stats/page.tsx",
   // The request "Why?" status counts download failures since the approval.
   "src/app/api/requests/[id]/arr-status/route.ts",
+  // The outbox drain sends an approval notice for an AVAILABLE request only
+  // when the approval stood (approvedAt set, flipped soon after the notice).
+  "src/lib/outbox-drain.ts",
   // The sync's demote of a vanished AVAILABLE row sends it back to APPROVED
   // only when the title was approved, else to PENDING, so a never-approved
   // request is never re-pushed to Radarr/Sonarr.

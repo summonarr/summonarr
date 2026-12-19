@@ -57,3 +57,30 @@ test("a mixed or untyped library counts as holding both types: movies vanishing 
   // A typed TV library still never vouches for movies.
   assert.equal(jellyfinHoldReason({ ...base, folders: [SHOWS], movieCount: 0 }), null);
 });
+
+test("deselecting the only Movies library beside a selected mixed library is not held — the shows keep syncing", () => {
+  const mixed = { id: "x1", collectionType: "mixed" };
+  const untyped = { id: "x2", collectionType: "" };
+  // The Movies library is still on the server but no longer selected; the
+  // selected mixed library holds only shows. Holding here froze the TV rows.
+  assert.equal(jellyfinHoldReason({ ...base, selectedIds: new Set(["x1", "s1"]), folders: [MOVIES, mixed, SHOWS], movieCount: 0 }), null);
+  assert.equal(jellyfinHoldReason({ ...base, selectedIds: new Set(["x2"]), folders: [MOVIES, untyped], movieCount: 0 }), null);
+  // The same for shows.
+  assert.equal(jellyfinHoldReason({ ...base, selectedIds: new Set(["m1", "x1"]), folders: [MOVIES, mixed, SHOWS], tvCount: 0 }), null);
+});
+
+test("the real protections stand beside a selected mixed library", () => {
+  const mixed = { id: "x1", collectionType: "mixed" };
+  // A selected Movies library still on the server answering empty: mid-scan.
+  assert.deepEqual(
+    jellyfinHoldReason({ ...base, selectedIds: new Set(["m1", "x1"]), folders: [MOVIES, mixed, SHOWS], movieCount: 0 }),
+    { kind: "empty-type", mediaType: "MOVIE" },
+  );
+  // The mixed library is selected and no Movies library exists anywhere: it may hold the movies.
+  assert.deepEqual(
+    jellyfinHoldReason({ ...base, selectedIds: new Set(["x1", "s1"]), folders: [mixed, SHOWS], movieCount: 0 }),
+    { kind: "empty-type", mediaType: "MOVIE" },
+  );
+  // Everything empty is held whole.
+  assert.deepEqual(jellyfinHoldReason({ ...base, selectedIds: new Set(["x1"]), folders: [MOVIES, mixed], movieCount: 0, tvCount: 0 }), { kind: "empty" });
+});

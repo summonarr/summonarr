@@ -4,7 +4,7 @@
 import { mapLimit } from "./concurrency";
 import { v, type Infer } from "./validate";
 import { idKey, loose, looseList, looseString, numberish, parseEach } from "./media-server-payload";
-import { plexFetchAllPages, plexUrl } from "./plex-http";
+import { assertPlexWalkComplete, plexFetchAllPages, plexUrl } from "./plex-http";
 import { extractAllTmdbIds, firstPartFile, PlexMetadataItemSchema } from "./plex-metadata";
 import { getPlexLibrarySections, plexAddedAtDate, walkPlexSection, type PlexSection } from "./plex-library";
 
@@ -175,7 +175,7 @@ async function walkShowEpisodes(
 ): Promise<PlexTVEpisodeData[]> {
   const episodes: PlexTVEpisodeData[] = [];
   if (tmdbIds.length === 0) return episodes;
-  await plexFetchAllPages(
+  const walk = await plexFetchAllPages(
     plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(showKey)}/allLeaves`),
     token,
     (raw) => {
@@ -194,6 +194,9 @@ async function walkShowEpisodes(
     },
     signal,
   );
+  // A short listing (Plex mid-refresh) is a failed read, never a show with
+  // fewer episodes — the same rule as the section walk (walkPlexSection).
+  assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
   return episodes;
 }
 
@@ -218,7 +221,7 @@ export async function getPlexEpisodesForShow(
   opts: { signal?: AbortSignal } = {},
 ): Promise<PlexTVEpisodeData[]> {
   const episodes: PlexTVEpisodeData[] = [];
-  await plexFetchAllPages(
+  const walk = await plexFetchAllPages(
     plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(ratingKey)}/allLeaves`),
     token,
     (raw) => {
@@ -233,6 +236,9 @@ export async function getPlexEpisodesForShow(
     },
     opts.signal,
   );
+  // Fix-match REPLACES the show's cached episodes with this list: a short one
+  // (a walk during the refresh it just started) must fail, not drop episodes.
+  assertPlexWalkComplete(walk, `show ${ratingKey} allLeaves`);
   return episodes;
 }
 
@@ -245,13 +251,13 @@ export interface PlexEpisodeKey {
 
 /**
  * Every episode of a show with its own ratingKey (season 0 included). `signal`
- * REJECTS the walk at its next page (guardrail 41): a cut listing never reads
- * as the whole show.
+ * REJECTS the walk at its next page (guardrail 41), and a listing that came back
+ * short throws: a cut listing never reads as the whole show.
  */
 export async function getPlexEpisodeKeys(serverUrl: string, token: string, showKey: string, signal?: AbortSignal): Promise<PlexEpisodeKey[]> {
   if (!/^\d{1,20}$/.test(showKey)) return [];
   const out: PlexEpisodeKey[] = [];
-  await plexFetchAllPages(
+  const walk = await plexFetchAllPages(
     plexUrl(serverUrl, `/library/metadata/${showKey}/allLeaves`),
     token,
     (raw) => {
@@ -266,5 +272,6 @@ export async function getPlexEpisodeKeys(serverUrl: string, token: string, showK
     },
     signal,
   );
+  assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
   return out;
 }

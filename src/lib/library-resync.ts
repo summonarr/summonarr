@@ -3,7 +3,7 @@
 // orchestrator and /api/sync/tv-episodes read the same way.
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { withAdvisoryLock } from "@/lib/advisory-lock";
+import { AdvisoryLockTimeoutError, withAdvisoryLock, type AdvisoryLockOptions } from "@/lib/advisory-lock";
 import { DEFAULT_MEDIA_INSTANCE, isValidMediaInstanceSlug, type MediaInstanceKey } from "@/lib/media-instances";
 import { warnOnChange, forgetWarnOnChange } from "@/lib/log-dedup";
 import { logAudit } from "@/lib/audit";
@@ -173,13 +173,17 @@ export type HoldLock = (work: Promise<unknown>) => void;
  * free": the admin button's background job, which starts the next server of the
  * same service (same lock) the moment the job reports done. Answered early, that
  * next request found the lock still held by this run's held work and was
- * skipped as "already running", so the second server was never resynced.
+ * skipped as "already running", so the second server was never resynced. The
+ * same holds on a work timeout: withAdvisoryLock throws at once but keeps the
+ * lock while the work winds down, so the timeout is passed on only once the
+ * lock is released.
  */
 export function runResyncHoldingLock(
   lockId: number,
   work: (signal: AbortSignal, hold: HoldLock) => Promise<Response>,
   onBusy: () => Response,
   answer: "early" | "onRelease" = "early",
+  lockOpts?: AdvisoryLockOptions,
 ): Promise<Response> {
   const locked = (onAnswer?: (res: Response) => void, onError?: (err: unknown) => void) =>
     withAdvisoryLock(
@@ -198,8 +202,14 @@ export function runResyncHoldingLock(
         }
       },
       onBusy,
+      lockOpts,
     );
-  if (answer === "onRelease") return locked();
+  if (answer === "onRelease") {
+    return locked().catch(async (err: unknown) => {
+      if (err instanceof AdvisoryLockTimeoutError) await err.released;
+      throw err;
+    });
+  }
   return new Promise<Response>((resolve, reject) => {
     locked(resolve, reject).then(resolve, reject);
   });

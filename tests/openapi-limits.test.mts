@@ -48,6 +48,7 @@ const LIMITS: Array<{ what: string; documented: () => number | undefined; shared
   { what: "POST /admin/arr/title/command episodeIds", documented: () => field("/admin/arr/title/command", "post", "episodeIds").maxItems, shared: "TITLE_COMMAND_MAX_EPISODES", bound: [route("/admin/arr/title/command"), "MAX_EPISODES"] },
   { what: "PATCH /admin/arr/title/episodes episodeIds", documented: () => field("/admin/arr/title/episodes", "patch", "episodeIds").maxItems, shared: "TITLE_EPISODES_MAX_IDS", bound: [route("/admin/arr/title/episodes"), "MAX_EPISODES"] },
   { what: "PATCH /requests/batch ids", documented: () => field("/requests/batch", "patch", "ids").maxItems, shared: "REQUEST_BATCH_MAX_IDS", bound: [route("/requests/batch"), "MAX_BATCH_IDS"] },
+  { what: "POST /admin/fix-match onlyKeys", documented: () => field("/admin/fix-match", "post", "onlyKeys").maxItems, shared: "FIX_MATCH_ONLY_KEYS_MAX", bound: [route("/admin/fix-match"), "ONLY_KEYS_MAX"] },
 ];
 
 for (const { what, documented, shared, bound } of LIMITS) {

@@ -1009,6 +1009,23 @@ test("releases POST is instance-slug-scoped (guardrail 32): an invalid slug → 
   assert.equal(fetchCalls.length, 0, "nothing was asked of the stranded server");
 });
 
+test("an instance that is present but not a string (number, array, object) is a 400 on the grab and the refetch, never the default instance", async () => {
+  issueRow = { id: "issue-r2n", status: "OPEN", reportedBy: "r", title: "t", mediaType: "MOVIE", tmdbId: 603, tvdbId: null, scope: "FULL", seasonNumber: null, episodeNumber: null };
+  settings.set("radarrUrl", "http://radarr.example.com:7878");
+  settings.set("radarrApiKey", "hd-key");
+  const admin = await mintSession({ role: "ADMIN" });
+  for (const instance of [5, ["4k"], { slug: "4k" }]) {
+    const grab = await postRelease(admin.token, "issue-r2n", { guid: "abc", indexerId: 1, instance });
+    assert.equal(grab.status, 400, `grab instance ${JSON.stringify(instance)}`);
+    assert.deepEqual(await grab.json(), { error: "Invalid instance" });
+    const refetch = await patchIssue(admin.token, "issue-r2n", { refetch: true, instance });
+    assert.equal(refetch.status, 400, `refetch instance ${JSON.stringify(instance)}`);
+    assert.deepEqual(await refetch.json(), { error: "Invalid instance" });
+  }
+  assert.equal(fetchCalls.length, 0, "nothing was asked of any instance");
+  assert.equal(opsOf("issueGrab.create").length, 0);
+});
+
 test("releases POST (happy grab): the resolved instance slug flows into IssueGrab.arrInstance and the issue is claimed IN_PROGRESS", async () => {
   issueRow = { id: "issue-r3", status: "OPEN", reportedBy: "r", title: "The Matrix", mediaType: "MOVIE", tmdbId: 603, tvdbId: null, scope: "FULL", seasonNumber: null, episodeNumber: null };
   // Configure the legacy 4K Radarr instance and script its two grab calls.

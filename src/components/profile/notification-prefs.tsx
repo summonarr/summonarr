@@ -293,6 +293,9 @@ function JellyfinEmailField({
           setEmailSavingState("idle");
           return;
         }
+        // Not a password refusal (a 429, a server error): close the prompt.
+        // Only the server asking for the step-up again keeps it open.
+        setStepUpClear(false);
         setStepUpError(null);
         setEmailError(
           textField(data, "message") ??
@@ -309,6 +312,7 @@ function JellyfinEmailField({
       // The verified address is a server-rendered prop.
       router.refresh();
     } catch {
+      setStepUpClear(false);
       setStepUpError(null);
       setEmailError(t("profile.notifications.error.network"));
       setEmailSavingState("error");

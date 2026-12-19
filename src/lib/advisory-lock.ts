@@ -1,11 +1,13 @@
 import { Client, type ClientConfig } from "pg";
+import type { PrismaTxClient } from "./prisma";
 
 // Lock IDs assigned to long-running cron / admin operations. The same id is reused across the cron
 // route and admin routes that mutate the same external state, so admin actions cannot race a cron run.
 // Every single-key session lock is named here — never pass a literal to withAdvisoryLock — so a new
 // id is checked against the whole list (tests/cron-routes.test.mts pins them distinct). The two-key
-// xact locks (2001,n library swap, 2002,n episode cache, 2101,n registry saves) live in Postgres's
-// separate (int, int) key space and never meet these.
+// xact locks (2001,n library swap, 2002,n episode cache, 2101,n registry saves, 4640 content
+// reports — lockContentReportsInTx below) live in Postgres's separate (int, int) key space and
+// never meet these.
 //
 // The /api/sync orchestrator's run lock.
 export const SYNC_ORCHESTRATOR_LOCK_ID = 2000;
@@ -66,6 +68,18 @@ export const XACT_LOCK_1001_KEYS = {
   vapidKeys: 5,
 } as const;
 
+// The (4640, hashtext(reporterId)) transaction lock: one content report
+// (POST /api/report) per reporter at a time, so the "already reported this
+// item?" read and the CONTENT_REPORT audit insert cannot interleave for two
+// concurrent submits of one item. The route has no lib module of its own, and a
+// Next route file exports only handlers, so its lock is named here. The
+// namespace stays a SQL literal (a bound integer can resolve to the one-bigint
+// overload — a different lock); call this, never re-type the pair.
+export const CONTENT_REPORT_XACT_LOCK_NS = 4640;
+export async function lockContentReportsInTx(tx: PrismaTxClient, reporterId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(4640, hashtext(${reporterId}))`;
+}
+
 // 30 minutes — generous enough for legitimate full-library syncs but bounds the worst-case lock hold.
 const DEFAULT_WORK_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -85,6 +99,13 @@ export function lockClientConfig(connectionString: string | undefined): ClientCo
 }
 
 export class AdvisoryLockTimeoutError extends Error {
+  /**
+   * Settles once the lock is actually released. The error is thrown at the
+   * timeout, but the lock stays held while the work winds down (up to the
+   * settle grace): a caller that must not report "done" while the lock is
+   * still taken awaits this first. Never rejects.
+   */
+  released: Promise<void> = Promise.resolve();
   constructor(lockId: number, timeoutMs: number) {
     super(`Advisory lock ${lockId} work exceeded ${timeoutMs}ms`);
     this.name = "AdvisoryLockTimeoutError";
@@ -289,9 +310,10 @@ export async function withAdvisoryLock<T, U = T>(
     });
     if (!outcome.timedOut) return outcome.value;
     releaseLater = true;
-    void releaseWhenSettled(conn, lockId, running, settleGraceMs).catch((err) => {
+    const released = releaseWhenSettled(conn, lockId, running, settleGraceMs).catch((err) => {
       console.error(`[advisory-lock] releasing lock ${lockId} failed:`, err instanceof Error ? err.message : err);
     });
+    if (outcome.error instanceof AdvisoryLockTimeoutError) outcome.error.released = released;
     throw outcome.error;
   } finally {
     if (!releaseLater) await conn.release();

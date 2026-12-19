@@ -6,7 +6,7 @@
 // arr.ts.
 import { prisma } from "./prisma";
 import { arrRequesterTagLabel } from "./arr-tags";
-import { arrFetch, arrErrorMessage, ArrResponseError, asRecord, singleFlight, type ArrRecord } from "./arr-client";
+import { arrFetch, arrErrorMessage, ArrResponseError, asRecord, singleFlight, strictRecordList, unusableAnswer, type ArrRecord } from "./arr-client";
 import { getCfg, instanceLabel, normaliseVariant, type ArrCfgFull, type ArrVariant } from "./arr-config";
 import { pickSeriesByTmdbId, resolveSonarrSeries } from "./arr-id-map";
 import { findRadarrMovie, findSonarrSeries } from "./arr-lookup";
@@ -286,7 +286,9 @@ type RadarrAddRow = { raw: ArrRecord; movie: { tmdbId: number; year: number | nu
 
 async function lookupMovieForAdd(cfg: ArrCfgFull, tmdbId: number): Promise<RadarrAddRow> {
   const raw = await arrFetch<unknown>(cfg, `/api/v3/movie/lookup?term=tmdb:${tmdbId}`);
-  const movies = Array.isArray(raw) ? raw : [];
+  // A non-list answer is a broken Radarr, never "no movie found".
+  const movies = strictRecordList(raw);
+  if (!movies) throw unusableAnswer("Radarr", "movie lookup");
   if (!movies.length) throw new Error(`Radarr: no movie found for tmdbId ${tmdbId}`);
   // Radarr's `tmdb:` lookup degrades to a fuzzy *title* search when the term
   // isn't recognized as an id form, so a non-empty result list can be entirely
@@ -440,15 +442,25 @@ async function lookupSeriesForAdd(cfg: ArrCfgFull, tmdbId: number): Promise<Sona
 }
 
 // Sonarr twin of the Radarr duplicate remediation: an existing UNMONITORED entry
-// is never auto-grabbed, so re-monitor (regular seasons only, matching the add)
+// (the series, or any regular season of it) is never auto-grabbed, so re-monitor (regular seasons only, matching the add)
 // + search, degrading to warn-and-skip on any failure.
 async function remediateExistingSeries(cfg: ArrCfgFull, variant: ArrVariant, tvdbId: number, released: boolean): Promise<void> {
   try {
     const row = await findSonarrSeries(cfg, tvdbId);
     const id = posInt(row?.id);
-    if (!row || id === null || row.monitored === true) return;
+    if (!row || id === null) return;
     const seasons = monitorRegularSeasons(Array.isArray(row.seasons) ? row.seasons : []);
     if (!seasons) throw new Error("Sonarr sent an unusable season list");
+    // A monitored series can still hold unmonitored regular seasons (added with
+    // "latest season" / "future only"): Sonarr never grabs those, and completion
+    // counts monitored episodes only, so the request would flip AVAILABLE with
+    // the seasons never downloaded. Remediate when the series OR any regular
+    // season is unmonitored.
+    const regularSeasonUnmonitored = (Array.isArray(row.seasons) ? row.seasons : []).some((x) => {
+      const s = asRecord(x);
+      return s !== null && typeof s.seasonNumber === "number" && s.seasonNumber > 0 && s.monitored !== true;
+    });
+    if (row.monitored === true && !regularSeasonUnmonitored) return;
     await arrFetch<unknown>(cfg, `/api/v3/series/${id}`, {
       method: "PUT",
       body: JSON.stringify({ ...row, monitored: true, seasons }),

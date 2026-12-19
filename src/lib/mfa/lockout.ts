@@ -32,7 +32,7 @@ import "server-only";
 import { prisma } from "@/lib/prisma";
 import { logAudit } from "@/lib/audit";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
-import { verifySecondFactor, type SecondFactorInput } from "./mfa-store";
+import { TOTP_REPLAY_REASON, verifySecondFactor, type SecondFactorInput } from "./mfa-store";
 import { notifyMfaSecurityEvent } from "./notify";
 import type { WebAuthnConfig } from "./webauthn";
 
@@ -105,9 +105,14 @@ async function recordMfaCodeSuccess(userId: string, nowMs = Date.now()): Promise
   });
 }
 
+// `replay`: a right authenticator code for a step already spent (mfa-store's
+// checkTotpForUser). Refused, but counted as no strike: producing it needs the
+// current code, so it is not a guess — the owner pressed submit twice, or
+// re-typed the code an earlier step-up just used. Routes answer it with "wait
+// for the next code" instead of "invalid code".
 export type GuardedVerdict =
   | { ok: true }
-  | { ok: false; reason: string; locked: boolean };
+  | { ok: false; reason: string; locked: boolean; replay?: true };
 
 export interface GuardContext {
   webauthnChallenge?: string;
@@ -194,6 +199,7 @@ export async function verifySecondFactorGuarded(
     return { ok: true };
   }
   if (!isCode) return { ok: false, reason: verdict.reason, locked: false };
+  if (verdict.reason === TOTP_REPLAY_REASON) return { ok: false, reason: verdict.reason, locked: false, replay: true };
 
   ctx.onWrongCode?.();
   const outcome = await recordMfaCodeFailure(userId);

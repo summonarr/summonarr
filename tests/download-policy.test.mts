@@ -198,7 +198,16 @@ shadowPrismaModel(prisma, "auditLog", {
 // any revoke write; the sync's own transactions never touch authSession.
 let onRegistryRead: (() => void) | null = null;
 let msuDelegate: unknown = null;
-shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>) => {
+// A registry row held by a concurrent writer for this long (ms): a transaction
+// whose interactive timeout (Prisma's default 5 s when none is passed) does not
+// outlast the hold fails the way Prisma's would, with P2028.
+let registryHeldMs = 0;
+const txOptionsSeen: Array<{ maxWait?: number; timeout?: number } | undefined> = [];
+shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>, opts?: { maxWait?: number; timeout?: number }) => {
+  txOptionsSeen.push(opts);
+  if (registryHeldMs > 0 && (opts?.timeout ?? 5_000) <= registryHeldMs) {
+    throw Object.assign(new Error("Transaction already closed (unit test: registry lock held)"), { code: "P2028" });
+  }
   return fn({
     $executeRawUnsafe: async () => 0,
     // registeredSlugsForUpdateInTx: SELECT "value" FROM "Setting" WHERE key = 'jellyfinInstances' FOR UPDATE.
@@ -524,6 +533,34 @@ test("guardrails 28/35: a named server removed while its user sync runs gets no 
   assert.equal(upsertCount, writesBefore, "nothing is written once the server is gone");
   assert.equal([...msuStore.values()].filter((r) => r.serverInstance === "remote" && r.active).length, 0, "no active row on the removed server");
   assert.equal([...msuStore.values()].some((r) => r.sourceUserId === "r3"), false, "no row created for the removed server");
+});
+
+test("a changed user's write outlasts a media-instances save holding the registry row (its full 30 s transaction)", async () => {
+  const { BATCH_TX_TIMEOUT } = await import("../src/lib/batch-write.ts");
+  settings.clear();
+  msuStore.clear();
+  settings.set("jellyfinRemoteUrl", REMOTE_URL);
+  settings.set("jellyfinRemoteApiKey", "key-remote");
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  seedMsu({ id: "hold-1", source: "jellyfin", serverInstance: "remote", sourceUserId: "h1", username: "h1-old", email: null, isServerAdmin: false, downloadsEnabled: true, active: true, manualUserLink: false });
+  respond = (url) => {
+    if (url === `${REMOTE_URL}/Users`) {
+      return okJson([{ Id: "h1", Name: "h1-renamed", Policy: { IsAdministrator: false, EnableContentDownloading: true } }]);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  txOptionsSeen.length = 0;
+  registryHeldMs = BATCH_TX_TIMEOUT;
+  let results;
+  try {
+    results = await syncDownloadPolicies();
+  } finally {
+    registryHeldMs = 0;
+  }
+  assert.equal(results.every((r) => r.errors === 0), true, `expected zero errors, got ${JSON.stringify(results)}`);
+  assert.equal(msuStore.get("hold-1")!.username, "h1-renamed", "the changed row is written");
+  const opts = txOptionsSeen[0];
+  assert.ok(opts && (opts.maxWait ?? 2_000) > 2_000, "waits longer than Prisma's 2 s default for a connection");
 });
 
 // ═══ Jellyfin offboarding (jellyfin-offboarding.ts) ════════════════════════

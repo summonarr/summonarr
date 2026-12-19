@@ -80,6 +80,7 @@
   "adminQueue.sync.sourceMarked": "{name} {marked}",
   "adminQueue.sync.noServers": "Keine Medienserver konfiguriert",
   "adminQueue.sync.failed": "Synchronisierung fehlgeschlagen",
+  "adminQueue.sync.noAnswer": "Noch keine Antwort – die Synchronisierung läuft möglicherweise noch",
   "adminQueue.sync.syncing": "Wird synchronisiert…",
   "adminQueue.sync.syncNow": "Jetzt synchronisieren",
   "adminQueue.sync.syncedUsers_one": "{count} Benutzer synchronisiert",

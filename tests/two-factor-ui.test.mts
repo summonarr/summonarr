@@ -153,6 +153,18 @@ test("a typed step-up code: six digits (spaces aside) is an authenticator code, 
   assert.deepEqual(codeProof("1234567"), { method: "recovery", code: "1234567" });
 });
 
+test("a dashed authenticator code is sent as an authenticator code, exactly as the server normalizes it", async () => {
+  const { codeProof } = await import("../src/lib/client/step-up.ts");
+  const { normalizeTotpCode } = await import("../src/lib/mfa/totp.ts");
+  assert.deepEqual(codeProof("123-456"), { method: "totp", code: "123456" });
+  assert.deepEqual(codeProof(" 12-34 56 "), { method: "totp", code: "123456" });
+  // The client and the server agree on every shape a person might type.
+  for (const typed of ["123-456", "123 456", "1-2-3-4-5-6", "12345", "12a456", "abcd-efgh"]) {
+    const server = /^\d{6}$/.test(normalizeTotpCode(typed));
+    assert.equal(codeProof(typed).method === "totp", server, typed);
+  }
+});
+
 // The link flows behind the step-up (Discord link, Discord merge, Trakt
 // connect): the route asks a two-factor account for a fresh second factor once
 // the password passed (guardrail 6g).

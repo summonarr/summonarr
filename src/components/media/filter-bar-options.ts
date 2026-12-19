@@ -62,6 +62,47 @@ export function optionsWithActive(values: readonly string[], active: string | un
   return at === -1 ? [...values, active] : [...values.slice(0, at), active, ...values.slice(at)];
 }
 
+export type SelectOption = { value: string; label: string };
+
+/**
+ * A labelled option list (genres, services, certification caps) plus the
+ * active value when the list lacks it — an unknown id from a link, or a list
+ * that failed to load — placed directly after the leading "any" entry and
+ * labelled by `fallbackLabel`. Without it the select shows "All genres" while
+ * the filter is applied, and picking "All genres" changes nothing so it can't
+ * be cleared.
+ */
+export function labelledOptionsWithActive(
+  options: readonly SelectOption[],
+  active: string | undefined,
+  fallbackLabel: (value: string) => string = (v) => v,
+): SelectOption[] {
+  if (!active || options.some((o) => o.value === active)) return options.slice();
+  const extra = { value: active, label: fallbackLabel(active) };
+  const anyFirst = options.length > 0 && options[0].value === "";
+  return anyFirst ? [options[0], extra, ...options.slice(1)] : [extra, ...options];
+}
+
+/**
+ * A year dropdown's years (newest first), optionally narrowed to a bound (the
+ * /top From list stops at the To year and vice versa), always holding the
+ * active year in its descending place — a year past the list's range, or one
+ * the other bound would filter out (From > To), still shows as selected.
+ */
+export function yearOptionsWithActive(
+  years: readonly string[],
+  active: string | undefined,
+  bound?: { min?: string; max?: string },
+): string[] {
+  const inBound = (y: string) =>
+    (!bound?.min || Number(y) >= Number(bound.min)) && (!bound?.max || Number(y) <= Number(bound.max));
+  const out = years.filter(inBound);
+  if (!active || out.includes(active)) return out;
+  const n = Number(active);
+  const at = out.findIndex((y) => Number(y) < n);
+  return at === -1 ? [...out, active] : [...out.slice(0, at), active, ...out.slice(at)];
+}
+
 export function ratingOptionLabel(t: Translator, o: RatingOption): string {
   return o.labelKey ? t(o.labelKey, o.pct !== undefined ? { pct: o.pct } : undefined) : (o.label ?? o.value);
 }

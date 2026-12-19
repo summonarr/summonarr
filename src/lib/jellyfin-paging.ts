@@ -16,6 +16,15 @@
 // as the listing stood when this page was read, and the next page must start
 // with the same Id. A mismatch is drift — the walk is read again, and drift
 // twice is a failed read (the stored rows are kept).
+//
+// One mismatch is not drift: a single item ADDED before the boundary shifts
+// every later item up one, so the next page starts with the previous page's
+// LAST KEPT item — already read — followed by the expected one. Nothing is
+// skipped (only the new item is missed, as if read a moment earlier), so that
+// re-read item is dropped and the walk goes on. A library being imported or
+// refreshed adds items all the time, and calling each one drift failed every
+// read while it ran. A DELETE before the boundary is still drift: the expected
+// item is then missing, and nothing on the page can show what was skipped.
 import { safeFetchAdminConfigured } from "./safe-fetch";
 import { warnOnChange } from "./log-dedup";
 import { processSingleton } from "./process-singleton";
@@ -74,15 +83,65 @@ export function splitBoundary(items: unknown[], pageSize: number): SplitPage {
 }
 
 /**
- * Whether a page starts where the previous page's extra item said it would.
- * No extra item, or one without an Id, can't be checked and passes; an EMPTY
- * page after an extra item is drift (the listing shrank under the read).
+ * What a page tells the next one: `boundaryId` as in SplitPage, and the Id of
+ * the page's last kept item, which the next page starts with when one item was
+ * added before the boundary. `shiftedOnly` is set on a page that already
+ * absorbed such a shift (it used its extra item as its own, so it has no
+ * boundary Id): the next page must then start with that page's last kept item.
  */
-export function boundaryHolds(expected: string | null | undefined, kept: unknown[]): boolean {
-  if (expected == null) return true;
-  if (kept.length === 0) return false;
-  const first = itemIdOf(kept[0]);
-  return first === null || first === expected;
+export interface PageBoundary {
+  boundaryId: string | null | undefined;
+  lastKeptId: string | null;
+  shiftedOnly: boolean;
+}
+
+export type BoundedPage = { ok: true; kept: unknown[]; next: PageBoundary } | { ok: false };
+
+function boundaryOf(page: SplitPage): PageBoundary {
+  const last = page.kept.length > 0 ? itemIdOf(page.kept[page.kept.length - 1]) : null;
+  return { boundaryId: page.boundaryId, lastKeptId: last, shiftedOnly: false };
+}
+
+/** The first page of a walk (or a page taken as it came): nothing to check it against. */
+export function firstPage(items: unknown[], pageSize: number): { ok: true; kept: unknown[]; next: PageBoundary } {
+  const page = splitBoundary(items, pageSize);
+  return { ok: true, kept: page.kept, next: boundaryOf(page) };
+}
+
+/**
+ * Splits a page fetched with one extra item and checks it against the page
+ * before it (`prev`; undefined for the first page). Accepted when it starts
+ * with the expected boundary item, or — one item added before the boundary —
+ * with the previous page's last kept item followed by the expected one: that
+ * re-read item is dropped and the page keeps up to `pageSize` items after it.
+ * Anything else is drift (`ok: false`); so is an EMPTY page where an item was
+ * expected (the listing shrank under the read). No extra item on the previous
+ * page, or one without an Id, can't be checked and passes.
+ */
+export function acceptPage(prev: PageBoundary | undefined, items: unknown[], pageSize: number): BoundedPage {
+  const plain = (): BoundedPage => firstPage(items, pageSize);
+  if (prev === undefined) return plain();
+  const checkable = prev.shiftedOnly ? prev.lastKeptId !== null : prev.boundaryId != null;
+  if (!checkable) return plain();
+  if (items.length === 0) return { ok: false };
+  const first = itemIdOf(items[0]);
+  if (first === null) return plain();
+  if (!prev.shiftedOnly && first === prev.boundaryId) return plain();
+  if (first !== prev.lastKeptId) return { ok: false };
+  // One item added before the boundary: drop the re-read item. Unless the
+  // previous page already absorbed a shift, the expected item must follow it.
+  const rest = items.slice(1);
+  if (!prev.shiftedOnly) {
+    if (rest.length === 0) return { ok: false };
+    const second = itemIdOf(rest[0]);
+    if (second !== null && second !== prev.boundaryId) return { ok: false };
+  }
+  // The page was asked for pageSize + 1 items, so after the drop every item
+  // left is this page's own and there is no extra item to check the next page
+  // by; while the shift holds, the next page starts with this one's last item.
+  const kept = rest.slice(0, pageSize);
+  const last = kept.length > 0 ? itemIdOf(kept[kept.length - 1]) : null;
+  return { ok: true, kept, next: { boundaryId: undefined, lastKeptId: last, shiftedOnly: kept.length >= pageSize } };
 }
 
 // The QueryResult envelope. Strict: a 2xx that isn't one (a proxy's page that
@@ -235,18 +294,19 @@ async function readWithoutCount<R>(
   // Pages carry one extra item (the boundary check); only the page's own are
   // kept. With no count there is no second walk to fall back on, so drift
   // fails the read — the instance keeps its stored rows.
-  let prev = splitBoundary(first.items, pageSize);
-  collector.add(prev.kept);
-  if (prev.kept.length < pageSize) return collector.result();
+  const page0 = firstPage(first.items, pageSize);
+  collector.add(page0.kept);
+  if (page0.kept.length < pageSize) return collector.result();
+  let prev = page0.next;
   let startIndex = pageSize;
   const maxPages = Math.ceil(MAX_LIBRARY_ITEMS / pageSize);
   for (let page = 1; page < maxPages; page++) {
-    const next = splitBoundary((await slots(() => fetchPage(baseQuery, apiKey, startIndex, pageSize + 1, signal))).items, pageSize);
-    if (!boundaryHolds(prev.boundaryId, next.kept)) throw new Error("Jellyfin library listing changed while it was read");
+    const next = acceptPage(prev, (await slots(() => fetchPage(baseQuery, apiKey, startIndex, pageSize + 1, signal))).items, pageSize);
+    if (!next.ok) throw new Error("Jellyfin library listing changed while it was read");
     collector.add(next.kept);
     if (next.kept.length < pageSize) return collector.result();
     startIndex += next.kept.length;
-    prev = next;
+    prev = next.next;
   }
   console.warn(
     `[jellyfin] page walk hit the ${MAX_LIBRARY_ITEMS}-item cap with no TotalRecordCount; library may be incomplete`,
@@ -277,9 +337,10 @@ async function countedWalk<R>(
   signal?: AbortSignal,
 ): Promise<CountedWalk<R>> {
   const collector = newCollector();
-  let prev = splitBoundary(page0.items, pageSize);
-  collector.add(prev.kept);
-  let served = prev.kept.length;
+  const first = firstPage(page0.items, pageSize);
+  collector.add(first.kept);
+  let served = first.kept.length;
+  let prev = first.next;
   let drifted = false;
   // Cap the upstream-reported total before deriving page indexes — a hostile
   // TotalRecordCount would otherwise pre-allocate an unbounded startIndexes array.
@@ -291,11 +352,14 @@ async function countedWalk<R>(
     const fetched = await Promise.all(batch.map((s) => slots(() => fetchPage(baseQuery, apiKey, s, pageSize + 1, signal))));
     // In StartIndex order, so each page is checked against the one before it.
     for (const p of fetched) {
-      const page = splitBoundary(p.items, pageSize);
-      if (!boundaryHolds(prev.boundaryId, page.kept)) drifted = true;
+      const checked = acceptPage(prev, p.items, pageSize);
+      // Drift: this walk is discarded by the caller; the page is taken as it
+      // came so the rest of the walk is still counted.
+      if (!checked.ok) drifted = true;
+      const page = checked.ok ? checked : firstPage(p.items, pageSize);
       collector.add(page.kept);
       served += page.kept.length;
-      prev = page;
+      prev = page.next;
     }
   }
   return { collector, served, total, reported: page0.total, drifted };
@@ -407,7 +471,7 @@ export async function walkJellyfinSequential(
   opts: SequentialWalkOptions = {},
 ): Promise<number | null> {
   const checkBoundaries = opts.onBoundaryDrift !== undefined;
-  let expectedFirst: string | null | undefined;
+  let prevBoundary: PageBoundary | undefined;
   // Absent TotalRecordCount ⇒ walk until a short page ends the results. The
   // starting bound is the CAP, not Infinity: a server that ignores StartIndex
   // (or otherwise never returns a partial page) would otherwise spin forever —
@@ -430,13 +494,13 @@ export async function walkJellyfinSequential(
     }
     let items = page.items;
     if (checkBoundaries) {
-      const split = splitBoundary(page.items, pageSize);
-      if (!boundaryHolds(expectedFirst, split.kept)) {
+      const split = acceptPage(prevBoundary, page.items, pageSize);
+      if (!split.ok) {
         opts.onBoundaryDrift?.();
         break;
       }
       items = split.kept;
-      expectedFirst = split.boundaryId;
+      prevBoundary = split.next;
     }
     const stop = onPage(items) === STOP_PAGING;
     startIndex += items.length;

@@ -1206,3 +1206,101 @@ test("warm-recommendations: a failed graph refresh is degraded with a COUNT in X
   }
 });
 
+
+// ── warm-list-cache: a deliberate stop is a skip, a real failure an error ─────
+// MDBList paused (a limit answer, the background reserve — guardrail 31b) or
+// holding a refused key, and Trakt's rate-limit lockout, each leave a list
+// incomplete ON PURPOSE and are said once where they trip (guardrail 7b). The
+// run reports them as skipped — no error line, not a problem — while a list
+// that failed for any other reason still is one.
+const LIST_SOURCE_TASKS = ["mdblistMovies", "mdblistTV", "traktPopularMovies", "traktPopularTV"] as const;
+
+const singletonState = <T,>(key: string): T =>
+  (globalThis as unknown as Record<symbol, Map<string, unknown>>)[Symbol.for("summonarr.processSingletons")].get(key) as T;
+
+function clearListSourceStops(): void {
+  const mdblist = singletonState<{ pausedUntil: number; pauseReason: string | null; transportFailures: number }>("mdblist:runtime");
+  mdblist.pausedUntil = 0;
+  mdblist.pauseReason = null;
+  mdblist.transportFailures = 0;
+  const rejected = singletonState<{ key: string | null; until: number }>("mdblist:rejected-key");
+  rejected.key = null;
+  rejected.until = 0;
+  singletonState<{ until: number }>("trakt:lockout").until = 0;
+}
+
+async function runWarmListCache(answer: (url: URL) => Response | null) {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    return answer(url) ?? realFetch(input);
+  }) as unknown as typeof fetch;
+  try {
+    const route = ROUTES.find((r) => r.name === "warm-list-cache")!;
+    const res = await route.POST(authed(route));
+    return await res.json() as Record<string, unknown> & { errors: number; skipped: Record<string, string> };
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+const isMdblist = (url: URL) => url.hostname === "api.mdblist.com";
+const isTrakt = (url: URL) => url.hostname === "api.trakt.tv";
+const failedLine = (name: string) => errors.find((e) => e.startsWith(`[warm-list-cache] ${name} failed:`));
+
+test("warm-list-cache: an MDBList or Trakt list that really failed is still an error", async () => {
+  clearListSourceStops();
+  // The harness's 503 is a real failure for both sources.
+  const body = await runWarmListCache(() => null);
+  for (const name of LIST_SOURCE_TASKS) {
+    assert.ok(failedLine(name), `${name}: a 503 must stay an error: ${errors.join(" | ")}`);
+    assert.equal(body.skipped[name], undefined);
+  }
+  clearListSourceStops();
+});
+
+test("warm-list-cache: MDBList's limit pause and Trakt's rate-limit lockout are skips, not errors — on the run that trips them and the ones after", async () => {
+  clearListSourceStops();
+  try {
+    const limited = (url: URL) =>
+      isMdblist(url) || isTrakt(url)
+        ? new Response(JSON.stringify({ error: "API rate limit exceeded!" }), { status: 429, headers: { "content-type": "application/json" } })
+        : null;
+    const tmdbFailures = PAGED_TMDB_TASKS.length;
+    for (const run of ["trips", "while paused"]) {
+      errors.length = 0;
+      const body = await runWarmListCache(limited);
+      for (const name of LIST_SOURCE_TASKS) {
+        assert.equal(failedLine(name), undefined, `${run}: ${name} logged an error for a deliberate stop`);
+        assert.equal(body.skipped[name], "paused", `${run}: ${name}`);
+        assert.equal(body[name], 0);
+      }
+      // TMDB is still down in this harness: those stay errors, and the skips add none.
+      assert.ok(body.errors >= tmdbFailures);
+      assert.equal(body.errors, errors.filter((e) => e.startsWith("[warm-list-cache] ")).length, "a skip is not counted as a problem");
+      assert.ok(!errors.some((e) => LIST_SOURCE_TASKS.some((n) => e.includes(n))), errors.join(" | "));
+    }
+  } finally {
+    clearListSourceStops();
+  }
+});
+
+test("warm-list-cache: an MDBList key MDBList refused is a skip, not an error on every run", async () => {
+  clearListSourceStops();
+  try {
+    const refused = (url: URL) =>
+      isMdblist(url)
+        ? new Response(JSON.stringify({ error: "Invalid API key!" }), { status: 401, headers: { "content-type": "application/json" } })
+        : null;
+    for (const run of ["refused", "latched"]) {
+      errors.length = 0;
+      const body = await runWarmListCache(refused);
+      for (const name of ["mdblistMovies", "mdblistTV"]) {
+        assert.equal(failedLine(name), undefined, `${run}: ${name}`);
+        assert.equal(body.skipped[name], "keyRejected", `${run}: ${name}`);
+      }
+    }
+  } finally {
+    clearListSourceStops();
+  }
+});

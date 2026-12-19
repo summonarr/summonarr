@@ -740,10 +740,19 @@ export async function notifyUserAwaitingRelease(userId: string, title: string, m
   }, "notifyOnApproved", { title, tmdbId, mediaType });
 }
 
+// The name a thread notice shows for its author: the display name, or "Admin"
+// in the language the EMBED is written in (the instance default in the shared
+// channel, the recipient's own in a DM) — so a shared-channel post never mixes
+// the recipient's "Admin" into an instance-default sentence. Never the email.
+function threadAuthorLabel(t: Translator, authorDisplayName: string | null): string {
+  return authorDisplayName ?? t("shared.thread.admin");
+}
+
 export async function notifyUserIssueMessage(
   userId: string,
   title: string,
-  adminName: string,
+  // The replying admin's display name; null ⇒ "Admin" in the embed's language.
+  authorDisplayName: string | null,
   body: string,
   media?: { tmdbId?: number | null; mediaType?: string | null },
 ): Promise<void> {
@@ -753,8 +762,8 @@ export async function notifyUserIssueMessage(
     color: COLORS.message,
     title: t("notify.discord.userIssueMessage.title", { title: local }),
     description: shared
-      ? t("notify.discord.userIssueMessage.descriptionShared", { user: escMd(adminName) })
-      : `${t("notify.discord.userIssueMessage.description", { user: escMd(adminName) })}\n\n${quoteMd(body)}`,
+      ? t("notify.discord.userIssueMessage.descriptionShared", { user: escMd(threadAuthorLabel(t, authorDisplayName)) })
+      : `${t("notify.discord.userIssueMessage.description", { user: escMd(threadAuthorLabel(t, authorDisplayName)) })}\n\n${quoteMd(body)}`,
     timestamp: new Date().toISOString(),
   }), "notifyOnIssue", { title, ...media });
 }
@@ -846,7 +855,8 @@ export async function notifyAdminsIssueMessage(
 export async function notifyUserRequestComment(
   userId: string,
   title: string,
-  authorName: string,
+  // The commenting manager's display name; null ⇒ "Admin" in the embed's language.
+  authorDisplayName: string | null,
   body: string,
   media?: { tmdbId?: number | null; mediaType?: string | null },
 ): Promise<void> {
@@ -854,8 +864,8 @@ export async function notifyUserRequestComment(
     color: COLORS.message,
     title: t("notify.discord.userRequestComment.title", { title: local }),
     description: shared
-      ? t("notify.discord.userRequestComment.descriptionShared", { user: escMd(authorName) })
-      : `${t("notify.discord.userRequestComment.description", { user: escMd(authorName) })}\n\n${quoteMd(body)}`,
+      ? t("notify.discord.userRequestComment.descriptionShared", { user: escMd(threadAuthorLabel(t, authorDisplayName)) })
+      : `${t("notify.discord.userRequestComment.description", { user: escMd(threadAuthorLabel(t, authorDisplayName)) })}\n\n${quoteMd(body)}`,
     timestamp: new Date().toISOString(),
   }), "notifyOnComment", { title, ...media });
 }

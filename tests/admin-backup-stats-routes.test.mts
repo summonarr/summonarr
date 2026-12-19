@@ -827,3 +827,57 @@ test("stats: the request and issue breakdowns are one grouped read each, never a
     groupByFixture.clear();
   }
 });
+
+// ── the restore as a background job ─────────────────────────────────────────
+
+const pollRestore = (token: string | null, jobId: string, uploadId: string | null) =>
+  inScope(() =>
+    dbImport.GET(
+      new NextRequest(`http://localhost:3000/api/admin/backup/db-import-chunk?job=${jobId}`, {
+        method: "GET",
+        headers: {
+          ...(token ? { cookie: `${COOKIE}=${token}` } : {}),
+          ...(uploadId ? { "x-upload-id": uploadId } : {}),
+        },
+      }),
+      undefined,
+    ),
+  );
+
+test("a final chunk sent with X-Restore-Async answers 202 { job } and the poll returns the synchronous answer", async () => {
+  const t = await mintSession();
+  const body = new Uint8Array(64);
+  body.set(new TextEncoder().encode("RBKBKP01"), 0);
+  body[8] = 9;
+  const headers = chunkHeaders({ "x-chunk-total": "1", "x-file-size": String(body.byteLength), "x-restore-async": "true" });
+  const uploadId = headers["x-upload-id"];
+  const started = await postChunk(t, headers, body);
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+  assert.match(job, /^[0-9a-f]{32}$/);
+
+  // Only the uploader's own upload id reads the job.
+  assert.equal((await pollRestore(t, job, "11111111-1111-4111-8111-999999999999")).status, 404);
+  assert.equal((await pollRestore(t, job, null)).status, 400);
+  assert.equal((await pollRestore(null, job, uploadId)).status, 401);
+
+  let answer: Response | null = null;
+  for (let i = 0; i < 200 && !answer; i++) {
+    const res = await pollRestore(t, job, uploadId);
+    if (res.status !== 202) answer = res;
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(answer, "the job never finished");
+  assert.equal(answer.status, 400);
+  const json = (await answer.json()) as { complete?: boolean; error?: string };
+  assert.equal(json.complete, true);
+  assert.equal(typeof json.error, "string");
+  // Audited once, as the synchronous route audits it.
+  const created = opsOf("auditLog.create");
+  assert.equal(created.length, 1);
+  assert.equal(JSON.parse((created[0].args as { data: { details: string } }).data.details).mode, "admin-chunked");
+  // The job released the upload slot when it ended: a new upload can open.
+  const nextHeaders = chunkHeaders();
+  assert.equal((await postChunk(t, nextHeaders)).status, 200);
+  await cancelUpload(t, nextHeaders["x-upload-id"]);
+});

@@ -1959,8 +1959,49 @@ test("PATCH: a same-origin Plex address edit, or one with no stored token, needs
   settings.delete("plexAdminToken");
   const noToken = await patchLater({ plexServerUrl: "http://192.168.1.99:32400" }, admin.header);
   assert.equal(noToken.status, 200);
-  assert.equal(fetchCalls.length, 0);
+  // Only the token-less identity reads for the never-watched coverage reset —
+  // the account check never asks plex.tv.
+  assert.equal(fetchCalls.filter((c) => c.url.hostname === "plex.tv").length, 0);
+  assert.ok(fetchCalls.every((c) => c.url.pathname === "/identity"));
   assert.equal(settings.get("plexServerUrl"), "http://192.168.1.99:32400");
+});
+
+test("PATCH: moving the default Plex URL to ANOTHER machine (or an unread one) resets the default slug's coverage and drops the cached report; the same machine does neither", async () => {
+  const { processSingleton } = await import("../src/lib/process-singleton.ts");
+  const reportCache = processSingleton("never-watched:report", () => ({ value: null as unknown, at: 0, generation: -1, version: 0 }));
+  const KEY = "playHistoryTrackedSince:plex:";
+  const admin = await mintSession("ADMIN");
+  settings.delete("plexAdminToken");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  settings.set("plexMachineId", "machine-home");
+  try {
+    await withPublicDns(async () => {
+      // The same machine at another address: its plays are still its own.
+      respond = plexRespond({ "192.168.1.11": "machine-home" }, []);
+      reportCache.value = { cached: true };
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.11:32400" }, admin.header)).status, 200);
+      assert.equal(settings.has(KEY), false);
+      assert.deepEqual(reportCache.value, { cached: true });
+
+      // Another machine.
+      respond = plexRespond({ "192.168.1.12": "machine-other" }, []);
+      const before = Date.now();
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.12:32400" }, admin.header)).status, 200);
+      const stamp = settings.get(KEY);
+      assert.ok(stamp && Date.parse(stamp) >= before, "plays recorded so far were the old machine's");
+      assert.equal(reportCache.value, null, "the cached report is dropped");
+
+      // A new address that can't be identified may be another machine.
+      settings.delete(KEY);
+      respond = plexRespond({}, []);
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.13:32400" }, admin.header)).status, 200);
+      assert.ok(settings.has(KEY), "an unread machine resets too");
+    });
+  } finally {
+    restorePlexFetch();
+    settings.delete("plexMachineId");
+    settings.delete(KEY);
+  }
 });
 
 test("PATCH: plex.tv unreadable while checking a new Plex address is a 502, nothing written", async () => {
@@ -2042,4 +2083,61 @@ test("storedRelayKeyWouldMoveServers: a blank address is the default relay", asy
   assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://s.example/a", "k", ""), false);
   assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", "https://s.example/a", undefined, undefined), false);
   assert.equal(storedRelayKeyWouldMoveServers("https://r.example/a", undefined, "k", undefined), false);
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// The default Jellyfin address and the never-watched coverage (guardrail 14d)
+// ════════════════════════════════════════════════════════════════════════════
+
+test("PATCH: moving the default Jellyfin URL to ANOTHER server (or an unread one) resets the default slug's coverage and drops the cached report; the same server does neither", async () => {
+  const { processSingleton } = await import("../src/lib/process-singleton.ts");
+  const reportCache = processSingleton("never-watched:report", () => ({ value: null as unknown, at: 0, generation: -1, version: 0 }));
+  const KEY = "playHistoryTrackedSince:jellyfin:";
+  settings.set("jellyfinUrl", "http://10.0.0.9:8096");
+  settings.set("jellyfinApiKey", "working-key");
+  settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
+
+  // The same server at another address: its plays are still its own.
+  reportCache.value = { cached: true };
+  assert.equal((await patchDefaultJellyfinUrl("http://10.0.0.19:8096", { "10.0.0.19": OLD_JELLYFIN_SERVER_ID })).status, 200);
+  assert.equal(settings.has(KEY), false);
+  assert.deepEqual(reportCache.value, { cached: true }, "nothing the report reads changed");
+
+  // Another server.
+  const before = Date.now();
+  assert.equal((await patchDefaultJellyfinUrl("http://10.0.0.5:8096")).status, 200);
+  const stamp = settings.get(KEY);
+  assert.ok(stamp && Date.parse(stamp) >= before, "plays recorded so far were the old server's");
+  assert.ok(upsertFor(KEY).length === 1, "stamped inside the save's transaction");
+  assert.equal(reportCache.value, null, "the cached report is dropped");
+
+  // A new address whose server can't be read may be another server.
+  settings.delete(KEY);
+  assert.equal((await patchDefaultJellyfinUrl("http://10.0.0.77:8096", {})).status, 200);
+  assert.ok(settings.has(KEY), "an unread server resets too");
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// The email probe and the email integration switch
+// ════════════════════════════════════════════════════════════════════════════
+
+test("PATCH: with the email integration switched off, the email settings save WITHOUT a test email (nothing to send it through); with it on, the probe still runs", async () => {
+  const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
+  settings.set("feature.integration.email", "false");
+  invalidateFeatureFlagCache();
+  const admin = await mintSession("ADMIN", "admin@example.com");
+  try {
+    const res = await patchLater({ emailBackend: "smtp", smtpHost: "169.254.169.254" }, admin.header);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as Record<string, unknown>;
+    assert.equal(body.smtpError, undefined, "no test was attempted");
+    assert.equal(body.smtpTested, undefined);
+    assert.equal(settings.get("smtpHost"), "169.254.169.254", "the settings are saved");
+  } finally {
+    settings.delete("feature.integration.email");
+    invalidateFeatureFlagCache();
+  }
+  settings.delete("smtpHost");
+  const on = await patchLater({ emailBackend: "smtp", smtpHost: "169.254.169.254" }, admin.header);
+  assert.equal(on.status, 422, "the integration on: the probe tests the submitted host");
 });

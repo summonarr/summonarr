@@ -614,6 +614,62 @@ test("paging: an item deleted AND another added mid-walk (count unchanged) is no
   assert.equal(items.size, 10_001);
 });
 
+// A listing of `total` items with one added item ("new", tmdb 999999)
+// inserted at index 3 when `added` is set — every later item shifts up one.
+function listingWithInsert(url: string, total: number, added: boolean, withCount = true) {
+  const params = new URL(url).searchParams;
+  const start = Number(params.get("StartIndex"));
+  const limit = Number(params.get("Limit"));
+  const all: Array<{ Id: string; ProviderIds: { Tmdb: string } }> = Array.from({ length: total }, (_, i) => ({ Id: `m${i}`, ProviderIds: { Tmdb: String(i + 1) } }));
+  if (added) all.splice(3, 0, { Id: "new", ProviderIds: { Tmdb: "999999" } });
+  const body: Record<string, unknown> = { Items: all.slice(start, start + limit) };
+  if (withCount) body.TotalRecordCount = all.length;
+  return okJson(body);
+}
+
+test("paging: an item ADDED mid-walk is not drift — the re-read boundary item is dropped and the walk is accepted once", async () => {
+  // Page 0 counts 10,001; before the later pages are read one item is added
+  // near the top, so page 5000 starts with m4999 (already read) and then
+  // m5000. Nothing was skipped, so the walk stands; a library being imported
+  // used to fail every read here.
+  const B = nextBase();
+  let walks = 0;
+  respond = (url) => {
+    const start = new URL(url).searchParams.get("StartIndex");
+    if (start === "0") walks++;
+    return listingWithInsert(url, 10_001, start !== "0");
+  };
+  const items = await getJellyfinTmdbIds(B, "k", "MOVIE");
+  assert.equal(walks, 1, "a one-item insert is not read again");
+  assert.equal(items.size, 10_001, "every item the walk set out to read, each once");
+  assert.ok(items.has(5000) && items.has(5001) && items.has(10_001), "the boundary items and the last item survive");
+  assert.deepEqual(items.get(5000)!.duplicateItemIds, [], "the re-read item is not counted as a second copy");
+  assert.deepEqual(warns, []);
+});
+
+test("paging: an item ADDED mid-walk with NO TotalRecordCount is accepted, and the walk does not stop early", async () => {
+  const B = nextBase();
+  respond = (url) => {
+    const start = new URL(url).searchParams.get("StartIndex");
+    return listingWithInsert(url, 10_002, start !== "0", false);
+  };
+  const items = await getJellyfinTmdbIds(B, "k", "MOVIE");
+  assert.equal(items.size, 10_002);
+  assert.ok(items.has(10_002), "the last item is still read after the shift");
+});
+
+test("paging: an item DELETED before the boundary on a walk with no count is still drift (the read fails, rows kept)", async () => {
+  const B = nextBase();
+  respond = (url) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    const present = Array.from({ length: 10_002 }, (_, i) => i).filter((i) => start === 0 || i !== 3);
+    return okJson({ Items: present.slice(start, start + limit).map((i) => ({ Id: `m${i}`, ProviderIds: { Tmdb: String(i + 1) } })) });
+  };
+  await assert.rejects(() => getJellyfinTmdbIds(B, "k", "MOVIE"), /listing changed while it was read/);
+});
+
 test("paging: page-boundary drift on BOTH walks rejects — the instance keeps its stored rows", async () => {
   const B = nextBase();
   let walks = 0;
@@ -1134,6 +1190,24 @@ test("library episode walk: a delete plus an add mid-walk (count unchanged) is c
   assert.equal(walks, 2, "the drifted walk was read again");
   assert.ok(episodes.some((e) => e.episodeNumber === 1001), "the episode at the page boundary survives");
   assert.ok(episodes.some((e) => e.episodeNumber === 1501), "the added episode is listed");
+});
+
+test("library episode walk: an episode ADDED mid-walk is accepted in one read, with no episode listed twice", async () => {
+  const B = nextBase();
+  let walks = 0;
+  respond = (url) => {
+    const params = new URL(url).searchParams;
+    const start = Number(params.get("StartIndex"));
+    const limit = Number(params.get("Limit"));
+    if (start === 0) walks++;
+    const all = Array.from({ length: 1500 }, (_, i) => ({ Id: `e${i}`, SeriesId: "ser-1", ParentIndexNumber: 1, IndexNumber: i + 1 }));
+    if (start !== 0) all.splice(3, 0, { Id: "e-new", SeriesId: "ser-1", ParentIndexNumber: 2, IndexNumber: 1 });
+    return okJson({ Items: all.slice(start, start + limit), TotalRecordCount: all.length });
+  };
+  const episodes = await getJellyfinTVEpisodes(B, "k", undefined, new Map([["ser-1", 42]]));
+  assert.equal(walks, 1, "a one-item insert is not read again");
+  assert.equal(episodes.length, 1500, "every episode once");
+  assert.ok(episodes.some((e) => e.episodeNumber === 1500), "the last episode survives the shift");
 });
 
 test("library episode walk: page-boundary drift on both reads rejects (the stored cache is kept)", async () => {

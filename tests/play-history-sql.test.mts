@@ -647,3 +647,18 @@ test("the zone-bucketed aggregates are memoized per zone: a new zone recomputes,
     useStatsZone("UTC");
   }
 });
+
+test("getPlayHistoryStats: the top episodes group one episode across servers — never by its spelled title", async () => {
+  const queries = await capture(() => getPlayHistoryStats({ days: 13 }));
+  const q = queries.find((x) => x.sql.includes(`"episodeNumber" AS episode`));
+  assert.ok(q, "the top-episodes statement runs");
+  const flat = q.sql.replace(/\s+/g, " ");
+  const groupBy = flat.slice(flat.indexOf("GROUP BY"), flat.indexOf("ORDER BY"));
+  assert.ok(!groupBy.includes(`"episodeTitle"`), `Plex and Jellyfin spell the episode title differently: ${groupBy}`);
+  assert.ok(
+    !/(^|[ ,])"title"/.test(groupBy.replace(`LOWER("title")`, "")),
+    `the show title only stands in when the tmdbId is missing: ${groupBy}`,
+  );
+  assert.ok(groupBy.includes(`CASE WHEN "tmdbId" IS NULL THEN LOWER("title") ELSE NULL END`), groupBy);
+  assert.ok(flat.includes(`MAX("title") AS title`) && flat.includes(`MAX("episodeTitle") AS "episodeTitle"`), flat);
+});

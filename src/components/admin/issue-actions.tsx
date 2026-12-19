@@ -198,7 +198,6 @@ export function IssueActions({
   issueId,
   currentStatus,
   mediaType,
-  tvdbId,
   scope,
   seasonNumber,
   episodeNumber,
@@ -314,9 +313,11 @@ export function IssueActions({
 
   // A whole-series TV issue has no release list: Sonarr's series-only query is
   // the indexers' RSS feed, other shows included (release-scope.ts). The
-  // window's search, or an admin's delete, covers it.
+  // window's search, or an admin's delete, covers it. A season or episode
+  // issue with no stored tvdbId still gets the list: the releases routes
+  // resolve the tvdbId themselves (a miss answers its own 422).
   const canPickRelease = mediaType === "MOVIE"
-    || (seriesReleaseScopeSearchable(scope, seasonNumber, episodeNumber) && (!!tvdbId || scope === "EPISODE"));
+    || seriesReleaseScopeSearchable(scope, seasonNumber, episodeNumber);
   const isResolved = currentStatus === "RESOLVED";
   const isInProgress = currentStatus === "IN_PROGRESS";
   const justify = align === "start" ? "justify-start" : "justify-end";

@@ -1,7 +1,7 @@
 import "server-only";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
-import { getVisibleServerInstances } from "@/lib/media-visibility";
+import { getVisibleServerInstances, type EpisodeSource } from "@/lib/media-visibility";
 import { getShow4kVisibility } from "@/lib/four-k-visibility";
 import { getFeatureFlags, type FeatureFlags, type FeatureKey } from "@/lib/features";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
@@ -110,23 +110,45 @@ type VisibleInstances = ReturnType<typeof getVisibleServerInstances>;
 // library rows below — the availability badges, the ratings bar's Jellyfin score, and the
 // in-library gates on the "report issue" / "vote to delete" actions — so scoping the
 // QUERIES (not their results) is what keeps a restricted server invisible end to end.
-function libraryReads(visible: VisibleInstances, tmdbId: number, mediaType: DetailMediaType) {
+//
+// A switched-off integration (`feature.integration.plex/jellyfin`) holds
+// nothing, the badges' rule: its rows stay in the table, stale, and must not
+// mark the title (or a TV page's episodes) owned.
+function libraryReads(visible: VisibleInstances, flags: Promise<FeatureFlags>, tmdbId: number, mediaType: DetailMediaType) {
   return {
-    plexItem: visible.then((v) =>
-      prisma.plexLibraryItem.findFirst({
-        where: { tmdbId, mediaType, serverInstance: { in: v.plex } },
-        select: { tmdbId: true },
-      }),
+    plexItem: Promise.all([visible, flags]).then(([v, f]) =>
+      flagOn(f, "feature.integration.plex")
+        ? prisma.plexLibraryItem.findFirst({
+            where: { tmdbId, mediaType, serverInstance: { in: v.plex } },
+            select: { tmdbId: true },
+          })
+        : null,
     ),
     // Only the rating: a library row also carries the on-disk path, which is
     // admin data (guardrail 37f) and nothing on this page shows.
-    jellyfinItem: visible.then((v) =>
-      prisma.jellyfinLibraryItem.findFirst({
-        where: { tmdbId, mediaType, serverInstance: { in: v.jellyfin } },
-        select: { communityRating: true },
-      }),
+    jellyfinItem: Promise.all([visible, flags]).then(([v, f]) =>
+      flagOn(f, "feature.integration.jellyfin")
+        ? prisma.jellyfinLibraryItem.findFirst({
+            where: { tmdbId, mediaType, serverInstance: { in: v.jellyfin } },
+            select: { communityRating: true },
+          })
+        : null,
     ),
   };
+}
+
+/**
+ * The episode sources a TV surface may report: the viewer's provider sources
+ * (providerEpisodeSources) minus a switched-off Plex or Jellyfin integration,
+ * whose TVEpisodeCache rows outlive the switch. Shared by the TV page, the
+ * season route and /api/tv-availability, so the three mark the same episodes.
+ */
+export async function integrationEpisodeSources(
+  sources: readonly EpisodeSource[],
+  flags?: FeatureFlags,
+): Promise<EpisodeSource[]> {
+  const f = flags ?? (await getFeatureFlags());
+  return sources.filter((source) => flagOn(f, `feature.integration.${source}`));
 }
 
 // The default and 4K queue rows in one read, and the 4K copy on disk.
@@ -258,7 +280,7 @@ export async function loadDetailPageState(
   const titleRequests = viewerTitleRequests(tmdbId, mediaType, userId);
 
   const reads = await allNamed({
-    ...libraryReads(visible, tmdbId, mediaType),
+    ...libraryReads(visible, flags, tmdbId, mediaType),
     ...arrQueueReads(isMovie, tmdbId),
     ...viewerRequestReads(media, mediaType, userId, titleRequests),
     ...viewerMarkReads(tmdbId, mediaType, userId, titleRequests),

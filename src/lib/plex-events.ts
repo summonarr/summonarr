@@ -759,8 +759,8 @@ class PlexEventStreamManager {
         if (!owns()) break;
         // Silent first failure; warn on persistent outages so an admin sees
         // something — once per distinct error, not once per retry for as long
-        // as the same outage lasts (guardrail 7b). A connection that comes up
-        // forgets it, so the next outage warns again.
+        // as the same outage lasts (guardrail 7b). A connection that STAYS up
+        // (STABLE_CONNECTION_MS) forgets it, so the next outage warns again.
         if (this.backoffMs >= MAX_BACKOFF_MS) {
           const msg = err instanceof Error ? err.message : String(err);
           warnOnChange(this.connectionWarnKey(), msg, `[plex-events] ${this.label()} connection failing repeatedly: ${msg}`);
@@ -814,9 +814,10 @@ class PlexEventStreamManager {
       const body = await this.openEventStream(url, token, localAbort.signal);
       // Stream established. Backoff is NOT reset here (nor on the first byte —
       // a flapping proxy still delivers one); the finally below resets it only
-      // if this connection survives STABLE_CONNECTION_MS.
+      // if this connection survives STABLE_CONNECTION_MS — and so is the
+      // "failing repeatedly" warning's dedup key: a proxy that accepts and then
+      // drops the stream would otherwise re-arm it every cycle (guardrail 7b).
       connectedAt = Date.now();
-      forgetWarnOnChange(this.connectionWarnKey());
       await readSseFrames(body, (frame) => this.handleFrame(frame), () => this.running);
     } finally {
       clearTimeout(recycleTimer);
@@ -828,8 +829,11 @@ class PlexEventStreamManager {
       // Earn the backoff reset via uptime, however this connection ended
       // (stream end, error, periodic recycle). A connection that never
       // established (connectedAt === 0) or died young keeps escalating.
+      // The same uptime is what ends an outage: only then does the next one
+      // warn again.
       if (connectedAt > 0 && Date.now() - connectedAt >= STABLE_CONNECTION_MS) {
         this.backoffMs = INITIAL_BACKOFF_MS;
+        forgetWarnOnChange(this.connectionWarnKey());
       }
       // Clear `this.abortController` only if it still points at our local one.
       // A concurrent reconcile may have swapped it for a fresh connection's

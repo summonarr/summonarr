@@ -735,10 +735,28 @@ test("arr-options reads the NAMED instance's keys, not the default's", async () 
   settings.set(arrSettingKey("radarr", "", "ApiKey"), "default-key");
   settings.set(arrSettingKey("radarr", "anime", "Url"), "http://10.0.0.3:7878");
   settings.set(arrSettingKey("radarr", "anime", "ApiKey"), "anime-key");
+  settings.set("arrRadarrInstances", JSON.stringify([{ slug: "anime", name: "Anime" }]));
   const t = await mintSession();
   await getArrOptions(t, "?service=radarr&instance=anime");
   assert.ok(fetchCalls.some((c) => c.url.hostname === "10.0.0.3"), "the named instance's URL should be used");
   assert.ok(!fetchCalls.some((c) => c.url.hostname === "10.0.0.2"));
+});
+
+// Guardrail 32: a de-registered instance's Setting rows can outlive it. A slug
+// the registry doesn't list is "not configured" — its keys are never read and
+// nothing is fetched from its stale URL.
+test("arr-options refuses a slug the registry doesn't list, reading none of its keys and calling nothing", async () => {
+  settings.set(arrSettingKey("radarr", "gone", "Url"), "http://10.0.0.5:7878");
+  settings.set(arrSettingKey("radarr", "gone", "ApiKey"), "gone-key");
+  settings.set("arrRadarrInstances", JSON.stringify([{ slug: "anime", name: "Anime" }]));
+  const t = await mintSession();
+  const res = await getArrOptions(t, "?service=radarr&instance=gone");
+  assert.equal(res.status, 422);
+  assert.match((await res.json()).error, /not configured/);
+  assert.deepEqual(fetchCalls, []);
+  const read = opsOf("setting.findMany").flatMap((o) => (Array.isArray(o.args) ? o.args as string[] : []));
+  assert.ok(!read.includes(arrSettingKey("radarr", "gone", "Url")), "the unlisted slug's URL key is never read");
+  assert.ok(!read.includes(arrSettingKey("radarr", "gone", "ApiKey")), "the unlisted slug's API key is never read");
 });
 
 test("the legacy ?variant=4k spelling still selects the 4K instance", async () => {

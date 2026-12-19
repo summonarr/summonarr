@@ -193,7 +193,7 @@ test("a force finalize (item change, stall) of a row never seen since boot recor
   // One hour played over the two-hour span, so a final tick would show.
   const row = reanchored(preBootRows[4], { playtimeMs: BigInt(HOUR), progressMs: BigInt(HOUR) });
   const now = new Date(anchor!.getTime() + 5_000);
-  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), true);
+  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), "recorded");
   const h = recorded(row.id);
   assert.equal((h.stoppedAt as Date).getTime(), PRE_BOOT_SEEN.getTime(), "the previous item ended during the outage, not now");
   assert.equal(h.playDuration, 3600, "the gap since the re-anchor is not playtime");
@@ -203,7 +203,7 @@ test("a force finalize of a row seen live after boot still stops now, with its f
   const seenAt = new Date(anchor!.getTime() + 30_000);
   const row = reanchored(preBootRows[5], { lastSeenAt: seenAt });
   const now = new Date(seenAt.getTime() + 5_000);
-  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), true);
+  assert.equal(await forceFinalizeSession(row, now, "ratingKey-change finalize", row.id), "recorded");
   const h = recorded(row.id);
   assert.equal((h.stoppedAt as Date).getTime(), now.getTime());
   assert.equal(h.playDuration, 2 * 3600 + 5, "the 5 s since the last sighting is playtime");

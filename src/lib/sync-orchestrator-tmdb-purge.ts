@@ -1,6 +1,6 @@
 // Sync orchestrator (sync-orchestrator.ts): the tail purge of expired TmdbCache rows.
 import { prisma } from "./prisma";
-import { SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE } from "./tmdb-cache";
+import { SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE, STALE_CALENDAR_KEY_SHAPES } from "./tmdb-cache";
 
 // The tail purge below reaps every expired TmdbCache row, but the two ratings namespaces
 // are a deliberate serve-stale surface: an expired row is still a hit. Give them a long
@@ -28,21 +28,11 @@ const STALE_DETAILS_KEY_SHAPES = SERVE_STALE_DETAILS_WHERE;
 // feed has, and the upcoming cron's warm refreshes it. The warm is bounded per
 // run, so a title can sit expired for a while; purging it within one
 // SYNC_INTERVAL made it vanish from every subscriber's calendar until the warm
-// reached it. The grace matches the feed's own look-back.
-//   movie:<id>:release-info:v2   (arr.ts getMovieReleaseInfo)
-//   tv:<id>:calendar:v1          (tmdb.ts getTVCalendarInfo)
-//   tv:<id>:season:<n>           (tmdb.ts getTVSeasonEpisodes)
-// The season shape must END in the season number: the display-only language
-// overlay `tv:<id>:season:<n>:<lang>` (getTVSeasonEpisodesLocalized) shares the
-// prefix and should still expire at once. Prisma has no regex filter, so "ends
-// in a digit" is ten `endsWith` terms (TMDB language tags end in letters).
+// reached it. The grace matches the feed's own look-back. The key shapes live in
+// tmdb-cache.ts (STALE_CALENDAR_KEY_SHAPES / isStaleCalendarKey), shared with
+// getCache's lazy delete, which keeps the same rows.
 export const STALE_CALENDAR_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
-const DIGIT_ENDINGS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"].map((d) => ({ key: { endsWith: d } }));
-export const STALE_CALENDAR_KEY_SHAPES = [
-  { key: { startsWith: "movie:", endsWith: ":release-info:v2" } },
-  { key: { startsWith: "tv:", endsWith: ":calendar:v1" } },
-  { key: { startsWith: "tv:", contains: ":season:" }, OR: DIGIT_ENDINGS },
-];
+export { STALE_CALENDAR_KEY_SHAPES };
 
 export async function purgeExpiredTmdbCache(): Promise<void> {
   try {

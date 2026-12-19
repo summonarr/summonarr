@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { readJsonCapped } from "@/lib/body-size";
+import { FIX_MATCH_ONLY_KEYS_MAX } from "@/lib/api-body-limits";
 import { withIssueAdmin } from "@/lib/api-auth";
 import { isTmdbIdInRange } from "@/lib/tmdb-id";
 import { auditContext } from "@/lib/audit";
@@ -56,9 +57,8 @@ type FixMatchBody = {
 // Cuid-shaped; the issue itself is read (and bound to the title) at close time.
 const ISSUE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const ISSUE_TITLE_MAX = 200;
-// A bad match names one copy; a handful leaves room without inviting a
-// title's whole key list.
-const ONLY_KEYS_MAX = 20;
+// Shared with the spec's maxItems (guardrail 30).
+const ONLY_KEYS_MAX = FIX_MATCH_ONLY_KEYS_MAX;
 
 // A Plex ratingKey / a Jellyfin item id — the same shapes item mode accepts.
 const itemKeyShaped = (server: "plex" | "jellyfin", key: unknown): key is string =>

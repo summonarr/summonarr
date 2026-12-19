@@ -253,6 +253,11 @@ export async function resolveMediaServerUserCached(
   return id;
 }
 
+/** Forget every memoized identity → row id (a database restore replaced the rows). */
+export function clearMediaServerUserResolveCache(): void {
+  resolveCache.clear();
+}
+
 /** "MOVIE" / "TV" for a media-server item type, else null (a clip, a track). */
 export function mediaTypeOfItem(kind: "movie" | "episode" | string | null | undefined): "MOVIE" | "TV" | null {
   return kind === "episode" ? "TV" : kind === "movie" ? "MOVIE" : null;
@@ -304,49 +309,64 @@ export function posterOf(
 }
 
 /**
+ * What a force finalize did: "recorded" — the play is in PlayHistory;
+ * "dropped" — the row is gone but the play was too short to record
+ * (recordCompletedSession's MIN_PLAY_DURATION_S), so no history row exists;
+ * "failed" — warned, nothing changed.
+ */
+export type ForceFinalizeResult = "recorded" | "dropped" | "failed";
+
+/**
  * Force-finalize a row whose playback has ended under its key (the next item
  * of an auto-play, a stalled ghost): its final tick is written as of `now`.
  * A row nothing has seen live since the boot re-anchor ended during the
  * outage, not now: like the absence finalizes, it records its pre-boot
  * lastSeenAt as the stop and gets no final tick (the gap is not playtime —
- * guardrail 21). False — warned, nothing recorded — when the write fails, so the caller
- * skips the session and the next tick retries; the caller updates any
- * in-memory ledger only on true (guardrail 27).
+ * guardrail 21). "failed" when the write fails, so the caller skips the
+ * session and the next tick retries; the caller updates any in-memory ledger
+ * only once the row is gone (guardrail 27), and counts an END (which fires
+ * activity:history-updated) only for "recorded".
  */
 export async function forceFinalizeSession(
   existing: ActiveSession,
   now: Date,
   label: string,
   sessionId: string,
-): Promise<boolean> {
+): Promise<ForceFinalizeResult> {
   try {
     const preBoot = preBootLastSeenAt(existing);
-    await recordCompletedSession(
+    const recorded = await recordCompletedSession(
       preBoot ? existing : applyFinalTick(existing, now),
       { skipSSE: true, stoppedAt: preBoot ?? now },
     );
-    return true;
+    return recorded ? "recorded" : "dropped";
   } catch (err) {
     console.warn(`[play-history] ${label} failed for ${sessionId}:`, err);
-    return false;
+    return "failed";
   }
 }
 
 /**
  * The outcome of a session whose previous item was just force-finalized under
- * the same key: that item ENDED whatever happens to the next one's create, so
- * the tick counts it (and the route fires activity:history-updated). A create
- * that throws is warned like writeEachSession's and still reports the end.
+ * the same key. A RECORDED previous item ENDED whatever happens to the next
+ * one's create, so the tick counts it (and the route fires
+ * activity:history-updated). A DROPPED one (too short for a history row) is
+ * not an end: the outcome is the create's alone. A create that throws is
+ * warned like writeEachSession's and still reports a recorded end.
  */
 export async function afterItemChangeFinalize(
   sessionId: string,
+  finalized: Exclude<ForceFinalizeResult, "failed">,
   create: () => Promise<SessionWriteOutcome>,
 ): Promise<SessionWriteOutcome> {
+  const ended = finalized === "recorded";
   try {
-    return (await create()) === "started" ? "replaced" : "ended";
+    const outcome = await create();
+    if (!ended) return outcome;
+    return outcome === "started" ? "replaced" : "ended";
   } catch (err) {
     console.warn(`[play-history] session write failed for ${sessionId}:`, err);
-    return "ended";
+    return ended ? "ended" : "skipped";
   }
 }
 

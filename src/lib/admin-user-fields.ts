@@ -8,7 +8,6 @@ import {
   KNOWN_MASK,
   type InstanceAccess,
   type InstanceGrants,
-  type MediaInstanceAccess,
   type MediaServerGrants,
 } from "@/lib/permissions";
 import { exceedsCap } from "@/lib/content-rating";
@@ -103,40 +102,53 @@ export function isSelfPrivilegeField(field: UserPatchField): boolean {
 // restricts that instance — so a delegate could plant access it does not hold
 // and wait. The same holds for an unregistered slug, which goes live when an
 // admin registers it restricted. A delegate must therefore already hold the
-// explicit grant. The registry argument is kept for the caller's shape; it no
-// longer decides anything.
+// explicit grant; the registry is not consulted.
 //
 // The grant is type-agnostic (one autoApprove covers movies AND TV), so the
 // caller must be able to auto-approve BOTH types there: a movie-only delegate
 // may not hand out TV auto-approval through it.
 const AS_RESTRICTED = (slug: string): InstanceAccess => ({ slug, restricted: true, serverAll: false });
 
+// Only what the edit ADDS is judged: an entry, or a flag on one, that the
+// target's STORED map does not already hold. The editor always sends the whole
+// map back, so judging every entry refused any edit at all — a removal
+// included — to a user who already held a grant the delegate lacks (one an
+// ADMIN gave them). Keeping or narrowing a grant hands out nothing new. The
+// caller passes the stored map read under the grant-write lock, so it is the
+// value the write replaces.
 export function instanceGrantsBeyondOwn(
   proposed: InstanceGrants,
   callerPerms: bigint,
   callerGrants: InstanceGrants,
-  _registry?: ReadonlyMap<string, InstanceAccess[]>,
+  stored: InstanceGrants,
 ): boolean {
   for (const [slug, g] of Object.entries(proposed)) {
-    if (!g.request && !g.autoApprove) continue; // a no-op entry grants nothing
+    const had = Object.hasOwn(stored, slug) ? stored[slug] : undefined;
+    const addsRequest = g.request === true && had?.request !== true;
+    const addsAutoApprove = g.autoApprove === true && had?.autoApprove !== true;
+    if (!addsRequest && !addsAutoApprove) continue; // unchanged, narrowed or a no-op entry
     const cfg = AS_RESTRICTED(slug);
-    if (g.request && !(canRequestInstance(callerPerms, cfg, callerGrants, "MOVIE") || canRequestInstance(callerPerms, cfg, callerGrants, "TV"))) return true;
-    if (g.autoApprove && !(canAutoApproveInstance(callerPerms, cfg, callerGrants, "MOVIE") && canAutoApproveInstance(callerPerms, cfg, callerGrants, "TV"))) return true;
+    if (addsRequest && !(canRequestInstance(callerPerms, cfg, callerGrants, "MOVIE") || canRequestInstance(callerPerms, cfg, callerGrants, "TV"))) return true;
+    if (addsAutoApprove && !(canAutoApproveInstance(callerPerms, cfg, callerGrants, "MOVIE") && canAutoApproveInstance(callerPerms, cfg, callerGrants, "TV"))) return true;
   }
   return false;
 }
 
 // Same rule as above: every proposed server is judged as RESTRICTED, so a
-// delegate may hand out view only on a server it holds an explicit grant for.
+// delegate may hand out view only on a server it holds an explicit grant for —
+// and, as above, only a view the target's stored map does not already hold is
+// judged.
 export function mediaServerGrantsBeyondOwn(
   proposed: MediaServerGrants,
   callerPerms: bigint,
   callerGrants: MediaServerGrants,
-  _registry?: { plex: ReadonlyMap<string, MediaInstanceAccess>; jellyfin: ReadonlyMap<string, MediaInstanceAccess> },
+  stored: MediaServerGrants,
 ): boolean {
   for (const service of ["plex", "jellyfin"] as const) {
+    const storedService = stored[service] ?? {};
     for (const [slug, g] of Object.entries(proposed[service] ?? {})) {
-      if (!g.view) continue;
+      if (g.view !== true) continue;
+      if (Object.hasOwn(storedService, slug) && storedService[slug]?.view === true) continue; // already held
       if (!canViewMediaInstance(callerPerms, { slug, restricted: true }, callerGrants, service)) return true;
     }
   }

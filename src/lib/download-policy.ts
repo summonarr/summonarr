@@ -7,6 +7,7 @@ import { getSyncableMediaInstances, registeredSlugsForUpdateInTx } from "./media
 import { offboardJellyfinIdentities } from "./jellyfin-offboarding";
 import { processSingleton } from "./process-singleton";
 import { emailLinkAllowed } from "./play-history-identity";
+import { BATCH_TX_TIMEOUT } from "./batch-write";
 
 interface PolicySyncResult {
   source: string;
@@ -63,6 +64,14 @@ const refusedReconciles = processSingleton(
   "download-policy:refusedReconciles",
   () => new Map<MediaInstanceKey, { signature: string; runs: number; firstSeenAt: number }>(),
 );
+
+// The per-user write's transaction options. Its first statement waits on the
+// registry row's lock, and a media-instances save holds that row for up to
+// BATCH_TX_TIMEOUT (30 s). Under Prisma's defaults (2 s to get a connection,
+// 5 s for the whole transaction) every changed user in that window failed
+// with P2028. The timeout outlasts a save's hold with room for the writes; the
+// wait for a connection matches resolveMediaServerUser's.
+export const JELLYFIN_USER_WRITE_TX_OPTIONS = { maxWait: 10_000, timeout: BATCH_TX_TIMEOUT + 15_000 } as const;
 
 // Whether a NAMED instance is still registered, read under the registry row's
 // lock inside the caller's transaction (stillRegisteredInTx's rule in
@@ -312,7 +321,7 @@ async function syncJellyfinUser(
         });
       }
       return true;
-    });
+    }, JELLYFIN_USER_WRITE_TX_OPTIONS);
     // The server was removed meanwhile: nothing written, nothing pushed.
     if (!written) return "removed";
   }

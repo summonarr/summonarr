@@ -1534,12 +1534,21 @@ test("an unchanged bootstrap failure warns once across reconnects (guardrail 7b)
 // The persistent-outage warn only fires once the backoff has reached its 60s
 // ceiling, which is too slow to drive on the real clock this suite reconnects
 // on — so its routing through warnOnChange is pinned on the source.
-test("the persistent-outage warn goes through warnOnChange and is re-armed once a stream connects (guardrail 7b)", async () => {
+test("the persistent-outage warn goes through warnOnChange and is re-armed only once a stream STAYED up (guardrail 7b)", async () => {
   const { readFile } = await import("node:fs/promises");
   const src = await readFile(new URL("../src/lib/plex-events.ts", import.meta.url), "utf8");
   assert.ok(!/console\.warn\([^)]*connection failing repeatedly/.test(src), "no bare console.warn for the repeated-failure line");
   assert.match(src, /warnOnChange\(this\.connectionWarnKey\(\), msg, `\[plex-events\] \$\{this\.label\(\)\} connection failing repeatedly/);
-  assert.match(src, /connectedAt = Date\.now\(\);\s*forgetWarnOnChange\(this\.connectionWarnKey\(\)\);/, "an established stream forgets the outage");
+  // A proxy that accepts the stream and then drops it is the same outage: the
+  // key is forgotten with the uptime-earned backoff reset, never on open.
+  const FORGET = "forgetWarnOnChange(this.connectionWarnKey())";
+  assert.equal(src.split(FORGET).length - 1, 1, "exactly one place forgets the outage");
+  const stable = src.indexOf("Date.now() - connectedAt >= STABLE_CONNECTION_MS) {");
+  assert.ok(stable > 0, "the uptime-earned backoff reset exists");
+  const branch = src.slice(stable, src.indexOf("\n      }", stable));
+  assert.ok(branch.includes("this.backoffMs = INITIAL_BACKOFF_MS;") && branch.includes(FORGET), `forgotten with the backoff reset: ${branch}`);
+  const open = src.indexOf("await this.openEventStream(");
+  assert.ok(!src.slice(open, src.indexOf("await readSseFrames(", open)).includes("forgetWarnOnChange"), "opening the stream does not forget the outage");
 });
 
 test("removing the Plex config stops the loop for good, with no crash and no console.error anywhere", async () => {

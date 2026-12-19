@@ -361,8 +361,14 @@ export async function sendPushNotification(
   const ecdhSecret = new Uint8Array(diffieHellman({ privateKey: as.privateKey, publicKey: uaPublicKey }));
 
   const salt = new Uint8Array(randomBytes(16));
+  const plaintext = new TextEncoder().encode(payload);
+  // Status 0 like the key problems above: no push service answered, and the
+  // same payload is too large on every attempt.
+  if (plaintext.length > MAX_PUSH_PAYLOAD_BYTES) {
+    throw new WebPushError(0, "", `Web Push payload is ${plaintext.length} bytes, over the ${MAX_PUSH_PAYLOAD_BYTES}-byte single-record limit`);
+  }
   const body = encryptPayload({
-    payload: new TextEncoder().encode(payload),
+    payload: plaintext,
     uaPublicKeyRaw: uaPublicRaw,
     authSecret,
     salt,

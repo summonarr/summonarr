@@ -12,9 +12,10 @@
 // a supplied lastUsedStep so a pure caller can't forget it.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { TOTP_CODE_DIGITS, isTotpCodeShape, normalizeTotpCode } from "./totp-code";
 
 export const TOTP_PERIOD_SECONDS = 30;
-export const TOTP_DIGITS = 6;
+export const TOTP_DIGITS = TOTP_CODE_DIGITS;
 // ±1 step (±30 s) of clock drift, the RFC 6238 §5.2 recommendation.
 export const TOTP_WINDOW = 1;
 // 160-bit secret — the RFC 4226 §4 recommended key length for HMAC-SHA1.
@@ -103,10 +104,7 @@ export type TotpVerdict =
   | { ok: true; step: number }
   | { ok: false; reason: "format" | "secret" | "mismatch" | "replay" };
 
-// Normalizes what a person types ("123 456", "123-456") to bare digits.
-export function normalizeTotpCode(code: string): string {
-  return code.replace(/[\s-]/g, "");
-}
+export { normalizeTotpCode };
 
 export function verifyTotp(
   secretBase32: string,
@@ -114,7 +112,7 @@ export function verifyTotp(
   opts: { nowMs: number; lastUsedStep?: number | null; window?: number },
 ): TotpVerdict {
   const normalized = normalizeTotpCode(code);
-  if (!new RegExp(`^\\d{${TOTP_DIGITS}}$`).test(normalized)) return { ok: false, reason: "format" };
+  if (!isTotpCodeShape(normalized)) return { ok: false, reason: "format" };
   const key = base32Decode(secretBase32);
   if (!key || key.length === 0) return { ok: false, reason: "secret" };
   const window = opts.window ?? TOTP_WINDOW;

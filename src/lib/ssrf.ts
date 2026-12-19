@@ -192,6 +192,13 @@ function isAlibabaMetadata(addr: string): boolean {
   return addr === "100.100.100.200";
 }
 
+// Oracle Cloud's instance metadata service, 192.0.0.192. It sits in the IETF
+// protocol-assignment block (192.0.0.0/24), which only the PRIVATE rules block,
+// so the admin policy needs it carved out the same way.
+function isOracleMetadata(addr: string): boolean {
+  return addr === "192.0.0.192";
+}
+
 // RFC 8215 local-use NAT64 (64:ff9b:1::/48) under the ADMIN policy. The user
 // policy blocks the whole range; the admin policy allows private space, so a
 // translated address must be judged by the IPv4 it reaches —
@@ -214,11 +221,13 @@ function isBlockedLocalUseNat64ForAdmin(addr: string): boolean {
 const USER_POLICY: readonly AddrRule[] = [...ALWAYS_BLOCKED, ...PRIVATE_BLOCKED];
 // For admin-configured server URLs: private space is fine, but cloud metadata
 // the private carve-out would let through is not — the AWS IPv6 address (ULA),
-// Alibaba's (CGNAT), and any metadata address behind local-use NAT64.
+// Alibaba's (CGNAT), Oracle's (192.0.0.0/24), and any metadata address behind
+// local-use NAT64.
 const ADMIN_POLICY: readonly AddrRule[] = [
   ...ALWAYS_BLOCKED,
   isAwsIpv6Imds,
   isAlibabaMetadata,
+  isOracleMetadata,
   isBlockedLocalUseNat64ForAdmin,
 ];
 

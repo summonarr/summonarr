@@ -60,6 +60,21 @@ export function parseWatchTitleKey(key: string): WatchTitle | null {
 // to resolve (deleted, unmatched) so a dead item can't stall the import.
 export const UNRESOLVED_HOLD_MS = 48 * 60 * 60 * 1000;
 
+// How long one identity's Jellyfin FIRST read may be deferred because of
+// earlier plays of items the library can't name yet (earlierUnresolved). The
+// bound belongs to the identity, from the first deferral, not to the item: an
+// item in a library Summonarr doesn't sync never resolves, and each rewatch of
+// one would re-arm a per-item hold, so the first import would never commit.
+export const FIRST_READ_DEFER_MAX_MS = UNRESOLVED_HOLD_MS;
+
+// Whether a held first read is deferred again: it left earlier plays it could
+// not place, and it was first deferred less than FIRST_READ_DEFER_MAX_MS ago
+// (or never). Past the bound it commits and those plays are given up.
+export function defersFirstRead(earlierUnresolved: number, deferredSince: Date | null, now: Date): boolean {
+  if (earlierUnresolved <= 0) return false;
+  return deferredSince === null || now.getTime() - deferredSince.getTime() < FIRST_READ_DEFER_MAX_MS;
+}
+
 // What a fold may count: plays strictly after `readTo` (the stored read point)
 // and, when `readUntil` is set, at or before it. `holdUnresolvedSince` asks for
 // the oldest dated unresolved play at or after that time (see heldReadPoint).
@@ -76,7 +91,7 @@ export interface FoldResult {
   // Jellyfin only: on a FIRST read held below them, the earlier plays
   // (PlayCount − 1) of items the library can't name yet. No later read can
   // count them — an incremental read adds one play per item — so a first read
-  // that leaves any behind must not be committed (see foldHeld).
+  // that leaves any behind is deferred, within a bound (defersFirstRead).
   earlierUnresolved?: number;
 }
 

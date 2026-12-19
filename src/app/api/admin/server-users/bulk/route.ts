@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { mediaInstanceLabel } from "@/lib/media-instances";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission } from "@/lib/api-auth";
@@ -18,6 +19,10 @@ const POLICY_PUSH_CONCURRENCY = 8;
 
 export const POST = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   // Each call pushes a policy to every Jellyfin user, so cap it at 5 per minute per admin.
   if (!checkRateLimit(`server-users-bulk:${session.user.id}`, 5, 60_000)) {
     return tooManyRequests(60, t("apiAdmin.serverUsers.tooManyBulk"));

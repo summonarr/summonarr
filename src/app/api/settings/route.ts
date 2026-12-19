@@ -11,7 +11,7 @@ import { logAuditTx } from "@/lib/audit";
 import { localeForRequest, translatorForRequest } from "@/lib/i18n/server-locale";
 import { invalidatePublicKeyCache } from "@/lib/discord-interactions/signature";
 import { putDiscordCommands, recordDiscordSchemaHash } from "@/lib/discord-register";
-import { invalidateFeatureFlagCache } from "@/lib/features";
+import { invalidateFeatureFlagCache, isFeatureEnabled } from "@/lib/features";
 import { invalidateApnsRelayCache } from "@/lib/push";
 import { parseIpAllowlist } from "@/lib/ip-allowlist";
 import { WATCH_GRADE_SETTING_KEYS, watchGradeCrossFieldError } from "@/lib/watch-grade";
@@ -29,10 +29,12 @@ import { databaseKnowsTimeZone, invalidateStatsTimeZone } from "@/lib/stats-time
 import { clearActivityCache, invalidatePlayHistorySettings } from "@/lib/play-history";
 import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
 import { storedKeyWouldMoveServers, storedRelayKeyWouldMoveServers, storedSecretWouldMoveHosts } from "@/lib/settings-key-rebind";
-import { getPlexMachineId, getPlexResources } from "@/lib/plex";
+import { getPlexMachineId, getPlexResources, PLEX_IDENTITY_TIMEOUT_MS } from "@/lib/plex";
 import { parsePlexResources } from "@/lib/plex-resources";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
-import { DEFAULT_MEDIA_INSTANCE } from "@/lib/media-instances";
+import { DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey, plexSettingKey } from "@/lib/media-instances";
+import { addressMayReachAnotherServer, stampInstanceCoverageResetInTx } from "@/lib/instance-coverage-reset";
+import { sameServerUrl } from "@/lib/server-url";
 import { lockJellyfinUrlInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
 import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
 import {
@@ -339,12 +341,69 @@ async function runProbes(
 // the old server keep ITS Id), never by the address string, through the shared
 // rule (settleJellyfinAddressChangeInTx). The address row is locked first, so
 // the stamper can't write the old address's Id meanwhile, and re-read inside
-// the transaction (23c, one query at a time). True when the new address needs
-// its Id stamped after the commit.
-async function settleDefaultJellyfinAddressInTx(tx: PrismaTxClient, nextUrl: string | undefined, probe: JellyfinAddressProbe | undefined): Promise<boolean> {
-  if (nextUrl === undefined) return false;
+// the transaction (23c, one query at a time). `restamp`: the new address needs
+// its Id stamped after the commit. `coverageReset`: the address may now reach
+// another server, so the plays recorded under the default slug so far are not
+// its never-watched coverage (guardrail 14d) — stamped here, by the same Id
+// rule the media-instances manager applies to a named server.
+async function settleDefaultJellyfinAddressInTx(
+  tx: PrismaTxClient,
+  nextUrl: string | undefined,
+  probe: JellyfinAddressProbe | undefined,
+): Promise<{ restamp: boolean; coverageReset: boolean }> {
+  if (nextUrl === undefined) return { restamp: false, coverageReset: false };
   const storedUrl = await lockJellyfinUrlInTx(tx, DEFAULT_MEDIA_INSTANCE);
-  return settleJellyfinAddressChangeInTx(tx, DEFAULT_MEDIA_INSTANCE, storedUrl, nextUrl, probe);
+  const idKey = jellyfinSettingKey(DEFAULT_MEDIA_INSTANCE, "ServerId");
+  const idBefore = (await tx.setting.findUnique({ where: { key: idKey }, select: { value: true } }))?.value ?? "";
+  const restamp = await settleJellyfinAddressChangeInTx(tx, DEFAULT_MEDIA_INSTANCE, storedUrl, nextUrl, probe);
+  const idAfter = (await tx.setting.findUnique({ where: { key: idKey }, select: { value: true } }))?.value ?? "";
+  if (!addressMayReachAnotherServer(storedUrl, nextUrl.trim(), idBefore, idAfter)) return { restamp, coverageReset: false };
+  await stampInstanceCoverageResetInTx(tx, "jellyfin", DEFAULT_MEDIA_INSTANCE);
+  return { restamp, coverageReset: true };
+}
+
+// The default Plex server's address changed: the machine ids at the old and new
+// address, read BEFORE the transaction (network). The old side prefers the
+// stamped MachineId. No token is sent, so the stored owner token never reaches
+// the new address. Unknown ids read as null (the safe side: a reset).
+type PlexAddressProbe = { from: string; before: string | null; after: string | null };
+
+async function probeDefaultPlexAddress(
+  stored: ReadonlyMap<string, string>,
+  nextUrl: string | undefined,
+): Promise<PlexAddressProbe | undefined> {
+  if (nextUrl === undefined || nextUrl.trim() === "") return undefined;
+  const from = stored.get("plexServerUrl") ?? "";
+  if (from === "") return { from, before: null, after: null };
+  // The same address (a trailing slash, a case change) resets nothing: no reads.
+  if (sameServerUrl(from, nextUrl.trim())) return undefined;
+  const stamped = (await prisma.setting.findUnique({
+    where: { key: plexSettingKey(DEFAULT_MEDIA_INSTANCE, "MachineId") },
+    select: { value: true },
+  }))?.value || null;
+  const before = stamped ?? (await getPlexMachineId(from, "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null));
+  const after = await getPlexMachineId(nextUrl.trim(), "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null);
+  return { from, before, after };
+}
+
+// The Plex twin of the Jellyfin coverage reset: a default Plex address that may
+// now reach another machine (decided by machine id, never the address string)
+// resets the default slug's never-watched coverage (guardrail 14d). The probe is
+// trusted only while its old address is still the stored one; otherwise the
+// ids are unknown and the reset is taken (the safe side).
+async function settleDefaultPlexAddressInTx(
+  tx: PrismaTxClient,
+  nextUrl: string | undefined,
+  probe: PlexAddressProbe | undefined,
+): Promise<boolean> {
+  if (nextUrl === undefined) return false;
+  const storedUrl = (await tx.setting.findUnique({ where: { key: "plexServerUrl" }, select: { value: true } }))?.value ?? "";
+  const trusted = probe !== undefined && probe.from === storedUrl;
+  const before = trusted ? probe.before : null;
+  const after = trusted ? probe.after : null;
+  if (!addressMayReachAnotherServer(storedUrl, nextUrl.trim(), before, after)) return false;
+  await stampInstanceCoverageResetInTx(tx, "plex", DEFAULT_MEDIA_INSTANCE);
+  return true;
 }
 
 /**
@@ -356,7 +415,7 @@ async function persistSettings(
   stored: ReadonlyMap<string, string>,
   session: SummonarrSession,
   req: NextRequest,
-): Promise<{ jellyfinRestamp: boolean }> {
+): Promise<{ jellyfinRestamp: boolean; coverageReset: boolean }> {
   const changedKeys = entries.map(([k]) => k);
   const oldValues: Record<string, string> = {};
   for (const key of changedKeys) {
@@ -375,9 +434,12 @@ async function persistSettings(
   const jellyfinProbe = nextJellyfinUrl === undefined
     ? undefined
     : (await probeJellyfinAddressChanges([{ slug: DEFAULT_MEDIA_INSTANCE, next: nextJellyfinUrl }])).get(DEFAULT_MEDIA_INSTANCE);
+  const nextPlexUrl = entries.find(([key]) => key === "plexServerUrl")?.[1];
+  const plexProbe = await probeDefaultPlexAddress(stored, nextPlexUrl);
   return prisma.$transaction(async (tx) => {
-    // Before the URL row is written: the settle compares the stored URL.
-    const jellyfinRestamp = await settleDefaultJellyfinAddressInTx(tx, nextJellyfinUrl, jellyfinProbe);
+    // Before the URL rows are written: the settles compare the stored URLs.
+    const jellyfin = await settleDefaultJellyfinAddressInTx(tx, nextJellyfinUrl, jellyfinProbe);
+    const plexReset = await settleDefaultPlexAddressInTx(tx, nextPlexUrl, plexProbe);
     // Sequential, not Promise.all: an interactive tx runs on one pinned
     // connection (guardrail 23c). Entries are bounded by the registry.
     for (const [key, value] of entries) {
@@ -401,7 +463,7 @@ async function persistSettings(
       userAgent: req.headers.get("user-agent")?.slice(0, 512) ?? null,
       provider: session.user.provider ?? null,
     });
-    return { jellyfinRestamp };
+    return { jellyfinRestamp: jellyfin.restamp, coverageReset: jellyfin.coverageReset || plexReset };
   });
 }
 
@@ -532,7 +594,10 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
   // pair. Their stored halves are read with the submitted keys, so each probe
   // can test the candidate config.
   const probes = CONNECTION_PROBES.filter((p) => isRealValue(body[p.urlKey]) || isRealValue(body[p.keyKey]));
-  const emailProbe = EMAIL_PROBE_TRIGGERS.some((k) => isRealValue(body[k]));
+  // While the email integration is switched off there is nothing to send a test
+  // through (sendTestEmail refuses), so the transport settings save untested; the
+  // probe runs again on the next save with the integration on.
+  const emailProbe = EMAIL_PROBE_TRIGGERS.some((k) => isRealValue(body[k])) && (await isFeatureEnabled("feature.integration.email"));
   const stored = await readStoredSettings(body, probes);
 
   const checked = await checkSubmittedSettings(body, stored, { t, knowsTimeZone: databaseKnowsTimeZone });
@@ -634,7 +699,7 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
     return NextResponse.json({ ok: true, ...testResults, ...extra });
   }
 
-  let persisted: { jellyfinRestamp: boolean };
+  let persisted: { jellyfinRestamp: boolean; coverageReset: boolean };
   try {
     persisted = await persistSettings(entries, stored, session, req);
   } catch (err) {
@@ -643,6 +708,9 @@ export const PATCH = withAdmin(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiAdmin.settings.auditFailed") }, { status: 500 });
   }
   invalidateCaches(changedKeys);
+  // A default Plex or Jellyfin slug now reaches another server: the cached
+  // never-watched report judged its titles by the old server's plays (14d).
+  if (persisted.coverageReset) invalidateNeverWatchedReport();
   // A re-addressed default Jellyfin server whose Id the save could not read is
   // read again now rather than at the next library sync: a different Id then
   // retires the previous server (34e). Best-effort and never throws.

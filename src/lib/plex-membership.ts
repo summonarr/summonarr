@@ -20,18 +20,22 @@ import { processSingleton } from "@/lib/process-singleton";
 // as ANY server still shares with the user (we don't know which server a session
 // was signed in against — an accepted trade-off of the union).
 //
-// Fail-open by design: if no instance is configured, the fetch fails, or it
-// returns an empty set, getCachedPlexAllowlist() returns null ("no opinion") and
+// Fail-open by design: if no instance is configured or a cold instance's fetch
+// fails, getCachedPlexAllowlist() returns null ("no opinion") and
 // the caller does NOT lock anyone out. A plex.tv outage must never log out the
 // whole user base. When a prior good set exists for an instance it is served
 // stale during an outage (continues enforcing the last-known membership)
 // instead of falling back to "no opinion". The one way an instance's set
 // shrinks to its admin alone: two refreshes in a row in which the server
 // identifies itself and plex.tv answers with nobody shared on it (the admin
-// unshared the last friend). One such answer is served stale.
+// unshared the last friend). One such answer is served stale. A COLD instance
+// given that same confirmed answer (a server shared with nobody) caches its
+// owner-only set at once rather than staying indeterminate — otherwise one
+// private server would poison the union below forever.
 //
 // THE partial-failure rule: a configured instance that is INDETERMINATE — cold
-// (no prior good set) with its fetch failing or empty — poisons the WHOLE call
+// (no prior good set) with its fetch failing, or empty without the server
+// identifying itself or an owner to admit — poisons the WHOLE call
 // to null. Returning a partial union would let session-refresh mass-revoke
 // every user whose only membership is on the down server, the exact failure
 // this module exists to prevent. An instance with a STALE set is NOT
@@ -68,10 +72,11 @@ const CONFIRM_WINDOW_MS = 60 * 1000;
 // first) and emails (mutable — the legacy fallback key).
 type CacheEntry = { ids: Set<string>; emails: Set<string>; fetchedAt: number };
 
-// "ok" — a non-empty scoped set was cached. "unconfigured" — no url/token for
-// the slug; contributes nothing, never poisons. "indeterminate" — configured
-// but the fetch failed or came back empty; a COLD slug in this state poisons
-// the whole call.
+// "ok" — a scoped set was cached (on a cold slug, possibly the owner-only set
+// of a server shared with nobody). "unconfigured" — no url/token for the slug;
+// contributes nothing, never poisons. "indeterminate" — configured but the
+// fetch failed or came back empty without confirmation; a COLD slug in this
+// state poisons the whole call.
 type AttemptOutcome = "ok" | "unconfigured" | "indeterminate";
 
 type SlugState = {
@@ -150,21 +155,29 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
     return ids;
   };
 
-  // getPlexFriendEmails throws on a non-2xx plex.tv response or when it can't
-  // resolve the server's machineId (startSlugRefresh's catch reads either as
-  // "indeterminate"). An empty result would lock out EVERY user of this
-  // instance, so treat both-sets-empty as "couldn't determine". (The admin
-  // email is added only after this guard so an admin-only server isn't
-  // mistaken for a successful-but-empty fetch.)
+  // getPlexFriendEmails throws on a non-2xx plex.tv response, on a 200 that is
+  // not a user list, and when it can't resolve the server's machineId
+  // (startSlugRefresh's catch reads each as "indeterminate"). So an EMPTY
+  // answer is plex.tv's real, scoped answer: nobody is shared on this server.
+  // (The admin keys are added only after this check, so a server with no
+  // friends is never mistaken for one whose friends were read.)
   const members = await getPlexFriendEmails(adminToken, serverUrl);
   if (members.ids.size === 0 && members.emails.size === 0) {
-    // With a prior set cached, tell "nobody is shared any more" (the server
-    // identifies itself, so plex.tv's answer was scoped and empty) from "the
-    // server couldn't be identified". Only the former may ever replace the set.
-    if (!hasPriorSet || !(await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS))) {
+    // The server must identify itself again before an empty answer counts:
+    // "nobody is shared" from "the server couldn't be identified".
+    if (!(await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS))) {
       return { outcome: "indeterminate" };
     }
-    return { outcome: "indeterminate", confirmedEmpty: { ids: await adminIds(), emails: adminEmails(), fetchedAt: Date.now() } };
+    const ownerOnly: CacheEntry = { ids: await adminIds(), emails: adminEmails(), fetchedAt: Date.now() };
+    // With a prior set cached, one such answer is served stale and the second
+    // replaces it (applyFetchResult): a truncated list must not log everyone out.
+    if (hasPriorSet) return { outcome: "indeterminate", confirmedEmpty: ownerOnly };
+    // Cold: an owner-only server (shared with nobody) is trusted at once. Left
+    // indeterminate it would never get a set, and its poison would switch the
+    // un-share sign-out off for EVERY Plex server, for good. Only when the
+    // owner can be named — an owner-only set that admits nobody is no answer.
+    if (ownerOnly.ids.size === 0 && ownerOnly.emails.size === 0) return { outcome: "indeterminate" };
+    return { outcome: "ok", entry: ownerOnly };
   }
   for (const email of adminEmails()) members.emails.add(email);
   for (const id of await adminIds()) members.ids.add(id);

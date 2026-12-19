@@ -277,6 +277,11 @@ function ArrDefaultsSection({ service, keys, label, options, optionsStatus, onRe
 
   async function handleSaveOptions(e: React.FormEvent) {
     e.preventDefault();
+    // The root folder and quality profile can't be cleared (the route answers a
+    // blank one in `ignored` and keeps the stored value), so a blank is never
+    // sent: Save stays disabled while either is blank, and this keeps a blank
+    // out of the body even so, rather than reading "Saved" over a no-op.
+    if (!rootFolder || !qualityProfileId) return;
     await save({
       [keys.rootFolder]: rootFolder,
       [keys.qualityProfileId]: qualityProfileId,

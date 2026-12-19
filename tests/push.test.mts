@@ -1658,3 +1658,27 @@ test("sendApnsTestToUser sends to a few devices at a time, in order, never all a
     globalThis.fetch = realFetch;
   }
 });
+
+test("a web push that failed HERE is not worth repeating — a payload over the record limit — while no answer, or an address refusal (a failed lookup reads as one), still is", async () => {
+  const data = { userId: "u-grab", title: "Dune", scope: "MOVIE", issueId: "iss-9" };
+  seedWebPushKeys();
+
+  // An address refusal: subscribe already checked the endpoint, so this is most
+  // likely an address lookup that came back empty — repeated, within the
+  // outbox's bounded attempts.
+  const local = webSub("u-grab", "grab-web-local", { user: GRAB_ADMIN });
+  local.endpoint = "https://127.0.0.1/push/grab-web-local";
+  subRows = [local];
+  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+  assert.equal(webCalls.length, 0);
+
+  // A payload too large for one record is refused before any network call.
+  subRows = [webSub("u-grab", "grab-web-big", { user: GRAB_ADMIN })];
+  assert.equal(await notifyAdminGrabCompletedPush({ ...data, title: "x".repeat(5_000) }), "rejected");
+  assert.equal(webCalls.length, 0);
+
+  // No answer at all (the connection dropped): worth repeating.
+  webRespond = () => { throw new TypeError("fetch failed"); };
+  subRows = [webSub("u-grab", "grab-web-down", { user: GRAB_ADMIN })];
+  assert.equal(await notifyAdminGrabCompletedPush(data), "failed");
+});

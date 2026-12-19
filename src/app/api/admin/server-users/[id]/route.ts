@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission } from "@/lib/api-auth";
 import { Permission, hasPermission } from "@/lib/permissions";
@@ -61,6 +62,10 @@ export const PATCH = withPermission(Permission.MANAGE_USERS)(async (
   session,
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
 
   const parsed = await readJsonCapped<PatchBody>(req, 16384);

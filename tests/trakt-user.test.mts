@@ -199,6 +199,7 @@ const connModel = {
     return { count: 1 };
   },
   deleteMany: async (args: { where: { userId: string } }) => {
+    rec("traktConnection.deleteMany", args.where);
     const before = conns.length;
     conns = conns.filter((c) => c.userId !== args.where.userId);
     return { count: before - conns.length };
@@ -579,6 +580,23 @@ test("disconnect deletes the grant, the connection and the imported history, the
   assert.equal(calls.filter((c) => c.path === "/oauth/revoke").length, 1);
   assert.equal(calls.find((c) => c.path === "/oauth/revoke")!.body!.token, "access-1");
   assert.ok(warns.some((w) => w.includes("revoke")), "a failed revoke is warned, never thrown");
+});
+
+test("disconnect takes the connection row before the Account rows, one query at a time in one transaction", async () => {
+  configure();
+  addUser("u1");
+  connect("u1");
+  respond = (c) => {
+    if (c.path === "/oauth/revoke") return new Response(null, { status: 200 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  ops.length = 0;
+  assert.equal(await trakt.disconnectTrakt("u1"), true);
+  const order = ops.map((o) => o.op).filter((op) => op === "$transaction" || op.startsWith("traktConnection.") || op.startsWith("account.") || op.startsWith("trakt"));
+  assert.deepEqual(order.slice(0, 4), ["$transaction", "traktConnection.lock", "traktConnection.deleteMany", "account.deleteMany"],
+    "the same lock order as a reconnect and the revoked-grant cleanup");
+  assert.equal(opsOf("traktConnection.lock")[0].args && (opsOf("traktConnection.lock")[0].args as { forUpdate: boolean }).forUpdate, true);
+  assert.equal(opsOf("$transaction").length, 1);
 });
 
 // ═══ the sync ════════════════════════════════════════════════════════════════

@@ -198,6 +198,8 @@ export const POST = withAdmin(async (req, _ctx, session) => {
     // reason beside it in the Blacklist list.
     blacklistReason: t("apiAdmin.cleanup.blacklistReason"),
     changedReason: t("apiAdmin.cleanup.changedSinceConfirmation"),
+    recheckFailedReason: t("apiAdmin.cleanup.recheckFailed"),
+    stampFailedReason: t("apiAdmin.cleanup.stampFailed"),
     actor: auditActor(req, session),
   };
   const results = await mapLimit(planned, TITLE_CONCURRENCY, (p) => executeCleanupTitle(p, ctx));

@@ -80,6 +80,7 @@
   "adminQueue.sync.sourceMarked": "{name} {marked}",
   "adminQueue.sync.noServers": "未配置媒体服务器",
   "adminQueue.sync.failed": "同步失败",
+  "adminQueue.sync.noAnswer": "尚无响应——同步可能仍在进行中",
   "adminQueue.sync.syncing": "正在同步…",
   "adminQueue.sync.syncNow": "立即同步",
   "adminQueue.sync.syncedUsers_one": "已同步 {count} 位用户",

@@ -9,6 +9,7 @@ import { resolveUserNotificationEmail } from "./notification-email";
 import { translatorForUser } from "./i18n/server-locale";
 import { effectivePermissions, hasPermission, parsePermissions, Permission } from "./permissions";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, settleOutbox } from "./outbox";
+import type { AnnounceOptions } from "./request-comment-notify";
 
 // A channel that fails must not stop the others, but it should leave a line.
 const warnChannel = (channel: string) => (err: unknown) =>
@@ -67,7 +68,7 @@ export function reporterFacingAuthor(authorDisplayName: string | null, reporter:
  * be waiting when it is turned back on. A self-reply (an issue admin writing in
  * a thread they reported) reads nothing and notifies no reporter.
  */
-export async function announceIssueReply(a: IssueReplyAnnouncement): Promise<void> {
+export async function announceIssueReply(a: IssueReplyAnnouncement, opts: AnnounceOptions = {}): Promise<void> {
   // The announcement was queued in the message's own transaction (guardrail
   // 14f). The channels go out without being waited on; once all have returned
   // the outbox row is deleted. A failed reporter read settles nothing, so the
@@ -80,9 +81,12 @@ export async function announceIssueReply(a: IssueReplyAnnouncement): Promise<voi
     owed = true;
     console.error("[issue-messages] announce failed:", err instanceof Error ? err.message : err);
   }
+  if (opts.awaitChannels) await Promise.allSettled(sends);
   if (a.messageId && !owed) {
     const id = a.messageId;
-    void Promise.allSettled(sends).then(() => settleOutbox(OUTBOX_ISSUE_REPLY_KIND, OUTBOX_ALL_CHANNELS, [id]));
+    const settle = () => settleOutbox(OUTBOX_ISSUE_REPLY_KIND, OUTBOX_ALL_CHANNELS, [id]);
+    if (opts.awaitChannels) await settle();
+    else void Promise.allSettled(sends).then(settle);
   }
 }
 
@@ -198,7 +202,9 @@ function notifyReporter(a: IssueReplyAnnouncement, reporter: ReporterRow, sends:
   const { issue, text } = a;
   const author = reporterFacingAuthor(a.authorDisplayName, reporter);
   const media = { tmdbId: issue.tmdbId, mediaType: issue.mediaType };
-  sends.push(notifyUserIssueMessage(issue.reportedBy, issue.title, author, text, media).catch(warnChannel("reporter discord")));
+  // Discord labels the author itself, in the language its embed is written in
+  // (the instance default in the shared channel), so it gets the display name.
+  sends.push(notifyUserIssueMessage(issue.reportedBy, issue.title, a.authorDisplayName, text, media).catch(warnChannel("reporter discord")));
   sends.push(notifyUserIssueMessagePush({ userId: issue.reportedBy, title: issue.title, ...media, body: text, issueId: issue.id }).catch(warnChannel("reporter push")));
   sends.push(createInAppNotification(issue.reportedBy, {
     type: "ISSUE_REPLY",

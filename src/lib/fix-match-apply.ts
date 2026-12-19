@@ -133,6 +133,11 @@ async function purgeOldEpisodeCacheInTx(
 // when the corrected row holds exactly the one copy this run moved
 // (`soleCopyRecache`) — a target that already had a copy (a correct 5-season
 // one) would otherwise lose that copy's seasons until the next full sync.
+//
+// The load REPLACES the show's rows, so it must be the whole show: a read that
+// fails — a short listing during the refresh this fix just started throws
+// (getPlexEpisodesForShow) — or comes back empty writes nothing, and the
+// stored rows stand until the next sync.
 function recacheEpisodesInBackground(source: Source, load: () => Promise<EpisodeCacheRow[]>, correctTmdbId: number): void {
   load()
     .then(async (episodes) => {
@@ -405,10 +410,15 @@ export async function runPlexTitleMode(
   const copies = await remapPlexCopies(input, canonicalKey, extraKeys, opts, state);
   const partialWarning = plexCopyWarnings(copies, correctTmdbId, t);
 
-  // The row's file path is its canonical copy's: it moves only with that copy.
-  const movedFilePath = canonicalKey === item.plexRatingKey ? item.filePath : null;
+  // The row's file path is its canonical copy's: it moves only with that copy,
+  // whatever position `onlyKeys` named it in, and the corrected row then keeps
+  // that copy canonical beside its path (the Jellyfin twin's rule).
+  const rowCanonicalMoved = copies.moved.has(item.plexRatingKey);
+  const movedRow = rowCanonicalMoved
+    ? { plexRatingKey: item.plexRatingKey, filePath: item.filePath }
+    : { plexRatingKey: canonicalKey, filePath: null };
   const recache = await prisma.$transaction(
-    (tx) => writePlexRemapInTx(tx, input, copies, { plexRatingKey: canonicalKey, filePath: movedFilePath }),
+    (tx) => writePlexRemapInTx(tx, input, copies, movedRow),
     { timeout: BATCH_TX_TIMEOUT },
   );
   auditFixMatch(actor, `tmdb:${tmdbId}`, {

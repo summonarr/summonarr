@@ -268,6 +268,9 @@ function makeTx() {
         return u ? {
           sessionsRevokedAt: u.sessionsRevokedAt, deactivatedAt: u.deactivatedAt, purgedAt: u.purgedAt,
           role: u.role, permissions: u.permissions,
+          // The grant edits judge a delegate against the target's STORED map,
+          // read here, under the transaction's locks.
+          instanceGrants: u.instanceGrants ?? null, mediaServerGrants: u.mediaServerGrants ?? null,
         } : null;
       },
       update: async (args?: unknown) => {
@@ -1847,6 +1850,115 @@ test("delegate SUBSET rule: a MANAGE_USERS delegate cannot hand ANOTHER account 
     ctxFor(targetId),
   );
   assert.equal(adminRes.status, 200);
+});
+
+test("delegate SUBSET rule judges only what a grant edit ADDS: a delegate may keep or remove a grant it lacks, never add or widen one", async () => {
+  // The editor sends the whole map back on every change. Judging every entry
+  // meant a delegate could not touch the grants of anyone an ADMIN had given a
+  // grant the delegate lacks — not even to take it away.
+  const MANAGE_USERS = 1n << 1n;
+  const delegate = await mintSession("USER", MANAGE_USERS);
+  const targetId = seedUser("USER");
+  usersById.get(targetId)!.instanceGrants = { anime: { request: true } };
+  usersById.get(targetId)!.mediaServerGrants = { plex: { remote: { view: true } } };
+  const patch = (body: unknown) => userPatch(
+    req(`http://localhost:3000/api/admin/users/${targetId}`, {
+      method: "PATCH",
+      headers: { ...delegate.header, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    ctxFor(targetId),
+  );
+
+  assert.equal((await patch({ instanceGrants: { anime: { request: true } } })).status, 200, "an unchanged entry hands out nothing");
+  assert.equal((await patch({ instanceGrants: { anime: { request: false } } })).status, 200, "narrowing is allowed");
+  assert.equal((await patch({ instanceGrants: {} })).status, 200, "removing is allowed");
+  assert.equal((await patch({ mediaServerGrants: { plex: { remote: { view: true } } } })).status, 200, "an unchanged view hands out nothing");
+  assert.equal((await patch({ mediaServerGrants: {} })).status, 200, "removing a view is allowed");
+
+  const writesBefore = txOps.filter((o) => o.op === "user.update").length;
+  assert.equal((await patch({ instanceGrants: { anime: { request: true, autoApprove: true } } })).status, 403, "widening an entry is judged");
+  assert.equal((await patch({ instanceGrants: { anime: { request: true }, kids: { request: true } } })).status, 403, "a new entry is judged");
+  assert.equal((await patch({ mediaServerGrants: { plex: { remote: { view: true } }, jellyfin: { remote: { view: true } } } })).status, 403, "a view on another server is judged");
+  assert.equal(txOps.filter((o) => o.op === "user.update").length, writesBefore, "a refused edit writes nothing");
+});
+
+test("delegate SUBSET rule reads the target's stored grants inside the write's transaction, never a copy from before the lock", async () => {
+  // An ADMIN revokes the target's grant while the delegate's edit waits for
+  // the lock. The delegate's map still carries it; judged against the stale
+  // copy it would read as "unchanged" and quietly hand the grant back.
+  const MANAGE_USERS = 1n << 1n;
+  const delegate = await mintSession("USER", MANAGE_USERS);
+  const targetId = seedUser("USER");
+  usersById.get(targetId)!.instanceGrants = { anime: { request: true } };
+  usersById.get(targetId)!.mediaServerGrants = { plex: { remote: { view: true } } };
+  onTxLock = (sql) => {
+    if (sql !== USER_ROLE_LOCK_SQL) return;
+    usersById.get(targetId)!.instanceGrants = {};
+    usersById.get(targetId)!.mediaServerGrants = {};
+  };
+  for (const body of [
+    { instanceGrants: { anime: { request: true } } },
+    { mediaServerGrants: { plex: { remote: { view: true } } } },
+  ]) {
+    usersById.get(targetId)!.instanceGrants = { anime: { request: true } };
+    usersById.get(targetId)!.mediaServerGrants = { plex: { remote: { view: true } } };
+    const res = await userPatch(
+      req(`http://localhost:3000/api/admin/users/${targetId}`, {
+        method: "PATCH",
+        headers: { ...delegate.header, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      ctxFor(targetId),
+    );
+    assert.equal(res.status, 403, `${Object.keys(body)[0]}: a grant revoked meanwhile is a new grant`);
+  }
+  assert.equal(txOps.filter((o) => o.op === "user.update").length, 0, "nothing was written back");
+});
+
+test("maintenance: a MANAGE_USERS delegate's account writes are refused 503, an ADMIN's are not, and the reads stay open", async () => {
+  const { PATCH: serverUsersSettingsPatch } = await import("../src/app/api/admin/server-users/route.ts");
+  const { POST: serverUsersBulk } = await import("../src/app/api/admin/server-users/bulk/route.ts");
+  const { POST: userCreate } = await import("../src/app/api/admin/users/route.ts");
+  const MANAGE_USERS = 1n << 1n;
+  settings.set("maintenanceEnabled", "true");
+  settings.set("maintenanceMessage", "Back soon");
+  const delegate = await mintSession("USER", MANAGE_USERS);
+  const admin = await mintSession("ADMIN", 1n);
+  const targetId = seedUser("USER");
+  const sessionHolder = await mintSession("USER", 0n);
+  serverUsersById.set("su-maint", { id: "su-maint", source: "jellyfin", username: "u", active: true, isServerAdmin: false, userId: null, manualUserLink: false });
+
+  const json = (h: Record<string, string>, method: string, url: string, body?: unknown) => req(url, {
+    method, headers: { ...h, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const writes = (h: Record<string, string>) => [
+    ["users PATCH", () => userPatch(json(h, "PATCH", `http://localhost:3000/api/admin/users/${targetId}`, { movieQuotaLimit: 5 }), ctxFor(targetId))],
+    ["users DELETE", () => userDelete(json(h, "DELETE", `http://localhost:3000/api/admin/users/${targetId}`), ctxFor(targetId))],
+    ["sessions DELETE", () => sessionsRevoke(json(h, "DELETE", `http://localhost:3000/api/admin/users/${sessionHolder.userId}/sessions`), ctxFor(sessionHolder.userId))],
+    ["reactivate POST", () => userReactivate(json(h, "POST", `http://localhost:3000/api/admin/users/${targetId}/reactivate`), ctxFor(targetId))],
+    ["purge POST", () => userPurge(json(h, "POST", `http://localhost:3000/api/admin/users/${targetId}/purge`, {}), ctxFor(targetId))],
+    ["mfa DELETE", () => userMfaReset(json(h, "DELETE", `http://localhost:3000/api/admin/users/${targetId}/mfa`), ctxFor(targetId))],
+    ["server-users PATCH", () => serverUserPatch(json(h, "PATCH", "http://localhost:3000/api/admin/server-users/su-maint", { downloadsEnabled: false }), ctxFor("su-maint"))],
+    ["server-users settings PATCH", () => serverUsersSettingsPatch(json(h, "PATCH", "http://localhost:3000/api/admin/server-users", { autoDisableNew: true }), undefined)],
+    ["server-users bulk POST", () => serverUsersBulk(json(h, "POST", "http://localhost:3000/api/admin/server-users/bulk", { source: "jellyfin", downloadsEnabled: false }), undefined)],
+    ["users POST", () => userCreate(json(h, "POST", "http://localhost:3000/api/admin/users", { email: "new@example.com", password: "correct horse battery" }), undefined)],
+  ] as const;
+
+  for (const [name, call] of writes(delegate.header)) {
+    const res = await call();
+    assert.equal(res.status, 503, `${name}: a delegate is paused by maintenance`);
+    assert.equal((await res.json()).message, "Back soon");
+  }
+  assert.equal(txOps.length, 0, "no delegate write reached a transaction");
+
+  // An ADMIN is never paused: the edit lands.
+  const adminEdit = await userPatch(json(admin.header, "PATCH", `http://localhost:3000/api/admin/users/${targetId}`, { movieQuotaLimit: 5 }), ctxFor(targetId));
+  assert.equal(adminEdit.status, 200);
+
+  // Reads are not writes.
+  const list = await sessionsList(json(delegate.header, "GET", `http://localhost:3000/api/admin/users/${sessionHolder.userId}/sessions`), ctxFor(sessionHolder.userId));
+  assert.notEqual(list.status, 503);
 });
 
 test("admin sessions route: MANAGE_USERS may list/revoke a USER's sessions; an ADMIN target needs the ADMIN bit", async () => {

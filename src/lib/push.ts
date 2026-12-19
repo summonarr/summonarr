@@ -427,10 +427,11 @@ async function handleRelayFailure(res: Response, relayUrl: string, subscription:
       `[push] APNs relay rejected auth (401${detail ? `: ${detail}` : ""}) — set/verify the apnsRelayKey setting`,
     );
   } else if (res.status === 429) {
-    // Deliberately dropped, not retried. The relay's budget is per device
-    // (scoped to this server's apnsRelayKey when one is set), so a batch hitting it would schedule one detached
-    // retry per job into the same exhausted budget, and nothing would track
-    // or bound those timers. A lost alert is recovered by opening the app.
+    // Not retried here: the relay's budget is per device (scoped to this
+    // server's apnsRelayKey when one is set), so an in-process retry per job
+    // would only hit the same exhausted budget. The send reads as "failed"
+    // (worth repeating), so a notification queued on the outbox stays owed and
+    // the drain repeats it once the row's lock lapses (guardrail 14f).
     const retryAfter = res.headers.get("retry-after");
     console.error(
       `[push] APNs relay rate-limited (429${detail ? `: ${detail}` : ""})${retryAfter ? ` — retry after ${retryAfter}s` : ""}`,
@@ -463,6 +464,19 @@ async function handleRelayFailure(res: Response, relayUrl: string, subscription:
 export type PushOutcome = "sent" | "rejected" | "failed";
 
 const transientStatus = (status: number): boolean => status === 429 || status >= 500;
+
+// A safeFetch error that may pass on a later try — the network, the request's
+// own deadline, or an address refusal. The endpoint was checked against the same
+// policy when it was subscribed, so a refusal now is almost always a failed
+// address lookup (safeFetch reports an empty lookup as "ssrf-blocked"), which
+// clears on its own; a genuinely refused endpoint costs only the outbox's
+// bounded attempts. Read by shape, not instanceof (guardrail 23b's reasoning: a
+// chunk copy of the class fails instanceof).
+function isTransportFailure(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { name?: unknown; reason?: unknown };
+  return e.name === "SafeFetchError" && (e.reason === "network" || e.reason === "timeout" || e.reason === "ssrf-blocked");
+}
 
 async function sendApns(subscription: PushRow, payload: PushPayload): Promise<boolean> {
   return (await sendApnsOutcome(subscription, payload)) === "sent";
@@ -685,8 +699,13 @@ async function sendPushOutcome(
       const kind = err instanceof Error ? err.name : typeof err;
       console.error("[push] Send failed: status %s, %s", status ?? "none", kind);
     }
-    // No status is no answer at all (the network, a timeout): worth repeating.
-    return status === undefined || transientStatus(status) ? "failed" : "rejected";
+    // With a status, the push service answered: 429 and 5xx are worth
+    // repeating. Without one, only a transport failure (no answer, a timeout,
+    // an address lookup that came back empty) is; anything else failed HERE and
+    // fails the same way every time — a payload over the record limit, a
+    // redirect — so repeating it would only spend the outbox's attempts.
+    if (status !== undefined) return transientStatus(status) ? "failed" : "rejected";
+    return isTransportFailure(err) ? "failed" : "rejected";
   }
 }
 

@@ -122,6 +122,7 @@ const {
   getPlexTmdbIds,
   getPlexTVEpisodes,
   getPlexEpisodesForShow,
+  getPlexEpisodeKeys,
   getPlexSessions,
   getPlexMarkers,
   terminatePlexSession,
@@ -875,6 +876,23 @@ test("getPlexEpisodesForShow pages the show's allLeaves and stamps the caller's 
   assert.equal(
     fetchCalls[0].raw,
     `${S}/library/metadata/444/allLeaves?X-Plex-Container-Start=0&X-Plex-Container-Size=1000`,
+  );
+});
+
+test("every single-show episode read rejects an allLeaves listing that came back short — fix-match replaces a show's cache with it", async () => {
+  const S = "http://plex-leafshort.test:32400";
+  // Mid-refresh: the first page, then an empty page while the server still counts more.
+  respond = (url) => {
+    if (url.pathname !== "/library/metadata/445/allLeaves") throw new Error(`unexpected fetch ${url}`);
+    const start = url.searchParams.get("X-Plex-Container-Start");
+    if (start === "0") return mediaContainer([{ ratingKey: "9001", parentIndex: 1, index: 1 }, { ratingKey: "9002", parentIndex: 1, index: 2 }], { totalSize: 6 });
+    return mediaContainer([], { totalSize: 6 });
+  };
+  await assert.rejects(getPlexEpisodesForShow(S, "t", "445", 777), /came back short: 2 of 6/);
+  await assert.rejects(getPlexEpisodeKeys(S, "t", "445"), /came back short: 2 of 6/);
+  await assert.rejects(
+    getPlexTVEpisodes(S, "t", undefined, [], new Map([["445", [777]]]), undefined, { showsOnly: true }),
+    /came back short: 2 of 6/,
   );
 });
 

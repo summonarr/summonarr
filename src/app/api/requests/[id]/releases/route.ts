@@ -10,7 +10,7 @@ import {
   grabMovieRelease,
   grabSeriesRelease,
   isArrConfigured,
-  resolveTvdbIdFromTmdbId,
+  resolveTvdbIdFromTmdbIdChecked,
   type GrabProgress,
 } from "@/lib/arr";
 import { isValidInstanceSlug } from "@/lib/arr-instances";
@@ -98,8 +98,14 @@ async function loadRequest(id: string, t: Translator): Promise<LoadedRequest | N
   return req;
 }
 
+// Null only when Sonarr ANSWERED that it has no such series; a Sonarr that
+// could not answer throws, so the caller's arr-failure answer (502) applies
+// instead of "unresolved".
 async function tvdbIdFor(req: LoadedRequest): Promise<number | null> {
-  return req.tvdbId ?? (await resolveTvdbIdFromTmdbId(req.tmdbId, req.arrInstance));
+  if (req.tvdbId != null) return req.tvdbId;
+  const resolved = await resolveTvdbIdFromTmdbIdChecked(req.tmdbId, req.arrInstance);
+  if (resolved.kind === "failed") throw resolved.error;
+  return resolved.kind === "ok" ? resolved.value : null;
 }
 
 // What a handle is bound to: this request, on its instance, for this season.

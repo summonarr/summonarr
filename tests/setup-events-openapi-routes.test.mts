@@ -727,3 +727,39 @@ test("the spec documents the routes this suite covers", async () => {
     assert.ok(paths.some((k) => k.startsWith(p)), `${p} is missing from the spec`);
   }
 });
+
+test("import-chunk: a final chunk sent with X-Restore-Async answers 202 { job }; the poll needs no session and returns the synchronous answer", async () => {
+  const body = new TextEncoder().encode("definitely not an encrypted dump");
+  const headers = chunkHeaders({ "x-chunk-total": "1", "x-file-size": String(body.byteLength), "x-restore-async": "true" });
+  const uploadId = headers["x-upload-id"];
+  const started = await doChunk(headers, body);
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+  const poll = (id: string | null) =>
+    inScope(() => setupChunk.GET(new NextRequest(`http://localhost:3000/api/setup/import-chunk?job=${job}`, {
+      method: "GET",
+      headers: id ? { "x-upload-id": id } : {},
+    })));
+  assert.equal((await poll("22222222-2222-4222-8222-999999999999")).status, 404);
+  assert.equal((await poll(null)).status, 400);
+  // A user appearing (what a finished restore does) must not hide the answer.
+  userCount = 1;
+  let answer: Response | null = null;
+  for (let i = 0; i < 200 && !answer; i++) {
+    const res = await poll(uploadId);
+    if (res.status !== 202) answer = res;
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(answer, "the job never finished");
+  assert.equal(answer.status, 400);
+  const json = (await answer.json()) as { complete?: boolean; error?: string };
+  assert.equal(json.complete, true);
+  assert.equal(typeof json.error, "string");
+  // The slot was released when the job ended.
+  userCount = 0;
+  const next = chunkHeaders();
+  assert.equal((await doChunk(next)).status, 200);
+  await inScope(() => setupChunk.DELETE(new NextRequest("http://localhost:3000/api/setup/import-chunk", {
+    method: "DELETE", headers: { "x-upload-id": next["x-upload-id"] },
+  })));
+});

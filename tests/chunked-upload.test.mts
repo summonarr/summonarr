@@ -851,3 +851,116 @@ test("chunkedUploadErrorMessage translates each code, and shows the server's own
     "Backup ist nicht eingerichtet.",
   );
 });
+
+// ── the restore as a background job ─────────────────────────────────────────
+
+// POSTs answer `post(n)`; GET polls answer `poll(n)` (a throw = no answer).
+function scriptRestoreJob(
+  post: (n: number) => MockResponse,
+  poll: (n: number) => MockResponse | "throw",
+): { calls: Array<{ method: string; url: string; headers: Record<string, string> }> } {
+  const calls: Array<{ method: string; url: string; headers: Record<string, string> }> = [];
+  let posts = 0;
+  let polls = 0;
+  fetchImpl = (input, init) => {
+    const method = init?.method ?? "GET";
+    const headers = { ...(init?.headers as Record<string, string> | undefined) };
+    calls.push({ method, url: String(input), headers });
+    if (method === "DELETE") return Promise.resolve(jsonResponse(200, {}) as unknown as Response);
+    if (method === "POST") return Promise.resolve(post(posts++) as unknown as Response);
+    const r = poll(polls++);
+    if (r === "throw") return Promise.reject(new TypeError("Failed to fetch"));
+    return Promise.resolve(r as unknown as Response);
+  };
+  return { calls };
+}
+
+const JOB = "0123456789abcdef0123456789abcdef";
+const noWait = async () => {};
+
+test("the final chunk asks for a background restore and the uploader polls the job to its answer", async () => {
+  const { calls } = scriptRestoreJob(
+    (n) => (n === 0 ? jsonResponse(200, { ok: true, complete: false }) : jsonResponse(202, { job: JOB, complete: false })),
+    (n) => (n < 3 ? jsonResponse(202, { job: JOB, running: true }) : jsonResponse(200, { ok: true, complete: true, summary: { total: 1 } })),
+  );
+  const outcome = await uploadInChunks({ file: new File(["01234567"], "d"), endpoint: "/api/x", chunkSize: 4, pollSleep: noWait });
+  assert.deepEqual(outcome, { kind: "complete", ok: true, data: { ok: true, complete: true, summary: { total: 1 } } });
+  const posts = calls.filter((c) => c.method === "POST");
+  assert.equal(posts[0].headers["X-Restore-Async"], undefined, "only the final chunk starts the restore");
+  assert.equal(posts[1].headers["X-Restore-Async"], "true");
+  const gets = calls.filter((c) => c.method === "GET");
+  assert.equal(gets.length, 4);
+  for (const g of gets) {
+    assert.equal(g.url, `/api/x?job=${JOB}`);
+    assert.equal(g.headers["X-Upload-Id"], posts[0].headers["X-Upload-Id"]);
+  }
+  assert.equal(calls.filter((c) => c.method === "DELETE").length, 0, "a finished restore is never cancelled");
+});
+
+test("a 401 poll after the restore started reads as signed out by the restore, never as a failure to cancel", async () => {
+  const { calls } = scriptRestoreJob(
+    () => jsonResponse(202, { job: JOB }),
+    (n) => (n === 0 ? jsonResponse(202, { job: JOB, running: true }) : jsonResponse(401, { error: "Unauthorized" })),
+  );
+  const outcome = await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait });
+  assert.deepEqual(outcome, { kind: "error", status: 401, code: "signedOut" });
+  assert.equal(calls.filter((c) => c.method === "DELETE").length, 0);
+});
+
+test("polls that time out while the restore holds the database are waited out, far past the usual failure limit", async () => {
+  scriptRestoreJob(
+    () => jsonResponse(202, { job: JOB }),
+    (n) => (n < 40 ? "throw" : jsonResponse(200, { ok: true, complete: true })),
+  );
+  const outcome = await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait });
+  assert.equal(outcome.kind, "complete");
+});
+
+test("a job the server forgot shows its message; a bare 500 is the import-failed code", async () => {
+  scriptRestoreJob(() => jsonResponse(202, { job: JOB }), () => jsonResponse(404, { error: "That restore is no longer tracked." }));
+  assert.deepEqual(await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait }), {
+    kind: "error", status: 404, code: "server", error: "That restore is no longer tracked.",
+  });
+  scriptRestoreJob(() => jsonResponse(202, { job: JOB }), () => ({ ...jsonResponse(500, {}), json: () => Promise.resolve(null) }));
+  assert.deepEqual(await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait }), {
+    kind: "error", status: 500, code: "importFailed",
+  });
+});
+
+test("aborting while the restore job runs stops waiting and reports cancelled", async () => {
+  const abort = new AbortController();
+  scriptRestoreJob(() => jsonResponse(202, { job: JOB }), (n) => {
+    if (n === 2) abort.abort();
+    return jsonResponse(202, { job: JOB, running: true });
+  });
+  const outcome = await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait, signal: abort.signal });
+  assert.deepEqual(outcome, { kind: "error", status: null, code: "cancelled" });
+});
+
+test("the new restore codes translate in every locale", () => {
+  const de = createTranslator("de", CATALOGS.de, CATALOGS.en);
+  const en = createTranslator("en", CATALOGS.en, CATALOGS.en);
+  for (const code of ["signedOut", "lostTrack", "importFailed"] as const) {
+    const outcome = { kind: "error" as const, status: 401, code };
+    const english = chunkedUploadErrorMessage(outcome, en);
+    assert.ok(!english.startsWith("shared."), `${code}: ${english}`);
+    assert.notEqual(chunkedUploadErrorMessage(outcome, de), english);
+  }
+});
+
+test("the uploader's background-restore header is the one the routes read", async () => {
+  const { RESTORE_ASYNC_HEADER } = await import("../src/lib/chunked-upload.ts");
+  const server = await import("../src/lib/import-session.ts");
+  assert.equal(RESTORE_ASYNC_HEADER.toLowerCase(), server.RESTORE_ASYNC_HEADER);
+  assert.equal(server.wantsRestoreJob(new Headers({ [RESTORE_ASYNC_HEADER]: "true" })), true);
+  assert.equal(server.wantsRestoreJob(new Headers()), false);
+});
+
+test("the session check's JSON 503 (and any gateway status) while the restore runs is waited out, not shown", async () => {
+  scriptRestoreJob(
+    () => jsonResponse(202, { job: JOB }),
+    (n) => (n < 3 ? jsonResponse(503, { error: "Session check unavailable" }) : n < 5 ? jsonResponse(504, {}) : jsonResponse(200, { ok: true, complete: true })),
+  );
+  const outcome = await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait });
+  assert.equal(outcome.kind, "complete");
+});

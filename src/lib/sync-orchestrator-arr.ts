@@ -97,12 +97,15 @@ type ArrServiceRefresh = {
   wanted: number;
   succeeded: boolean;
   syncedSlugs: Set<string>;
+  // Synced instances whose wanted read was PARTIAL this run (guardrail 14a): a
+  // title the arr holds may have no cache row, so absence there proves nothing.
+  partialSlugs: Set<string>;
   failedSlugs: string[];
   configuredSlugs: ReadonlySet<string> | undefined;
 };
 // A service that was not refreshed this run (disabled, or the run wound down):
 // nothing synced, nothing configured to hold on.
-const arrNotRefreshed = (): ArrServiceRefresh => ({ wanted: 0, succeeded: false, syncedSlugs: new Set(), failedSlugs: [], configuredSlugs: new Set() });
+const arrNotRefreshed = (): ArrServiceRefresh => ({ wanted: 0, succeeded: false, syncedSlugs: new Set(), partialSlugs: new Set(), failedSlugs: [], configuredSlugs: new Set() });
 
 // Every configured instance of the service (default first, plus the legacy 4K
 // and any named ones), bounded (guardrail 31). The default is authoritative: if
@@ -135,7 +138,7 @@ async function refreshArrService(service: "radarr" | "sonarr"): Promise<ArrServi
     // didn't blow up" for run reporting, and this set is what the revert and
     // re-push key on, so an empty cache from an unconfigured instance is never
     // read as authoritative absence (the mass AVAILABLE→APPROVED demotion case).
-    return { ...known, wanted: refresh.wanted, succeeded: true, syncedSlugs: new Set(refresh.syncedSlugs) };
+    return { ...known, wanted: refresh.wanted, succeeded: true, syncedSlugs: new Set(refresh.syncedSlugs), partialSlugs: new Set(refresh.partialSlugs) };
   } catch (err) {
     console.error(`[sync] ${label} wanted sync failed:`, err);
     return { ...arrNotRefreshed(), configuredSlugs: undefined };
@@ -161,6 +164,7 @@ export async function refreshArrCaches(flags: SyncFlags, windDownBefore: WindDow
     sonarrWanted: sonarr.wanted,
     sonarrSyncSucceeded: sonarr.succeeded,
     sonarrSyncedSlugs: sonarr.syncedSlugs,
+    sonarrPartialSlugs: sonarr.partialSlugs,
     sonarrConfiguredSlugs: sonarr.configuredSlugs,
     sonarrFailedSlugs: sonarr.failedSlugs,
   };
@@ -301,8 +305,13 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   const toRepush = candidates.filter(unknownToArr);
   // A mirror whose title is no longer greenlit AND that its instance doesn't
   // hold would otherwise sit APPROVED forever: never re-pushed, never made
-  // available. It goes back to the review queue.
-  await returnOrphanedMirrorsToPending(orphanedMirrors.filter(unknownToArr).map((r) => r.id));
+  // available. It goes back to the review queue. "Doesn't hold" is read only
+  // off a COMPLETE wanted read: on a Sonarr instance whose read was partial
+  // this run, a series it holds may have no row (guardrail 14a), so a TV
+  // mirror there waits for a run that accounted for every series.
+  const absenceProven = (r: { mediaType: string; arrInstance: string }) =>
+    r.mediaType !== "TV" || !arr.sonarrPartialSlugs.has(r.arrInstance);
+  await returnOrphanedMirrorsToPending(orphanedMirrors.filter((r) => unknownToArr(r) && absenceProven(r)).map((r) => r.id));
   const { winners, siblingIds } = repushWinners(toRepush);
 
   let repushed = 0;

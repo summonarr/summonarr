@@ -1856,6 +1856,45 @@ test("an item change under one key counts the previous item as ENDED (and the ne
   }
 });
 
+test("a previous item too short to record is NOT an end: an item change or a stall of it counts nothing ended and fires no history-updated", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    // A few seconds of play: recordCompletedSession drops it below MIN_PLAY_DURATION_S.
+    const short = { playtimeMs: 1_000n, progressMs: 5_000n };
+    seed(makeRow("rk-short", {
+      ...short, sourceItemId: "rk-short-prev", progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    seed(makeRow("jf-short", {
+      ...short, id: "jellyfin:jf-short", source: "jellyfin", sessionKey: "jf-short", sourceItemId: "jf-short-prev",
+      progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    const stallAge = PLEX_STALL_THRESHOLD_MS + 1_000;
+    seed(makeRow("stall-short", {
+      ...short, state: "playing", progressUpdatedAt: agoReal(stallAge), lastSeenAt: agoReal(5_000),
+    }));
+    plexSnapshot = [
+      plexSnap("rk-short", { viewOffset: 2_000, ratingKey: "rk-short-next" }),
+      plexSnap("stall-short", { viewOffset: 5_000 }),
+    ];
+    jfSnapshot = [jfSnap("jf-short", { itemId: "jf-short-next", positionTicks: 50_000_000 })];
+
+    const res = await POST(phReq({ headers: { ...AS_CRON_WRITES, "x-forwarded-for": "10.77.0.31" } }));
+    const body = await bodyOf(res);
+    await settle();
+    assert.equal(historyRows().length, 0, "nothing was long enough to record");
+    assert.deepEqual(body.plex, { started: 1, updated: 0, ended: 0 }, "the next item started; neither the short item nor the short ghost ended");
+    assert.deepEqual(body.jellyfin, { started: 1, updated: 0, ended: 0 });
+    assert.equal(activeStore.has("plex:stall-short"), false, "the short ghost's row is still removed");
+    assert.equal(isPlexSessionRecentlyFinalized("plex:stall-short"), true, "and still ledgered against re-create");
+    assert.ok(!events.includes("activity:history-updated"), `no refresh for a history row that doesn't exist: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
+});
+
 // ═══ Post-sync housekeeping failures degrade, never 500 ═════════════════════
 
 // ═══ Write outcomes: a write another tick won is counted nowhere ═══════════

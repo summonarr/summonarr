@@ -226,15 +226,16 @@ export async function createMediaRequest(
   if (profile.kind === "refused") return profile.refusal;
 
   // Per-media-type quota. QUOTA_UNLIMITED (and ADMIN) bypass; otherwise resolve
-  // the per-user override → global Settings window and pre-check before the
-  // (more expensive) Radarr/Sonarr and TMDB reads below. Re-checked inside the tx.
+  // the per-user override → global Settings window and pre-check it here, so a
+  // full window skips the Radarr/Sonarr profile read below. Re-checked inside the
+  // tx. The refusal itself waits for the availability check: a title the user
+  // can already watch is answered "already available" (no row either way), never
+  // a quota 429 — the watchlist auto-request reads the same answer.
   const quota = enforcedQuota(session.user.permissions, mediaType, userRecord, settings);
-  if (quota && (await quotaUsed(prisma, session.user.id, mediaType, quota)) >= quota.limit) {
-    return quotaRefusal(t, quota);
-  }
+  const overQuota = quota !== null && (await quotaUsed(prisma, session.user.id, mediaType, quota)) >= quota.limit;
 
   const chosenQualityProfileId = profile.kind === "verify" ? profile.qualityProfileId : undefined;
-  if (chosenQualityProfileId !== undefined) {
+  if (chosenQualityProfileId !== undefined && !overQuota) {
     const refusal = await verifyQualityProfile(service, instanceSlug, chosenQualityProfileId, t);
     if (refusal) return refusal;
   }
@@ -263,6 +264,8 @@ export async function createMediaRequest(
   const isAutoApprove = rating !== "unverified" &&
     autoApprovesOn(session.user.permissions, instance, grants, mediaType, opts.autoApprove === true);
   const availability = await availabilityFor(session, instance, tmdbId, mediaType, isAutoApprove);
+  if (availability.alreadyAvailable) return { ok: true, kind: "already-available", title: meta.title };
+  if (overQuota && quota) return quotaRefusal(t, quota);
 
   const baseData = { tmdbId, mediaType, arrInstance: instanceSlug, qualityProfileId: chosenQualityProfileId ?? null, title: meta.title, posterPath: meta.posterPath, releaseYear: meta.releaseYear, note: sanitizedNote ?? null, requestedBy: session.user.id } as const;
 
@@ -520,13 +523,15 @@ async function commitRequest(args: {
   const { alreadyAvailable, arrHasInstance } = args.availability;
   try {
     const result = await runWithSerializableRetry(() => prisma.$transaction(async (tx): Promise<CreateTxResult> => {
-      // Re-check quota inside the transaction to prevent races on concurrent
-      // requests. A full window throws, rolling the transaction back (guardrail 23).
-      if (quota) await assertQuotaInTx(tx, userId, mediaType, quota);
-
+      // Availability first: a title the user can already watch is answered as
+      // such whatever their quota (no row is created either way).
       if (alreadyAvailable) {
         return { kind: "available" };
       }
+
+      // Re-check quota inside the transaction to prevent races on concurrent
+      // requests. A full window throws, rolling the transaction back (guardrail 23).
+      if (quota) await assertQuotaInTx(tx, userId, mediaType, quota);
 
       // Clear the stale DECLINED row only now that a create is guaranteed to follow, in
       // the same tx — an abort past this point rolls the delete back with it.

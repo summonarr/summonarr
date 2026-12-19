@@ -3395,6 +3395,27 @@ test("POST (plex, TV): a sole moved copy onto a new row re-caches that show's ep
   assert.equal(episodeReads("/library/metadata/1001/allLeaves"), 1, "the one copy's episodes are the title's");
 });
 
+test("POST (plex, TV): a re-cache whose allLeaves walk comes back short (Plex mid-refresh) keeps the stored episodes — nothing deleted or written", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001" });
+  respond = (url) => {
+    if (url.pathname === "/library/metadata/1001/allLeaves") {
+      const start = url.searchParams.get("X-Plex-Container-Start");
+      return start === "0"
+        ? okJson({ MediaContainer: { totalSize: 10, Metadata: [{ ratingKey: "5001", parentIndex: 1, index: 1 }] } })
+        : okJson({ MediaContainer: { totalSize: 10, Metadata: [] } });
+    }
+    return plexRemapResponder(PLEX_DEFAULT, "1001", 222)(url);
+  };
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  await flush();
+  assert.ok(episodeReads("/library/metadata/1001/allLeaves") >= 1, "the re-cache read the show");
+  assert.equal(opsOf("tVEpisodeCache.deleteMany").filter((o) => (o.args as { where: { tmdbId: number } }).where.tmdbId === 222).length, 0, "a short listing never replaces the show's rows");
+  assert.equal(opsOf("tVEpisodeCache.createMany").length, 0);
+});
+
 test("POST (plex, TV): a target row that already holds another copy is NOT re-cached from the moved copy alone", async () => {
   const a = await admin();
   configureServers();
@@ -3522,6 +3543,19 @@ test("POST onlyKeys (plex): a NON-canonical copy moves without the row's file pa
   assert.deepEqual((opsOf("plexLibraryItem.updateMany")[0]?.args as { data: unknown }).data, { plexRatingKey: "1001", plexRatingKeys: ["1001"] });
 });
 
+test("POST onlyKeys (plex): the row's canonical copy named SECOND still carries the file path to the corrected row", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] });
+  removedRow = { plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] };
+  respond = plexCopiesResponder(PLEX_DEFAULT, ["1001", "1002"], 111, 222);
+
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, onlyKeys: ["1002", "1001"] }, a.header), undefined);
+  assert.equal(res.status, 200);
+  const up = opsOf("plexLibraryItem.upsert")[0].args as { create: { plexRatingKey: string; filePath: string | null } };
+  assert.deepEqual([up.create.plexRatingKey, up.create.filePath], ["1001", "/d/a.mkv"], "the path follows the canonical copy, not the request order");
+});
+
 test("POST onlyKeys (jellyfin): only the named copy is sent to Jellyfin; the correct copy stays on the old row", async () => {
   const a = await admin();
   configureServers();
@@ -3593,6 +3627,7 @@ test("POST (plex): an extra copy left UNMATCHED is reported as unmatched and lea
   const { warning } = await res.json() as { warning?: string };
   assert.ok(warning && /UNMATCHED/.test(warning), `expected the unmatched wording, got: ${warning}`);
   assert.ok(!/still report the old match/.test(warning!), "an unmatched copy is not 'still on the old match'");
+  assert.match(warning!, /\b1 other copy of this title .* is now UNMATCHED/, "one copy is worded in the singular");
   assert.equal(opsOf("plexLibraryItem.deleteMany").length, 1, "nothing that carries the old id is left on the old row");
   const up = opsOf("plexLibraryItem.upsert")[0].args as { create: { plexRatingKeys: string[] } };
   assert.deepEqual(up.create.plexRatingKeys, ["1001"], "the unmatched copy joins no title");

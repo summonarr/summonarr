@@ -50,6 +50,9 @@ function traktHeaders(apiKey: string): Record<string, string> {
   };
 }
 
+// A 429: Trakt's limit, already said once by tripQuotaLockout.
+class TraktRateLimitedError extends Error {}
+
 // One GET to Trakt with the configured client id: the ONE request path, so a 429
 // trips the lockout (honoring Retry-After) whoever made the call — the admin's
 // connection test included. A body that is not read is cancelled: an unread
@@ -72,7 +75,7 @@ async function traktGetJson(apiKey: string, path: string, params?: Record<string
     // short, so a fixed 1h lockout over-suspends a transient burst.
     const ra = Number(res.headers.get("retry-after"));
     tripQuotaLockout("HTTP 429", Number.isFinite(ra) && ra > 0 ? ra * 1000 : undefined);
-    throw new Error("Trakt rate limited");
+    throw new TraktRateLimitedError("Trakt rate limited");
   }
 
   if (!res.ok) {
@@ -109,15 +112,20 @@ function normalize(row: unknown, mediaType: "movie" | "tv"): TmdbMedia | null {
 // truncated list (or, if page 1 failed, one missing its head) for the full
 // 12h TTL, and the warm cron's cache-first read could never repair it
 // (mirrors the tmdb.ts list-helper all-fulfilled gate).
-async function fetchPages(apiKey: string, path: string, pages: number, limit: number): Promise<{ items: unknown[]; complete: boolean }> {
+// `rateLimited`: every page that did not answer was refused by Trakt's limit.
+async function fetchPages(
+  apiKey: string, path: string, pages: number, limit: number,
+): Promise<{ items: unknown[]; complete: boolean; rateLimited: boolean }> {
   const results = await Promise.allSettled(
     Array.from({ length: pages }, (_, i) =>
       traktGetJson(apiKey, path, { page: String(i + 1), limit: String(limit) }),
     ),
   );
+  const missed = results.filter((r) => !(r.status === "fulfilled" && Array.isArray(r.value)));
   return {
     items: results.flatMap((r) => (r.status === "fulfilled" && Array.isArray(r.value) ? r.value : [])),
-    complete: results.every((r) => r.status === "fulfilled" && Array.isArray(r.value)),
+    complete: missed.length === 0,
+    rateLimited: missed.length > 0 && missed.every((r) => r.status === "rejected" && r.reason instanceof TraktRateLimitedError),
   };
 }
 
@@ -140,10 +148,13 @@ function traktPopularKey(mediaType: "movie" | "tv", pages: number = DEFAULT_POPU
 // A popular list and whether it is the whole answer: false when Trakt was
 // locked out, a page failed or the fan-out threw, so a caller can tell an
 // outage from a list that is simply short. An unconfigured client id is an
-// answer (complete, empty): there is nothing to fetch.
+// answer (complete, empty): there is nothing to fetch. `skipped: "paused"` marks
+// an incomplete list that Trakt's own rate limit stopped (the lockout, already
+// said once when it tripped — guardrail 7b), as opposed to a real failure.
 export interface TraktPopularList {
   items: TmdbMedia[];
   complete: boolean;
+  skipped?: "paused";
 }
 
 // The whole cache-check-then-fan-out body is wrapped in coalesce() keyed on the
@@ -156,19 +167,20 @@ function getTraktPopular(mediaType: "movie" | "tv", pages: number): Promise<Trak
   const cached = await getCache<TmdbMedia[]>(key);
   if (cached?.length) return { items: cached, complete: true };
   // While locked out, nothing is asked — not even the client id from the DB.
-  if (isTraktQuotaLocked()) return { items: [], complete: false };
+  if (isTraktQuotaLocked()) return { items: [], complete: false, skipped: "paused" };
 
   const apiKey = await getApiKey();
   if (!apiKey) return { items: [], complete: true };
 
   try {
     // The key read once here serves every page.
-    const { items, complete } = await fetchPages(apiKey, POPULAR[mediaType].path, pages, 100);
+    const { items, complete, rateLimited } = await fetchPages(apiKey, POPULAR[mediaType].path, pages, 100);
     const seen = new Set<number>();
     const result = items
       .map((m) => normalize(m, mediaType))
       .filter((m): m is TmdbMedia => m !== null && !seen.has(m.id) && (seen.add(m.id), true));
     if (complete && result.length > 0) await setCache(key, result, TTL.DISCOVER);
+    if (!complete && rateLimited) return { items: result, complete, skipped: "paused" };
     return { items: result, complete };
   } catch (err) {
     console.error(`[trakt] Failed to fetch ${POPULAR[mediaType].label}:`, err);

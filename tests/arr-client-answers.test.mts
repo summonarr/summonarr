@@ -224,6 +224,7 @@ test("partial: the cache refresh writes what resolved and keeps the rows it can'
   assert.equal(refresh.outcome, "written", "a partial result is written, not skipped");
   if (refresh.outcome !== "written") return;
   assert.deepEqual(refresh.syncedSlugs, [""]);
+  assert.deepEqual(refresh.partialSlugs, [""], "the run reports which instances read partially (the orphaned-mirror return waits on them)");
   assert.deepEqual(tables.sonarrAvailableItem.map((r) => r.tmdbId).sort(), [100, 300], "100 completed; 300 kept");
   assert.deepEqual(tables.sonarrWantedItem.map((r) => r.tmdbId), [200], "the unresolvable series' row is kept, not evicted");
   assert.equal(refresh.wanted, 1);
@@ -235,6 +236,7 @@ test("a complete result still replaces the cache wholesale — a series gone fro
   route = (c) => (c.url.pathname === "/api/v3/series" ? json([complete(10, 100)]) : json({}, 500));
   const refresh = await refreshArrCache("sonarr");
   assert.equal(refresh.outcome, "written");
+  if (refresh.outcome === "written") assert.deepEqual(refresh.partialSlugs, []);
   assert.deepEqual(tables.sonarrWantedItem, []);
   assert.deepEqual(tables.sonarrAvailableItem.map((r) => r.tmdbId), [100]);
 });

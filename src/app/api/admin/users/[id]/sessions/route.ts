@@ -1,4 +1,5 @@
 import { ADMIN_SESSION_LIST_CAP } from "@/lib/api-body-limits";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { NextResponse } from "next/server";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission } from "@/lib/api-auth";
@@ -86,6 +87,10 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
   session
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-sessions-revoke:${session.user.id}`, REVOKES_PER_MIN, 60_000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));

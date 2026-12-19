@@ -65,6 +65,9 @@
   "shared.upload.nonJson": "El servidor envió una respuesta inesperada. Probablemente la solicitud se redirigió, por ejemplo a la página de inicio de sesión.",
   "shared.upload.noCompletion": "La subida terminó, pero el servidor no confirmó la restauración.",
   "shared.upload.empty": "El archivo de copia de seguridad está vacío.",
+  "shared.upload.signedOut": "La restauración terminó y cerró la sesión de todos, incluida la tuya. Vuelve a iniciar sesión para ver los datos restaurados.",
+  "shared.upload.lostTrack": "El servidor dejó de responder durante la restauración. Puede que aún termine: espera unos minutos, recarga la página y compruébalo antes de volver a intentarlo.",
+  "shared.upload.importFailed": "La restauración falló en el servidor. Consulta los registros del servidor para ver los detalles.",
   "shared.upload.network": "La subida falló. Comprueba tu conexión e inténtalo de nuevo.",
   "shared.upload.cancelled": "Subida cancelada."
 }

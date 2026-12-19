@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { withPermission } from "@/lib/api-auth";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { tooManyRequests } from "@/lib/http";
@@ -23,6 +24,10 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (
   session,
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-reactivate:${session.user.id}`, 10, 60 * 1000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));

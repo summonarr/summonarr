@@ -10,6 +10,15 @@ import { notifyUserRequestCommentEmail, notifyAdminsRequestCommentEmail } from "
 import { translatorForUser } from "./i18n/server-locale";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, settleOutbox } from "./outbox";
 
+export interface AnnounceOptions {
+  /**
+   * Resolve only once every channel has returned (and the row is settled). For
+   * the outbox drain, which bounds how many announcements send at once; the
+   * live path leaves it off so the request that wrote the comment never waits.
+   */
+  awaitChannels?: boolean;
+}
+
 export interface RequestCommentAnnouncement {
   request: {
     id: string;
@@ -72,7 +81,7 @@ function logFailure(channel: string) {
 // The channels still go out without being waited on; once all of them have
 // returned the outbox row is deleted. A failed recipient read settles nothing,
 // so the drain announces it again; a disabled recipient is settled (dropped).
-export async function announceRequestComment(a: RequestCommentAnnouncement): Promise<void> {
+export async function announceRequestComment(a: RequestCommentAnnouncement, opts: AnnounceOptions = {}): Promise<void> {
   const sends: Array<Promise<unknown>> = [];
   let owed = false;
   try {
@@ -81,9 +90,12 @@ export async function announceRequestComment(a: RequestCommentAnnouncement): Pro
     owed = true;
     console.error("[request-comments] announce failed:", err instanceof Error ? err.message : err);
   }
+  if (opts.awaitChannels) await Promise.allSettled(sends);
   if (a.commentId && !owed) {
     const id = a.commentId;
-    void Promise.allSettled(sends).then(() => settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]));
+    const settle = () => settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]);
+    if (opts.awaitChannels) await settle();
+    else void Promise.allSettled(sends).then(settle);
   }
 }
 
@@ -130,7 +142,9 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
       const who = requester.row;
       const author = requesterFacingAuthor(a.authorDisplayName, who);
 
-      sends.push(notifyUserRequestComment(request.requestedBy, request.title, author, text, media).catch(logFailure("requester discord")));
+      // Discord labels the author itself, in the language its embed is written in
+      // (the instance default in the shared channel), so it gets the display name.
+      sends.push(notifyUserRequestComment(request.requestedBy, request.title, a.authorDisplayName, text, media).catch(logFailure("requester discord")));
       sends.push(notifyUserRequestCommentPush({
         userId: request.requestedBy, title: request.title, tmdbId: request.tmdbId, mediaType: request.mediaType, body: text, requestId: request.id,
       }).catch(logFailure("requester push")));

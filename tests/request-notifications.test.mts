@@ -121,7 +121,7 @@ const {
   notifyRequestStatusChange,
 } = await import("../src/lib/request-notifications.ts");
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
-const { drainOutbox } = await import("../src/lib/outbox-drain.ts");
+const { drainOutbox, ANNOUNCEMENT_DRAIN_CONCURRENCY } = await import("../src/lib/outbox-drain.ts");
 const { notifyRequestStatusChanges, deliverAvailableChannel, deliverDecisionChannel } = await import("../src/lib/request-notifications.ts");
 const { AVAILABLE_CHANNELS, OUTBOX_MAX_ATTEMPTS, OUTBOX_LOCK_HEARTBEAT_MS, OUTBOX_LOCK_MINUTES } = await import("../src/lib/outbox.ts");
 
@@ -234,10 +234,21 @@ const createManyCalls: Array<{ data: Array<Record<string, unknown>>; skipDuplica
 let createManyImpl: (args: { data: Array<Record<string, unknown>> }) => Promise<unknown> = async (args) => ({
   count: args.data.length,
 });
+// A test that measures how many inbox writes run at once slows each one down.
+let notifCreateDelayMs = 0;
+let notifInFlight = 0;
+let notifMaxInFlight = 0;
 shadowPrismaModel(prisma, "notification", {
   create: async (args: { data: Record<string, unknown> }) => {
-    notifCreates.push(args);
-    return args.data;
+    notifInFlight++;
+    notifMaxInFlight = Math.max(notifMaxInFlight, notifInFlight);
+    try {
+      if (notifCreateDelayMs > 0) await new Promise((r) => setTimeout(r, notifCreateDelayMs));
+      notifCreates.push(args);
+      return args.data;
+    } finally {
+      notifInFlight--;
+    }
   },
   createMany: async (args: { data: Array<Record<string, unknown>>; skipDuplicates?: boolean }) => {
     createManyCalls.push(args);
@@ -267,11 +278,14 @@ shadowPrismaModel(prisma, "outbox", {
 // The drain re-reads each owed request's status. null: every request exists
 // and is AVAILABLE (the state a "now available" claim leaves it in).
 let requestStatus: Record<string, string> | null = null;
+// approvedAt / availableAt per request id (absent ⇒ null).
+let requestDates: Record<string, { approvedAt?: Date; availableAt?: Date }> = {};
 shadowPrismaModel(prisma, "mediaRequest", {
   findMany: async (args: { where: { id: { in: string[] } } }) =>
     args.where.id.in.flatMap((id) => {
       const status = requestStatus === null ? "AVAILABLE" : requestStatus[id];
-      return status ? [{ id, status }] : [];
+      const dates = requestDates[id] ?? {};
+      return status ? [{ id, status, approvedAt: dates.approvedAt ?? null, availableAt: dates.availableAt ?? null }] : [];
     }),
 });
 const settledKeys = () => outboxDeletes.flatMap((d) => d.where.dedupeKey?.in ?? []).sort();
@@ -392,6 +406,10 @@ beforeEach(() => {
   agentPosts.length = 0;
   invalidateAgentCache(); // notify-agents caches the agent list for 30s
   requestStatus = null;
+  requestDates = {};
+  notifCreateDelayMs = 0;
+  notifInFlight = 0;
+  notifMaxInFlight = 0;
 });
 
 // ── notifyAvailablePerServer: per-server split ──────────────────────────────
@@ -1151,8 +1169,10 @@ test("outbox drain: an 'approved' notice is sent only while the request is still
 
 test("outbox drain: an 'approved' notice still goes out once the request has moved on to AVAILABLE; a declined one does not follow a reopen", async () => {
   requestStatus = { fast: "AVAILABLE", reopened: "PENDING" };
+  const queuedAt = new Date("2026-12-01T10:00:00.000Z");
+  requestDates = { fast: { approvedAt: queuedAt, availableAt: new Date(queuedAt.getTime() + 20_000) } };
   claimImpl = async () => [
-    owed("fast", "inbox", { kind: "request.approved" }),
+    owed("fast", "inbox", { kind: "request.approved", createdAt: queuedAt }),
     owed("reopened", "inbox", { kind: "request.declined" }),
   ] as never;
 
@@ -1162,6 +1182,52 @@ test("outbox drain: an 'approved' notice still goes out once the request has mov
   assert.deepEqual(res, { delivered: 1, dropped: 1 });
   assert.deepEqual(droppedIds(), ["ob-reopened-inbox"]);
   assert.deepEqual(createManyCalls[0].data.map((d) => [d.userId, d.type]), [["user-fast", "REQUEST_APPROVED"]]);
+});
+
+test("outbox drain: an 'approved' notice whose request went AVAILABLE only after the claimer's window (a rolled-back approval the sync later marked) is dropped", async () => {
+  const queuedAt = new Date("2026-12-01T10:00:00.000Z");
+  requestStatus = { late: "AVAILABLE", undated: "AVAILABLE", noApproval: "AVAILABLE" };
+  requestDates = {
+    // Rolled back to PENDING (approvedAt kept), then marked by a library sync hours later.
+    late: { approvedAt: queuedAt, availableAt: new Date(queuedAt.getTime() + 3 * 3_600_000) },
+    undated: { approvedAt: queuedAt },
+    noApproval: { availableAt: new Date(queuedAt.getTime() + 1_000) },
+  };
+  claimImpl = async () => [
+    owed("late", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+    owed("undated", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+    owed("noApproval", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+  ] as never;
+
+  const res = await drainOutbox("test");
+  await quiesce();
+
+  assert.deepEqual(res, { delivered: 0, dropped: 3 });
+  assert.deepEqual(droppedIds(), ["ob-late-inbox", "ob-noApproval-inbox", "ob-undated-inbox"]);
+  assert.equal(createManyCalls.length, 0);
+});
+
+test("outbox drain: redelivered comment announcements send a few at a time, and the pass returns only once their channels have", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `c${i}`);
+  shadowPrismaModel(prisma, "requestComment", { findMany: async () => ids.map((id) => ({ id })) });
+  notifCreateDelayMs = 15;
+  claimImpl = async () => ids.map((id) => ({
+    id: `ob-${id}`, kind: "request.comment", channel: "all", dedupeKey: `request.comment:${id}:all`, userId: "author-1",
+    payload: {
+      commentId: id,
+      request: { id: `r-${id}`, title: "T", mediaType: "MOVIE", tmdbId: 1, posterPath: null, requestedBy: "owner-1", arrInstance: "" },
+      authorId: "author-1", authorName: "A", authorDisplayName: null, text: "hi", authorIsManager: true,
+    },
+    attempts: 1, expired: false,
+  })) as never;
+
+  const res = await drainOutbox("test");
+
+  assert.equal(res.delivered, ids.length);
+  assert.equal(notifCreates.length, ids.length, "every announcement's inbox write finished before the pass returned");
+  assert.deepEqual(settledKeys(), ids.map((id) => `request.comment:${id}:all`).sort(), "and every row was settled");
+  assert.ok(notifMaxInFlight <= ANNOUNCEMENT_DRAIN_CONCURRENCY, `at most ${ANNOUNCEMENT_DRAIN_CONCURRENCY} at once, saw ${notifMaxInFlight}`);
+  await quiesce();
 });
 
 test("outbox drain: a 'now available' notice for a deleted request, or one no longer AVAILABLE, is dropped unsent", async () => {

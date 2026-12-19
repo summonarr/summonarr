@@ -15,6 +15,9 @@ import path from "node:path";
 import { MAX_CIPHERTEXT_BYTES } from "@/lib/backup-import";
 import { markScratchDirLive, releaseScratchDir, restoreScratchDir } from "@/lib/restore-scratch";
 import { processSingleton } from "@/lib/process-singleton";
+import { NextResponse } from "next/server";
+import { answerOf, jobResponse, startArrJob } from "@/lib/release-search-jobs";
+import type { Translator } from "@/lib/i18n/translate";
 
 // IDLE window: bumped to now+TTL on every chunk (appendChunkUnsafe), so this is the
 // allowed gap BETWEEN chunks, not the total upload time. Kept tight so an attacker
@@ -336,4 +339,70 @@ export async function cancelSession(uploadId: string): Promise<void> {
   const s = state.active;
   if (!s || s.uploadId !== uploadId || s.importing) return;
   await dropSession(s);
+}
+
+// ── The restore as a background job (the guardrail-37a pattern) ─────────────
+//
+// The final chunk's request used to carry the whole TRUNCATE+INSERT. A reverse
+// proxy holds one request for ~60 s (nginx, NPM) to ~100 s (Cloudflare), so the
+// page reported "Part N of N failed" while the restore went on to commit and
+// sign everyone out. A final chunk sent with `X-Restore-Async: true` (the web
+// uploader, chunked-upload.ts) is answered 202 { job } at once; the restore runs
+// in this process and the uploader polls GET ?job= for its own answer —
+// exactly the status and body the synchronous route sends. Without the header
+// the route still answers synchronously.
+//
+// The job's owner is the upload id: a random UUID only the uploader holds, sent
+// as a header on every poll. The admin poll is also behind withAdmin — a
+// committed restore deletes every session, so the admin's poll then answers
+// 401 and the uploader reads that as "restored, sign in again". The setup poll
+// has no session to check, and can't re-run the first-run gate (a restore
+// closes setup); the 128-bit job id plus the upload id is the capability.
+//
+// The import slot stays held until the job ends: the route's own run clears
+// it in its finally, and a cancel never touches an importing session.
+
+export const RESTORE_ASYNC_HEADER = "x-restore-async";
+
+export type RestoreRoute = "admin" | "setup";
+
+/** Whether the final chunk asks for a background restore. */
+export function wantsRestoreJob(headers: Headers): boolean {
+  return headers.get(RESTORE_ASYNC_HEADER) === "true";
+}
+
+const restoreJobOwner = (route: RestoreRoute, uploadId: string) => `restore-${route}:${uploadId}`;
+
+/**
+ * Start `run` (the route's synchronous restore, slot release included) as a
+ * background job and answer 202 { job }. A run that throws is logged and
+ * answers a bare 500, as the synchronous route's unhandled throw would.
+ */
+export function startRestoreJob(route: RestoreRoute, uploadId: string, run: () => Promise<NextResponse>): NextResponse {
+  const { jobId } = startArrJob(restoreJobOwner(route, uploadId), "backup-restore", async () => {
+    try {
+      return await answerOf(await run());
+    } catch (err) {
+      console.error(`[backup/${route}] background restore failed:`, err);
+      return { status: 500, body: null };
+    }
+  });
+  return NextResponse.json({ job: jobId, complete: false }, { status: 202 });
+}
+
+/**
+ * The poll: 202 while the restore runs, then its own answer; 404 with
+ * `goneKey`'s message once the job is unknown (a restart, an expired answer,
+ * or another upload's id); 400 without a job id or upload id.
+ */
+export function restoreJobResponse(
+  route: RestoreRoute,
+  req: Request,
+  t: Translator,
+  keys: { missingUploadId: string; gone: string },
+): NextResponse {
+  const uploadId = req.headers.get("x-upload-id") ?? "";
+  const jobId = new URL(req.url).searchParams.get("job") ?? "";
+  if (!uploadId || !jobId) return NextResponse.json({ error: t(keys.missingUploadId) }, { status: 400 });
+  return jobResponse(restoreJobOwner(route, uploadId), jobId, t, keys.gone);
 }

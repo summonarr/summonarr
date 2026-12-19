@@ -138,3 +138,22 @@ test("the group's pending ids are used only while the aimed request is the PENDI
   assert.doesNotMatch(actions, /groupPendingIds(\?)?\.length/, "no second rule for what a group is");
   assert.match(src("admin-request-list.tsx"), /groupPendingIds=\{target\.status === "PENDING" && pendingIds\.length > 1 \? pendingIds : undefined\}/);
 });
+
+test("Sync now runs as a background job: a skip, no answer or a gateway 502 is never a failed sync", async () => {
+  const { syncJobNote } = await import("../src/components/admin/sync-summary.ts");
+  assert.deepEqual(syncJobNote({ status: 200, data: { skipped: true, reason: "sync already running" } }, t),
+    { text: t("adminQueue.sync.alreadyRunning"), isError: false, refresh: false });
+  assert.deepEqual(syncJobNote({ status: 0, data: null }, t), { text: t("adminQueue.sync.noAnswer"), isError: false, refresh: false });
+  assert.deepEqual(syncJobNote({ status: 502, data: null }, t), { text: t("adminQueue.sync.noAnswer"), isError: false, refresh: false });
+  assert.deepEqual(syncJobNote({ status: 200, data: { plexMarked: 2, jellyfinMarked: 1 } }, t),
+    { text: "Plex 2 · Jellyfin 1", isError: false, refresh: true });
+  assert.deepEqual(syncJobNote({ status: 500, data: { error: "boom" } }, t), { text: "boom", isError: true, refresh: false });
+  assert.equal(syncJobNote({ status: 500, data: null }, t).isError, true, "a thrown job's null 500 is the run's own failure");
+  assert.equal(syncJobNote({ status: 200, data: "nope" }, t).isError, true);
+
+  const src = readFileSync(new URL("../src/components/admin/request-sync-buttons.tsx", import.meta.url), "utf8");
+  const button = src.slice(src.indexOf("export function SyncButton"), src.indexOf("export function SyncRolesButton"));
+  assert.match(button, /runReplaceFileJob\(fetch, withBasePath\("\/api\/sync"\), \{\}, \{/);
+  assert.match(button, /isAlive: \(\) => !signal\.aborted,/);
+  assert.doesNotMatch(button, /fetchJson\(withBasePath\("\/api\/sync"\)/, "the button holds one request open past a proxy's limit again");
+});

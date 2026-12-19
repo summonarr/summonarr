@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { withAdmin } from "@/lib/api-auth";
-import { prisma } from "@/lib/prisma";
-import { arrErrorMessage, arrFetch } from "@/lib/arr";
+import { arrErrorMessage, arrFetch, type ArrCfg } from "@/lib/arr";
+import { ArrInstanceError, configuredArrCfg } from "@/lib/arr-admin";
 import { trimServerBase } from "@/lib/server-url";
-import { arrSettingKey, isValidInstanceSlug } from "@/lib/arr-instances";
+import { isValidInstanceSlug } from "@/lib/arr-instances";
 import { projectChoices, projectRootFolderChoices } from "@/lib/arr-title";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 
@@ -63,16 +63,18 @@ export const GET = withAdmin(async (req, _ctx, _session) => {
     return NextResponse.json({ error: t("apiAdmin.common.invalidInstanceLower") }, { status: 400 });
   }
 
-  const urlKey = arrSettingKey(service, instance, "Url");
-  const keyKey = arrSettingKey(service, instance, "ApiKey");
-  const rows = await prisma.setting.findMany({ where: { key: { in: [urlKey, keyKey] } } });
-  const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-
-  if (!map[urlKey] || !map[keyKey]) {
+  // Guardrail 32: a slug is turned into Setting reads only when the registry
+  // lists it — a de-registered instance's keys can outlive it. An unlisted or
+  // half-configured instance is "not configured", with no upstream call.
+  let stored: ArrCfg;
+  try {
+    stored = await configuredArrCfg(service, instance);
+  } catch (err) {
+    if (!(err instanceof ArrInstanceError)) throw err;
     return NextResponse.json({ error: t("apiAdmin.settings.arrNotConfigured", { service }) }, { status: 422 });
   }
 
-  const cfg = { url: trimServerBase(map[urlKey]), apiKey: map[keyKey] };
+  const cfg = { url: trimServerBase(stored.url), apiKey: stored.apiKey };
 
   try {
     const [rawRootFolders, rawProfiles, sonarrMajor] = await Promise.all([

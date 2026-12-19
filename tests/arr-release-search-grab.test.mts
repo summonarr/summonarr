@@ -124,6 +124,14 @@ shadowPrismaModel(prisma, "setting", {
   },
 });
 shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => [] });
+// The TMDB→TVDB cross-reference cache: never a real DB read (and no TMDB token
+// is set, so the cross-reference has nothing to offer).
+shadowPrismaModel(prisma, "tmdbCache", {
+  findUnique: async () => null,
+  findMany: async () => [],
+  upsert: async () => ({}),
+  deleteMany: async () => ({ count: 0 }),
+});
 shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => [] });
 
 type IssueRow = { id: string; status: string; reportedBy: string; title: string; mediaType: "MOVIE" | "TV"; tmdbId: number; tvdbId: number | null; scope: string; seasonNumber: number | null; episodeNumber: number | null };
@@ -533,4 +541,36 @@ test("a request Pick release handle is redeemable only by the user it was issued
   const mine = await call(requestReleases.POST, owner, "/requests/r1/releases", "r1", { method: "POST", body: { release: handle } });
   assert.equal(mine.status, 200);
   assert.equal(moviePosts().length, 1);
+});
+
+// A TV title with no stored tvdbId resolves it through Sonarr first. A Sonarr
+// that cannot answer says nothing about the series: it is the arr-failure 502,
+// never the 422 "no TVDB id" a real miss gets.
+const sonarrDown: Responder = (c) => (c.origin === SONARR ? json({ message: "upstream down" }, 503) : undefined);
+
+test("request Pick release: a Sonarr failure while resolving the tvdbId is the arr-failure 502, not 'unresolved'", async () => {
+  delete process.env.TMDB_READ_TOKEN;
+  requests = [{ id: "r-tv", mediaType: "TV", tmdbId: 1399, tvdbId: null, status: "APPROVED", arrInstance: "" }];
+  responder = sonarrDown;
+  const token = await mintSession();
+  const res = await call(requestReleases.GET, token, "/requests/r-tv/releases?season=1", "r-tv");
+  assert.equal(res.status, 502);
+
+  // A Sonarr that ANSWERS with no matching series is still the 422.
+  responder = (c) => (c.origin === SONARR && c.path === "/api/v3/series/lookup" ? json([]) : undefined);
+  const miss = await call(requestReleases.GET, token, "/requests/r-tv/releases?season=1", "r-tv");
+  assert.equal(miss.status, 422);
+});
+
+test("issue Replace list: a Sonarr failure while resolving the tvdbId is the arr-failure 502, not 'unresolved'", async () => {
+  delete process.env.TMDB_READ_TOKEN;
+  issueRow = movieIssue({ id: "issue-tv", title: "Game of Thrones", mediaType: "TV", tmdbId: 1399, tvdbId: null, scope: "SEASON", seasonNumber: 1 });
+  responder = sonarrDown;
+  const token = await mintSession();
+  const res = await call(issueReleases.GET, token, "/issues/issue-tv/releases", "issue-tv");
+  assert.equal(res.status, 502);
+
+  responder = (c) => (c.origin === SONARR && c.path === "/api/v3/series/lookup" ? json([]) : undefined);
+  const miss = await call(issueReleases.GET, token, "/issues/issue-tv/releases", "issue-tv");
+  assert.equal(miss.status, 422);
 });

@@ -264,11 +264,13 @@ async function deleteFinalizedSession(session: ActiveSession): Promise<void> {
 // Finalize a completed ActiveSession into a PlayHistory row (with full playback
 // metrics) and remove the ActiveSession. Idempotent across the concurrent
 // finalize paths (SSE stop, poller stall, cleanup) via the createMany dedupe and
-// lastSeenAt CAS. Short watches are dropped without a history row.
+// lastSeenAt CAS. Short watches are dropped without a history row. Resolves
+// true when the play is in PlayHistory (written now, or folded into the row a
+// concurrent finalize wrote), false when it was too short to record.
 export async function recordCompletedSession(
   session: ActiveSession,
   opts: { skipSSE?: boolean; stoppedAt?: Date } = {},
-): Promise<void> {
+): Promise<boolean> {
   // Take `now` once so every downstream timestamp/elapsed calc agrees on the same reference.
   const now = new Date();
   // No explicit stop time is the absence/stale rule: the stop happened right
@@ -280,7 +282,7 @@ export async function recordCompletedSession(
   // The short-circuit uses the same lastSeenAt CAS as the delete after a write.
   if (play.playDurationS < MIN_PLAY_DURATION_S) {
     await deleteFinalizedSession(session);
-    return;
+    return false;
   }
 
   const verdict = judgePlay(session, play, await getWatchedThreshold());
@@ -325,6 +327,7 @@ export async function recordCompletedSession(
       console.warn("[play-history] sessions snapshot after a finalize failed:", err);
     });
   }
+  return true;
 }
 
 // The PlayHistory row for a finalized session: its own columns copied through,

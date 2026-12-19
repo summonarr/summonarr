@@ -15,6 +15,7 @@ import { BATCH_TX_TIMEOUT, batchCreateMany } from "./batch-write";
 import { FOR_YOU_COWATCH_FEATURE_KEY, isFeatureEnabled } from "./features";
 import {
   UNRESOLVED_HOLD_MS,
+  defersFirstRead,
   foldJellyfinPlayed,
   foldPlexHistory,
   groupPlexHistoryByAccount,
@@ -121,7 +122,16 @@ interface IdentityRow {
   isServerAdmin: boolean;
   userId: string | null;
   manualUserLink: boolean;
-  watchCursor: { readTo: Date | null } | null;
+  // importedAt, while readTo is null, is when a deferred first read was first
+  // put off (see foldHeld); otherwise it is just when the cursor last moved.
+  watchCursor: { readTo: Date | null; importedAt: Date | null } | null;
+}
+
+// When this identity's first read was first deferred, or null when it never
+// was (no cursor row, or one that already holds a read point).
+function deferredSinceOf(identity: IdentityRow): Date | null {
+  const c = identity.watchCursor;
+  return c !== null && c.readTo === null ? c.importedAt : null;
 }
 
 // The same rule, for one row already read (identityScope's two branches).
@@ -135,7 +145,7 @@ const IDENTITY_SELECT = {
   isServerAdmin: true,
   userId: true,
   manualUserLink: true,
-  watchCursor: { select: { readTo: true } },
+  watchCursor: { select: { readTo: true, importedAt: true } },
 } as const;
 
 interface ResolvedTitle extends WatchTitle {
@@ -176,6 +186,11 @@ interface IdentityCommit {
   // The full favorite set read this run; null when favorites weren't read.
   favorites: ReadonlySet<string> | null;
   names: ReadonlyMap<string, string>;
+  // A deferred first read (readTo stays null): when it was first put off, kept
+  // as the cursor's importedAt so the deferral is bounded. `markDeferral` says
+  // the stamp is not stored yet, so the commit must write it.
+  deferredSince?: Date | null;
+  markDeferral?: boolean;
 }
 
 // Write one identity's merged rows and its read point together, so a failure
@@ -188,14 +203,19 @@ interface IdentityCommit {
 // then on the cursor row is locked to this transaction, and the stored rows,
 // read after it, are the ones the merge adds to.
 async function commitIdentity(c: IdentityCommit): Promise<CommitOutcome> {
-  // Nothing to write: no plays, no favorites read and the read point unmoved.
-  // Skipped so an idle identity doesn't lock the registry row for nothing
-  // (the cursor's importedAt is not read anywhere).
-  if (c.deltas.size === 0 && c.favorites === null && c.fromReadTo?.getTime() === c.readTo?.getTime()) return "committed";
+  // Nothing to write: no plays, no favorites read, the read point unmoved and
+  // no deferral to stamp. Skipped so an idle identity doesn't lock the registry
+  // row for nothing.
+  if (
+    c.deltas.size === 0 &&
+    c.favorites === null &&
+    c.fromReadTo?.getTime() === c.readTo?.getTime() &&
+    c.markDeferral !== true
+  ) return "committed";
   return prisma.$transaction(
     async (tx): Promise<CommitOutcome> => {
       if (!(await stillRegisteredInTx(tx, c.source, c.slug))) return "removed";
-      if (!(await swapReadPointInTx(tx, c.identityId, c.fromReadTo, c.readTo))) return "stale";
+      if (!(await swapReadPointInTx(tx, c.identityId, c.fromReadTo, c.readTo, c.deferredSince ?? null))) return "stale";
       if (c.deltas.size > 0 || c.favorites !== null) {
         const existing: WatchedTitleRow[] = await tx.serverWatchedTitle.findMany({
           where: { mediaServerUserId: c.identityId },
@@ -210,8 +230,16 @@ async function commitIdentity(c: IdentityCommit): Promise<CommitOutcome> {
   );
 }
 
-async function swapReadPointInTx(tx: PrismaTxClient, identityId: string, fromReadTo: Date | null, readTo: Date | null): Promise<boolean> {
-  const importedAt = new Date();
+async function swapReadPointInTx(
+  tx: PrismaTxClient,
+  identityId: string,
+  fromReadTo: Date | null,
+  readTo: Date | null,
+  deferredSince: Date | null,
+): Promise<boolean> {
+  // A deferred first read keeps the time it was FIRST put off, so every later
+  // deferral of it counts against the same bound (defersFirstRead).
+  const importedAt = readTo === null && deferredSince !== null ? deferredSince : new Date();
   const swapped = (await tx.serverWatchCursor.updateMany({
     where: { mediaServerUserId: identityId, readTo: fromReadTo },
     data: { readTo, importedAt },
@@ -280,23 +308,28 @@ async function writeRowChangesInTx(
 //
 // Except when a held Jellyfin item the library can't name yet has earlier
 // plays: only a first read can count them, so the read stays a first read —
-// no plays counted and no read point stored — until the item resolves or its
-// hold lapses (UNRESOLVED_HOLD_MS bounds the wait). Nothing is counted twice:
-// the whole read is simply taken again next run.
+// no plays counted and no read point stored — until the item resolves. That
+// deferral is bounded by the identity, not the item (defersFirstRead): an
+// item in a library Summonarr doesn't sync never resolves, and a household
+// that keeps rewatching such items would otherwise re-arm the hold every run
+// and never get its first import. Past the bound the held read commits and
+// those earlier plays are given up. Nothing is counted twice either way: a
+// deferred read is simply taken again whole next run.
 function foldHeld(
   fold: (bounds: FoldBounds) => FoldResult,
   readTo: Date | null,
   next: Date | null,
   now: Date,
-): { fold: FoldResult; next: Date | null } {
+  deferredSince: Date | null,
+): { fold: FoldResult; next: Date | null; deferred: boolean } {
   const first = fold({ holdUnresolvedSince: new Date(now.getTime() - UNRESOLVED_HOLD_MS) });
-  if (first.heldAt === null) return { fold: first, next };
+  if (first.heldAt === null) return { fold: first, next, deferred: false };
   const held = heldReadPoint(next, first.heldAt, readTo);
   const bounded = fold({ readUntil: held });
-  if (readTo === null && (bounded.earlierUnresolved ?? 0) > 0) {
-    return { fold: { deltas: new Map(), unresolved: bounded.unresolved, heldAt: first.heldAt }, next: null };
+  if (readTo === null && defersFirstRead(bounded.earlierUnresolved ?? 0, deferredSince, now)) {
+    return { fold: { deltas: new Map(), unresolved: bounded.unresolved, heldAt: first.heldAt }, next: null, deferred: true };
   }
-  return { fold: bounded, next: held };
+  return { fold: bounded, next: held, deferred: false };
 }
 
 // The commit and its bookkeeping, shared by both servers. False when the server
@@ -439,6 +472,10 @@ async function importPlexServer(slug: string, everyone: boolean, signal: AbortSi
 
 const PLEX_ACCOUNT_ID = /^\d{1,20}$/;
 
+// How far before its start a never-read identity's filtered walk anchors its
+// read point (see walkAndCommitPlex).
+const PLEX_FRESH_ANCHOR_MARGIN_MS = 5 * 60 * 1000;
+
 interface PlexWalkContext {
   slug: string;
   url: string;
@@ -488,6 +525,21 @@ async function walkAndCommitPlex(
   const names = namesOf(titles.values());
   const titleFor = (k: string) => titles.get(k) ?? null;
   const walkNewest = nextReadTo(null, history.entries.map((e) => e.viewedAt));
+  // Where the walk leaves each identity's read point. A shared walk read
+  // EVERY account back to its stop, so its newest record is how far it read.
+  // An account-filtered walk (a never-read identity) read that ONE account's
+  // whole history up to when it started — but its newest record is that
+  // account's own last play, possibly years old, and as a read point it would
+  // drag the next shared walk (which goes back to the oldest read point) over
+  // years of everyone's history: past the budget, discarded, every run. So it
+  // anchors at the walk's start instead, less a margin for the Plex server's
+  // clock and Plex's whole-second viewedAt — never below a play it counted
+  // (later of the two), so nothing it counted is counted again. A play Plex
+  // records during the walk, after the page that would hold it was read,
+  // lands after that anchor and is read by the next run.
+  const anchor = filter.accountId !== undefined
+    ? nextReadTo(new Date(walkStartedAt.getTime() - PLEX_FRESH_ANCHOR_MARGIN_MS), [walkNewest])
+    : walkNewest;
   // Split by account once, so each identity folds only its own records (a
   // server that ignores the account filter is only slower).
   const byAccount = groupPlexHistoryByAccount(history.entries, owner);
@@ -506,8 +558,9 @@ async function walkAndCommitPlex(
     const held = foldHeld(
       (bounds) => foldPlexHistory(own, identity.sourceUserId, owner, readTo, titleFor, bounds),
       readTo,
-      nextReadTo(readTo, [walkNewest]) ?? walkStartedAt,
+      nextReadTo(readTo, [anchor]) ?? walkStartedAt,
       now,
+      null,
     );
     const { deltas, unresolved } = held.fold;
     result.unresolved += unresolved;
@@ -613,11 +666,13 @@ async function importJellyfinIdentity(
   const titleFor = (id: string) => titles.get(id) ?? null;
   // A full read that found nothing dated anchors at its own start, so the
   // next read is incremental instead of re-reading the whole list.
+  const storedDeferral = deferredSinceOf(identity);
   const held = foldHeld(
     (bounds) => foldJellyfinPlayed(played, readTo, titleFor, bounds),
     readTo,
     nextReadTo(readTo, played.map((p) => p.lastPlayedAt)) ?? (readTo === null ? readStartedAt : null),
     readStartedAt,
+    storedDeferral,
   );
   result.unresolved += held.fold.unresolved;
 
@@ -639,6 +694,8 @@ async function importJellyfinIdentity(
       deltas: held.fold.deltas,
       favorites: favoriteKeys,
       names: namesOf(titles.values()),
+      deferredSince: held.deferred ? storedDeferral ?? readStartedAt : null,
+      markDeferral: held.deferred && storedDeferral === null,
     },
     result,
   );

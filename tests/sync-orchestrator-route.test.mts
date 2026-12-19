@@ -319,6 +319,9 @@ function recordingDelegate(rec: TxRecord, model: string) {
       if (failCreateManyOnModels.has(model)) throw new Error(`${model} insert exploded (unit test)`);
       return { count: args.data.length };
     },
+    // A partial Sonarr result reads the instance's cached rows to merge with
+    // (mergePartialWantedSets): none are seeded here.
+    findMany: async () => [],
   };
 }
 
@@ -602,6 +605,8 @@ const fakePrisma = {
   },
   tmdbCache: {
     deleteMany: async (args: unknown) => { tmdbCacheDeleteManyCalls.push(args); return { count: 0 }; },
+    // The tvdb→tmdb mapping cache (arr-id-map.ts) reads here: nothing cached.
+    findMany: async () => [],
   },
   plexLibraryItemStaging: stagingDelegate("plexLibraryItemStaging"),
   jellyfinLibraryItemStaging: stagingDelegate("jellyfinLibraryItemStaging"),
@@ -663,7 +668,7 @@ const fakePrisma = {
 
 // ── dynamic imports (env/global stubs must precede the module graph) ─────────
 const { NextRequest } = await import("next/server");
-const { POST } = await import("../src/app/api/sync/route.ts");
+const { POST, GET } = await import("../src/app/api/sync/route.ts");
 const { syncOrchestratorSource } = await import("./_sync-orchestrator-source.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
@@ -3739,6 +3744,34 @@ test("re-push: a mirror whose title Radarr still holds is not sent back to revie
   );
 });
 
+// Guardrail 14a: a PARTIAL Sonarr wanted read (a series whose tvdb→tmdb
+// mapping failed) leaves a series Sonarr holds with no cache row, so that
+// absence proves nothing about a TV mirror on that instance.
+function orphanedTvMirrorScenario(series: unknown[]): void {
+  configureSonarr();
+  const sonarr = sonarrResponder(series);
+  respond = (url) => (url.origin === SONARR_ORIGIN ? sonarr(url) : new Response("{}", { status: 500 }));
+  seedUser("u-clean", {});
+  seedRequest({ id: "req-source", tmdbId: 970, mediaType: "TV", requestedBy: "u-clean", status: "DECLINED" });
+  seedRequest({ id: "req-mirror", tmdbId: 970, mediaType: "TV", requestedBy: "u-other", status: "APPROVED" });
+}
+
+test("re-push: a TV mirror is NOT sent back to review on a run whose Sonarr wanted read was partial", async () => {
+  // Only a tvdbId, which can't be mapped this run (TMDB answers 500): partial.
+  orphanedTvMirrorScenario([{ tvdbId: 555001, status: "continuing", seasons: [seasonStats(1, 1, 10)] }]);
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-mirror")?.status, "APPROVED", "the series may be the unmapped one: wait for a complete read");
+  assert.equal(requestSse.filter((e) => e.requestId === "req-mirror" && e.status === "PENDING").length, 0);
+});
+
+test("re-push counterpart: the same TV mirror goes back to review once the Sonarr wanted read is complete", async () => {
+  orphanedTvMirrorScenario([{ tvdbId: 555002, tmdbId: 971, status: "continuing", seasons: [seasonStats(1, 1, 10)] }]);
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(requests.get("req-mirror")?.status, "PENDING", "a complete read that lacks the title proves Sonarr doesn't hold it");
+});
+
 test("demote: a mirror whose only approved peer was rolled back to PENDING goes to PENDING, not APPROVED", async () => {
   cleanupScenario();
   seedRequest({ id: "req-peer", tmdbId: 965, mediaType: "MOVIE", requestedBy: "u-clean", status: "PENDING", approvedAt: APPROVED_AT });
@@ -4103,4 +4136,69 @@ test("GUARDRAIL 41: the download-policy pass observes the run's lock and the epi
   const policy = readFileSync(new URL("../src/lib/download-policy.ts", import.meta.url), "utf8");
   assert.match(policy, /if \(signal\?\.aborted\) return results;\s*\n\s*const cfg = await getJellyfinConfig/);
   assert.match(policy, /if \(signal\?\.aborted\) return results;\s*\n\s*\n?\s*\/\/ After EVERY instance/);
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Background mode — the request queue's "Sync now" (guardrail 37a)
+// ═══════════════════════════════════════════════════════════════════════════
+
+async function pollSyncJob(job: string, headers: Record<string, string>): Promise<Response> {
+  for (let i = 0; i < 200; i++) {
+    const res = await GET(new NextRequest(`http://localhost:3000/api/sync?job=${job}`, { headers }));
+    if (res.status !== 202) return res;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error("the background sync never answered");
+}
+
+test("an admin's { async: true } answers 202 { job } at once; GET ?job= replays the run's own answer", async () => {
+  configureBothServers();
+  respond = bothServersRespond([550], [550]);
+  seedRequest({ id: "req-bg", tmdbId: 550, mediaType: "MOVIE", requestedBy: "orch-user-req", status: "PENDING" });
+  const admin = await mintSession("ADMIN");
+  const headers = { cookie: `${COOKIE}=${admin.token}`, origin: "http://localhost:3000" };
+  const started = await POST(syncReq({ headers, body: JSON.stringify({ async: true }) }));
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+  assert.match(job, /^[0-9a-f]{32}$/);
+  const answer = await pollSyncJob(job, headers);
+  assert.equal(answer.status, 200);
+  const body = (await answer.json()) as Record<string, unknown>;
+  assert.equal(body.plexMarked, 1);
+  assert.equal(body.jellyfinMarked, 1);
+  assert.equal(auditRows.length, 1, "the background run is attributed like the synchronous one");
+});
+
+test("a background sync that finds the lock busy answers the skip, never an error", async () => {
+  configureBothServers();
+  lockAcquire = (id) => id !== 2009 && id !== 2000;
+  try {
+    const admin = await mintSession("ADMIN");
+    const headers = { cookie: `${COOKIE}=${admin.token}`, origin: "http://localhost:3000" };
+    const started = await POST(syncReq({ headers, body: JSON.stringify({ async: true }) }));
+    assert.equal(started.status, 202);
+    const { job } = (await started.json()) as { job: string };
+    const answer = await pollSyncJob(job, headers);
+    assert.equal(answer.status, 200);
+    assert.equal(((await answer.json()) as { skipped?: unknown }).skipped, true);
+  } finally {
+    lockAcquire = (id) => id !== 2009;
+  }
+});
+
+test("CRON_SECRET and a missing or malformed admin body keep the synchronous answer", async () => {
+  configureBothServers();
+  respond = bothServersRespond([550], [550]);
+  const cron = await POST(syncReq({ headers: AS_CRON, body: JSON.stringify({ async: true }) }));
+  assert.equal(cron.status, 200, "a cron run is never a background job");
+  assert.equal(typeof ((await cron.json()) as { plexMarked?: unknown }).plexMarked, "number");
+  const admin = await mintSession("ADMIN");
+  const headers = { cookie: `${COOKIE}=${admin.token}`, origin: "http://localhost:3000" };
+  for (const body of [undefined, "{not json", JSON.stringify({ async: "yes" })]) {
+    const res = await POST(syncReq({ headers, ...(body !== undefined ? { body } : {}) }));
+    assert.equal(res.status, 200, `body ${String(body)} ran synchronously`);
+  }
+  // A cron caller has no jobs to poll.
+  const denied = await GET(new NextRequest("http://localhost:3000/api/sync?job=" + "a".repeat(32), { headers: AS_CRON }));
+  assert.equal(denied.status, 403);
 });

@@ -14,7 +14,8 @@ import { useT } from "@/components/i18n/i18n-provider";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, type FetchJsonFailure } from "@/lib/client/fetch-json";
 import type { Translator } from "@/lib/i18n/translate";
-import { RoleSyncAnswer, SyncRunAnswer, syncRunNote, type SyncNote } from "@/components/admin/sync-summary";
+import { RoleSyncAnswer, syncJobNote, type SyncNote } from "@/components/admin/sync-summary";
+import { runReplaceFileJob } from "@/lib/client/replace-file-job";
 
 // A refusal is the route's own reason, else its status; no answer at all is
 // the plain failure line.
@@ -24,6 +25,11 @@ function failureNote(res: FetchJsonFailure, t: Translator): SyncNote {
     : t("adminQueue.sync.failed");
   return { text, isError: true };
 }
+
+// 400 × 3 s = 20 minutes, past a full run on a large library; running out is
+// "no answer", never a failure.
+const SYNC_POLL_MS = 3_000;
+const SYNC_MAX_POLLS = 400;
 
 export function SyncButton() {
   const router = useRouter();
@@ -36,21 +42,30 @@ export function SyncButton() {
     setNote(null);
     // ONE call. /api/sync already does a full Jellyfin sync of every server,
     // so a second call to /api/sync/jellyfin would only repeat work and race
-    // this one (guardrail 36). A full library replace runs for minutes: no
-    // client-side timeout, or a slow success would read as a failure.
-    const res = await action.run(
-      "sync",
-      (signal) => fetchJson(withBasePath("/api/sync"), { init: { method: "POST" }, schema: SyncRunAnswer, signal, timeoutMs: LONG_RUN_TIMEOUT_MS }),
-      { ifBusy: "skip" },
-    );
-    if (!res) return;
-    if (!res.ok) {
-      setNote(failureNote(res, t));
+    // this one (guardrail 36). A full run takes minutes, longer than a reverse
+    // proxy holds a request (whose 502 read as a failed sync while it ran on),
+    // so it runs as a background job polled with GET ?job= (37a). Unmounting
+    // stops the polls and drops the answer; the server's run carries on.
+    let answer: { status: number; data: unknown } | null | undefined;
+    try {
+      answer = await action.run(
+        "sync",
+        (signal) => runReplaceFileJob(fetch, withBasePath("/api/sync"), {}, {
+          intervalMs: SYNC_POLL_MS,
+          maxPolls: SYNC_MAX_POLLS,
+          isAlive: () => !signal.aborted,
+        }),
+        { ifBusy: "skip" },
+      );
+    } catch {
+      // The start request itself got no answer: nothing was started.
+      setNote({ text: t("adminQueue.sync.failed"), isError: true });
       return;
     }
-    setNote(syncRunNote(res.data, t));
-    // Even a degraded run refreshes: the rows that did update are the whole reason for the click.
-    if (!res.data.skipped) router.refresh();
+    if (!answer) return;
+    const { refresh, ...line } = syncJobNote(answer, t);
+    setNote(line);
+    if (refresh) router.refresh();
   }
 
   return (

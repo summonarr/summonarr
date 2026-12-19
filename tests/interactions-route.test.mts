@@ -1214,11 +1214,13 @@ test("/link with no token argument does not touch the token table", async () => 
 
 test("/link is refused during maintenance: the token survives and nothing is linked", async () => {
   settings.set("maintenanceEnabled", "true");
-  seedLinkToken();
+  // A non-admin's code: the code is read (only its owner can vouch for an
+  // unlinked Discord id), but nothing about it is spent.
+  seedLinkToken({ user: { id: "u1", email: "u1@example.com", name: "One", role: "USER", permissions: 0n } });
   await post(command("link", [{ name: "token", value: LINK_CODE }], "200000000000000010"));
   await waitFor(() => discordEdits.length > 0, 400);
   assert.equal(discordEdits.at(-1)?.content, "The site is currently under maintenance. Please try again later.");
-  assert.equal(opsOf("discordLinkToken.findUnique").length, 0, "the code is not even looked up");
+  assert.equal(opsOf("discordLinkToken.deleteMany").length, 0);
   assert.equal(linkTokens.length, 1);
   assert.equal(opsOf("user.update").length, 0);
 });

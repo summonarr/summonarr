@@ -629,10 +629,47 @@ test("TOTP replay: the same code can't sign in twice, and a wrong code mints not
   assert.equal(first.status, 200);
   const replay = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code });
   assert.equal(replay.status, 401);
-  assert.deepEqual(await replay.json(), { error: "Invalid verification code." });
+  assert.deepEqual(await replay.json(), { error: "This code was just used. Wait for the next code from your authenticator app." });
   const wrong = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
   assert.equal(wrong.status, 401);
   assert.equal(sessionWrites, 1, "only the first redemption minted");
+});
+
+test("TOTP replay is refused but is not a guess: no persistent strike, and only the step last used qualifies", async () => {
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  assert.equal((await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code })).status, 200);
+  for (let i = 0; i < 3; i++) {
+    const replay = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: code.slice(0, 3) + "-" + code.slice(3) });
+    assert.equal(replay.status, 401);
+    assert.match(((await replay.json()) as { error: string }).error, /just used/);
+  }
+  assert.equal(u.mfaFailedAttempts, 0, "a replayed code counted toward the lockout");
+  // An OLDER step inside the drift window was never accepted: it is a wrong
+  // code, counted like any other.
+  const older = currentCode(key, -1);
+  if (older !== code) {
+    const res = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: older });
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { error: "Invalid verification code." });
+    assert.equal(u.mfaFailedAttempts, 1);
+  }
+  assert.equal(sessionWrites, 1);
+});
+
+test("TOTP replay at the enrollment step-up: refused with its own message, still asks for a factor, no strike", async () => {
+  const u = await seedUser();
+  const jwt = await sessionFor(u);
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  totps[0].lastUsedStep = totpStep(Date.now());
+  const res = await call(recoveryRoute.POST as never, "/api/profile/mfa/recovery-codes", { body: { password: PASSWORD, secondFactor: { method: "totp", code } }, headers: bearer(jwt) });
+  assert.equal(res.status, 400);
+  const body = (await res.json()) as { error: string; secondFactorRequired: boolean };
+  assert.equal(body.secondFactorRequired, true);
+  assert.match(body.error, /just used/);
+  assert.equal(u.mfaFailedAttempts, 0);
 });
 
 test("a challenge token is single-use: after a success it is dead even with a fresh valid code", async () => {

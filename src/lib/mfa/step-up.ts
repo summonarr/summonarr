@@ -256,7 +256,8 @@ export async function mfaSecondFactorStepUp(
   }
   if (!verdict.ok) {
     if (verdict.locked) return NextResponse.json({ error: t("apiAuth.mfa.locked") }, { status: 429 });
-    return NextResponse.json({ error: t("apiAuth.mfa.invalidCode"), secondFactorRequired: true }, { status: 400 });
+    const message = verdict.replay ? t("apiAuth.mfa.codeAlreadyUsed") : t("apiAuth.mfa.invalidCode");
+    return NextResponse.json({ error: message, secondFactorRequired: true }, { status: 400 });
   }
   return { proved: true, state: current };
 }

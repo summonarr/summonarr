@@ -62,17 +62,76 @@ const ARR_CACHE_SYNC_RESULT = {
   },
 } satisfies OpenApiSchema;
 
+// POST /sync's answer, also what a finished background run hands back.
+const SYNC_RUN_ANSWER = {
+  type: "object",
+  properties: {
+    checked: { type: "object", properties: { approved: { type: "integer" }, available: { type: "integer" } } },
+    marked: { type: "integer", description: "Radarr/Sonarr-driven marks only; library marks are in plexMarked/jellyfinMarked" },
+    reverted: { type: "integer" },
+    repushed: { type: "integer" },
+    plexMarked: { type: "integer" },
+    jellyfinMarked: { type: "integer", description: "Counted off the SAME pending snapshot as plexMarked, so a title on both servers appears in both — do not sum them" },
+    radarrWanted: { type: "integer" },
+    sonarrWanted: { type: "integer" },
+    failedSources: {
+      type: "array",
+      items: { type: "string", enum: ["radarr", "sonarr", "plex", "jellyfin"] },
+      description: "Sources that ARE configured and failed. Omitted when empty.",
+    },
+    skippedSources: {
+      type: "array",
+      items: { type: "string", enum: ["radarr", "sonarr", "plex", "jellyfin"] },
+      description:
+        "Sources not configured (or feature-disabled) and therefore never attempted. " +
+        "Omitted when empty. Needed because the counts cannot express it: an " +
+        "unconfigured server and a configured one that matched nothing both report 0.",
+    },
+    error: { type: "string", description: "Present only on a degraded run, alongside failedSources." },
+    skipped: { type: "boolean", description: "true when another sync held the advisory lock. Every count field is then ABSENT." },
+    reason: { type: "string" },
+    windDown: {
+      type: "boolean",
+      description:
+        "true when the run lost its lock and stopped at a step boundary: only checked, marked, " +
+        "reverted and repushed are present, `error` is set and X-Cron-Degraded is \"wind-down\".",
+    },
+  },
+} satisfies OpenApiSchema;
+
 export const syncPaths: OpenApiPaths = {
   "/sync": {
+    get: {
+      tags: ["Admin – Sync"],
+      summary: "Poll a background sync (ADMIN)",
+      description: "The answer of a sync started with `async: true`, for the admin who started it. A CRON_SECRET caller has no jobs.",
+      parameters: [
+        { name: "job", in: "query", required: true, schema: { type: "string", pattern: "^[0-9a-f]{32}$" }, description: "The job id from the POST's 202" },
+      ],
+      responses: {
+        "200": {
+          description: "The finished sync's own answer (the POST's summary, skip or degraded body)",
+          content: { "application/json": { schema: SYNC_RUN_ANSWER } },
+        },
+        "202": jobAnswer("Still running: { job, running: true }", JOB_RUNNING),
+        "403": { description: "Not an admin session" },
+        "404": { description: "{ error } — the job is unknown: expired, another admin's, or dropped by a restart" },
+      },
+    },
     post: {
       tags: ["Admin – Sync"],
       summary: "Run the full sync orchestrator (admin session or CRON_SECRET)",
       description:
-        "Always a FULL library replace. The body is not read — the `{ full: true }` flag " +
-        "is parsed only by /sync/plex and /sync/jellyfin. Runs the Radarr/Sonarr refreshes " +
+        "Always a FULL library replace — the `{ full: true }` flag is parsed only by " +
+        "/sync/plex and /sync/jellyfin. Runs the Radarr/Sonarr refreshes " +
         "and then the Plex and Jellyfin arms concurrently, each fanning out over every " +
-        "configured instance, so a single call covers both media servers.",
+        "configured instance, so a single call covers both media servers. The only body " +
+        "field read is `async`, and only for an admin session; a missing or malformed body " +
+        "is the synchronous run.",
       security: ADMIN_OR_CRON_SECURITY,
+      requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {
+        async: { type: "boolean", description: "Admin session only: run as a background job — 202 { job } at once, poll GET ?job=. Default (and always for CRON_SECRET): synchronous" },
+      } } } } },
       responses: {
         "200": {
           description:
@@ -89,45 +148,13 @@ export const syncPaths: OpenApiPaths = {
           },
           content: {
             "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  checked: { type: "object", properties: { approved: { type: "integer" }, available: { type: "integer" } } },
-                  marked: { type: "integer", description: "Radarr/Sonarr-driven marks only; library marks are in plexMarked/jellyfinMarked" },
-                  reverted: { type: "integer" },
-                  repushed: { type: "integer" },
-                  plexMarked: { type: "integer" },
-                  jellyfinMarked: { type: "integer", description: "Counted off the SAME pending snapshot as plexMarked, so a title on both servers appears in both — do not sum them" },
-                  radarrWanted: { type: "integer" },
-                  sonarrWanted: { type: "integer" },
-                  failedSources: {
-                    type: "array",
-                    items: { type: "string", enum: ["radarr", "sonarr", "plex", "jellyfin"] },
-                    description: "Sources that ARE configured and failed. Omitted when empty.",
-                  },
-                  skippedSources: {
-                    type: "array",
-                    items: { type: "string", enum: ["radarr", "sonarr", "plex", "jellyfin"] },
-                    description:
-                      "Sources not configured (or feature-disabled) and therefore never attempted. " +
-                      "Omitted when empty. Needed because the counts cannot express it: an " +
-                      "unconfigured server and a configured one that matched nothing both report 0.",
-                  },
-                  error: { type: "string", description: "Present only on a degraded run, alongside failedSources." },
-                  skipped: { type: "boolean", description: "true when another sync held the advisory lock. Every count field is then ABSENT." },
-                  reason: { type: "string" },
-                  windDown: {
-                    type: "boolean",
-                    description:
-                      "true when the run lost its lock and stopped at a step boundary: only checked, marked, " +
-                      "reverted and repushed are present, `error` is set and X-Cron-Degraded is \"wind-down\".",
-                  },
-                },
-              },
+              schema: SYNC_RUN_ANSWER,
             },
           },
         },
+        "202": jobAnswer("{ job } — `async: true` from an admin: the sync runs in the background", JOB_STARTED),
         "403": { description: "Neither an admin session nor a valid CRON_SECRET" },
+        "413": tooLargeAnswer(1024),
       },
     },
   },

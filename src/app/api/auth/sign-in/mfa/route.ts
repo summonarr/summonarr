@@ -246,7 +246,8 @@ async function verifyClaimedFactor(
     // token edges toward burning (counted synchronously at release).
     const failures = releaseToken(claims.jti, { failed: true });
     fail("mfa_invalid", userId, { method: input.method, check: verdict.reason, failures });
-    return NextResponse.json({ error: t("apiAuth.mfa.invalidCode") }, { status: 401 });
+    const message = verdict.replay ? t("apiAuth.mfa.codeAlreadyUsed") : t("apiAuth.mfa.invalidCode");
+    return NextResponse.json({ error: message }, { status: 401 });
   }
   return null;
 }

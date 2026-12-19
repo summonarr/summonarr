@@ -24,6 +24,10 @@ export const REQUEST_BATCH_MAX_IDS = 100;
 export const REQUEST_BATCH_MAX_PERMANENT = 25;
 /** POST /api/admin/notification-agents: outbound channels in all. */
 export const NOTIFICATION_AGENTS_MAX = 25;
+/** POST /api/admin/fix-match: copies a title-mode `onlyKeys` may name. A bad
+ * match names one copy; a handful leaves room without inviting a title's
+ * whole key list. */
+export const FIX_MATCH_ONLY_KEYS_MAX = 20;
 
 // GET /api/admin/users/[id]/sessions lists at most this many sessions (newest
 // activity first). The body is a bare array (an iOS wire contract), so the web

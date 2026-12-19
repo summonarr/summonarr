@@ -320,6 +320,7 @@ function ConfirmPanel({
   title,
   note,
   profileSelect,
+  profilesLoading,
   onConfirm,
   onCancel,
   t,
@@ -327,6 +328,8 @@ function ConfirmPanel({
   title: string;
   note: string;
   profileSelect: ReactNode;
+  /** The picker is shown disabled while its list loads; Confirm waits with it. */
+  profilesLoading: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   t: Translate;
@@ -369,7 +372,7 @@ function ConfirmPanel({
       )}
       {profileSelect}
       <div className="flex items-center gap-2">
-        <DetailActionButton variant="primary" onClick={onConfirm}>
+        <DetailActionButton variant="primary" onClick={onConfirm} disabled={profilesLoading}>
           <Check style={ICON} />
           {t("request.confirm")}
         </DetailActionButton>
@@ -387,6 +390,7 @@ function NotePanel({
   onNoteChange,
   requestLabel,
   profileSelect,
+  profilesLoading,
   onSubmit,
   onCancel,
   t,
@@ -395,6 +399,7 @@ function NotePanel({
   onNoteChange: (note: string) => void;
   requestLabel: string;
   profileSelect: ReactNode;
+  profilesLoading: boolean;
   onSubmit: () => void;
   onCancel: () => void;
   t: Translate;
@@ -421,7 +426,7 @@ function NotePanel({
       </p>
       {profileSelect}
       <div className="flex items-center gap-2">
-        <DetailActionButton variant="primary" onClick={onSubmit}>
+        <DetailActionButton variant="primary" onClick={onSubmit} disabled={profilesLoading}>
           <Plus style={ICON} />
           {requestLabel}
         </DetailActionButton>
@@ -681,6 +686,9 @@ export function RequestButton({
   });
   const requestLabel = mediaType === "MOVIE" ? t("request.requestMovie") : t("request.requestTv");
 
+  // Only when the picker is shown: a viewer who can't choose a profile never
+  // waits on a list they won't see.
+  const profilesLoading = canChooseProfile && profilesState === "loading";
   const profileSelect = (
     <ProfileSelect
       canChooseProfile={canChooseProfile}
@@ -752,6 +760,7 @@ export function RequestButton({
               title={title}
               note={note}
               profileSelect={profileSelect}
+              profilesLoading={profilesLoading}
               onConfirm={submitRequest}
               onCancel={() => setState("idle")}
               t={t}
@@ -764,6 +773,7 @@ export function RequestButton({
               onNoteChange={setNote}
               requestLabel={requestLabel}
               profileSelect={profileSelect}
+              profilesLoading={profilesLoading}
               onSubmit={submitRequest}
               onCancel={() => {
                 setState("idle");

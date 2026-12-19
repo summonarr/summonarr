@@ -698,6 +698,8 @@ test("execute: a re-check that can't be read deletes nothing (fail closed)", asy
   const body = await (await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 })).json();
   assert.equal(body.results[0].status, "failed");
   assert.match(body.results[0].bookkeepingError, /db down/);
+  assert.equal(body.results[0].changedSinceConfirmation, undefined, "it did not change: it could not be checked");
+  assert.match(body.results[0].reason, /safety check .* could not be read/, "the panel is given a sentence to show, not just the bookkeeping text it drops");
   assert.deepEqual(deletes(), []);
   assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null);
 });
@@ -943,11 +945,13 @@ for (const failing of ["findMany", "updateMany"] as const) {
     try {
       const res = await execute(token, { items: [MOVIE_100, SHOW_300], confirmTargets: 3 });
       assert.equal(res.status, 200, "one title's DB error is never the whole batch's 500");
-      const body = await res.json() as { deletedCount: number; failedCount: number; results: Array<{ tmdbId: number; status: string; deleted: string[]; bookkeepingError?: string }> };
+      const body = await res.json() as { deletedCount: number; failedCount: number; results: Array<{ tmdbId: number; status: string; deleted: string[]; bookkeepingError?: string; reason?: string }> };
       const movie = body.results.find((r) => r.tmdbId === 100)!;
       assert.equal(movie.status, "failed");
       assert.deepEqual(movie.deleted, []);
       assert.equal(movie.bookkeepingError, "simulated pool timeout");
+      // The panel shows `reason`; bookkeepingError never reaches it.
+      assert.match(movie.reason ?? "", /could not be marked as cleaned up/);
       assert.equal(deletes().filter((c) => c.path.startsWith("/api/v3/movie/")).length, 0, "no stamp ⇒ no delete (guardrail 14b)");
       assert.equal(body.results.find((r) => r.tmdbId === 300)!.status, "deleted");
       assert.equal(body.deletedCount, 1);

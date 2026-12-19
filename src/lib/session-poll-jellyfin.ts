@@ -275,8 +275,9 @@ async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSessi
       // On failure the old row survives, so a create here either no-ops onto
       // it (same id) or opens a second row beside it. The next tick sees the
       // item change again and retries the finalize.
-      if (!(await forceFinalizeSession(existing, tick.now, "itemId-change finalize", sessionId))) return "skipped";
-      return afterItemChangeFinalize(sessionId, () => createJellyfinSession(tick, r, sessionId));
+      const finalized = await forceFinalizeSession(existing, tick.now, "itemId-change finalize", sessionId);
+      if (finalized === "failed") return "skipped";
+      return afterItemChangeFinalize(sessionId, finalized, () => createJellyfinSession(tick, r, sessionId));
     } else {
       return updateContinuing(tick, r, existing);
     }

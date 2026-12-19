@@ -117,6 +117,7 @@ const {
   pickSeriesByTvdbCrossRef,
   resolveTmdbToTvdb,
   resolveTvdbIdFromTmdbId,
+  resolveTvdbIdFromTmdbIdChecked,
 } = await import("../src/lib/arr.ts");
 // The read paths reuse a verified lookup for a while (arr-id-map.ts); every case
 // here scripts its own lookup answers, so none may be served a previous case's.
@@ -426,4 +427,20 @@ test("structure: one tvdb lookup URL, used by the add path; the webhook verify i
   // The call-site object form only — the helper's doc comment names the flag too.
   assert.equal((source.match(/\{ tvdbCrossRef: false \}/g) ?? []).length, 1, "one opt-out only");
   assert.match(body(read("arr.ts"), "export async function isSeriesDownloadedInSonarr"), /\{ tvdbCrossRef: false \}/, "…and it is the webhook's download verify");
+});
+
+test("issue tvdbId (checked): a Sonarr failure is 'failed', a real miss or an unconfigured Sonarr is 'missing'", async () => {
+  seedCrossRef(TMDB, TVDB);
+  seriesStatus = 503;
+  assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "failed");
+
+  seriesStatus = 200;
+  calls.length = 0;
+  _resetSeriesLookupCacheForTests();
+  tmdbLookup = [dropRow({ tvdbId: 1, tmdbId: 9 }), dropRow({ tvdbId: 2, tmdbId: 8 })];
+  seriesLibrary = () => [];
+  assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "missing");
+
+  settings.clear();
+  assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "missing");
 });

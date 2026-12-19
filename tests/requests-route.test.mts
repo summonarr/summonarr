@@ -918,7 +918,7 @@ test("quality-profile override: gated on REQUEST_ADVANCED, integer-validated, re
 
 // ── quota ───────────────────────────────────────────────────────────────────
 
-test("the quota pre-check 429s an over-quota user with the per-user override's window label, before any TMDB/library work", async () => {
+test("the quota pre-check 429s an over-quota user with the per-user override's window label, before the transaction", async () => {
   const { userId, token } = await mintSession({ movieQuotaLimit: 1, movieQuotaDays: 3 });
   requestCounts = [1]; // already at the override limit
   const res = await post(token, requestBody(userId));
@@ -934,6 +934,17 @@ test("the quota pre-check 429s an over-quota user with the per-user override's w
   assert.deepEqual(countArgs.where.status, { notIn: ["DECLINED"] }, "declined rows never consume quota");
   assert.equal(txCalls, 0);
   assert.equal(opsOf("mediaRequest.create").length, 0);
+});
+
+test("an over-quota user asking for a title already in a library is answered 200 { alreadyAvailable }, not 429", async () => {
+  plexHas = true;
+  const { userId, token } = await mintSession({ movieQuotaLimit: 1, movieQuotaDays: 3 });
+  requestCounts = [1, 1]; // at the limit for both the pre-check and the in-tx re-check
+  const res = await post(token, requestBody(userId));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { alreadyAvailable: true, tmdbId: 603, mediaType: "MOVIE", title: "The Matrix" });
+  assert.equal(opsOf("mediaRequest.create").length, 0);
+  assert.deepEqual(sseEvents, []);
 });
 
 test("the IN-TX quota re-check catches a concurrent race: pre-check passes, tx count is at the limit → 429 with no row created", async () => {

@@ -401,7 +401,7 @@ export function LibraryMatchCheck({ report, mediaType }: { report: ClientMatchRe
           )}
           {report && report.truncated > 0 && (
             <p className="text-amber-400" style={{ fontSize: 12, margin: "4px 0 0" }}>
-              {t("adminManage.library.match.truncated", { count: report.truncated.toLocaleString(locale) })}
+              {t("adminManage.library.match.truncated", { count: report.truncated, n: report.truncated.toLocaleString(locale) })}
             </p>
           )}
           {note && <p role="status" style={{ fontSize: 12, margin: "4px 0 0", color: "var(--ds-fg-muted)" }}>{note}</p>}

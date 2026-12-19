@@ -685,6 +685,23 @@ test("season: episodes owned on a visible server are reported", async () => {
   assert.equal(body.episodes.length, 2, "TMDB metadata is returned regardless of ownership");
 });
 
+test("season: a switched-off integration's stale episode rows mark nothing owned (the badges' rule)", async () => {
+  const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
+  plexLib = [{ tmdbId: 1399, mediaType: "TV", serverInstance: "" }];
+  episodeRows = [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, source: "plex" }];
+  settings.set("feature.integration.plex", "false");
+  invalidateFeatureFlagCache();
+  try {
+    const me = await mintSession();
+    const body = await (await getSeason(me.token, "1399", "1")).json();
+    assert.deepEqual(body.owned, []);
+    assert.equal(body.source, null);
+  } finally {
+    settings.delete("feature.integration.plex");
+    invalidateFeatureFlagCache();
+  }
+});
+
 test("season: a RESTRICTED server's episodes are withheld from an ungranted viewer", async () => {
   registerInstance("plex", "remote", true);
   plexLib = [{ tmdbId: 1399, mediaType: "TV", serverInstance: "remote" }];

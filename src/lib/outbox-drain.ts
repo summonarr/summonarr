@@ -7,6 +7,7 @@
 import { Prisma } from "@/generated/prisma";
 import { prisma } from "./prisma";
 import { check, v } from "./validate";
+import { mapLimit } from "./concurrency";
 import {
   NOTICE_CHANNELS,
   OUTBOX_ALL_CHANNELS,
@@ -37,6 +38,9 @@ import { deliverQueuedVoteAlert, type ThresholdAlertData } from "./deletion-vote
 /** Rows taken per pass. A backlog larger than this drains over later passes. */
 export const OUTBOX_DRAIN_BATCH = 500;
 
+/** Redelivered comment/reply announcements sending at once (guardrail 31). */
+export const ANNOUNCEMENT_DRAIN_CONCURRENCY = 3;
+
 const rowSchema = v.object({
   id: v.string(),
   kind: v.string(),
@@ -46,6 +50,9 @@ const rowSchema = v.object({
   payload: v.unknown(),
   attempts: v.number(),
   expired: v.boolean(),
+  // When the row was queued (a Date from the driver); read only by an approval
+  // whose request has moved on to AVAILABLE (approvalStillStands).
+  createdAt: v.unknown(),
 });
 
 // The payload every request notice carries (outbox.ts builds it from the
@@ -67,13 +74,29 @@ const noticePayload = v.object({
 const DECISION_STATUS = { [OUTBOX_APPROVED_KIND]: "APPROVED", [OUTBOX_DECLINED_KIND]: "DECLINED" } as const;
 type DecisionKindKey = keyof typeof DECISION_STATUS;
 const isDecisionKind = (k: string): k is DecisionKindKey => Object.hasOwn(DECISION_STATUS, k);
-// An approval that STOOD and has since moved on (the file was already there, so
-// Radarr/Sonarr/the sync flipped it to AVAILABLE within seconds) still owes its
-// "approved" notice: only a rolled-back or reopened approval does not.
-const DECISION_STILL_TRUE: Record<DecisionKindKey, readonly string[]> = {
-  [OUTBOX_APPROVED_KIND]: ["APPROVED", "AVAILABLE"],
-  [OUTBOX_DECLINED_KIND]: ["DECLINED"],
-};
+
+type RequestNow = { status: string; approvedAt: Date | null; availableAt: Date | null };
+
+/**
+ * Whether an approval notice queued at `queuedAt` is still true of the request
+ * as it stands. APPROVED: yes. AVAILABLE: only when the approval visibly STOOD
+ * and the title moved on while its claimer was still delivering — the file was
+ * already there, so Radarr/Sonarr/the sync flipped it within the row's lock
+ * window. A rolled-back approval (request-transition.ts rollBackToPending: back
+ * to PENDING, approvedAt KEPT) leaves no mark of its own, and a PENDING request
+ * is marked AVAILABLE by the library sync like an APPROVED one; if the process
+ * died before cancelOutbox, a flip AFTER that window would otherwise announce
+ * "approved" for an approval that never stood. Such a request is told "now
+ * available" by its own notice, so dropping a late "approved" loses nothing the
+ * requester needs. A decline or reopen clears approvedAt (no approval at all).
+ */
+export function approvalStillStands(now: RequestNow | undefined, queuedAt: unknown): boolean {
+  if (!now) return false;
+  if (now.status === "APPROVED") return true;
+  if (now.status !== "AVAILABLE" || !now.approvedAt || !now.availableAt) return false;
+  if (!(queuedAt instanceof Date) || Number.isNaN(queuedAt.getTime())) return false;
+  return now.availableAt.getTime() <= queuedAt.getTime() + OUTBOX_LOCK_MINUTES * 60_000;
+}
 
 // A whole announcement (channel "all"): what announceRequestComment /
 // announceIssueReply were handed when the comment or message was written.
@@ -170,7 +193,7 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
         LIMIT ${OUTBOX_DRAIN_BATCH}
         FOR UPDATE SKIP LOCKED
       )
-      RETURNING id, kind, channel, "dedupeKey", "userId", payload, attempts, ("expiresAt" < NOW()) AS expired
+      RETURNING id, kind, channel, "dedupeKey", "userId", payload, attempts, ("expiresAt" < NOW()) AS expired, "createdAt"
     `);
     if (!Array.isArray(raw) || raw.length === 0) return result;
 
@@ -201,7 +224,7 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
     });
     const disabledIds = new Set(disabled.map((u) => u.id));
 
-    type Owed = { rowId: string; kind: string; channel: NoticeChannel; payload: AvailableWinner & { adminNote?: string | null } };
+    type Owed = { rowId: string; kind: string; channel: NoticeChannel; queuedAt: unknown; payload: AvailableWinner & { adminNote?: string | null } };
     const owed: Owed[] = [];
     const comments: Array<{ rowId: string; a: RequestCommentAnnouncement & { commentId: string } }> = [];
     const replies: Array<{ rowId: string; a: IssueReplyAnnouncement & { messageId: string } }> = [];
@@ -255,21 +278,26 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
         drop.push(row.id);
         continue;
       }
-      owed.push({ rowId: row.id, kind: row.kind, channel: row.channel as NoticeChannel, payload: payload.value });
+      owed.push({ rowId: row.id, kind: row.kind, channel: row.channel as NoticeChannel, queuedAt: row.createdAt, payload: payload.value });
     }
 
     // Drop what is no longer true: a decision per DECISION_STATUS, and a "now
     // available" whose request was deleted (or is no longer AVAILABLE — every
     // claim leaves it AVAILABLE, so anything else means it was taken back).
     const noticeIds = [...new Set(owed.map((o) => o.payload.id))];
-    const statusById = new Map<string, string>();
+    const requestById = new Map<string, RequestNow>();
     if (noticeIds.length > 0) {
-      const current = await prisma.mediaRequest.findMany({ where: { id: { in: noticeIds } }, select: { id: true, status: true } });
-      for (const r of current) statusById.set(r.id, r.status);
+      const current = await prisma.mediaRequest.findMany({
+        where: { id: { in: noticeIds } },
+        select: { id: true, status: true, approvedAt: true, availableAt: true },
+      });
+      for (const r of current) requestById.set(r.id, { status: r.status, approvedAt: r.approvedAt ?? null, availableAt: r.availableAt ?? null });
     }
     const stillTrue = (o: Owed) => {
-      const status = statusById.get(o.payload.id) ?? "";
-      return isDecisionKind(o.kind) ? DECISION_STILL_TRUE[o.kind].includes(status) : status === "AVAILABLE";
+      const now = requestById.get(o.payload.id);
+      if (o.kind === OUTBOX_APPROVED_KIND) return approvalStillStands(now, o.queuedAt);
+      if (isDecisionKind(o.kind)) return now?.status === DECISION_STATUS[o.kind];
+      return now?.status === "AVAILABLE";
     };
     const byGroup = new Map<string, { kind: string; channel: NoticeChannel; payloads: Owed["payload"][] }>();
     for (const o of owed) {
@@ -305,16 +333,17 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
       result.dropped += drop.length;
     }
     // The announcers settle their own row once their channels have returned.
-    for (const c of comments) {
-      if (!liveComments.has(c.a.commentId)) continue;
-      await announceRequestComment(c.a);
-      result.delivered++;
-    }
-    for (const r of replies) {
-      if (!liveReplies.has(r.a.messageId)) continue;
-      await announceIssueReply(r.a);
-      result.delivered++;
-    }
+    // Each one is awaited WHOLE (awaitChannels) and at most
+    // ANNOUNCEMENT_DRAIN_CONCURRENCY run at once: a backlog of hundreds would
+    // otherwise open every SMTP/Discord/push send together, a mail relay
+    // refuses most of them, and an announcement is settled whatever its
+    // channels answered — so those sends would be lost, not retried.
+    const announcements: Array<() => Promise<void>> = [
+      ...comments.filter((c) => liveComments.has(c.a.commentId)).map((c) => () => announceRequestComment(c.a, { awaitChannels: true })),
+      ...replies.filter((r) => liveReplies.has(r.a.messageId)).map((r) => () => announceIssueReply(r.a, { awaitChannels: true })),
+    ];
+    await mapLimit(announcements, ANNOUNCEMENT_DRAIN_CONCURRENCY, (announce) => announce());
+    result.delivered += announcements.length;
     // A grab push settles its own row unless it failed again (then it waits for
     // its lock to lapse once more).
     for (const g of grabs) {

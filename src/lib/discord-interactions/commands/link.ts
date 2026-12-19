@@ -5,6 +5,7 @@ import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, DiscordIdentity
 import { hashDiscordLinkToken, isWellFormedDiscordLinkToken, normalizeDiscordLinkToken } from "@/lib/discord-link-token";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { maintenanceRefuses } from "../request-gates";
+import { effectivePermissions, hasPermission, Permission } from "@/lib/permissions";
 import type { Translator } from "@/lib/i18n/translate";
 import { editOriginal, optionValue } from "../reply";
 import type { CommandContext } from "../types";
@@ -49,6 +50,19 @@ async function redeemableLinkToken(t: Translator, discordUserId: string, tokenHa
   return { row };
 }
 
+// Whether the account that minted this code is an active ADMIN (the ADMIN bit
+// of its effective permissions) — the account a maintenance bypass is decided
+// on when the Discord id is not linked to an admin yet. Read-only: an unknown,
+// expired or deactivated code answers false and is left for after maintenance.
+async function linkCodeOwnerIsActiveAdmin(tokenHash: string): Promise<boolean> {
+  const row = await prisma.discordLinkToken.findUnique({
+    where: { token: tokenHash },
+    select: { expiresAt: true, user: { select: { role: true, permissions: true, deactivatedAt: true } } },
+  });
+  if (!row || row.expiresAt < new Date() || row.user.deactivatedAt) return false;
+  return hasPermission(effectivePermissions(row.user.role, row.user.permissions), Permission.ADMIN);
+}
+
 // The reply for a merge that threw.
 async function mergeFailureReply(t: Translator, err: unknown, row: LinkTokenRow, discordUserId: string, userName: string): Promise<string> {
   // The pre-check ran outside the transaction; another account claimed this
@@ -79,16 +93,23 @@ export async function handleLinkCommand(ctx: CommandContext): Promise<void> {
   // rate-limit budget burn from a guild member spamming /link FOOBAR.
   if (!checkRateLimit(`discord-link:${discordUserId}`, 10, 60_000)) return reply(t("notify.bot.link.tooMany"));
   // A link merges accounts, so maintenance refuses it like every other bot
-  // write (the ADMIN bit of an already-linked active account bypasses it) and
-  // like the web linking routes.
-  if (await maintenanceRefuses(discordUserId)) return reply(t("notify.bot.maintenance"));
+  // write and like the web linking routes. The bypass is the ADMIN bit of an
+  // active account: the one already linked to this Discord id, or — as the web
+  // generate-link route lets an ADMIN through — the account that minted the
+  // code. A Discord id with no link yet can only be vouched for by the code, so
+  // while maintenance holds, nothing below the decision runs (no expired-code
+  // delete, no refusal that says what the code is) until the code's owner is
+  // known to be an admin.
+  const heldByMaintenance = await maintenanceRefuses(discordUserId);
+  const maintenanceReply = () => reply(t("notify.bot.maintenance"));
 
   const typed = optionValue(data.options, "token");
   const tokenValue = normalizeDiscordLinkToken(typeof typed === "string" ? typed : "");
-  if (!tokenValue) return reply(t("notify.bot.link.missingToken"));
-  if (!isWellFormedDiscordLinkToken(tokenValue)) return reply(t("notify.bot.link.invalid"));
+  if (!tokenValue) return heldByMaintenance ? maintenanceReply() : reply(t("notify.bot.link.missingToken"));
+  if (!isWellFormedDiscordLinkToken(tokenValue)) return heldByMaintenance ? maintenanceReply() : reply(t("notify.bot.link.invalid"));
 
   const tokenHash = hashDiscordLinkToken(tokenValue);
+  if (heldByMaintenance && !(await linkCodeOwnerIsActiveAdmin(tokenHash))) return maintenanceReply();
   const found = await redeemableLinkToken(t, discordUserId, tokenHash);
   if ("refusal" in found) return reply(found.refusal);
   const { row } = found;

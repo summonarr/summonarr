@@ -399,8 +399,9 @@ async function writePlexSession(tick: PlexTick, r: ResolvedPlexSession): Promise
     // On failure the old row survives under this same id, so the create below
     // would be a no-op counted as "started", and the new item's markers would
     // land on the old row. The next tick sees the item change again and retries.
-    if (!(await forceFinalizeSession(existing, tick.now, "ratingKey-change finalize", r.sessionId))) return "skipped";
-    return afterItemChangeFinalize(r.sessionId, () => createNewPlexSession(tick, r));
+    const finalized = await forceFinalizeSession(existing, tick.now, "ratingKey-change finalize", r.sessionId);
+    if (finalized === "failed") return "skipped";
+    return afterItemChangeFinalize(r.sessionId, finalized, () => createNewPlexSession(tick, r));
   }
   return createNewPlexSession(tick, r);
 }
@@ -427,13 +428,16 @@ async function finalizeStalled(tick: PlexTick, r: ResolvedPlexSession, existing:
   // A failure is not "ended": no history row was written, so the tick must not
   // count it into the ended total / fire activity:history-updated for a row
   // that isn't there (mirrors the absence sweep).
-  if (!(await forceFinalizeSession(existing, tick.now, "stall-finalize", r.sessionId))) return "skipped";
+  const finalized = await forceFinalizeSession(existing, tick.now, "stall-finalize", r.sessionId);
+  if (finalized === "failed") return "skipped";
   // Ledger AFTER the write (guardrail 27): a failed record must not ledger-lock
   // the sessionKey for an hour with no history row — the next poll re-observes
   // the stall and retries the finalize. The frozen playhead is the ghost's
-  // baseline: a later tick that sees it move starts a new row.
+  // baseline: a later tick that sees it move starts a new row. A ghost too short
+  // to record is ledgered too (its row is gone either way), but it is not an
+  // end: no history row exists for activity:history-updated to refresh.
   markPlexSessionFinalized(r.sessionId, tick.nowMs, r.s.viewOffset);
-  return "ended";
+  return finalized === "recorded" ? "ended" : "skipped";
 }
 
 async function updateContinuing(

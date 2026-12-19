@@ -18,6 +18,7 @@ import { forgetWarnOnChange, warnOnChange } from "./log-dedup";
 import { posInt } from "./arr-parse";
 import { sonarrSeriesCompletion, type SonarrSeriesCompletion, type SonarrSeriesStatsRow } from "./sonarr-completion";
 import { check, v } from "./validate";
+import { upstreamFailed, upstreamMissing, upstreamOk, type UpstreamResult } from "./upstream-result";
 import { arrErrorMessage, arrFetch, ArrItemNotFoundError, asRecord, unusableAnswer, type ArrCfg } from "./arr-client";
 import { getArrCfg, getCfg, requireArrCfg, type ArrVariant } from "./arr-config";
 import { lookupSeriesByTmdbId, lookupSeriesIdsCached, resolveTmdbToTvdb, resolveTvdbToTmdb } from "./arr-id-map";
@@ -523,17 +524,30 @@ export async function getSonarrSeriesCompletion(
  * whole library — every TV issue a user files runs this.
  */
 export async function resolveTvdbIdFromTmdbId(tmdbId: number, variant: ArrVariant = ""): Promise<number | null> {
-  const cfg = await getCfg("sonarr", variant);
-  if (!cfg) return null;
+  const result = await resolveTvdbIdFromTmdbIdChecked(tmdbId, variant);
+  return result.kind === "ok" ? result.value : null;
+}
+
+/**
+ * resolveTvdbIdFromTmdbId keeping its two kinds of "nothing" apart: "missing"
+ * when Sonarr (or the unconfigured instance) answered that there is no such
+ * series, "failed" when Sonarr or the config read could not answer (timeout,
+ * 5xx, an unusable body) — which says nothing about the series and must never
+ * be answered as "unresolved" (upstream-result.ts).
+ */
+export async function resolveTvdbIdFromTmdbIdChecked(tmdbId: number, variant: ArrVariant = ""): Promise<UpstreamResult<number>> {
   try {
+    const cfg = await getCfg("sonarr", variant);
+    if (!cfg) return upstreamMissing();
     const candidate = await resolveTmdbToTvdb(tmdbId);
     if (candidate !== null) {
       const row = await findSonarrSeries(cfg, candidate);
-      if (row && row.tmdbId === tmdbId) return candidate;
+      if (row && row.tmdbId === tmdbId) return upstreamOk(candidate);
     }
-    return (await lookupSeriesIdsCached(cfg, tmdbId))?.tvdbId ?? null;
-  } catch {
-    return null;
+    const tvdbId = (await lookupSeriesIdsCached(cfg, tmdbId))?.tvdbId ?? null;
+    return tvdbId === null ? upstreamMissing() : upstreamOk(tvdbId);
+  } catch (err) {
+    return upstreamFailed(err);
   }
 }
 

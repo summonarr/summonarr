@@ -19,7 +19,7 @@ globalThis.fetch = (() => {
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
-const { loadDetailPageState, allNamed, emptyOnFailure } = await import("../src/lib/detail-page-data.ts");
+const { loadDetailPageState, allNamed, emptyOnFailure, integrationEpisodeSources } = await import("../src/lib/detail-page-data.ts");
 // The 4K settings are held for a few seconds (four-k-visibility.ts); every
 // settings change here must be read fresh.
 const { invalidateShow4kVisibilityCache } = await import("../src/lib/four-k-visibility.ts");
@@ -271,6 +271,23 @@ test("each page flag is read by its own name", async () => {
   settings = { "feature.integration.plex": "false" };
   const c = await loadDetailPageState(ADMIN, MOVIE, "MOVIE");
   assert.deepEqual([c.showPlex, c.showJellyfin], [false, true]);
+});
+
+test("a switched-off integration's stale library rows hold nothing: not available, no episode source", async () => {
+  plexRows = [{ tmdbId: 550, mediaType: "TV", serverInstance: "" }];
+  jellyfinRows = [{ tmdbId: 550, mediaType: "TV", serverInstance: "", communityRating: 7.5 }];
+  // The never-watched chip's own read is not under test.
+  settings = { "feature.integration.plex": "false", "feature.admin.neverWatched": "false" };
+  const off = await loadDetailPageState(ADMIN, MOVIE, "TV");
+  assert.deepEqual([off.plexAvailable, off.jellyfinAvailable], [false, true]);
+  assert.ok(!libraryCalls.some((c) => c.model === "plexLibraryItem"), "the disabled server's table is not read");
+  assert.deepEqual(await integrationEpisodeSources(["plex", "jellyfin"]), ["jellyfin"]);
+
+  invalidateFeatureFlagCache();
+  settings = { "feature.integration.jellyfin": "false", "feature.admin.neverWatched": "false" };
+  const jfOff = await loadDetailPageState(ADMIN, MOVIE, "TV");
+  assert.deepEqual([jfOff.plexAvailable, jfOff.jellyfinAvailable, jfOff.jellyfinCommunityRating], [true, false, null]);
+  assert.deepEqual(await integrationEpisodeSources(["plex", "jellyfin"]), ["plex"]);
 });
 
 test("one request token, valid for this title and viewer only", async () => {

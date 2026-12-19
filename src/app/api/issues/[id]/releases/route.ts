@@ -15,7 +15,7 @@ import {
   getReleasesForSeries,
   grabMovieRelease,
   grabSeriesRelease,
-  resolveTvdbIdFromTmdbId,
+  resolveTvdbIdFromTmdbIdChecked,
   type GrabProgress,
 } from "@/lib/arr";
 import { seriesReleaseScopeSearchable } from "@/lib/release-scope";
@@ -117,7 +117,7 @@ export const GET = withIssueAdmin(async (req, { params }: RouteContext, session)
       } else {
         let tvdbId = issue.tvdbId;
         if (!tvdbId) {
-          tvdbId = await resolveTvdbIdFromTmdbId(issue.tmdbId, instance);
+          tvdbId = await resolveIssueTvdbId(issue.tmdbId, instance);
           if (!tvdbId) {
             return NextResponse.json({ error: t("apiUser.issues.tvdbUnresolved") }, { status: 422 });
           }
@@ -151,6 +151,15 @@ export const GET = withIssueAdmin(async (req, { params }: RouteContext, session)
   return NextResponse.json({ job: jobId }, { status: 202 });
 });
 
+// Null only when Sonarr ANSWERED that it has no such series. A Sonarr that
+// could not answer (timeout, 5xx, an unusable body) throws, so the caller's
+// arr-failure answer applies instead of "unresolved".
+async function resolveIssueTvdbId(tmdbId: number, instance: string): Promise<number | null> {
+  const resolved = await resolveTvdbIdFromTmdbIdChecked(tmdbId, instance);
+  if (resolved.kind === "failed") throw resolved.error;
+  return resolved.kind === "ok" ? resolved.value : null;
+}
+
 type PickedRelease = Exclude<ReleaseClaim, "unknown" | "busy">;
 
 /**
@@ -179,7 +188,7 @@ async function grabPickedRelease(
       return { tvdbId };
     }
     if (!tvdbId) {
-      tvdbId = await resolveTvdbIdFromTmdbId(issue.tmdbId, instance);
+      tvdbId = await resolveIssueTvdbId(issue.tmdbId, instance);
       if (!tvdbId) {
         releaseReleaseHandle(handle);
         return NextResponse.json({ error: t("apiUser.issues.tvdbUnresolved") }, { status: 422 });

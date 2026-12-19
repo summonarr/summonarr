@@ -109,7 +109,7 @@ shadowPrismaModel(prisma, "mediaServerUser", {
         manualUserLink: i.manualUserLink ?? false,
         watchCursor: (() => {
           const c = cursors.find((x) => x.mediaServerUserId === i.id);
-          return c ? { readTo: c.readTo } : null;
+          return c ? { readTo: c.readTo, importedAt: c.importedAt } : null;
         })(),
       })),
 });
@@ -436,10 +436,14 @@ test("plex first import: each identity gets ITS plays, the owner via local id 1,
   assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 2, false]]);
   assert.deepEqual(rowsOf("msu-friend"), [[450, "TV", 1, false]]);
   assert.equal(result.unresolved, 1, "the title the library doesn't have");
-  // Both read points sit at the newest record the walk saw.
+  // Each was a never-read identity, so each walk was filtered to its account
+  // and anchors its read point at the walk's start (less the clock margin),
+  // never below a play it counted.
   const newest = new Date(secs(ago(3)) * 1000);
-  assert.equal(cursorOf("msu-owner")!.getTime(), newest.getTime());
-  assert.equal(cursorOf("msu-friend")!.getTime(), newest.getTime());
+  for (const id of ["msu-owner", "msu-friend"]) {
+    const at = cursorOf(id)!.getTime();
+    assert.ok(at > newest.getTime() && at > Date.now() - 10 * 60 * 1000 && at <= Date.now(), id);
+  }
   assert.equal(rows.find((r) => r.tmdbId === 450)!.title, "Show 450", "named from the library row");
   assert.deepEqual(forbidden, []);
 });
@@ -464,7 +468,7 @@ test("plex re-run over the SAME history counts nothing twice — even when the s
   assert.ok([...historyCall.params.keys()].some((k) => k.startsWith("viewedAt")), "the second walk asks only for what is new");
 
   // A new play is counted once.
-  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(1)), accountID: 1 })];
+  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(0.0005)), accountID: 1 })];
   await importServerWatchHistory();
   assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 3, false]]);
 });
@@ -705,7 +709,7 @@ test("a concurrent import that counted the same window first wins: this one writ
   // A new play by the owner. While this run walks the history, ANOTHER run
   // (the lock lost mid-run) commits the owner's identity first: +1 play and
   // the newer read point.
-  const newPlay = ago(1);
+  const newPlay = ago(0.0005);
   plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(newPlay), accountID: 1 })];
   const newest = new Date(secs(newPlay) * 1000);
   respond = (url) => {
@@ -730,14 +734,14 @@ test("a row first stored under the placeholder is renamed once the library names
   await importServerWatchHistory();
   assert.equal(rows.find((r) => r.mediaServerUserId === "msu-owner" && r.tmdbId === 100)!.title, "TMDB #100");
   plexLib[0].title = "Movie 100";
-  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(1)), accountID: 1 })];
+  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(0.0005)), accountID: 1 })];
   await importServerWatchHistory();
   const row = rows.find((r) => r.mediaServerUserId === "msu-owner" && r.tmdbId === 100)!;
   assert.equal(row.title, "Movie 100");
   assert.equal(row.plays, 3);
   // A library row that loses its name never renames a stored one to the placeholder.
   plexLib[0].title = null;
-  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(0.5)), accountID: 1 })];
+  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(0.0002)), accountID: 1 })];
   await importServerWatchHistory();
   const again = rows.find((r) => r.mediaServerUserId === "msu-owner" && r.tmdbId === 100)!;
   assert.equal(again.plays, 4);
@@ -831,7 +835,7 @@ test("one new play updates one stored row instead of rewriting the identity's se
   plexSetup();
   await importServerWatchHistory();
   updateManyCalls = 0;
-  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(1)), accountID: 1 })];
+  plexHistory = [...plexHistory, plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(0.0005)), accountID: 1 })];
   await importServerWatchHistory();
   assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 3, false]]);
   assert.equal(updateManyCalls, 1);
@@ -950,4 +954,95 @@ test("foldJellyfinPlayed reports a first read's earlier plays it could not place
   const none = () => null;
   assert.equal(pure.foldJellyfinPlayed(items, null, none, { readUntil: ago(1) }).earlierUnresolved, 3);
   assert.equal(pure.foldJellyfinPlayed(items, ago(5), none, { readUntil: ago(1) }).earlierUnresolved, 0, "an incremental read has none");
+});
+
+// ═══ a first read's deferral is bounded; a filtered walk anchors at its start ═
+
+test("defersFirstRead: only with earlier plays left behind, and only within the bound from the FIRST deferral", () => {
+  const now = new Date();
+  assert.equal(pure.defersFirstRead(0, null, now), false);
+  assert.equal(pure.defersFirstRead(2, null, now), true, "never deferred yet");
+  assert.equal(pure.defersFirstRead(2, new Date(now.getTime() - pure.FIRST_READ_DEFER_MAX_MS + 1000), now), true);
+  assert.equal(pure.defersFirstRead(2, new Date(now.getTime() - pure.FIRST_READ_DEFER_MAX_MS), now), false, "past the bound it commits");
+});
+
+test("jellyfin: rewatching an item the library never names defers the FIRST read only for a bounded time — then it commits, once", async () => {
+  configureJellyfin();
+  settings.set("feature.behavior.forYouCoWatch", "true");
+  invalidateFeatureFlagCache();
+  // Unlinked (co-watch ON): no favorites read, so only the deferral itself
+  // writes the cursor row. The linked one commits its favorites every run, and
+  // must keep its first-deferral stamp all the same.
+  identities = [
+    { id: "msu-jf", source: "jellyfin", serverInstance: "", sourceUserId: "jf-user", isServerAdmin: false, userId: null, active: true },
+    { id: "msu-jf-linked", source: "jellyfin", serverInstance: "", sourceUserId: "jf-linked", isServerAdmin: false, userId: "u1", active: true },
+  ];
+  const played = () => [
+    jfItem({ type: "Movie", id: "jf-movie-700", played: ago(3), count: 2 }),
+    // In a library Summonarr doesn't sync: it never resolves, and it keeps
+    // being rewatched, so a hold on it is re-armed every run.
+    jfItem({ type: "Movie", id: "jf-unsynced", played: ago(0.5), count: 5 }),
+  ];
+  jfPlayed.set("jf-user", played());
+  jfPlayed.set("jf-linked", played());
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), [], "deferred: still a first read");
+  assert.deepEqual(rowsOf("msu-jf-linked"), []);
+  const linkedDeferred = cursors.find((c) => c.mediaServerUserId === "msu-jf-linked")!.importedAt!.getTime();
+  const mark = cursors.find((c) => c.mediaServerUserId === "msu-jf");
+  assert.ok(mark && mark.readTo === null && mark.importedAt, "the first deferral is stamped");
+  const firstDeferred = mark.importedAt!.getTime();
+
+  // A later run inside the bound defers again WITHOUT moving the stamp.
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), []);
+  assert.equal(cursors.find((c) => c.mediaServerUserId === "msu-jf")!.importedAt!.getTime(), firstDeferred, "the bound counts from the first deferral");
+  assert.equal(cursors.find((c) => c.mediaServerUserId === "msu-jf-linked")!.importedAt!.getTime(), linkedDeferred, "a favorites commit keeps the stamp too");
+  assert.equal(cursorOf("msu-jf-linked"), null);
+
+  // The bound has passed; the item was rewatched again meanwhile.
+  cursors = cursors.map((c) => ({ ...c, importedAt: new Date(Date.now() - pure.FIRST_READ_DEFER_MAX_MS - 1000) }));
+  jfPlayed.set("jf-user", played());
+  jfPlayed.set("jf-linked", played());
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), [[700, "MOVIE", 2, false]], "the first import commits");
+  assert.deepEqual(rowsOf("msu-jf-linked"), [[700, "MOVIE", 2, false]]);
+  assert.ok(cursorOf("msu-jf"), "with a read point");
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-jf"), [[700, "MOVIE", 2, false]], "nothing counted twice");
+});
+
+test("plex: a never-read identity whose own last play is old anchors at its walk's start, so the next shared walk stays short", async () => {
+  plexSetup();
+  // The owner was read before; the friend is new and last watched long ago.
+  cursors = [{ mediaServerUserId: "msu-owner", readTo: new Date(secs(ago(7)) * 1000), importedAt: ago(7) }];
+  plexHistory = [
+    plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(ago(5)), accountID: 1 }),
+    plexRec({ type: "episode", ratingKey: "501", grandparentRatingKey: "500", parentIndex: 1, index: 1, viewedAt: secs(ago(400)), accountID: 2 }),
+  ];
+  const started = Date.now();
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-friend"), [[450, "TV", 1, false]]);
+  assert.ok(cursorOf("msu-friend")!.getTime() >= started - 10 * 60 * 1000, "anchored near the walk's start, not at the account's own year-old play");
+
+  // Next run: both identities are known, and the shared walk goes back only
+  // to the oldest read point — the owner's recent one, not 400 days.
+  calls = [];
+  await importServerWatchHistory();
+  const walk = calls.find((c) => c.path === "/status/sessions/history/all")!;
+  const bound = Number(walk.params.get("viewedAt>"));
+  assert.ok(bound * 1000 >= ago(8).getTime(), `the shared walk stops near the newest read points (viewedAt>${bound})`);
+  assert.deepEqual(rowsOf("msu-friend"), [[450, "TV", 1, false]], "nothing counted twice");
+  assert.deepEqual(rowsOf("msu-owner"), [[100, "MOVIE", 1, false]]);
+});
+
+test("plex: a never-read identity's anchor never sits below a play its walk counted, even with the Plex clock ahead", async () => {
+  configurePlex();
+  identities = [{ id: "msu-friend", source: "plex", serverInstance: "", sourceUserId: "2", isServerAdmin: false, userId: "u-friend", active: true }];
+  const future = new Date(Date.now() + 60 * 60 * 1000);
+  plexHistory = [plexRec({ type: "movie", ratingKey: "100", viewedAt: secs(future), accountID: 2 })];
+  await importServerWatchHistory();
+  assert.equal(cursorOf("msu-friend")!.getTime(), secs(future) * 1000);
+  await importServerWatchHistory();
+  assert.deepEqual(rowsOf("msu-friend"), [[100, "MOVIE", 1, false]], "the play is counted once");
 });

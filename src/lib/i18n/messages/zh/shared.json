@@ -65,6 +65,9 @@
   "shared.upload.nonJson": "服务器返回了意外的响应。请求可能被重定向了，例如重定向到登录页面。",
   "shared.upload.noCompletion": "上传已完成，但服务器始终未确认恢复。",
   "shared.upload.empty": "备份文件为空。",
+  "shared.upload.signedOut": "恢复已完成，并已让所有人（包括你）退出登录。请重新登录以查看恢复后的数据。",
+  "shared.upload.lostTrack": "恢复期间服务器停止了响应。恢复仍可能完成：请等待几分钟，然后刷新页面确认结果后再重试。",
+  "shared.upload.importFailed": "服务器上的恢复失败。请查看服务器日志了解详情。",
   "shared.upload.network": "上传失败。请检查网络连接后重试。",
   "shared.upload.cancelled": "上传已取消。"
 }

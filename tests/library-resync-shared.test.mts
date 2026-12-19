@@ -87,6 +87,27 @@ test("both Resync routes finish through the shared helpers, not their own copies
     assert.deepEqual(await res.json(), { ok: true });
   });
 
+  test("a background job that times out reports only once the winding-down work has released the lock", async () => {
+    calls.length = 0;
+    let finish!: () => void;
+    const heldWork = new Promise<void>((r) => { finish = r; });
+    const settled = runResyncHoldingLock(
+      4243,
+      async (_signal, hold) => { hold(heldWork); return Response.json({ ok: true }); },
+      () => Response.json({ skipped: true }),
+      "onRelease",
+      { timeoutMs: 10, settleGraceMs: 5_000 },
+    ).then(
+      () => { calls.push("answered"); },
+      (err: unknown) => { calls.push(`failed:${(err as Error).name}`); },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(calls, [], "the job reported its timeout while the lock was still held");
+    finish();
+    await settled;
+    assert.deepEqual(calls, ["unlock", "failed:AdvisoryLockTimeoutError"]);
+  });
+
   test("both Resync routes run their background job to the lock's release", () => {
     for (const svc of ["plex", "jellyfin"]) {
       const src = readFileSync(new URL(`../src/app/api/sync/${svc}/route.ts`, import.meta.url), "utf8");

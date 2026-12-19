@@ -847,18 +847,25 @@ export async function disconnectTrakt(userId: string): Promise<boolean> {
     where: { userId, provider: "trakt" },
     select: { access_token: true },
   });
-  const [, conn] = await prisma.$transaction([
-    prisma.account.deleteMany({ where: { userId, provider: "trakt" } }),
-    prisma.traktConnection.deleteMany({ where: { userId } }),
-    prisma.traktWatchedItem.deleteMany({ where: { userId } }),
-    prisma.traktRating.deleteMany({ where: { userId } }),
-  ]);
+  // Connection row FIRST, then the Account rows: the order storeTraktConnection,
+  // replaceTraktHistory and endRevokedConnection take them in. Deleting the
+  // Account rows first inverted it against a concurrent reconnect or revoked-
+  // grant cleanup (each holding the connection row and waiting on Account), a
+  // deadlock. One query at a time on the transaction (guardrail 23c).
+  const removed = await prisma.$transaction(async (tx) => {
+    await lockTraktConnectionInTx(tx, userId);
+    const conn = await tx.traktConnection.deleteMany({ where: { userId } });
+    await tx.account.deleteMany({ where: { userId, provider: "trakt" } });
+    await tx.traktWatchedItem.deleteMany({ where: { userId } });
+    await tx.traktRating.deleteMany({ where: { userId } });
+    return conn.count;
+  });
   pendingDeviceAuth.delete(userId);
   const cfg = await getTraktOAuthConfig().catch(() => null);
   if (cfg) {
     for (const a of accounts) if (a.access_token) revokeTraktToken(cfg, a.access_token, userId);
   }
-  return accounts.length > 0 || conn.count > 0;
+  return accounts.length > 0 || removed > 0;
 }
 
 // Revoke one token at Trakt, fire-and-forget: a failure is warned, never thrown —

@@ -1114,3 +1114,42 @@ test("batch notify: nothing configured owes nothing; a read that fails before an
     userFindManyThrows = false;
   }
 });
+
+// ── a thread notice's author label follows the embed's language ─────────────
+
+test("a nameless author is labelled in the language the post is written in: the instance default in the shared channel, the user's own in a DM", async () => {
+  const before = process.env.SUMMONARR_DEFAULT_LOCALE;
+  delete process.env.SUMMONARR_DEFAULT_LOCALE;
+  try {
+    for (const send of [
+      () => notifyUserRequestComment("u1", "Dune", null, "the private reply"),
+      () => notifyUserIssueMessage("u1", "Dune", null, "your private reply"),
+    ]) {
+      sent.length = 0;
+      setSettings({ discordBotToken: BOT, discordNotifyChannelId: CHANNEL });
+      userFindUniqueRow = linkedUser({ notifyOnComment: true, locale: "es" });
+      await send();
+      const shared = JSON.stringify(sent[0].body);
+      assert.ok(shared.includes("**Admin**"), shared);
+      assert.ok(!shared.includes("Administrador"), "no Spanish label inside an English post");
+
+      sent.length = 0;
+      setSettings({ discordBotToken: BOT });
+      respond = (url) => (url.endsWith("/users/@me/channels") ? okJson({ id: "222222222222222222" }) : okJson({}));
+      await send();
+      const dm = sent.find((r) => r.url.endsWith("/messages"));
+      assert.ok(dm && JSON.stringify(dm.body).includes("**Administrador**"), "a DM is in the recipient's language");
+    }
+  } finally {
+    if (before === undefined) delete process.env.SUMMONARR_DEFAULT_LOCALE;
+    else process.env.SUMMONARR_DEFAULT_LOCALE = before;
+  }
+});
+
+test("the comment and reply announcers hand Discord the author's display name, never a label already translated for the recipient", async () => {
+  const { readFileSync } = await import("node:fs");
+  const comment = readFileSync(new URL("../src/lib/request-comment-notify.ts", import.meta.url), "utf8");
+  const reply = readFileSync(new URL("../src/lib/issue-reply-notify.ts", import.meta.url), "utf8");
+  assert.match(comment, /notifyUserRequestComment\(request\.requestedBy, request\.title, a\.authorDisplayName,/);
+  assert.match(reply, /notifyUserIssueMessage\(issue\.reportedBy, issue\.title, a\.authorDisplayName,/);
+});

@@ -494,7 +494,10 @@ test("structural: the Fix file window's release list searches through the backgr
 
 test("structural: the release list is offered only for a searchable TV scope", () => {
   const src = read("src/components/admin/issue-actions.tsx");
-  assert.match(src, /const canPickRelease = mediaType === "MOVIE"\s*\|\| \(seriesReleaseScopeSearchable\(scope, seasonNumber, episodeNumber\)/);
+  assert.match(src, /const canPickRelease = mediaType === "MOVIE"\s*\|\| seriesReleaseScopeSearchable\(scope, seasonNumber, episodeNumber\);/,
+    "a SEASON issue with no stored tvdbId keeps the list, like an EPISODE one: the releases routes resolve the tvdbId themselves");
+  const releasesRoute = read("src/app/api/issues/[id]/releases/route.ts");
+  assert.match(releasesRoute, /if \(!tvdbId\) \{\s*tvdbId = await resolveIssueTvdbId\(issue\.tmdbId, instance\);/, "the route resolves a missing tvdbId");
   assert.match(src, /<FixFileOptions[^>]*\bcanPickRelease=\{canPickRelease\}/, "the window hands it to the options view");
   const options = read("src/components/admin/issue-fix-options.tsx");
   assert.match(options, /c === "pick" \? canPickRelease/, "the options view drops the choice without it");

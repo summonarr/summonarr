@@ -54,7 +54,8 @@ export type CleanupTitleResult = {
   uncertain?: true;
   // The title changed between the confirmation and its turn in the run (an
   // admin protected it, or someone started playing it): nothing was stamped or
-  // deleted. `reason` is the translated sentence the page shows.
+  // deleted. `reason` is the translated sentence the page shows — also set,
+  // without the flag, when that re-check could not be read.
   changedSinceConfirmation?: true;
   reason?: string;
   // Every bookkeeping write that failed, joined in the order they ran — never
@@ -71,6 +72,12 @@ export type CleanupExecuteContext = {
   // Already translated: shown on a title skipped because it changed after the
   // admin confirmed (titleChangedSinceConfirmation).
   changedReason: string;
+  // Already translated: shown on a title held back because that re-check
+  // could not be read (fail closed — nothing stamped or deleted).
+  recheckFailedReason: string;
+  // Already translated: shown on a title held back because marking its
+  // requests as cleaned up failed (nothing is deleted before that mark).
+  stampFailedReason: string;
   // Who is deleting, for the audit row and the blacklist entry.
   actor: Omit<AuditParams, "action" | "target" | "details"> & { userId: string };
 };
@@ -334,6 +341,7 @@ export async function executeCleanupTitle(
     console.error(`[cleanup] re-checking ${mediaType}:${tmdbId} before its delete failed — not deleting it:`, err);
     return {
       tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      reason: ctx.recheckFailedReason,
       bookkeepingError: err instanceof Error ? err.message : String(err),
     };
   }
@@ -354,6 +362,7 @@ export async function executeCleanupTitle(
     console.error(`[cleanup] stamping ${mediaType}:${tmdbId}'s requests failed — not deleting it:`, err);
     return {
       tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      reason: ctx.stampFailedReason,
       bookkeepingError: err instanceof Error ? err.message : String(err),
     };
   }

@@ -311,13 +311,26 @@ test("plex.tv answering 200 with a body that is not a user list is a failed read
   }
 });
 
-test("an EMPTY scoped friend set is 'no opinion' → null; the admin email must not mask it", async () => {
+test("a cold EMPTY scoped friend set stays 'no opinion' (null) when the server can't identify itself again, or no owner can be named", async () => {
   fakeNow += 6 * MIN;
   // One shared user exists, but on a DIFFERENT server — scoped set is empty.
   usersResponder = () => xmlResponse(usersXml([{ email: "other@example.com", machine: "machine-elsewhere" }]));
-  assert.equal(await getCachedPlexAllowlist(), null);
-  // If the admin email were appended before the empty-set guard, this would
-  // have returned a one-member set and locked out every real friend.
+  // The friend read identifies the server, the confirming /identity does not.
+  let identityHits = 0;
+  identityResponder = () => (++identityHits === 1 ? identityOk() : new Response("nope", { status: 500 }));
+  assert.equal(await getCachedPlexAllowlist(), null, "an unconfirmed empty answer is not trusted");
+  assert.equal(identityHits, 2, "the empty answer was re-confirmed with the server");
+
+  // Identified, but no owner to admit (no admin email, owner id unreadable):
+  // an owner-only set that admits nobody is no answer either.
+  fakeNow += 6 * MIN;
+  identityResponder = identityOk;
+  delete settings.plexAdminEmail;
+  try {
+    assert.equal(await getCachedPlexAllowlist(), null);
+  } finally {
+    configured();
+  }
 });
 
 test("cold-cache success: concurrent callers share ONE in-flight fetch; emails lowercased; admin appended", async () => {
@@ -565,7 +578,7 @@ test("an UNCONFIGURED registry entry contributes nothing and does NOT poison", a
   ]);
 });
 
-test("a cold instance whose SCOPED set is empty is indeterminate — its admin email must not masquerade as a one-member allowlist (guard before append, per slug)", async () => {
+test("a cold instance shared with nobody (identified, plex.tv answered, scoped set empty) contributes its OWNER-ONLY set — it never poisons the union", async () => {
   fakeNow += 1 * MIN;
   settings.plexInstances = registryJson("remote", "brine");
   settings.plexBrineServerUrl = BRINE_URL;
@@ -581,15 +594,19 @@ test("a cold instance whose SCOPED set is empty is indeterminate — its admin e
   };
 
   const result = await getCachedPlexAllowlist();
-  // If brine's admin email were appended before ITS OWN empty-set guard, brine
-  // would look healthy ({brineadmin@example.com}) and this would be a union
-  // instead of null.
-  assert.equal(result, null, "a cold empty-set instance must poison the call, not contribute its admin email");
+  assert.ok(result, "a private server must not switch the un-share sign-out off for every server");
+  // Brine adds its owner only: the friend shared on ANOTHER server is not
+  // admitted through brine.
+  assert.deepEqual(
+    [...result.emails].sort(),
+    ["admin@example.com", "brineadmin@example.com", "dfriend@example.com", "radmin@example.com", "rfriend@example.com"],
+  );
+  assert.equal(result.emails.has("elsewhere@example.com"), false);
 
-  // Poison is registry-driven, not sticky: drop brine and the union returns.
+  // Dropping brine from the registry leaves the other servers' union.
   settings.plexInstances = registryJson("remote");
   const recovered = await getCachedPlexAllowlist();
-  assert.ok(recovered, "removing the sick instance from the registry restores the union");
+  assert.ok(recovered);
   assert.deepEqual(
     [...recovered.emails].sort(),
     ["admin@example.com", "dfriend@example.com", "radmin@example.com", "rfriend@example.com"],
