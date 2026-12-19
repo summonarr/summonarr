@@ -141,3 +141,66 @@ test("truncateText keeps a whole emoji that fits, and leaves short text alone", 
   assert.equal(truncateText("a".repeat(77) + "😀" + "bcd", 80), "a".repeat(77) + "😀" + "…");
   assert.equal(truncateText("short 😀", 80), "short 😀");
 });
+
+// ── the shared admin-channel card ────────────────────────────────────────────
+// Every admin reads the card, so its "taking longer" line is in the instance
+// default, and a decider refused after the line went out (told only
+// ephemerally) must not leave the line on the card for good.
+
+test("a shared card whose handler never edits it gets the line CLEARED once the handler settles", async () => {
+  const token = nextToken();
+  withDiscordTimeout(async () => {
+    await sleep(40); // refused late: an ephemeral follow-up, no card edit
+  }, "app", token, t, 10, { sharedCard: true });
+  await drain(80);
+  assert.deepEqual(edits.map((e) => e.content), [SLOW, ""]);
+});
+
+test("a shared card with no line sent is never touched by the cleanup", async () => {
+  const token = nextToken();
+  withDiscordTimeout(async () => {}, "app", token, t, 10, { sharedCard: true });
+  await drain(60);
+  assert.deepEqual(edits.map((e) => e.content), []);
+});
+
+test("a handler error on the shared card writes no error line onto the card", async () => {
+  const token = nextToken();
+  withDiscordTimeout(async () => {
+    await sleep(40);
+    throw new Error("boom");
+  }, "app", token, t, 10, { sharedCard: true });
+  await drain(80);
+  assert.deepEqual(edits.map((e) => e.content), [SLOW, ""]);
+});
+
+test("the clicker's own message is not cleaned up after the line (its handler writes the result)", async () => {
+  const token = nextToken();
+  withDiscordTimeout(async () => {
+    await sleep(40);
+  }, "app", token, t, 10);
+  await drain(80);
+  assert.deepEqual(edits.map((e) => e.content), [SLOW]);
+});
+
+test("componentTimeoutSetup: the shared card's line is in the instance default, any other click in the clicker's language", async () => {
+  const { componentTimeoutSetup } = await import("../src/lib/discord-interactions/components/index.ts");
+  const prev = process.env.SUMMONARR_DEFAULT_LOCALE;
+  process.env.SUMMONARR_DEFAULT_LOCALE = "de";
+  try {
+    const click = (custom_id: string) => ({
+      type: 3 as const, application_id: "app", token: "tok", locale: "es-ES", data: { custom_id },
+    });
+    const shared = componentTimeoutSetup(click("admin_approve:req-1"));
+    assert.equal(shared.sharedCard, true);
+    assert.equal(shared.t("notify.bot.slow"), translatorFor("de")("notify.bot.slow"));
+    const declined = componentTimeoutSetup(click("admin_decline:req-1"));
+    assert.equal(declined.sharedCard, true);
+    const own = componentTimeoutSetup(click("pick:1:2:0"));
+    assert.equal(own.sharedCard, false);
+    assert.equal(own.t("notify.bot.slow"), translatorFor("es")("notify.bot.slow"));
+    assert.notEqual(translatorFor("de")("notify.bot.slow"), translatorFor("es")("notify.bot.slow"));
+  } finally {
+    if (prev === undefined) delete process.env.SUMMONARR_DEFAULT_LOCALE;
+    else process.env.SUMMONARR_DEFAULT_LOCALE = prev;
+  }
+});

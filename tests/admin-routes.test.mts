@@ -1916,6 +1916,50 @@ test("delegate SUBSET rule reads the target's stored grants inside the write's t
   assert.equal(txOps.filter((o) => o.op === "user.update").length, 0, "nothing was written back");
 });
 
+test("delegate SUBSET rule judges only what a permissions edit ADDS: a delegate may toggle a bit on an account holding a bit it lacks, never add one", async () => {
+  // The editor sends the target's whole mask back with one box toggled. Judged
+  // on the whole mask, any change to an account an ADMIN had given AUTO_APPROVE
+  // was refused for a delegate without it.
+  const baseline = Permission.REQUEST | Permission.REQUEST_MOVIE | Permission.REQUEST_TV;
+  const delegate = await mintSession("USER", Permission.MANAGE_USERS | baseline | Permission.QUOTA_UNLIMITED);
+  const targetId = seedUser("USER");
+  usersById.get(targetId)!.permissions = baseline | Permission.AUTO_APPROVE | Permission.QUOTA_UNLIMITED;
+  const patch = (mask: bigint) => userPatch(
+    req(`http://localhost:3000/api/admin/users/${targetId}`, {
+      method: "PATCH",
+      headers: { ...delegate.header, "content-type": "application/json" },
+      body: JSON.stringify({ permissions: mask.toString() }),
+    }),
+    ctxFor(targetId),
+  );
+  txOps = [];
+  assert.equal((await patch(baseline | Permission.AUTO_APPROVE)).status, 200, "QUOTA_UNLIMITED off, AUTO_APPROVE kept");
+  assert.equal((await patch(baseline)).status, 200, "removing a bit the delegate lacks is allowed");
+  assert.equal(txOps.filter((o) => o.op === "user.update").length, 2);
+
+  const plain = seedUser("USER");
+  usersById.get(plain)!.permissions = baseline;
+  txOps = [];
+  const added = await userPatch(
+    req(`http://localhost:3000/api/admin/users/${plain}`, {
+      method: "PATCH",
+      headers: { ...delegate.header, "content-type": "application/json" },
+      body: JSON.stringify({ permissions: (baseline | Permission.AUTO_APPROVE).toString() }),
+    }),
+    ctxFor(plain),
+  );
+  assert.equal(added.status, 403, "adding a bit the delegate lacks is refused");
+  assert.equal(txOps.filter((o) => o.op.startsWith("user.update")).length, 0, "nothing written");
+
+  // An ADMIN removes AUTO_APPROVE while the delegate's edit waits for lock 42:
+  // the mask it sends back still carries it, which now ADDS it.
+  usersById.get(targetId)!.permissions = baseline | Permission.AUTO_APPROVE | Permission.QUOTA_UNLIMITED;
+  onTxLock = (sql) => { if (sql === USER_ROLE_LOCK_SQL) usersById.get(targetId)!.permissions = baseline | Permission.QUOTA_UNLIMITED; };
+  txOps = [];
+  assert.equal((await patch(baseline | Permission.AUTO_APPROVE)).status, 403, "a bit revoked meanwhile is a new grant");
+  assert.equal(txOps.filter((o) => o.op === "user.update").length, 0);
+});
+
 test("maintenance: a MANAGE_USERS delegate's account writes are refused 503, an ADMIN's are not, and the reads stay open", async () => {
   const { PATCH: serverUsersSettingsPatch } = await import("../src/app/api/admin/server-users/route.ts");
   const { POST: serverUsersBulk } = await import("../src/app/api/admin/server-users/bulk/route.ts");

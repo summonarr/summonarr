@@ -2113,7 +2113,7 @@ test("jellyfin, item mode: the flagged item is never 'confirmed' by the target t
 // answer 500 to the unmatch AND the match, so the copy keeps its old match.
 function plexCopiesResponder(
   base: string, keys: string[], oldId: number, newId: number,
-  opts: { failMatch?: string[]; claimsOther?: string[]; refuse?: string[] } = {},
+  opts: { failMatch?: string[]; claimsOther?: string[]; refuse?: string[]; conflated?: string[] } = {},
 ) {
   const fixed = new Set<string>();
   return (url: URL, method: string): Response => {
@@ -2132,7 +2132,9 @@ function plexCopiesResponder(
     if (action) return new Response("", { status: 200 });
     void method;
     const id = fixed.has(key) ? newId : (opts.claimsOther?.includes(key) ? 999 : oldId);
-    return okJson({ MediaContainer: { Metadata: [{ guid: "plex://movie/abc", Guid: [{ id: `tmdb://${id}` }] }] } });
+    // A conflated item names the old id AND another title's.
+    const ids = !fixed.has(key) && opts.conflated?.includes(key) ? [oldId, 999] : [id];
+    return okJson({ MediaContainer: { Metadata: [{ guid: "plex://movie/abc", Guid: ids.map((n) => ({ id: `tmdb://${n}` })) }] } });
   };
 }
 
@@ -2175,6 +2177,29 @@ test("POST (plex): a rider key that does NOT carry the old id is left alone, not
   assert.deepEqual(up.create.plexRatingKeys, ["1001"], "the foreign key is not merged onto the corrected row");
   const ph = opsOf("playHistory.updateMany")[0].args as { where: { sourceItemId: { in: string[] } } };
   assert.deepEqual(ph.where.sourceItemId.in, ["1001"], "plays of the other title stay on that title");
+});
+
+test("POST (plex): a rider key naming the old id AND another title is left alone on Plex and stays on the old row", async () => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] });
+  removedRow = { plexRatingKey: "1001", plexRatingKeys: ["1001", "1002"] };
+  respond = plexCopiesResponder(PLEX_DEFAULT, ["1001", "1002"], 111, 222, { conflated: ["1002"] });
+
+  const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, canonicalGuid: "plex://movie/xyz" }, a.header), undefined);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true }, "a conflated item is not a failed copy");
+  assert.ok(!fetchCalls.some((c) => c.url.pathname === "/library/metadata/1002/unmatch"), "the shared item is never unmatched");
+  assert.ok(!fetchCalls.some((c) => c.url.pathname === "/library/metadata/1002/match"), "and never rematched onto the correction");
+  assert.equal(opsOf("plexLibraryItem.deleteMany").length, 0, "the old row keeps the shared key");
+  assert.deepEqual(opsOf("plexLibraryItem.updateMany")[0]?.args, {
+    where: { tmdbId: 111, mediaType: "MOVIE", serverInstance: "" },
+    data: { plexRatingKey: "1002", plexRatingKeys: ["1002"], filePath: null },
+  });
+  const up = opsOf("plexLibraryItem.upsert")[0].args as { create: { plexRatingKeys: string[] } };
+  assert.deepEqual(up.create.plexRatingKeys, ["1001"], "the shared key is not moved to the corrected row");
+  const ph = opsOf("playHistory.updateMany")[0].args as { where: { sourceItemId: { in: string[] } } };
+  assert.deepEqual(ph.where.sourceItemId.in, ["1001"], "plays of the shared item are not rewritten");
 });
 
 test("POST (plex): a copy that fails stays on the OLD row and the result carries the partial warning", async () => {

@@ -187,7 +187,13 @@ export async function getJellyfinEpisodesForShow(
   // DateCreated as in getJellyfinTVEpisodes: fix-match rebuilds the show's
   // TVEpisodeCache rows from here, and an undated episode makes its season
   // `unobservable` on the never-watched report (14d).
-  await walkJellyfinSequential(
+  // The same whole-listing walk as the library-wide path: fix-match REPLACES
+  // the show's cached episodes with this answer, so a listing that served
+  // fewer episodes than it counted (or drifted at a page boundary) is read
+  // again and then rejects — never written as the show's whole cache. The
+  // recent-only per-series refresh (/api/sync/jellyfin) catches the rejection
+  // and writes nothing that run.
+  await walkEpisodesWhole(
     episodesQuery(baseUrl, ["ParentId", seriesId], "ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated", "DateCreated,SortName"),
     apiKey,
     (raw) => {
@@ -203,7 +209,6 @@ export async function getJellyfinEpisodesForShow(
         }
       }
     },
-    undefined,
     signal,
   );
   return Array.from(episodes.values());

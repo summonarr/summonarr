@@ -94,8 +94,15 @@ export async function getPlexTVEpisodes(
     // At most 3 shows at once, like the section walk below. Each read checks the
     // envelope (plexFetchAllPages) and REJECTS at its next page once `signal`
     // aborts (guardrail 41), so a lost lock never yields a partial list.
+    //
+    // A show whose own listing came back short (Plex mid-refresh on that show)
+    // is DROPPED from the list, not thrown: every caller of this path merges
+    // (insert-only, scoped to the tuples it re-inserts) or patches paths, so a
+    // dropped show keeps its stored rows, while a throw would cancel every
+    // other show of the window too. A replacing caller (fix-match's recache,
+    // getPlexEpisodesForShow) keeps the throw.
     const perShow = await mapLimit(Array.from(precomputedRatingKeyToTmdb), 3, ([showKey, tmdbIds]) =>
-      walkShowEpisodes(serverUrl, token, showKey, tmdbIds, episodeFilePathsOut, signal),
+      walkShowEpisodes(serverUrl, token, showKey, tmdbIds, episodeFilePathsOut, signal, "drop"),
     );
     return mergeEpisodeCopies(perShow.flat());
   }
@@ -171,7 +178,11 @@ async function walkShowEpisodes(
   showKey: string,
   tmdbIds: readonly number[],
   episodeFilePathsOut: Map<string, string> | undefined,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  // What a short listing means. "throw": the caller REPLACES the show's cached
+  // episodes, so a cut list must fail. "drop": the caller merges, so the show
+  // is left out (an empty list) and its stored rows stay.
+  onShort: ShortShowListing,
 ): Promise<PlexTVEpisodeData[]> {
   const episodes: PlexTVEpisodeData[] = [];
   if (tmdbIds.length === 0) return episodes;
@@ -196,9 +207,18 @@ async function walkShowEpisodes(
   );
   // A short listing (Plex mid-refresh) is a failed read, never a show with
   // fewer episodes — the same rule as the section walk (walkPlexSection).
-  assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
+  try {
+    assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
+  } catch (err) {
+    if (onShort === "throw") throw err;
+    console.warn(`[plex] ${err instanceof Error ? err.message : String(err)}; show left out of this merge, its cached episodes kept`);
+    return [];
+  }
   return episodes;
 }
+
+/** What walkShowEpisodes does with a show whose listing came back short. */
+type ShortShowListing = "throw" | "drop";
 
 // One row per (tmdb id, season, episode); a show in several sections keeps
 // the earliest arrival, which dates its season.
@@ -220,26 +240,12 @@ export async function getPlexEpisodesForShow(
   tmdbId: number,
   opts: { signal?: AbortSignal } = {},
 ): Promise<PlexTVEpisodeData[]> {
-  const episodes: PlexTVEpisodeData[] = [];
-  const walk = await plexFetchAllPages(
-    plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(ratingKey)}/allLeaves`),
-    token,
-    (raw) => {
-      for (const ep of parseEach(PlexEpisodeSchema, raw)) {
-        const numbered = regularEpisode(ep);
-        if (!numbered) continue;
-        // Mapped exactly as getPlexTVEpisodes does: fix-match rebuilds a show's
-        // TVEpisodeCache rows from this helper, and one undated episode makes
-        // its season `unobservable` on the never-watched report (14d).
-        episodes.push({ tmdbId, seasonNumber: numbered.season, episodeNumber: numbered.episode, addedAt: episodeAddedAt(ep) });
-      }
-    },
-    opts.signal,
-  );
-  // Fix-match REPLACES the show's cached episodes with this list: a short one
-  // (a walk during the refresh it just started) must fail, not drop episodes.
-  assertPlexWalkComplete(walk, `show ${ratingKey} allLeaves`);
-  return episodes;
+  // Mapped exactly as getPlexTVEpisodes does: fix-match rebuilds a show's
+  // TVEpisodeCache rows from this helper, and one undated episode makes its
+  // season `unobservable` on the never-watched report (14d). Fix-match
+  // REPLACES the show's cached episodes with this list: a short one (a walk
+  // during the refresh it just started) must fail, not drop episodes.
+  return walkShowEpisodes(serverUrl, token, ratingKey, [tmdbId], undefined, opts.signal, "throw");
 }
 
 export interface PlexEpisodeKey {

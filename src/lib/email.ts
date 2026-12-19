@@ -8,6 +8,7 @@ import { isLoopbackAddress, isSafeAddrForAdmin } from "@/lib/ssrf";
 import { sendMail, type SmtpConfig } from "@/lib/smtp";
 import { hasPermission, Permission, effectivePermissions, parsePermissions } from "@/lib/permissions";
 import { settleLimit } from "@/lib/concurrency";
+import { processSingleton } from "@/lib/process-singleton";
 import { localeForUser, translatorFor } from "@/lib/i18n/server-locale";
 import type { Locale } from "@/lib/i18n/locales";
 import type { Translator } from "@/lib/i18n/translate";
@@ -180,12 +181,48 @@ async function buildSmtpConfig(cfg: EmailConfig): Promise<SmtpConfig> {
   };
 }
 
-// Central send dispatcher — every notifier in this file funnels through it.
+// SMTP connections are the scarce resource, not CPU: every real relay caps concurrent
+// connections per client (Office 365 allows 3, Gmail ~10). Stay under the tightest.
+export const EMAIL_SEND_CONCURRENCY = 3;
+
+// The process-wide send gate (guardrail 27a). A per-call cap alone multiplies:
+// the outbox drain redelivers several announcements at once, each fanning out to
+// managers through sendMany, while the live paths send beside them — together
+// well over the relay's cap, and a refused manager mail of a settled
+// announcement is lost. Every send takes a slot here, so ALL sends of this
+// process together never exceed EMAIL_SEND_CONCURRENCY. FIFO, unbounded queue;
+// a slot is held for one send only, never across a fan-out (no nesting).
+const sendGate = processSingleton("email:sendGate", () => ({ active: 0, queue: [] as Array<() => void> }));
+
+async function withSendSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (sendGate.active < EMAIL_SEND_CONCURRENCY) sendGate.active++;
+  else await new Promise<void>((resolve) => sendGate.queue.push(resolve));
+  try {
+    return await fn();
+  } finally {
+    // Hand the slot straight to the next waiter (active stays the same), or free it.
+    const next = sendGate.queue.shift();
+    if (next) next();
+    else sendGate.active--;
+  }
+}
+
+/** Test seam: the send gate's occupancy. */
+export function emailSendGateStats(): { active: number; queued: number } {
+  return { active: sendGate.active, queued: sendGate.queue.length };
+}
+
+// Central send dispatcher — every notifier in this file funnels through it,
+// one process-wide send slot per call (withSendSlot).
 // Throws on failure so callers that want loud errors (sendTestEmail) can catch;
 // notifier functions wrap their own try/catch to stay silent on the happy path.
 // `smtp` is a batch's already-built SMTP config (see sendMany); absent, it is
 // built (host resolved and validated) for this one send.
 async function sendOne(cfg: EmailConfig, to: string, subject: string, html: string, smtp?: SmtpConfig): Promise<void> {
+  return withSendSlot(() => sendOneNow(cfg, to, subject, html, smtp));
+}
+
+async function sendOneNow(cfg: EmailConfig, to: string, subject: string, html: string, smtp?: SmtpConfig): Promise<void> {
   const from = resolveFromAddress(cfg);
   const safeSubjectText = safeHeader(subject);
   const safeTo = safeHeader(to);
@@ -237,7 +274,7 @@ async function sendMany(
   html: string,
   smtp?: SmtpConfig,
 ): Promise<void> {
-  const results = await settleLimit(recipients, 3, (addr) => sendOne(cfg, addr, subject, html, smtp));
+  const results = await settleLimit(recipients, EMAIL_SEND_CONCURRENCY, (addr) => sendOne(cfg, addr, subject, html, smtp));
   const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
   if (failures.length > 1) {
     // Log the count only — recipient addresses stay out of the logs.

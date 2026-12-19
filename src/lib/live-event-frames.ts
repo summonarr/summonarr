@@ -12,6 +12,10 @@ import { check, v, type Schema } from "./validate";
 
 export interface ActiveSessionLive {
   id: string;
+  // The server's current key for the stream (bare, no source/instance). Absent
+  // from a frame sent by a server older than the field: Terminate then falls
+  // back to the key parsed from `id`.
+  sessionKey?: string;
   source: string;
   state: string;
   mediaServerUserId: string;

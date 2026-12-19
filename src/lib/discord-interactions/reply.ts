@@ -67,6 +67,19 @@ export async function replyTitles<R extends { title: string; tmdbId: number; med
   return (row) => localized.get(`${row.mediaType.toLowerCase() === "movie" ? "movie" : "tv"}:${row.tmdbId}`) ?? row.title;
 }
 
+// A TMDB search result's title in the reply's language — the result cards and
+// the confirmation embed a pick leaves behind. Same rule as replyTitles: cached
+// translations only, never a TMDB call on the reply path. The stored pending
+// search keeps TMDB's English (guardrail 40a: stored data stays English).
+export async function resultTitles(
+  results: readonly TmdbResult[],
+  locale: Locale,
+): Promise<(result: TmdbResult) => string> {
+  const ref = (r: TmdbResult) => ({ title: r.title, tmdbId: r.id, mediaType: r.mediaType });
+  const titleOf = await replyTitles(results.map(ref), locale);
+  return (r) => titleOf(ref(r));
+}
+
 // The quota window label ("week", "7 days", …) comes from quota.ts in English;
 // map the known shapes onto catalog keys, anything else passes through. "<N> days"
 // takes a numeric count so the plural form is picked (1 día, 2 días), as the web
@@ -180,18 +193,22 @@ export function handledEmbed(channelT: Translator, title: string): Record<string
 
 // `buttons` picks what a result button does: "pick" files a request (/request),
 // "wladd" adds to the watchlist, "issuepick" reports an issue. The custom_id is
-// `<prefix>:<interactionId>:<discordUserId>:<index>` for every kind.
-export function buildResultsPayload(
+// `<prefix>:<interactionId>:<discordUserId>:<index>` for every kind. Titles are
+// in `locale` (the language `t` writes in) from cached translations only; the
+// overview stays TMDB's English (no cached-only overview overlay exists).
+export async function buildResultsPayload(
   t: Translator,
+  locale: Locale,
   query: string,
   results: TmdbResult[],
   interactionId: string,
   discordUserId: string,
   buttons: { prefix: string; labelKey: string } = { prefix: "pick", labelKey: "notify.bot.results.select" },
 ) {
+  const titleOf = await resultTitles(results, locale);
   const embeds = results.map((r, i) => {
     const embed: Record<string, unknown> = {
-      title: `${i + 1}. ${r.title} (${r.releaseYear})`,
+      title: `${i + 1}. ${titleOf(r)} (${r.releaseYear})`,
       color: 0x5865f2,
     };
 
@@ -207,7 +224,9 @@ export function buildResultsPayload(
     const desc = [
       [typeLine, ratingLine].filter(Boolean).join("  ·  "),
       statusParts.join("  ·  "),
-      r.overview ? truncateText(r.overview, 200) : "",
+      // TMDB text in a description, which renders markdown: a masked link
+      // `[text](url)` or a mention in an overview must show as typed.
+      r.overview ? escMd(truncateText(r.overview, 200)) : "",
     ].filter(Boolean).join("\n");
 
     if (desc) embed.description = desc;

@@ -295,7 +295,7 @@ export async function buildPlexShowKeyMap(
   sections: PlexSection[],
   serverInstance: string,
   signal?: AbortSignal,
-): Promise<Map<string, number[]>> {
+): Promise<PlexShowWalk> {
   const ratingKeyToTmdb = new Map<string, number[]>();
   const tvLegacy = new Map<string, PlexLegacyGuidRef>();
   const tvIds = await getPlexTmdbIds(serverUrl, token, "TV", {
@@ -309,5 +309,15 @@ export async function buildPlexShowKeyMap(
   const lost = await storedRowsLostToLegacyShortfall(serverInstance, [{ refs: tvLegacy, resolution }]);
   if (lost > 0) throw legacyShortfallError(serverInstance, lost);
   mergeResolvedLegacyItems(resolution.items, tvIds, ratingKeyToTmdb);
-  return ratingKeyToTmdb;
+  return { tvIds, ratingKeyToTmdb };
+}
+
+/**
+ * buildPlexShowKeyMap's answer: the server's shows by tmdb id (what the library
+ * writers turn into TV rows — a caller runs the ratingKey dedupe over them,
+ * guardrail 37b) and the episode walk's ratingKey → tmdb ids map.
+ */
+export interface PlexShowWalk {
+  tvIds: Map<number, PlexLibraryItemData>;
+  ratingKeyToTmdb: Map<string, number[]>;
 }

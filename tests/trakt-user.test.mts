@@ -246,9 +246,13 @@ shadowPrismaModel(prisma, "autoRequestLedger", {
 // The history replace locks the connection row (SELECT … FOR UPDATE) and re-reads
 // its toggle; the stub answers from the same in-memory row.
 let lockedReads = 0;
+// Runs just before the connection lock is granted: stands in for a reconnect
+// that committed while this transaction waited on the row.
+let onConnLock: ((userId: unknown) => void) | null = null;
 const queryRawInTx = async (sql: { text?: string; values?: unknown[] }) => {
   lockedReads++;
   const userId = sql?.values?.[0];
+  onConnLock?.(userId);
   rec("traktConnection.lock", { userId, forUpdate: /FOR UPDATE/.test(sql?.text ?? "") });
   return conns.filter((c) => c.userId === userId).map((c) => ({ historySeeds: c.historySeeds })).slice(0, 1);
 };
@@ -597,6 +601,30 @@ test("disconnect takes the connection row before the Account rows, one query at 
     "the same lock order as a reconnect and the revoked-grant cleanup");
   assert.equal(opsOf("traktConnection.lock")[0].args && (opsOf("traktConnection.lock")[0].args as { forUpdate: boolean }).forUpdate, true);
   assert.equal(opsOf("$transaction").length, 1);
+});
+
+test("disconnect revokes the grant it deletes: a reconnect that lands before the lock is revoked, not the stale token", async () => {
+  configure();
+  addUser("u1");
+  connect("u1");
+  respond = (c) => {
+    if (c.path === "/oauth/revoke") return new Response(null, { status: 200 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  onConnLock = () => {
+    // The reconnect wrote a new grant over the old Account row.
+    const a = accounts.find((x) => x.userId === "u1" && x.provider === "trakt")!;
+    a.access_token = "access-2";
+  };
+  try {
+    assert.equal(await trakt.disconnectTrakt("u1"), true);
+  } finally {
+    onConnLock = null;
+  }
+  assert.equal(accounts.length, 0);
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["access-2"],
+    "the deleted row's grant is the one revoked at Trakt");
 });
 
 // ═══ the sync ════════════════════════════════════════════════════════════════

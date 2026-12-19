@@ -881,3 +881,52 @@ test("a final chunk sent with X-Restore-Async answers 202 { job } and the poll r
   assert.equal((await postChunk(t, nextHeaders)).status, 200);
   await cancelUpload(t, nextHeaders["x-upload-id"]);
 });
+
+// GET /api/backup/restore-job: the same admin job, read by capability. A
+// committed restore deletes every session, so this poll needs none — the job id
+// and the uploader's own upload id are what it checks.
+const restoreJob = await import("../src/app/api/backup/restore-job/route.ts");
+const pollByCapability = (jobId: string, uploadId: string | null) =>
+  inScope(() =>
+    restoreJob.GET(
+      new NextRequest(`http://localhost:3000/api/backup/restore-job?job=${jobId}`, {
+        method: "GET",
+        headers: uploadId ? { "x-upload-id": uploadId } : {},
+      }),
+    ),
+  );
+
+test("the capability poll reads the admin restore's answer with no session, bound to the job's own upload id", async () => {
+  const t = await mintSession();
+  const body = new Uint8Array(64);
+  body.set(new TextEncoder().encode("RBKBKP01"), 0);
+  body[8] = 9;
+  const headers = chunkHeaders({ "x-chunk-total": "1", "x-file-size": String(body.byteLength), "x-restore-async": "true" });
+  const uploadId = headers["x-upload-id"];
+  const started = await postChunk(t, headers, body);
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+
+  // Another upload's id, or none, never reads it; an unknown job is 404 too.
+  assert.equal((await pollByCapability(job, "11111111-1111-4111-8111-999999999999")).status, 404);
+  assert.equal((await pollByCapability(job, null)).status, 400);
+  assert.equal((await pollByCapability("ffffffffffffffffffffffffffffffff", uploadId)).status, 404);
+
+  let answer: Response | null = null;
+  for (let i = 0; i < 200 && !answer; i++) {
+    const res = await pollByCapability(job, uploadId);
+    if (res.status !== 202) answer = res;
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(answer, "the job never finished");
+  // The very answer the session-gated poll gives — readable with no cookie.
+  const sessionAnswer = await pollRestore(t, job, uploadId);
+  assert.equal(answer.status, sessionAnswer.status);
+  assert.deepEqual(await answer.json(), await sessionAnswer.json());
+  // A setup job id space is separate: the admin job is not readable as setup's.
+  const { GET: setupGet } = await import("../src/app/api/setup/import-chunk/route.ts");
+  const asSetup = await inScope(() =>
+    setupGet(new NextRequest(`http://localhost:3000/api/setup/import-chunk?job=${job}`, { headers: { "x-upload-id": uploadId } })),
+  );
+  assert.equal(asSetup.status, 404);
+});

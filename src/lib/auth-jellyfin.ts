@@ -276,6 +276,29 @@ async function completeJellyfinSignIn(
 export type JellyfinSignInInput = { username?: string; password?: string; rememberMe?: string };
 export type JellyfinQuickConnectSignInInput = { secret?: string; rememberMe?: string };
 
+// Requests the sign-in route already charged to the per-IP bucket, so
+// authorizeWithJellyfin charges each attempt exactly once. Keyed on the Request
+// object itself: nothing a caller sends can mark another request admitted.
+const ipAdmittedRequests = new WeakSet<Request>();
+
+function chargeJellyfinIp(ctx: SignInRequestContext): boolean {
+  // Deliberately NOT scoped by instance — an attacker's per-IP attempt budget
+  // must not multiply with the number of configured Jellyfin servers.
+  if (checkRateLimit(`jellyfin-ip:${ipBucketKey(ctx.ip)}`, JELLYFIN_RATE_LIMIT, JELLYFIN_RATE_WINDOW_MS)) return true;
+  auditLoginFailure(ctx, JELLYFIN_PASSWORD_PATH.provider, "rate_limited");
+  return false;
+}
+
+// The password sign-in route's FIRST gate, before any DB read (its
+// configured-server check reads a Setting): an anonymous flood is refused from
+// memory, as /api/auth/register and QuickConnect refuse theirs. An admitted
+// request is not charged again by authorizeWithJellyfin.
+export function admitJellyfinSignInAttempt(req: Request): boolean {
+  if (!chargeJellyfinIp(signInRequestContext(req))) return false;
+  ipAdmittedRequests.add(req);
+  return true;
+}
+
 export async function authorizeWithJellyfin(
   credentials: JellyfinSignInInput,
   req: Request,
@@ -287,12 +310,7 @@ export async function authorizeWithJellyfin(
   const ctx = signInRequestContext(req);
   const path = JELLYFIN_PASSWORD_PATH;
 
-  // Deliberately NOT scoped by instance — an attacker's per-IP attempt budget
-  // must not multiply with the number of configured Jellyfin servers.
-  if (!checkRateLimit(`jellyfin-ip:${ipBucketKey(ctx.ip)}`, JELLYFIN_RATE_LIMIT, JELLYFIN_RATE_WINDOW_MS)) {
-    auditLoginFailure(ctx, path.provider, "rate_limited");
-    return null;
-  }
+  if (!ipAdmittedRequests.has(req) && !chargeJellyfinIp(ctx)) return null;
 
   // SECOND bucket, keyed on the credential rather than the caller — the bucket
   // above is NOT sufficient on its own. When TRUST_PROXY is not "true" (the

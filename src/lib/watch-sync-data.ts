@@ -69,6 +69,7 @@ import {
   WATCH_SYNC_RUN_BUDGET_MS,
   WATCH_SYNC_STOPPED_MESSAGE,
   chunkReadTo,
+  heldReadTo,
   jellyfinIdOwners,
   nextReadPoint,
   oldestFirst,
@@ -91,6 +92,7 @@ import {
   safeWatchSyncError,
   seriesNeeded,
   syncsToward,
+  unresolvedHoldSince,
   type EpisodeIdRow,
   type MarkTargets,
   type PlannedMark,
@@ -631,11 +633,13 @@ async function planToJellyfin(run: DirectionRun, maxItems: number | undefined): 
   const plexTitleForKey = await plex.titlesFor([...keys]);
   // Plex items this sync marked for the account: their history is our echo.
   const echo = await PLEX_LEDGER.markedAmong(pair.id, [...new Set(entries.map((e) => e.itemKey))]);
-  const { plays, unresolved } = playsForPair(entries, input, owner, plexTitleForKey, echo);
+  // A recent play whose title the Plex library cache can't name yet holds the
+  // read point just before it, so it is planned once the library sync has it.
+  const { plays, unresolved, heldAt } = playsForPair(entries, input, owner, plexTitleForKey, echo, unresolvedHoldSince(new Date()));
   r.unresolved = unresolved;
 
   const planned = await planInChunks(run, plays, JELLYFIN_LEDGER, "historyReadTo",
-    (chunk) => jellyfin.targetsFor(pair.jellyfinUser.serverInstance, chunk));
+    (chunk) => jellyfin.targetsFor(pair.jellyfinUser.serverInstance, chunk), heldAt);
   // The read stopped at its cap: the oldest plays were never read, and the read
   // point moves past them (19e: say so, never skip silently). Recorded after
   // planning and BESIDE any lookup error (not through noteError, which keeps
@@ -646,8 +650,9 @@ async function planToJellyfin(run: DirectionRun, maxItems: number | undefined): 
   }
   if (!planned || signal.aborted) return;
   // Everything read was planned: the read point is the newest record read,
-  // unresolved and echo records included.
-  await advance(pair, "historyReadTo", newestViewedAt(entries));
+  // echo records and unresolved ones past the hold included — never past a
+  // held one.
+  await advance(pair, "historyReadTo", heldReadTo(newestViewedAt(entries), heldAt));
 }
 
 // Plan plays oldest first, a chunk at a time: resolve the chunk's targets,
@@ -660,6 +665,8 @@ async function planInChunks(
   ledger: MarkLedger,
   readPoint: "historyReadTo" | "jellyfinReadTo",
   resolve: (chunk: readonly WatchSyncPlay[]) => Promise<MarkTargets>,
+  // A held unresolved play: no chunk's checkpoint moves the read point past it.
+  heldAt: Date | null,
 ): Promise<boolean> {
   const { pair, r, fail, signal } = run;
   const ordered = oldestFirst(plays);
@@ -676,7 +683,7 @@ async function planInChunks(
       fail(err);
       return false;
     }
-    await advance(pair, readPoint, chunkReadTo(chunk));
+    await advance(pair, readPoint, heldReadTo(chunkReadTo(chunk), heldAt));
   }
   return true;
 }
@@ -735,16 +742,20 @@ async function planToPlex(run: DirectionRun): Promise<void> {
     return;
   }
   if (signal.aborted) return;
+  let heldAt: Date | null = null;
   if (items.length > 0) {
     // Jellyfin items this sync marked for the user: our own echo.
     const echo = await JELLYFIN_LEDGER.markedAmong(pair.id, [...new Set(items.map((i) => i.itemKey))]);
     const titleForId = await jellyfin.titlesFor(pair.jellyfinUser.serverInstance, items);
-    const { plays, unresolved } = playsFromJellyfin(items, titleForId, echo);
-    r.unresolved = unresolved;
-    const planned = await planInChunks(run, plays, PLEX_LEDGER, "jellyfinReadTo", (chunk) => plex.targetsFor(chunk));
+    // A recent play the Jellyfin library cache can't name yet holds the read
+    // point just before it (as Plex → Jellyfin does).
+    const resolved = playsFromJellyfin(items, titleForId, echo, unresolvedHoldSince(new Date()));
+    r.unresolved = resolved.unresolved;
+    heldAt = resolved.heldAt;
+    const planned = await planInChunks(run, resolved.plays, PLEX_LEDGER, "jellyfinReadTo", (chunk) => plex.targetsFor(chunk), heldAt);
     if (!planned || signal.aborted) return;
   }
-  await advance(pair, "jellyfinReadTo", newestPlayedAt(items));
+  await advance(pair, "jellyfinReadTo", heldReadTo(newestPlayedAt(items), heldAt));
 }
 
 async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<number> {
@@ -755,26 +766,108 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
   const cfg = await plex.config();
   if (!cfg) { fail(PLEX_NOT_CONFIGURED); return 0; }
   let token: string | null;
-  let viewCounts: Map<string, number>;
+  let states: IsolatedViewCounts;
   try {
     token = await plex.userToken(pair.plexUser.sourceUserId, pair.plexUser.isServerAdmin);
     if (!token) { fail(NO_PLEX_ACCESS); return 0; }
     // The account's OWN played state: already watched → "already", no scrobble.
-    viewCounts = await getPlexViewCounts(cfg.url, token, batch.map((m) => m.id), signal);
+    // An item the server refuses to show this user is isolated rather than
+    // failing the whole batch (readPlexViewCountsIsolating).
+    const asUser = token;
+    states = await readPlexViewCountsIsolating(batch.map((m) => m.id), signal, (keys) => getPlexViewCounts(cfg.url, asUser, keys, signal));
   } catch (err) {
     fail(err);
     return 0;
   }
   if (signal.aborted) return 0;
   const userToken = token;
+  const { counts: viewCounts, read } = states;
+  // Only the items whose state was read: a key the server didn't return
+  // there is gone ("missing"); an unread one is left for the next run.
   const outcome = await applyBatch(
-    batch,
+    batch.filter((m) => read.has(m.id)),
     signal,
     (id) => (viewCounts.get(id) ?? 0) > 0,
     (m) => (viewCounts.has(m.id) ? scrobblePlexItem(cfg.url, userToken, m.id) : Promise.resolve("missing" as const)),
   );
+  // A refused item counts an attempt, so it ages out (WATCH_SYNC_MAX_ATTEMPTS)
+  // instead of heading every batch for good.
+  for (const [id, error] of states.refused) outcome.failed.push({ id, error });
   await recordOutcome(outcome, r, PLEX_LEDGER, pair.id);
   return outcome.marked.length + outcome.already.length + outcome.missing.length;
+}
+
+// A batch's view counts, read past items the server refuses to show the user.
+export interface IsolatedViewCounts {
+  // ratingKey → viewCount for every key the server returned.
+  counts: Map<string, number>;
+  // Every key whose state was READ (in an answered group): absent from
+  // `counts` means the server no longer has it.
+  read: Set<string>;
+  // Keys refused on their own (a permanent 4xx for that one key) → the error.
+  refused: Map<string, string>;
+}
+
+// Reads past the first two levels of the split before giving up on finding any
+// readable group, and at most this many reads in all.
+const ISOLATE_SYSTEMIC_PROBE_READS = 6;
+export const WATCH_SYNC_ISOLATE_MAX_READS = 64;
+
+function isPermanentRefusal(err: unknown): boolean {
+  return (err as { noRetry?: unknown } | null)?.noRetry === true;
+}
+
+/**
+ * One Plex batch's view counts as the user. A permanent refusal for the whole
+ * list (a 401/403 for one item the user can't see — Plex answers the comma list
+ * with one status) is bisected so the refused key(s) are isolated and the rest
+ * are read: one bad item must not stop every item queued behind it. A refusal
+ * no group escapes (nothing readable within the first two split levels, or at
+ * all) is the account's, not an item's: it throws, and no attempt is counted.
+ * A transient error throws as before. Keys left unsplit at the read budget are
+ * neither read nor refused (next run). An aborted signal returns what was read.
+ */
+export async function readPlexViewCountsIsolating(
+  keys: readonly string[],
+  signal: AbortSignal | undefined,
+  read: (keys: readonly string[]) => Promise<Map<string, number>>,
+): Promise<IsolatedViewCounts> {
+  const out: IsolatedViewCounts = { counts: new Map(), read: new Set(), refused: new Map() };
+  const take = (group: readonly string[], counts: Map<string, number>) => {
+    for (const k of group) out.read.add(k);
+    for (const [k, n] of counts) out.counts.set(k, n);
+  };
+  try {
+    take(keys, await read(keys));
+    return out;
+  } catch (err) {
+    if (!isPermanentRefusal(err) || keys.length <= 1) throw err;
+    const firstError = err;
+    const queue: string[][] = [];
+    const split = (group: readonly string[]) => {
+      const mid = Math.ceil(group.length / 2);
+      queue.push(group.slice(0, mid), group.slice(mid));
+    };
+    split(keys);
+    let reads = 0;
+    let answered = false;
+    while (queue.length > 0 && reads < WATCH_SYNC_ISOLATE_MAX_READS) {
+      if (signal?.aborted) return out;
+      if (!answered && reads >= ISOLATE_SYSTEMIC_PROBE_READS) throw firstError;
+      const group = queue.shift()!;
+      reads++;
+      try {
+        take(group, await read(group));
+        answered = true;
+      } catch (e) {
+        if (!isPermanentRefusal(e)) throw e;
+        if (group.length === 1) out.refused.set(group[0], safeWatchSyncError(e));
+        else split(group);
+      }
+    }
+    if (!answered) throw firstError;
+    return out;
+  }
 }
 
 // ── Resume positions ─────────────────────────────────────────────────────────
@@ -1196,7 +1289,9 @@ class JellyfinLookups {
 
   // Jellyfin item id (a movie's own id, or a series id) → its TMDB title, via
   // the library cache (guardrail 37: both id columns). An id held by several
-  // titles resolves to the lowest tmdbId, the same on every run.
+  // titles resolves through the same ownership rule the marking side uses
+  // (jellyfinIdOwners): the title whose CANONICAL id it is, else nobody — a
+  // play of one title must never mark another one watched (19e).
   async titlesFor(slug: string, items: ReadonlyArray<Pick<JellyfinPlayedItem, "kind" | "itemKey" | "showKey">>): Promise<(id: string) => PlexTitle | null> {
     const ids = [...new Set(items.map((i) => (i.kind === "movie" ? i.itemKey : i.showKey)).filter((x): x is string => !!x))];
     const map = new Map<string, PlexTitle>();
@@ -1206,14 +1301,12 @@ class JellyfinLookups {
       const rows = await prisma.jellyfinLibraryItem.findMany({
         where: { serverInstance: slug, OR: [{ jellyfinItemId: { in: chunk } }, { jellyfinItemIds: { hasSome: chunk } }] },
         select: { tmdbId: true, mediaType: true, jellyfinItemId: true, jellyfinItemIds: true },
-        orderBy: { tmdbId: "asc" },
       });
       // Only this chunk's ids: every row holding one of them is in THIS answer,
-      // in tmdbId order. A row's other ids are decided by their own chunk.
-      for (const r of rows) {
-        for (const id of [r.jellyfinItemId, ...(r.jellyfinItemIds ?? [])]) {
-          if (id && wanted.has(id) && !map.has(id)) map.set(id, { tmdbId: r.tmdbId, mediaType: r.mediaType });
-        }
+      // so its owner is decided here. A row's other ids are decided by their
+      // own chunk.
+      for (const [id, r] of jellyfinIdOwners(rows)) {
+        if (wanted.has(id)) map.set(id, { tmdbId: r.tmdbId, mediaType: r.mediaType });
       }
     }
     return (id) => map.get(id) ?? null;

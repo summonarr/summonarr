@@ -6,7 +6,7 @@ import { isFeatureEnabled } from "@/lib/features";
 import { discordGuildVerdict } from "@/lib/discord-guild";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { handleCommand } from "@/lib/discord-interactions/commands";
-import { handleComponent } from "@/lib/discord-interactions/components";
+import { componentTimeoutSetup, handleComponent } from "@/lib/discord-interactions/components";
 import { interactionTranslatorSync } from "@/lib/discord-interactions/reply";
 import { getPublicKey, signatureHeadersWellFormed, verifySignature } from "@/lib/discord-interactions/signature";
 import { withDiscordTimeout } from "@/lib/discord-interactions/timeout";
@@ -128,7 +128,10 @@ export async function POST(req: NextRequest) {
   if (interaction.type === 3) {
     const cmpInteraction = interaction;
     // type=6 acknowledges component interaction with no visible change; reply follows from editOriginal
-    withDiscordTimeout(() => handleComponent(cmpInteraction), cmpInteraction.application_id, cmpInteraction.token, interactionTranslatorSync(cmpInteraction));
+    // The shared admin-channel card's "taking longer" line is in the channel's
+    // language and is cleared if the handler leaves the card untouched.
+    const { t: slowT, sharedCard } = componentTimeoutSetup(cmpInteraction);
+    withDiscordTimeout(() => handleComponent(cmpInteraction), cmpInteraction.application_id, cmpInteraction.token, slowT, undefined, { sharedCard });
     return NextResponse.json({ type: 6 });
   }
 

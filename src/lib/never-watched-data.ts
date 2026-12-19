@@ -935,8 +935,14 @@ async function loadCoverage(
     // can never be evidence and a window must never reach back past it.
     // So is the last time this slug was pointed at a different server: plays
     // before it were another server's.
+    // A slug re-pointed with NO play recorded since is the server now under
+    // it with nothing recorded yet — "no history", exactly like a brand-new
+    // slug — never a window opened at the stamp on the strength of the old
+    // server's plays.
     const instanceSince = parseStampDate(settings.get(instanceCoverageStampKey(s.source, s.serverInstance)));
-    c.since = first ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff, instanceSince) : null;
+    const last = s._max?.startedAt ?? null;
+    const recordedSinceReset = instanceSince === null || (last !== null && last.getTime() >= instanceSince.getTime());
+    c.since = first && recordedSinceReset ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff, instanceSince) : null;
   }
   // A holding server with nothing recorded yet still needs its entry, or the
   // verdict would read it as "untracked" instead of "no history". Servers with
@@ -955,7 +961,7 @@ async function loadCoverage(
   };
 }
 
-// Each server's earliest surviving recorded play. A whole-table aggregate, so it
+// Each server's earliest (and latest) surviving recorded play. A whole-table aggregate, so it
 // is shared for a few minutes rather than paid on every detail page an admin
 // opens, and dropped whenever the activity cache is (a finalize, a history
 // delete). The hourly retention purge does NOT clear it — which is safe only
@@ -963,7 +969,7 @@ async function loadCoverage(
 // first play from before the cutoff can never open a window over purged rows.
 const FIRST_PLAY_TTL_MS = 5 * 60 * 1000;
 const firstPlayCache = processSingleton("never-watched:first-play", () => ({
-  value: null as Array<{ source: string; serverInstance: string; _min: { startedAt: Date | null } }> | null,
+  value: null as Array<{ source: string; serverInstance: string; _min: { startedAt: Date | null }; _max?: { startedAt: Date | null } }> | null,
   at: 0,
   generation: -1,
 }));
@@ -973,7 +979,7 @@ async function firstPlayPerServer() {
   const c = firstPlayCache;
   if (c.value && c.generation === generation && Date.now() - c.at < FIRST_PLAY_TTL_MS) return c.value;
   return coalesce(`never-watched:first-play:${generation}`, async () => {
-    const rows = await prisma.playHistory.groupBy({ by: ["source", "serverInstance"], _min: { startedAt: true } });
+    const rows = await prisma.playHistory.groupBy({ by: ["source", "serverInstance"], _min: { startedAt: true }, _max: { startedAt: true } });
     if (currentActivityGeneration() === generation) {
       c.value = rows;
       c.at = Date.now();

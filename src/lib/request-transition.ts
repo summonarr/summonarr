@@ -436,10 +436,14 @@ export function followUpDecidedApprovals(
   void announceDecidedApprovals(settled, opts);
 }
 
-// The statuses in which an approval still stands once its push settled: still
-// APPROVED, or already AVAILABLE (the file was there, so a webhook or the sync
-// flipped it within seconds). The outbox drain's DECISION_STILL_TRUE uses the
-// same pair, so the live path and the drain agree on who is owed "approved".
+// The statuses in which an approval still stands once its push settled, for the
+// LIVE path only: still APPROVED, or already AVAILABLE (the file was there, so a
+// webhook or the sync flipped it within the seconds the push took). The outbox
+// drain deliberately decides differently — approvalStillStands (outbox-drain.ts)
+// accepts AVAILABLE only when the flip came within OUTBOX_LOCK_MINUTES of the
+// notice being queued, because by the time a drain runs a rolled-back approval
+// can have been flipped AVAILABLE by the library sync too. Different questions
+// at different times: do not align the two.
 export const APPROVAL_STILL_TRUE: readonly RequestStatus[] = ["APPROVED", "AVAILABLE"];
 
 // The ids among `ids` whose approval still stands (APPROVAL_STILL_TRUE). Throws

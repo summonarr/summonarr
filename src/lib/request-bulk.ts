@@ -671,13 +671,15 @@ export async function createRowsTx(
         await tx.mediaRequest.createMany({
           data: prepared.map((p) => {
             const k = keyOf(p.tmdbId, p.mediaType);
-            const mirror = greenlitKeys.has(k);
+            // Auto-approve is decided BEFORE the mirror, as in the single route
+            // (request-create.ts): an AUTO_APPROVE requester's row is a decision
+            // of its own (approvedAt, the 90s download-pending backstop, a push),
+            // never a mirror copy — a copy carries no approvedAt, so the sync
+            // would treat it as a mirror and could send it back to PENDING.
+            const isAutoApproved = p.autoApprove;
+            const mirror = !isAutoApproved && greenlitKeys.has(k);
             if (mirror) mirroredKeys.add(k);
-            const status = mirror || p.autoApprove ? "APPROVED" : "PENDING";
-            // Auto-approved (non-mirrored) rows arm the orchestrator's 90s
-            // download-pending backstop, matching the single POST route. Mirrored
-            // rows skip it — the original greenlit row drives notifications.
-            const isAutoApproved = !mirror && p.autoApprove;
+            const status = mirror || isAutoApproved ? "APPROVED" : "PENDING";
             return {
               tmdbId: p.tmdbId,
               mediaType: p.mediaType,

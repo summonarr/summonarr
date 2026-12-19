@@ -1319,8 +1319,11 @@ async function fetchTranslatedField<V>(
   wrap: (value: string) => V,
 ): Promise<Partial<Record<TranslatedLocale, V>>> {
   const r = await tmdbFetch<{ translations?: { iso_639_1?: string; iso_3166_1?: string; data?: { biography?: string; title?: string; name?: string } }[] }>(path);
+  // A 200 without its translations array is a degraded answer, not "nothing is
+  // translated": a failure, so the caller caches nothing and asks again later.
+  if (!Array.isArray(r.translations)) throw new Error(`TMDB ${path} answered without its translations`);
   const byTag = new Map<string, string>();
-  for (const tr of Array.isArray(r.translations) ? r.translations : []) {
+  for (const tr of r.translations) {
     if (!tr || typeof tr !== "object" || !tr.data) continue;
     const value = (read(tr.data) ?? "").trim();
     if (tr.iso_639_1 && tr.iso_3166_1 && value) byTag.set(`${tr.iso_639_1}-${tr.iso_3166_1}`, value);
@@ -1549,9 +1552,14 @@ export async function fetchTitleTranslations(mediaType: MediaType, id: number): 
     append_to_response: "translations,images",
     include_image_language: POSTER_LANGUAGES,
   });
+  // The appended translations missing is a degraded answer (the append failed),
+  // not a title with nothing translated: a failure, so nothing is cached — read
+  // as {} it would pin English for the full translations TTL.
+  const translations = r.translations?.translations;
+  if (!Array.isArray(translations)) throw new Error(`TMDB ${path} answered without its appended translations`);
   const posters = r.images?.posters ?? [];
   const byTag = new Map<string, NonNullable<RawTranslationsEntry["data"]>>();
-  for (const tr of r.translations?.translations ?? []) {
+  for (const tr of translations) {
     if (tr.iso_639_1 && tr.iso_3166_1 && tr.data) byTag.set(`${tr.iso_639_1}-${tr.iso_3166_1}`, tr.data);
   }
   const out: TitleTranslations = {};

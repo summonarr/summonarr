@@ -104,6 +104,9 @@ const SWAP_B_URL = "http://203.0.113.70:32400";
 const SWAP_B_MACHINE = "machine-swap-b";
 const SWAP_B_TOKEN = "swap-b-plex-token";
 
+const QUAY_URL = "http://203.0.113.90:32400";
+const QUAY_MACHINE = "machine-quay";
+const QUAY_TOKEN = "quay-plex-token";
 const LODGE_URL = "http://203.0.113.80:32400";
 const LODGE_MACHINE = "machine-lodge";
 const LODGE_TOKEN = "lodge-plex-token";
@@ -170,6 +173,10 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.startsWith("https://plex.tv/api/users")) {
     usersCalls.push(call);
     return usersResponder(call);
+  }
+  if (url.startsWith(`${QUAY_URL}/identity`)) {
+    identityCalls.push(call);
+    return identityJson(QUAY_MACHINE);
   }
   if (url.startsWith(`${LODGE_URL}/identity`)) {
     identityCalls.push(call);
@@ -578,7 +585,7 @@ test("an UNCONFIGURED registry entry contributes nothing and does NOT poison", a
   ]);
 });
 
-test("a cold instance shared with nobody (identified, plex.tv answered, scoped set empty) contributes its OWNER-ONLY set — it never poisons the union", async () => {
+test("a cold instance shared with nobody (identified, plex.tv answered, scoped set empty) contributes its OWNER-ONLY set after a SECOND such answer — it never poisons the union for good", async () => {
   fakeNow += 1 * MIN;
   settings.plexInstances = registryJson("remote", "brine");
   settings.plexBrineServerUrl = BRINE_URL;
@@ -593,6 +600,11 @@ test("a cold instance shared with nobody (identified, plex.tv answered, scoped s
     throw new Error(`unexpected plex.tv refetch for token ${token}`);
   };
 
+  // One empty answer on a cold slug is only pending: no set to revoke on yet.
+  const pending = await getCachedPlexAllowlist();
+  assert.equal(pending, null, "a single cold empty answer must not become a confirmed owner-only set");
+  // The second identical answer, a retry backoff later, caches the owner-only set.
+  fakeNow += 6 * MIN;
   const result = await getCachedPlexAllowlist();
   assert.ok(result, "a private server must not switch the un-share sign-out off for every server");
   // Brine adds its owner only: the friend shared on ANOTHER server is not
@@ -921,4 +933,58 @@ test("the server owner is a member by their plex.tv account id (read from the ad
   assert.equal(await getPlexOwnerAccountId(LODGE_TOKEN), "31337");
   assert.equal(ownerCalls.length - ownerReadsBefore, 1, "the owner id is read once per token");
   assert.ok(!warns.some((w) => w.includes(LODGE_TOKEN)), "the admin token never reaches a log line");
+});
+
+test("a cold instance's empty answer must be confirmed by a second one, a backoff later, before a confirming read can revoke on it — any other answer in between starts over", async () => {
+  const { getConfirmedPlexAllowlist } = await import("../src/lib/plex-membership.ts");
+  fakeNow += 31 * MIN;
+  settings.plexInstances = registryJson("quay");
+  settings.plexQuayServerUrl = QUAY_URL;
+  settings.plexQuayAdminToken = QUAY_TOKEN;
+  settings.plexQuayAdminEmail = "QuayAdmin@Example.com";
+  let quay: "empty" | "down" | "friend" = "empty";
+  usersResponder = (call) => {
+    const token = call.headers.get("x-plex-token");
+    if (token === ADMIN_TOKEN) return xmlResponse(usersXml([{ email: "d@example.com", machine: MACHINE_ID }]));
+    if (token === LODGE_TOKEN) return xmlResponse(usersXml([{ email: "lfriend@example.com", machine: LODGE_MACHINE }]));
+    if (token === QUAY_TOKEN) {
+      if (quay === "down") return new Response("outage", { status: 503 });
+      if (quay === "friend") return xmlResponse(usersXml([{ email: "qfriend@example.com", machine: QUAY_MACHINE }]));
+      return xmlResponse(usersXml([]));
+    }
+    throw new Error(`unexpected plex.tv token ${token}`);
+  };
+
+  // Fresh after a restart: plex.tv's one (possibly truncated) empty answer is
+  // no confirmed set, so a friend's session is not revoked on it.
+  assert.equal(await getConfirmedPlexAllowlist(0), null, "one cold empty answer must not revoke anyone");
+  assert.equal(await getCachedPlexAllowlist(), null);
+
+  // A failed read in between starts the count over.
+  fakeNow += 6 * MIN;
+  quay = "down";
+  assert.equal(await getConfirmedPlexAllowlist(0), null);
+  fakeNow += 6 * MIN;
+  quay = "empty";
+  assert.equal(await getConfirmedPlexAllowlist(0), null, "an empty answer after a failure is a first one again");
+
+  // The second empty answer in a row, a backoff later: the owner-only set.
+  fakeNow += 6 * MIN;
+  const ownerOnly = await getConfirmedPlexAllowlist(0);
+  assert.ok(ownerOnly && ownerOnly.emails.has("quayadmin@example.com"));
+  assert.equal(ownerOnly.emails.has("qfriend@example.com"), false);
+
+  // Warm: an empty answer is served stale, a non-empty one resets the count,
+  // so the next lone empty answer is served stale again.
+  fakeNow += 31 * MIN;
+  quay = "friend";
+  await getCachedPlexAllowlist();
+  await flushAsync();
+  assert.ok((await getCachedPlexAllowlist())?.emails.has("qfriend@example.com"));
+  fakeNow += 31 * MIN;
+  quay = "empty";
+  await getCachedPlexAllowlist();
+  await flushAsync();
+  const afterOneEmpty = await getCachedPlexAllowlist();
+  assert.ok(afterOneEmpty?.emails.has("qfriend@example.com"), "one empty answer after a non-empty one never shrinks the set");
 });

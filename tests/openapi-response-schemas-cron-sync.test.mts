@@ -277,7 +277,10 @@ test("a Plex or Jellyfin resync documents its answer once, and the job poll repl
     assert.match(handlerSource(path, "get"), /libraryJobResponse\(/, `${path} GET replays the job`);
   }
   const sent = bodyWith(libSource("library-resync.ts"), "scanned");
-  assert.deepEqual(keysOf(oneOf(answer)[0]), sent);
+  // episodeCacheCutShort is added to that body only by a background job whose held work outran the lock.
+  assert.deepEqual(keysOf(oneOf(answer)[0]).filter((k) => k !== "episodeCacheCutShort"), sent);
+  assert.ok(keysOf(oneOf(answer)[0]).includes("episodeCacheCutShort"));
+  assert.match(libSource("library-resync.ts"), /\.\.\.data, episodeCacheCutShort: true/);
   assert.match(libSource("library-resync.ts"), /scanned: \{ movies, tv \}/);
   assert.deepEqual(keysOf(sub(oneOf(answer)[0], "scanned")), ["movies", "tv"]);
   // The poll answers the stored run's own status and body.

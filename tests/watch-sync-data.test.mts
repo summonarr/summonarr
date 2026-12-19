@@ -1065,3 +1065,120 @@ test("full sync never re-tries an earlier failure inside the same run (an outage
   const flaky = jfLedger.rows.find((m) => m.key === "flaky")!;
   assert.ok(flaky.attempts <= 2, `retried at most once, got ${flaky.attempts}`);
 });
+
+// ── echo floor, source ownership, refused items, unresolved holds ────────────
+
+const MIN = 60_000;
+const secs = (ms: number) => Math.floor(ms / 1000);
+
+test("a pair re-created 30 minutes after a removal never reads behind the removal, across runs (19e echo floor)", async () => {
+  const removedAt = Date.now() - 30 * MIN;
+  const { readPointAfterRemoval } = await import("../src/lib/watch-sync.ts");
+  const floor = readPointAfterRemoval(new Date(removedAt))!;
+  pairs[0].historyReadTo = floor;
+  history = [{ type: "movie", ratingKey: "11", viewedAt: secs(Date.now() - 10 * MIN), accountID: 555 }];
+  await runWatchSync();
+  assert.deepEqual(pairs[0].historyReadTo, floor, "an earlier play does not pull the floor back");
+  assert.ok(marked.some((m) => m.startsWith("jm1@")), "the new play is synced");
+  // The removed pair's own scrobble of movie 12, ten minutes before the removal.
+  history = [...history, { type: "movie", ratingKey: "12", viewedAt: secs(removedAt - 10 * MIN), accountID: 555 }];
+  await runWatchSync();
+  assert.ok(!jfLedger.rows.some((m) => m.key === "jm2"), "the old pair's mark is never read back");
+});
+
+test("Jellyfin → Plex: a played id resolves to the title holding it CANONICALLY; an id only in several titles' arrays resolves to nobody", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  // Movie 100 (lower tmdbId) carries "jm2" — movie 200's canonical id — and
+  // both carry "jzz", which is nobody's canonical id.
+  const a = jfLibRows[0];
+  const b = jfLibRows[1];
+  const beforeA = a.jellyfinItemIds;
+  const beforeB = b.jellyfinItemIds;
+  a.jellyfinItemIds = ["jm1", "jm2", "jzz"];
+  b.jellyfinItemIds = ["jzz"];
+  jfPlayed = [
+    { Type: "Movie", Id: "jm2", UserData: { Played: true, LastPlayedDate: "2025-03-02T10:00:00.0000000Z" } },
+    { Type: "Movie", Id: "jzz", UserData: { Played: true, LastPlayedDate: "2025-03-01T10:00:00.0000000Z" } },
+  ];
+  try {
+    const r = await runWatchSync();
+    assert.equal(r.pairs[0].toPlex?.error, undefined);
+    assert.deepEqual(scrobbled.map((x) => x.key).sort(), ["12", "13"], "movie 200's copies — never movie 100's");
+    assert.ok(!plexLedger.rows.some((m) => m.key === "11"));
+    assert.equal(r.pairs[0].toPlex?.unresolved, 1, "the ambiguous id");
+  } finally {
+    a.jellyfinItemIds = beforeA;
+    b.jellyfinItemIds = beforeB;
+  }
+});
+
+test("Jellyfin → Plex: an item the server refuses (403) is isolated and counted; the rest of the batch is applied", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfPlayed = JF_PLAYED;
+  respond = (url, method, token) => {
+    const m = /^\/library\/metadata\/([\d,]+)$/.exec(url.pathname);
+    if (url.origin === PLEX && m && m[1].split(",").includes("13")) return new Response("", { status: 403 });
+    return defaultRespond(url, method, token);
+  };
+  const r = await runWatchSync();
+  assert.deepEqual(scrobbled.map((x) => x.key).sort(), ["12", "191"]);
+  const bad = plexLedger.rows.find((x) => x.key === "13")!;
+  assert.equal(bad.status, "failed");
+  assert.equal(bad.attempts, 1, "an attempt is counted, so it ages out");
+  assert.equal(r.pairs[0].toPlex?.failed, 1);
+});
+
+test("Jellyfin → Plex: a refusal of EVERY item is the account's: the direction errors and no attempt is counted", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfPlayed = JF_PLAYED;
+  respond = (url, method, token) => (url.origin === PLEX && /^\/library\/metadata\/[\d,]+$/.test(url.pathname)
+    ? new Response("", { status: 401 }) : defaultRespond(url, method, token));
+  const r = await runWatchSync();
+  assert.ok(r.pairs[0].toPlex?.error);
+  assert.deepEqual(scrobbled, []);
+  assert.ok(plexLedger.rows.every((m) => m.status === "pending" && m.attempts === 0));
+});
+
+test("a recent play whose title the source library can't name yet HOLDS the read point and is planned once it can", async () => {
+  history = [
+    { type: "movie", ratingKey: "77", viewedAt: secs(Date.now() - 5 * 60 * MIN), accountID: 555 },
+    { type: "movie", ratingKey: "11", viewedAt: secs(Date.now() - 60 * MIN), accountID: 555 },
+  ];
+  await runWatchSync();
+  assert.ok(marked.some((m) => m.startsWith("jm1@")));
+  assert.equal(pairs[0].historyReadTo!.getTime(), (secs(Date.now() - 5 * 60 * MIN) * 1000) - 1, "held just before the unresolved play");
+  plexLibRows.push({ tmdbId: 300, mediaType: "MOVIE", plexRatingKey: "77", plexRatingKeys: [] });
+  jfLibRows.push({ tmdbId: 300, mediaType: "MOVIE", jellyfinItemId: "jm3", jellyfinItemIds: [] });
+  try {
+    await runWatchSync();
+    assert.ok(marked.some((m) => m.startsWith("jm3@")), "planned once the library has it");
+  } finally {
+    plexLibRows.pop();
+    jfLibRows.pop();
+  }
+});
+
+test("an unresolved play older than the hold window does not hold the read point", async () => {
+  const newest = secs(Date.now() - 60 * MIN);
+  history = [
+    { type: "movie", ratingKey: "77", viewedAt: secs(Date.now() - 50 * 60 * MIN), accountID: 555 },
+    { type: "movie", ratingKey: "11", viewedAt: newest, accountID: 555 },
+  ];
+  await runWatchSync();
+  assert.equal(pairs[0].historyReadTo!.getTime(), newest * 1000);
+});
+
+test("Jellyfin → Plex: a recent unresolved Jellyfin play holds the Jellyfin read point", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  const held = new Date(Date.now() - 5 * 60 * MIN);
+  jfPlayed = [
+    { Type: "Movie", Id: "jm2", UserData: { Played: true, LastPlayedDate: new Date(Date.now() - 60 * MIN).toISOString() } },
+    { Type: "Movie", Id: "jq", UserData: { Played: true, LastPlayedDate: held.toISOString() } },
+  ];
+  await runWatchSync();
+  assert.equal(pairs[0].jellyfinReadTo!.getTime(), held.getTime() - 1);
+});

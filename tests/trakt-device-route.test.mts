@@ -42,6 +42,7 @@ const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { hashPassword } = await import("../src/lib/password-hash.ts");
 const { base32Decode, generateTotpSecret, hotp, totpStep } = await import("../src/lib/mfa/totp.ts");
+const { checkRateLimit, peekRateLimit } = await import("../src/lib/rate-limit.ts");
 
 const users = new Map<string, Record<string, unknown>>();
 const sessions = new Map<string, Date>();
@@ -63,6 +64,9 @@ shadowPrismaModel(prisma, "user", {
 // authenticator app is modelled.
 type TotpRow = { userId: string; secret: string; enabledAt: Date | null; lastUsedStep: number | null };
 const totps: TotpRow[] = [];
+// Runs right after a TOTP step is spent: stands in for a concurrent request
+// landing while this one is between its factor check and Trakt.
+let onTotpSpent: (() => void) | null = null;
 shadowPrismaModel(prisma, "userTotp", {
   findUnique: async (args: { where: { userId: string } }) => {
     const row = totps.find((t) => t.userId === args.where.userId);
@@ -72,6 +76,7 @@ shadowPrismaModel(prisma, "userTotp", {
     const row = totps.find((t) => t.userId === args.where.userId && t.enabledAt !== null);
     if (!row || (row.lastUsedStep !== null && row.lastUsedStep >= args.data.lastUsedStep)) return { count: 0 };
     row.lastUsedStep = args.data.lastUsedStep;
+    onTotpSpent?.();
     return { count: 1 };
   },
 });
@@ -135,7 +140,7 @@ const post = (token: string, body?: unknown) =>
     undefined,
   );
 
-beforeEach(() => { traktCalls = 0; });
+beforeEach(() => { traktCalls = 0; onTotpSpent = null; });
 
 test("a PASSWORD account must confirm its password before Trakt is ever contacted", async () => {
   const token = await mint({ passwordHash: HASH });
@@ -211,4 +216,23 @@ test("the connect limit is spent only once the step-ups pass: the password promp
   }
   assert.equal(traktCalls, 5);
   assert.equal((await post(token)).status, 429, "the sixth is refused before the step-up");
+});
+
+// A request the rate limit would refuse must not spend its second factor
+// first: the slot is held from before the step-ups, so a concurrent request
+// taking the remaining slots mid-verify cannot turn a spent code into a 429.
+test("the connect slot is held across the step-ups: a spent code is never answered 429, a refused step-up gives it back", async () => {
+  const token = await mint({ passwordHash: HASH });
+  const userId = `user-${seq}`;
+  const key = seedTotp(userId);
+  const limitKey = `trakt-device:${userId}`;
+  for (let i = 0; i < 4; i++) assert.equal(checkRateLimit(limitKey, 5, 10 * 60_000), true);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await post(token, { confirmPassword: PASSWORD })).status, 400, "asks for the factor");
+  }
+  assert.equal(peekRateLimit(limitKey, 5, 10 * 60_000), true, "the refused step-ups gave the fifth slot back");
+  onTotpSpent = () => { while (checkRateLimit(limitKey, 5, 10 * 60_000)); };
+  const res = await post(token, { confirmPassword: PASSWORD, secondFactor: { method: "totp", code: currentCode(key) } });
+  assert.equal(res.status, 200, "the code was spent, so this request keeps the slot it took");
+  assert.equal(traktCalls, 1);
 });

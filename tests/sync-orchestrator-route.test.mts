@@ -260,8 +260,8 @@ const rawStatements: Array<{ sql: string; values: unknown[] }> = [];
 const settingFindUniqueKeys: string[] = [];
 const mediaRequestUpdateManyCalls: Array<{ where?: ReqWhere; data: Record<string, unknown> }> = [];
 const mediaRequestFindUniqueIds: string[] = [];
-// clearDeletionVotesForTmdbs' two writes (one deletionVote.deleteMany per
-// mediaType + one setting.deleteMany for the `deletionVoteNotified:` keys). Both
+// clearDeletionVotesForTmdbs' writes (one deletionVote.deleteMany per title,
+// then a setting.deleteMany per `deletionVoteNotified:` marker it re-arms). Both
 // delegates already existed as silent no-ops; recording them is what makes the
 // AVAILABLE transition's vote wipe observable.
 const deletionVoteDeleteWheres: Array<Record<string, unknown> | undefined> = [];
@@ -573,7 +573,8 @@ const fakePrisma = {
     // mappings, so conflation resolves via the lowest-tmdbId tiebreak
     // (plex-dedupe.ts, guardrail 37b).
     findMany: async (args?: { where?: Record<string, unknown> }) => {
-      plexLibraryItemFindManyWheres.push(args?.where);
+      // The spent-votes wipe's arrival read (by tmdbId) is not the dedupe's.
+      if (!(args?.where && "tmdbId" in args.where)) plexLibraryItemFindManyWheres.push(args?.where);
       return [];
     },
     // The demote guard's "does this registered-but-unconfigured slug ACTUALLY still hold
@@ -593,6 +594,8 @@ const fakePrisma = {
     },
   },
   jellyfinLibraryItem: {
+    // The spent-votes wipe's arrival read: no fixture seeds a library row.
+    findMany: async () => [],
     findFirst: async (args?: { where?: { serverInstance?: { in?: string[] } } }) =>
       preservedRowHit("jellyfinLibraryItem", args?.where?.serverInstance?.in),
     // The empty-answer guard's "does this instance already hold rows?" count (the Plex twin above).
@@ -630,6 +633,7 @@ const fakePrisma = {
       deletionVoteDeleteWheres.push(args?.where);
       return { count: 0 };
     },
+    count: async () => 0,
   },
   mediaServerUser: { findMany: async () => [], upsert: async () => ({}), updateMany: async () => ({ count: 0 }) },
   $transaction: async (arg: unknown, opts?: { timeout?: number }) => {
@@ -653,6 +657,10 @@ const fakePrisma = {
         plexLibraryItem: recordingDelegate(rec, "plexLibraryItem"),
         jellyfinLibraryItem: recordingDelegate(rec, "jellyfinLibraryItem"),
         tVEpisodeCache: recordingDelegate(rec, "tVEpisodeCache"),
+        // The spent-votes wipe (clearDeletionVotesForTmdbs): its deletes, the
+        // title's vote lock, then the re-arm reads.
+        deletionVote: fakePrisma.deletionVote,
+        setting: fakePrisma.setting,
       };
       try {
         return await (arg as (t: unknown) => Promise<unknown>)(tx);
@@ -661,7 +669,7 @@ const fakePrisma = {
         throw err;
       }
     }
-    return Promise.all(arg as Promise<unknown>[]); // clearDeletionVotesForTmdbs' array form
+    return Promise.all(arg as Promise<unknown>[]);
   },
 };
 (globalThis as unknown as { prisma: unknown }).prisma = fakePrisma;
@@ -1119,6 +1127,10 @@ test("a DEACTIVATED requester's AVAILABLE transition still wipes stale deletion 
   const armed = new Date("2026-02-02T00:00:00.000Z");
   seedRequest({ id: "req-disabled", tmdbId: 550, mediaType: "MOVIE", requestedBy: "u-disabled", status: "PENDING", pendingNotifyAt: armed });
   seedRequest({ id: "req-active", tmdbId: 551, mediaType: "MOVIE", requestedBy: "u-active", status: "PENDING", pendingNotifyAt: armed });
+  // Both titles' threshold alerts had fired; neither had a library row, so the
+  // flip is their arrival and every vote is spent.
+  settings.set("deletionVoteNotified:550:MOVIE", "at:3");
+  settings.set("deletionVoteNotified:551:MOVIE", "at:3");
 
   await POST(syncReq({ headers: AS_CRON }));
   await settle();
@@ -1138,13 +1150,13 @@ test("a DEACTIVATED requester's AVAILABLE transition still wipes stale deletion 
   // alone and 550's stale votes would outlive the re-add permanently.
   assert.deepEqual(
     deletionVoteDeleteWheres,
-    [{ tmdbId: { in: [550, 551] }, mediaType: "MOVIE" }],
+    [{ tmdbId: 550, mediaType: "MOVIE" }, { tmdbId: 551, mediaType: "MOVIE" }],
     "the deletion-vote wipe must follow `claimed`: a disabled requester's row went AVAILABLE too, " +
       "and its claim is already burned, so nothing later would ever clear its stale votes",
   );
   assert.deepEqual(
     settingDeleteManyWheres,
-    [{ key: { in: ["deletionVoteNotified:550:MOVIE", "deletionVoteNotified:551:MOVIE"] } }],
+    [{ key: "deletionVoteNotified:550:MOVIE" }, { key: "deletionVoteNotified:551:MOVIE" }],
     "and so must the per-item deletionVoteNotified: re-arm key, for the same reason",
   );
 

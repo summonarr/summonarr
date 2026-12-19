@@ -138,6 +138,7 @@ interface MediaServerUserRow {
   source: string;
   sourceUserId: string;
   userId: string | null;
+  manualUserLink?: boolean;
 }
 interface PlayHistoryRow {
   mediaServerUserId: string;
@@ -230,8 +231,14 @@ shadowPrismaModel(prisma, "user", {
       : null;
   },
   findMany: async (args: {
-    where: { deactivatedAt: null; purgedAt: null; authSessions: { some: { lastSeenAt: { gte: Date } } } };
+    where: { deactivatedAt: null; purgedAt: null; authSessions: { some: { lastSeenAt: { gte: Date } } } } | { OR: unknown[] };
   }) => {
+    // The co-watch-off cleanup's read of every account with a provider subject.
+    if ("OR" in args.where) {
+      return users
+        .filter((u) => u.plexUserId !== null || u.jellyfinUserId !== null)
+        .map((u) => ({ id: u.id, plexUserId: u.plexUserId, jellyfinUserId: u.jellyfinUserId }));
+    }
     const cutoff = args.where.authSessions.some.lastSeenAt.gte;
     return users
       .filter((u) => u.deactivatedAt === null && u.purgedAt === null)
@@ -242,14 +249,22 @@ shadowPrismaModel(prisma, "user", {
 
 // ── prisma.mediaServerUser (resolveLinkedMediaServerUserIds) ───────────────
 shadowPrismaModel(prisma, "mediaServerUser", {
-  findMany: async (args: { where: { OR: Array<{ userId?: string; source?: string; sourceUserId?: string }> } }) =>
-    mediaServerUsers
+  findMany: async (args: { where: { OR: Array<{ userId?: string; source?: string; sourceUserId?: string }> } | { id: { in: string[] } } }) => {
+    const where = args.where;
+    // The co-watch-off cleanup reads identities by id.
+    if ("id" in where) {
+      return mediaServerUsers
+        .filter((m) => where.id.in.includes(m.id))
+        .map((m) => ({ id: m.id, userId: m.userId, manualUserLink: m.manualUserLink ?? false, source: m.source, sourceUserId: m.sourceUserId }));
+    }
+    return mediaServerUsers
       .filter((m) =>
-        args.where.OR.some((cond) =>
+        where.OR.some((cond) =>
           cond.userId !== undefined ? m.userId === cond.userId : m.source === cond.source && m.sourceUserId === cond.sourceUserId,
         ),
       )
-      .map((m) => ({ id: m.id })),
+      .map((m) => ({ id: m.id }));
+  },
 });
 
 // ── prisma.playHistory (seed groupBy + exclusion/drift findMany) ──────────
@@ -395,10 +410,16 @@ shadowPrismaModel(prisma, "userRecommendation", {
     );
     return { _max: { computedAt: max } };
   },
-  deleteMany: async (args: { where: { userId: string } }) => {
-    userRecDeletes++;
+  deleteMany: async (args: { where: { userId: string } | { OR: Array<{ mediaType: MT; tmdbId: { in: number[] } }> } }) => {
+    const where = args.where;
     const before = userRecRows.length;
-    userRecRows = userRecRows.filter((r) => r.userId !== args.where.userId);
+    if ("OR" in where) {
+      // The co-watch-off cleanup: every user's stored picks of these titles.
+      userRecRows = userRecRows.filter((r) => !where.OR.some((c) => c.mediaType === r.mediaType && c.tmdbId.in.includes(r.tmdbId)));
+      return { count: before - userRecRows.length };
+    }
+    userRecDeletes++;
+    userRecRows = userRecRows.filter((r) => r.userId !== where.userId);
     return { count: before - userRecRows.length };
   },
   createMany: async (args: { data: UserRecRow[] }) => {
@@ -544,6 +565,21 @@ shadowPrismaModel(prisma, "serverWatchedTitle", {
     if (args.orderBy) rows = [...rows].sort((a, b) => (b.lastWatchedAt?.getTime() ?? -Infinity) - (a.lastWatchedAt?.getTime() ?? -Infinity));
     if (args.take != null) rows = rows.slice(0, args.take);
     return rows.map((r) => ({ ...r }));
+  },
+  groupBy: async () => [...new Set(serverWatchedRows.map((r) => r.mediaServerUserId))].map((mediaServerUserId) => ({ mediaServerUserId })),
+  deleteMany: async (args: { where: { mediaServerUserId: { in: string[] } } }) => {
+    const before = serverWatchedRows.length;
+    serverWatchedRows = serverWatchedRows.filter((r) => !args.where.mediaServerUserId.in.includes(r.mediaServerUserId));
+    return { count: before - serverWatchedRows.length };
+  },
+});
+let serverWatchCursorIds: string[] = [];
+shadowPrismaModel(prisma, "serverWatchCursor", {
+  findMany: async () => serverWatchCursorIds.map((mediaServerUserId) => ({ mediaServerUserId })),
+  deleteMany: async (args: { where: { mediaServerUserId: { in: string[] } } }) => {
+    const before = serverWatchCursorIds.length;
+    serverWatchCursorIds = serverWatchCursorIds.filter((id) => !args.where.mediaServerUserId.in.includes(id));
+    return { count: before - serverWatchCursorIds.length };
   },
 });
 type TraktRatingFixture = { userId: string; tmdbId: number; mediaType: MT; title: string; rating: number; ratedAt: Date };
@@ -730,11 +766,12 @@ shadowPrismaModel(prisma, "coWatchSuggestion", {
     coWatchReads++,
     coWatchRows.filter((e) => args.where.OR.some((c) => c.sourceTmdbId === e.sourceTmdbId && c.sourceMediaType === e.sourceMediaType))
   ),
-  groupBy: async (args: { where: { OR: { sourceTmdbId: number; sourceMediaType: MT }[] } }) => {
+  groupBy: async (args: { where?: { OR: { sourceTmdbId: number; sourceMediaType: MT }[] } }) => {
     const seen = new Set<string>();
     const out: KeyPair[] = [];
     for (const e of coWatchRows) {
-      if (!args.where.OR.some((c) => c.sourceTmdbId === e.sourceTmdbId && c.sourceMediaType === e.sourceMediaType)) continue;
+      // No where: every target (the co-watch-off cleanup).
+      if (args.where && !args.where.OR.some((c) => c.sourceTmdbId === e.sourceTmdbId && c.sourceMediaType === e.sourceMediaType)) continue;
       const k = `${e.tmdbId}:${e.mediaType}`;
       if (seen.has(k)) continue;
       seen.add(k);
@@ -1198,6 +1235,7 @@ beforeEach(() => {
   traktHistoryOff = new Set();
   traktReadTakes = [];
   serverWatchedRows = [];
+  serverWatchCursorIds = [];
   traktRatingRows = [];
   episodeCacheRows = [];
   coWatchRows = [];
@@ -2343,6 +2381,23 @@ function seedFallbackPool(): void {
   listCacheRows.set("movies:popular", [entry(904, "Pop Movie", 6.9, 700)]);
   listCacheRows.set("tv:popular", []);
 }
+
+test("cold start with a PARTIAL pool: one list failing makes the shelf inconclusive — the stored shelf is kept", async () => {
+  users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
+  seedFallbackPool();
+  // Trending is cached; the two popular lists have to be fetched, and TMDB is down.
+  listCacheRows.delete("movies:popular");
+  listCacheRows.delete("tv:popular");
+  tmdbOutage = true;
+  try {
+    const { candidates, conclusive } = await computeSeeded("u1");
+    assert.equal(conclusive, false, "a partly failed pool is not an answer");
+    assert.deepEqual(candidates, []);
+  } finally {
+    tmdbOutage = false;
+    __resetTmdbBackoffsForTests();
+  }
+});
 
 test("cold start with a warm pool: an honest TRENDING shelf — no reasons, no chips, score 0", async () => {
   users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
@@ -3783,6 +3838,23 @@ test("judgeSourcePage: a failure or an inconclusive empty is carried ONCE, then 
   assert.equal(quiet.skipped, 0);
 });
 
+test("a REQUIRED seed TMDB answers with nothing is stamped even when nothing on its page came back", async () => {
+  // A lone required seed (or a last-page leftover) has no neighbour to answer
+  // beside it, and the speculative pass never sees a required key, so the page
+  // rule left it unstamped every run and its user under the coverage floor.
+  const graph = await refreshRecommendationGraph({ required: [{ tmdbId: 7400, mediaType: "MOVIE" }] });
+  assert.equal(graph.requiredCovered, 1, "a successful empty answer covers the seed");
+  const node = nodeRows.find((n) => n.tmdbId === 7400);
+  assert.ok(node?.suggestionsRefreshedAt, "the seed is stamped");
+  assert.equal(node.suggestionCount, 0);
+
+  const src = (id: number) => ({ tmdbId: id, mediaType: "MOVIE" as MT });
+  const failed = { kind: "failed" as const, error: new Error("down") };
+  const judged = judgeSourcePage([src(1), src(2)], [{ kind: "ok" as const, value: [] }, failed], 0, { emptyIsAnswer: true });
+  assert.deepEqual(judged.write.map((w) => w.source.tmdbId), [1]);
+  assert.deepEqual(judged.carry, [{ source: src(2), failed: true }], "a failure is still never written");
+});
+
 test("a title first created as a SOURCE gets its release date once it shows up as a suggestion target", async () => {
   // createMany skipDuplicates never touches an existing node, so a source node
   // (created with no date) kept a null date for good — and the ratings pass
@@ -4071,6 +4143,45 @@ test("40c co-watch is OFF by default: no other viewer's data is read, and the bu
   assert.ok(coWatchDeletes > 0);
 });
 
+test("40c co-watch switched OFF: stored picks of co-watch targets go, and unlinked identities' server history is deleted", async () => {
+  linkUser();
+  users.push({ id: "u2", plexUserId: "p2", jellyfinUserId: null, deactivatedAt: null, purgedAt: null });
+  mediaServerUsers.push(
+    // Linked by the provider subject on an unpinned row: kept.
+    { id: "msu2", source: "plex", sourceUserId: "p2", userId: null },
+    // Linked to no account: deleted.
+    { id: "msu3", source: "jellyfin", sourceUserId: "j3", userId: null },
+    // The subject matches, but an admin pinned it unlinked: deleted.
+    { id: "msu4", source: "plex", sourceUserId: "p2", userId: null, manualUserLink: true },
+  );
+  const watched = (id: string) => ({ mediaServerUserId: id, tmdbId: 900, mediaType: "MOVIE" as MT, title: "T", plays: 1, lastWatchedAt: daysAgo(400), favorite: false });
+  serverWatchedRows = [watched("msu1"), watched("msu2"), watched("msu3"), watched("msu4")];
+  serverWatchCursorIds = ["msu1", "msu2", "msu3", "msu4"];
+  // An earlier "on" left an edge to 601, and stored shelves that may owe it.
+  seedCoWatch({ tmdbId: 60, mediaType: "MOVIE" }, [{ tmdbId: 601, mediaType: "MOVIE" }]);
+  userRecRows = [storedRec("u1", 601), storedRec("u1", 700), storedRec("u2", 601)];
+
+  await refreshRecommendationGraph();
+
+  assert.deepEqual(userRecRows.map((r) => `${r.userId}:${r.tmdbId}`), ["u1:700"], "every stored pick of a co-watch target is dropped; the rest stay");
+  assert.equal(coWatchRows.length, 0);
+  assert.deepEqual(serverWatchedRows.map((r) => r.mediaServerUserId), ["msu1", "msu2"], "only linked identities keep their imported history");
+  assert.deepEqual(serverWatchCursorIds, ["msu1", "msu2"], "and their read points, so a later link imports from the start");
+});
+
+test("the stored shelf drops a title held only on a server the viewer has no grant for now (guardrail 35a)", async () => {
+  users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
+  userRecRows = [storedRec("u1", 601), storedRec("u1", 602)];
+  registrySettings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote", restricted: true }]));
+  visibilityLibraryRows = [
+    { tmdbId: 601, mediaType: "MOVIE", serverInstance: "remote" },
+    { tmdbId: 602, mediaType: "MOVIE", serverInstance: "" },
+  ];
+  assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id), [602]);
+  users[0]!.mediaServerGrants = { plex: { remote: { view: true } } };
+  assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id).sort(), [601, 602], "a granted viewer keeps it");
+});
+
 test("40c co-watch ON: an edge adds a pick under the viewer's own seed, from local caches only", async () => {
   linkUser();
   setCoWatch(true);
@@ -4162,10 +4273,17 @@ test("40c co-watch SQL: a person is the linked account (FK, then the provider su
     "FK, then the Plex subject's account, then the Jellyfin subject's, then source:sourceUserId (one plex.tv account across servers)",
   );
   // A Plex owner's phantom local "1" row (plex.tv down when it was created) is
-  // every server's owner id: keyed per server, two servers' owners stay two people.
+  // the owner: it takes the person key of that server's owner row (the one with
+  // isServerAdmin), so the owner never fills two seats. With no owner row known
+  // it is keyed per server, so two servers' owners stay two people.
   assert.match(
     sql,
-    /CASE WHEN m\."source" = 'plex' AND m\."sourceUserId" = '1' THEN m\."source" \|\| ':' \|\| m\."serverInstance" \|\| ':' \|\| m\."sourceUserId" ELSE/,
+    /CASE WHEN m\."source" = 'plex' AND m\."sourceUserId" = '1' THEN COALESCE\(ow\.person, m\."source" \|\| ':' \|\| m\."serverInstance" \|\| ':' \|\| m\."sourceUserId"\) ELSE/,
+  );
+  assert.match(
+    sql,
+    /LEFT JOIN LATERAL \( SELECT COALESCE\(o\."userId", uo\."id", o\."source" \|\| ':' \|\| o\."sourceUserId"\) AS person FROM "MediaServerUser" o LEFT JOIN "User" uo ON o\."userId" IS NULL AND o\."manualUserLink" = false AND uo\."plexUserId" = o\."sourceUserId" WHERE m\."source" = 'plex' AND m\."sourceUserId" = '1' AND o\."source" = 'plex' AND o\."serverInstance" = m\."serverInstance" AND o\."isServerAdmin" = true AND o\."sourceUserId" <> '1'/,
+    "the owner row is found on the SAME server, by its admin flag, never the phantom row itself",
   );
   assert.doesNotMatch(sql, /m\."id"\) AS person/, "a MediaServerUser row id is never a person");
   // The subject branches are AUTOMATIC resolution: they skip a row an admin
@@ -4402,4 +4520,19 @@ test("warm-recommendations: a history import cut short by its budget is a degrad
   assert.equal(both.problems, 4);
   assert.match(both.error, /graph refresh failed.*history import/);
   assert.equal(warmRunProblems({ ...base, usersFailed: 2 }).error, "2 user(s) failed to warm");
+});
+
+test("warm-recommendations: a history import that threw, or left servers or users unread, is a degraded run", () => {
+  const base = {
+    usersEligible: 3, usersUpdated: 3, usersSkipped: 0, usersFailed: 0, candidatesWritten: 9, graphFailed: false,
+    graph: {} as never,
+    serverHistory: { servers: 0, identities: 0, failedServers: 0, failedIdentities: 0, unresolved: 0, aborted: false },
+  };
+  const threw = warmRunProblems({ ...base, serverHistoryFailed: true });
+  assert.equal(threw.problems, 1, "a thrown phase 0 is not a clean run");
+  assert.match(threw.error, /history import failed/);
+  assert.doesNotMatch(threw.error, /0 user\(s\) failed/);
+  const unread = warmRunProblems({ ...base, serverHistory: { ...base.serverHistory, failedServers: 1, failedIdentities: 2 } });
+  assert.equal(unread.problems, 3);
+  assert.match(unread.error, /1 media server\(s\).*2 server user\(s\)/);
 });

@@ -22,7 +22,12 @@
 //     (cold), could be the one the member is still on — nothing is revoked and
 //     every identity waits for the next run. A server with rows is STALE, not
 //     indeterminate: its last-known rows count, so one outage doesn't stall the
-//     others.
+//     others — EXCEPT for an identity that has a row on that server. Its row
+//     there is inactive (an active one is "still a member"), and inactive may
+//     only mean the server was REMOVED and re-added under the same slug (the
+//     removal turns every row inactive and pending without the server saying
+//     anyone left). An unanswered fetch never decides such an identity: it
+//     stays pending until a run in which that server answers.
 //   - ADMINs (role or the ADMIN bit) are exempt, as the Plex membership
 //     re-check in session-refresh.ts exempts them — never lock the operator out
 //     over a media-server change. Re-decided on a fresh read under advisory lock
@@ -50,7 +55,7 @@ import type { MediaInstanceKey } from "./media-instances";
 
 class OffboardExemptError extends Error {}
 
-export type OffboardOutcome = "revoked" | "admin" | "still-member" | "no-account";
+export type OffboardOutcome = "revoked" | "admin" | "still-member" | "no-account" | "held";
 
 export interface OffboardRunResult {
   revoked: number;
@@ -98,7 +103,9 @@ export async function offboardJellyfinIdentities(input: {
 
   for (const jellyfinUserId of pending) {
     try {
-      const outcome = await offboardOne(jellyfinUserId);
+      const outcome = await offboardOne(jellyfinUserId, input.noOpinion);
+      // Not decided: a server that holds a row for it gave no answer this run.
+      if (outcome === "held") continue;
       // After the decision (and, for a revoke, after it committed — guardrail 27).
       await clearPending(jellyfinUserId);
       if (outcome === "revoked") result.revoked++;
@@ -113,7 +120,7 @@ export async function offboardJellyfinIdentities(input: {
   return result;
 }
 
-async function offboardOne(jellyfinUserId: string): Promise<OffboardOutcome> {
+async function offboardOne(jellyfinUserId: string, noOpinion: MediaInstanceKey[]): Promise<OffboardOutcome> {
   const user = await prisma.user.findUnique({
     where: { jellyfinUserId },
     select: { id: true, name: true },
@@ -129,6 +136,21 @@ async function offboardOne(jellyfinUserId: string): Promise<OffboardOutcome> {
     select: { id: true },
   });
   if (stillMember) return "still-member";
+
+  // A server with a row for this identity did not answer this run (a stale
+  // server's row is inactive, and may say only that the server was removed and
+  // re-added): hold, never revoke, until that server answers.
+  if (noOpinion.length > 0) {
+    const unanswered = await prisma.mediaServerUser.findFirst({
+      where: {
+        source: "jellyfin",
+        serverInstance: { in: noOpinion },
+        OR: [{ sourceUserId: jellyfinUserId }, { userId: user.id }],
+      },
+      select: { id: true },
+    });
+    if (unanswered) return "held";
+  }
 
   // ADMINs are exempt — decided on a fresh read under lock 42, inside the
   // revoke, so a promotion landing after the reads above still counts.

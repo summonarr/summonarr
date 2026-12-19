@@ -311,3 +311,38 @@ test("emitActiveSessionsSnapshot: posters come from the shared live lookup (Tmdb
   assert.equal(s.startedAt, STARTED.toISOString());
   assert.equal(s.episodeTitle, "Servants of Two Masters");
 });
+
+test("emitActiveSessionsSnapshot carries the row's current sessionKey, and the browser's frame check keeps it", async () => {
+  const { emitActiveSessionsSnapshot } = await import("../src/lib/play-history-snapshot.ts");
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const { parseLiveEvent } = await import("../src/lib/live-event-frames.ts");
+  let select: Record<string, unknown> | undefined;
+  shadowPrismaModel(prisma, "activeSession", {
+    findMany: async (a: { select?: Record<string, unknown> }) => {
+      select = a.select;
+      return [{
+        id: "jellyfin:first", sessionKey: "second", source: "jellyfin", state: "playing", mediaServerUserId: "msu-1",
+        serverUsername: "alice", title: "Dune", tmdbId: null, mediaType: "MOVIE", year: "2021", seasonNumber: null,
+        episodeNumber: null, episodeTitle: null, progressPercent: 10, progressMs: 1000n, durationMs: 9000n,
+        platform: null, player: null, device: null, ipAddress: null, startedAt: STARTED, playMethod: null,
+        videoCodec: null, audioCodec: null, resolution: null, bitrate: null, videoDecision: null, audioDecision: null,
+        container: null, location: null, bandwidth: null, secure: null, relayed: null, introStartMs: null,
+        introEndMs: null, creditsStartMs: null, creditsEndMs: null,
+      }];
+    },
+  });
+  const events: Array<{ type: string; sessions?: Array<Record<string, unknown>> }> = [];
+  const listener = (e: { type: string; sessions?: Array<Record<string, unknown>> }) => events.push(e);
+  sseEmitter.on("event", listener);
+  try {
+    await emitActiveSessionsSnapshot();
+  } finally {
+    sseEmitter.off("event", listener);
+  }
+  assert.equal(select?.sessionKey, true, "the snapshot reads the live sessionKey");
+  const frame = events.find((e) => e.type === "activity:sessions");
+  assert.equal(frame?.sessions?.[0]?.sessionKey, "second");
+  const parsed = parseLiveEvent(JSON.stringify(frame));
+  assert.ok(parsed && parsed.type === "activity:sessions");
+  assert.equal(parsed.sessions[0]?.sessionKey, "second", "the frame check does not drop the field");
+});

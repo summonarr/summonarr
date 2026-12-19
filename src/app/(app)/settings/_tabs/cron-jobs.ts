@@ -54,13 +54,24 @@ export const CRON_JOBS: ReadonlyArray<CronJobDef> = [
   { target: "download-policies", nameKey: "settings.cron.job.downloadPolicy.name", descriptionKey: "settings.cron.job.downloadPolicy.description", endpoint: "/api/cron/sync-download-policies", envVar: "SYNC_INTERVAL", defaultSeconds: "3600" },
 ];
 
+/**
+ * The interval docker-entrypoint.sh's `_cron_int` actually runs: digits only,
+ * and either exactly "0" or no leading zero — anything else ("0900", "7200.0",
+ * "1e3", "1h", " 3600", blank) falls back to the job's default. Kept in step
+ * with that shell function so the table shows what the container really does.
+ */
+export function effectiveIntervalSeconds(seconds: string | undefined, fallback: string): string {
+  if (seconds === undefined) return fallback;
+  return /^(0|[1-9][0-9]*)$/.test(seconds) ? seconds : fallback;
+}
+
 // Scheduled-job intervals arrive from env as a raw second count. Every other
 // column in that table is already humanised ("21m ago", "170.7s"), so a bare
-// "86400s" was the one value nobody could read at a glance. Unparseable or
-// non-positive values are shown verbatim rather than silently normalised — an
-// operator who typo'd the env var needs to see what they actually set.
+// "86400s" was the one value nobody could read at a glance. A value the
+// entrypoint would reject shows the default it falls back to (its boot banner
+// warns about the typo); a non-positive one is shown verbatim.
 export function formatInterval(t: Translator, seconds: string | undefined, fallback: string): string {
-  const raw = seconds ?? fallback;
+  const raw = effectiveIntervalSeconds(seconds, fallback);
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) return raw;
   if (n === 3_600) return t("settings.cron.interval.hourly");

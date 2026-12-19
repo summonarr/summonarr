@@ -178,9 +178,17 @@ async function reportLockout(userId: string, ctx: GuardContext, lockedUntil: Dat
 //
 // Concurrency: the lockout check, the verify and the count are separate DB
 // round trips, so parallel guesses could each pass the check before any is
-// counted. Every caller charges a per-account in-memory bucket synchronously
-// before it gets here (mfa-user: at sign-in; mfa-stepup:, profile-password: or
-// profile-delete: at a step-up — guardrail 6e), which bounds that overlap.
+// counted. Most callers charge a per-account in-memory bucket synchronously
+// before they get here (mfa-user: at sign-in; mfa-stepup:, profile-password: or
+// profile-delete: at a step-up — guardrail 6e), which bounds that overlap. The
+// 6g foothold step-ups (Discord generate-link and initiate-merge, the Trakt
+// device start — requireStepUpSecondFactor) charge no per-account CODE bucket
+// and have no per-IP limit. There the overlap is bounded by the route's own
+// per-account slot (discord-link:, discord-merge-init:, trakt-device:), which
+// is reserved before the step-up and held across this verify, so only that
+// many attempts are in flight at once; by the password step-up each attempt
+// must pass first, whose scrypt runs in the process-wide hash slot; and by
+// this persistent counter.
 export async function verifySecondFactorGuarded(
   userId: string,
   input: SecondFactorInput,

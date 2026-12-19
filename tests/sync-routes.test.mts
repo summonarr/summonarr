@@ -275,6 +275,7 @@ const fakePrisma = {
       deletionVoteDeleteWheres.push(args?.where);
       return { count: 0 };
     },
+    count: async () => 0,
   },
   notification: {
     createMany: async (args: { data: Record<string, unknown>[] }) => {
@@ -403,6 +404,10 @@ const fakePrisma = {
         plexLibraryItem: recordingDelegate(rec, "plexLibraryItem"),
         jellyfinLibraryItem: recordingDelegate(rec, "jellyfinLibraryItem"),
         tVEpisodeCache: recordingDelegate(rec, "tVEpisodeCache"),
+        // The spent-votes wipe (clearDeletionVotesForTmdbs): its deletes, the
+        // title's vote lock, then the re-arm reads.
+        deletionVote: fakePrisma.deletionVote,
+        setting: fakePrisma.setting,
       };
       try {
         return await (arg as (t: unknown) => Promise<unknown>)(tx);
@@ -614,7 +619,7 @@ async function bodyOf(res: Response): Promise<Record<string, unknown>> {
 // assertions / the next test's reset — the route deliberately does not await
 // them.
 async function settleFireAndForget(): Promise<void> {
-  for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 beforeEach(() => {
@@ -1781,6 +1786,10 @@ test("a DEACTIVATED requester's winner still wipes stale deletion votes and disa
     { id: "u-active", role: "USER", permissions: 0n, mediaServerGrants: {}, mediaServer: null },
   ];
   casWinnerIds = ["req-disabled", "req-active"]; // the CAS flipped BOTH rows
+  // Both titles' threshold alerts had fired; neither is in a library row, so
+  // the flip is their arrival and every vote is spent.
+  settings.set("deletionVoteNotified:700:MOVIE", "at:3");
+  settings.set("deletionVoteNotified:701:MOVIE", "at:3");
 
   const res = await postPlexSync(plexReq({ headers: AS_CRON, body: JSON.stringify({ full: true }) }));
   assert.equal(res.status, 200);
@@ -1793,13 +1802,13 @@ test("a DEACTIVATED requester's winner still wipes stale deletion votes and disa
   // alone, and 700's stale "delete this" votes would outlive the re-add forever.
   assert.deepEqual(
     deletionVoteDeleteWheres,
-    [{ tmdbId: { in: [700, 701] }, mediaType: "MOVIE" }],
+    [{ tmdbId: 700, mediaType: "MOVIE" }, { tmdbId: 701, mediaType: "MOVIE" }],
     "the deletion-vote wipe must follow `claimed` — the disabled requester's row went AVAILABLE too " +
       "and its claim is already burned, so no later run would ever clear its votes",
   );
   assert.deepEqual(
     settingDeleteManyWheres,
-    [{ key: { in: ["deletionVoteNotified:700:MOVIE", "deletionVoteNotified:701:MOVIE"] } }],
+    [{ key: "deletionVoteNotified:700:MOVIE" }, { key: "deletionVoteNotified:701:MOVIE" }],
     "and so must the per-item deletionVoteNotified: re-arm key",
   );
 

@@ -12,6 +12,7 @@ import { tmdbAuth, type TmdbAuth } from "./tmdb-auth";
 import { posInt } from "./arr-parse";
 import { processSingleton } from "./process-singleton";
 import { check, v } from "./validate";
+import { upstreamFailed, upstreamMissing, upstreamOk, type UpstreamResult } from "./upstream-result";
 import { arrFetch, strictRecordList, unusableAnswer, type ArrCfg, type ArrRecord } from "./arr-client";
 
 // Resolved mappings are stable for a year; unresolved ones re-try daily in case TMDB eventually adds the show
@@ -222,14 +223,27 @@ export async function resolveSingleTvdbToTmdb(tvdbId: number): Promise<number | 
  * or a 404 for an id TMDB doesn't have) is cached; transient failures re-try.
  */
 export async function resolveTmdbToTvdb(tmdbId: number): Promise<number | null> {
-  if (!Number.isInteger(tmdbId) || tmdbId <= 0) return null;
+  const result = await resolveTmdbToTvdbChecked(tmdbId);
+  return result.kind === "ok" ? result.value : null;
+}
+
+/**
+ * resolveTmdbToTvdb keeping its two kinds of "nothing" apart (upstream-result.ts):
+ * "missing" only for a real answer — TMDB has no such show (404), its record
+ * carries no TVDB id, or no TMDB token is configured — and "failed" when TMDB
+ * could not answer (a network error, timeout, 429, 5xx or an unusable body),
+ * which says nothing about the show. Caches exactly what resolveTmdbToTvdb
+ * caches (a definitive answer only). Never throws.
+ */
+export async function resolveTmdbToTvdbChecked(tmdbId: number): Promise<UpstreamResult<number>> {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) return upstreamMissing();
   const key = `tmdb-to-tvdb:${tmdbId}`;
   try {
     const cached = await getCache<unknown>(key);
     const row = cached === null ? null : check(TmdbToTvdbCache, cached);
-    if (row?.ok) return row.value.tvdbId;
+    if (row?.ok) return row.value.tvdbId === null ? upstreamMissing() : upstreamOk(row.value.tvdbId);
     const auth = tmdbAuth();
-    if (!auth) return null;
+    if (!auth) return upstreamMissing();
     const url = new URL(`https://api.themoviedb.org/3/tv/${tmdbId}/external_ids`);
     const res = await safeFetchTrusted(url.toString(), {
       allowedHosts: ["api.themoviedb.org"],
@@ -238,22 +252,22 @@ export async function resolveTmdbToTvdb(tmdbId: number): Promise<number | null> 
     });
     if (!res.ok && res.status !== 404) {
       console.warn("[arr] tmdb-to-tvdb TMDB lookup returned %s for tmdbId %s", sanitizeForLog(res.status), sanitizeForLog(tmdbId));
-      return null;
+      return upstreamFailed(new Error(`TMDB external_ids answered ${res.status}`));
     }
     let tvdbId: number | null = null;
     if (res.ok) {
       const answer = check(TmdbExternalIds, await res.json());
       if (!answer.ok) {
         console.warn("[arr] tmdb-to-tvdb TMDB lookup sent an unusable answer for tmdbId %s", sanitizeForLog(tmdbId));
-        return null;
+        return upstreamFailed(new Error("TMDB external_ids sent an unusable answer"));
       }
       tvdbId = posInt(answer.value.tvdb_id);
     }
     await rememberLookup(key, { tvdbId } satisfies TmdbToTvdbCache, tvdbId !== null ? TMDB_TO_TVDB_TTL_RESOLVED : TMDB_TO_TVDB_TTL_UNRESOLVED);
-    return tvdbId;
+    return tvdbId === null ? upstreamMissing() : upstreamOk(tvdbId);
   } catch (err) {
     console.warn("[arr] tmdb-to-tvdb lookup failed for tmdbId %s:", sanitizeForLog(tmdbId), sanitizeForLog(err instanceof Error ? err.message : err));
-    return null;
+    return upstreamFailed(err);
   }
 }
 

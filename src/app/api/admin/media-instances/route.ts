@@ -15,7 +15,7 @@ import { validateServerUrl, stripUrlUserinfo, sameServerUrl } from "@/lib/server
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
 import { upstreamStatusKey } from "@/lib/never-watched-data";
-import { addressMayReachAnotherServer, stampInstanceCoverageResetInTx } from "@/lib/instance-coverage-reset";
+import { addressMayReachAnotherServer, resetInstanceCoverageInTx, stampInstanceCoverageResetInTx } from "@/lib/instance-coverage-reset";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { revokeMediaServerGrantsInTx } from "@/lib/instance-grant-prune";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
@@ -370,7 +370,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
     if (service === "plex") {
       for (const inst of instances) {
         if (!isNamedSlug(inst.slug) || registered.has(inst.slug) || changes.coverageReset.has(inst.slug)) continue;
-        await stampInstanceCoverageResetInTx(tx, service, inst.slug);
+        await resetInstanceCoverageInTx(tx, service, inst.slug);
         changes.coverageReset.add(inst.slug);
       }
     }
@@ -582,7 +582,8 @@ const writesPlexToken = (inst: InstancePayload): inst is InstancePayload & { adm
 
 // The plex.tv owner of a token: its email, or "failed" when plex.tv gave no
 // usable answer (refused, unreachable, malformed). A failure never reads as
-// "no owner": the save then keeps the stored email instead of deleting it.
+// "no owner": for an unchanged token the save keeps the stored email; for a
+// new token it drops it (the stored email belonged to the old token).
 type PlexOwnerLookup = { email: string } | "failed";
 
 // The plex.tv account email of each non-empty token this save writes. Bounded
@@ -596,7 +597,7 @@ async function readPlexOwnerEmails(instances: readonly InstancePayload[]): Promi
       await getPlexUser(inst.adminToken).then(
         (u): PlexOwnerLookup => ({ email: u.email }),
         (err: unknown): PlexOwnerLookup => {
-          console.warn(`[media-instances] plex.tv owner lookup failed for "${inst.slug}"; keeping the stored owner email:`, err instanceof Error ? err.message : String(err));
+          console.warn(`[media-instances] plex.tv owner lookup failed for "${inst.slug}":`, err instanceof Error ? err.message : String(err));
           return "failed";
         },
       ),
@@ -612,7 +613,11 @@ async function readPlexOwnerEmails(instances: readonly InstancePayload[]): Promi
 type PlexAddressProbe = { from: string; before: string | null; after: string | null };
 
 // The Plex slugs this save re-addresses, and the machine id at each side. The
-// old side is the id the sync stamped, else read live; both reads are
+// old side is read LIVE at the old address, and falls back to the id the sync
+// stamped only when that read fails: the stamp is written by the sync alone
+// (35b), so after a move it still names the server the slug left — a slug
+// moved A→B→A before the next sync would compare that stale id with the live
+// one at A and miss the reset. The save never writes the stamp. Both reads are
 // anonymous (/identity answers without a token), so no stored token is sent to
 // a new address. Bounded (guardrail 31).
 async function probePlexSave(instances: readonly InstancePayload[]): Promise<Map<string, PlexAddressProbe>> {
@@ -627,8 +632,11 @@ async function probePlexSave(instances: readonly InstancePayload[]): Promise<Map
     const next = trimmedString(inst.serverUrl) ?? "";
     if (from === "" || sameServerUrl(from, next)) return;
     const stamped = stored.get(plexSettingKey(inst.slug, "MachineId")) || null;
-    const before = stamped ?? (await getPlexMachineId(from, "", PLEX_IDENTITY_TIMEOUT_MS));
-    const after = await getPlexMachineId(next, "", PLEX_IDENTITY_TIMEOUT_MS);
+    const [live, after] = await Promise.all([
+      getPlexMachineId(from, "", PLEX_IDENTITY_TIMEOUT_MS),
+      getPlexMachineId(next, "", PLEX_IDENTITY_TIMEOUT_MS),
+    ]);
+    const before = live ?? stamped;
     out.set(inst.slug, { from, before, after });
   });
   return out;
@@ -680,28 +688,30 @@ async function writeInstanceSettings(
       const probe = plexProbes.get(inst.slug);
       const known = probe !== undefined && probe.from === storedServerUrl;
       if (addressMayReachAnotherServer(storedServerUrl, nextServerUrl, known ? probe.before : null, known ? probe.after : null)) {
-        await stampInstanceCoverageResetInTx(tx, service, inst.slug);
+        await resetInstanceCoverageInTx(tx, service, inst.slug);
         changes.coverageReset.add(inst.slug);
       }
     }
-    if (
+    const tokenChanged =
       inst.adminToken !== undefined && inst.adminToken !== SECRET_MASK_SENTINEL &&
-      inst.adminToken !== (await storedValue(tx, plexSettingKey(inst.slug, "AdminToken")))
-    ) {
-      changes.plexMembership.add(inst.slug);
-    }
+      inst.adminToken !== (await storedValue(tx, plexSettingKey(inst.slug, "AdminToken")));
+    if (tokenChanged) changes.plexMembership.add(inst.slug);
     await set(plexSettingKey(inst.slug, "ServerUrl"), nextServerUrl, false);
     await set(plexSettingKey(inst.slug, "AdminToken"), inst.adminToken, true);
     // The owner email (the sign-in allowlist's admin entry) follows the token:
     // the new token's owner, or none when the token was cleared. A lookup
-    // plex.tv did not answer keeps the stored email (a failure is not "no
-    // owner"). A token left as it is keeps its email; a typed one is ignored.
+    // plex.tv did not answer keeps the stored email only when the token itself
+    // is unchanged (a failure is not "no owner"); a NEW token whose owner is
+    // unknown drops it, since the stored email may name another person, who
+    // would otherwise keep signing in as the server owner. The new owner is
+    // still admitted by the token's own account id. A token left as it is
+    // keeps its email; a typed one is ignored.
     if (writesPlexToken(inst)) {
       const emailKey = plexSettingKey(inst.slug, "AdminEmail");
       const owner = plexOwners.get(inst.slug);
       if (owner !== undefined && owner !== "failed") {
         await tx.setting.upsert({ where: { key: emailKey }, create: { key: emailKey, value: owner.email }, update: { value: owner.email } });
-      } else if (owner === undefined) {
+      } else if (owner === undefined || tokenChanged) {
         await tx.setting.deleteMany({ where: { key: emailKey } });
       }
     }
@@ -726,7 +736,7 @@ async function writeInstanceSettings(
       // recorded under the slug so far are not its coverage (guardrail 14d).
       if (nextUrl !== "" && !sameServerUrl(storedUrl, nextUrl)) {
         if (addressMayReachAnotherServer(storedUrl, nextUrl, idBefore, await storedValue(tx, idKey))) {
-          await stampInstanceCoverageResetInTx(tx, service, inst.slug);
+          await resetInstanceCoverageInTx(tx, service, inst.slug);
           changes.coverageReset.add(inst.slug);
         }
       }

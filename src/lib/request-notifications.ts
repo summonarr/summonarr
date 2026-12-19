@@ -3,7 +3,7 @@ import { settleLimit } from "./concurrency";
 import { prisma } from "./prisma";
 import { notifyUsersRequestsApproved, notifyUsersRequestsAvailable, notifyUsersRequestsDeclined } from "./discord-notify";
 import { notifyUsersRequestsApprovedPush, notifyUsersRequestsAvailablePush, notifyUsersRequestsDeclinedPush } from "./push";
-import { emailBatch, notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
+import { EMAIL_SEND_CONCURRENCY, emailBatch, notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
 import { resolveUserNotificationEmail } from "./notification-email";
 import { claimAvailableNotificationWinners } from "./notify-available";
 import { buildNotificationData } from "./notification-data";
@@ -342,10 +342,6 @@ export async function notifyUsersRequestsAvailableEmail(
   });
   return failed.sort((a, b) => a - b);
 }
-
-// SMTP connections are the scarce resource, not CPU: every real relay caps concurrent
-// connections per client (Office 365 allows 3, Gmail ~10). Stay under the tightest.
-const EMAIL_SEND_CONCURRENCY = 3;
 
 // Poll for up to 12 minutes (24 × 30 s) before giving up — long enough for a
 // slow Plex/Jellyfin library scan to pick up the file after a webhook.

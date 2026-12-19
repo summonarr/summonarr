@@ -1,5 +1,5 @@
 // Unit tests for the report validation in scripts/audit-deps.mts — the script
-// behind `npm run security:gate`, which docker-publish.yml's build-and-push
+// behind `npm run security:gate`, which docker-publish.yml's build
 // job `needs:` (guardrail 18a).
 //
 // Why these exist: when the registry is unreachable, npm writes a JSON error

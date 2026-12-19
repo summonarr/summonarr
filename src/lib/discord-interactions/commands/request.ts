@@ -8,7 +8,7 @@ import { searchForDiscord } from "../search";
 import type { CommandContext, PendingSearch, TmdbResult } from "../types";
 
 export async function handleRequestCommand(ctx: CommandContext): Promise<void> {
-  const { t, appId, token, interactionId, discordUserId, discordUsername, data, requireLinked, isExemptByRole } = ctx;
+  const { t, locale, appId, token, interactionId, discordUserId, discordUsername, data, requireLinked, isExemptByRole } = ctx;
 
   const rlRow = await prisma.setting.findUnique({ where: { key: "rateLimitRequests" } });
   const rlLimit = parseRateLimit(rlRow?.value, 20);
@@ -70,5 +70,5 @@ export async function handleRequestCommand(ctx: CommandContext): Promise<void> {
   const pendingPayload: PendingSearch = { results, discordUserId, discordUsername };
   await savePending(key, pendingPayload);
 
-  await editOriginal(appId, token, buildResultsPayload(t, query, results, interactionId, discordUserId));
+  await editOriginal(appId, token, await buildResultsPayload(t, locale, query, results, interactionId, discordUserId));
 }

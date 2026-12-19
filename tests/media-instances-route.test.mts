@@ -1534,7 +1534,7 @@ test("the main Plex server's owner token or email is refused here with no write 
   assert.equal((await POST(postReq({ service: "plex", instances: [{ slug: "", name: "Main", libraries: "1" }, { slug: "remote", name: "Remote", adminToken: "tok" }] }, admin.header), undefined)).status, 200);
 });
 
-test("a named Plex server's owner email is the written token's plex.tv owner: a typed one is ignored, a failed lookup keeps the stored one, a kept token keeps it", async () => {
+test("a named Plex server's owner email is the written token's plex.tv owner: a typed one is ignored, a failed lookup keeps the stored one only for the same token, a kept token keeps it", async () => {
   const admin = await mintSession("ADMIN");
   settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
   settings.set("plexRemoteAdminToken", "old-token");
@@ -1555,15 +1555,27 @@ test("a named Plex server's owner email is the written token's plex.tv owner: a 
   assert.equal((await save("new-token")).status, 200);
   assert.equal(settings.get("plexRemoteAdminEmail"), "new-owner@example.com", "derived from the token, not typed");
 
-  // A lookup plex.tv did not answer: a failure is not "no owner", so the
-  // stored email stays rather than being deleted.
+  // The SAME token re-sent while plex.tv does not answer: a failure is not
+  // "no owner", so the stored email stays rather than being deleted.
   respond = () => okJson({}, 401);
-  assert.equal((await save("unknown-token")).status, 200);
-  assert.equal(settings.get("plexRemoteAdminEmail"), "new-owner@example.com", "a failed lookup keeps the stored owner");
+  assert.equal((await save("new-token")).status, 200);
+  assert.equal(settings.get("plexRemoteAdminEmail"), "new-owner@example.com", "a failed lookup for the same token keeps the stored owner");
   respond = () => { throw new Error("plex.tv unreachable"); };
-  assert.equal((await save("another-token")).status, 200);
+  assert.equal((await save("new-token")).status, 200);
   assert.equal(settings.get("plexRemoteAdminEmail"), "new-owner@example.com", "an unreachable plex.tv keeps it too");
   assert.ok(warns.some((w) => w.includes("owner lookup failed")), "the failed lookup is logged");
+
+  // A DIFFERENT token whose owner plex.tv did not name: the stored email was
+  // the old token's owner (maybe another person) and is dropped, so they no
+  // longer sign in as this server's owner.
+  respond = () => okJson({}, 401);
+  assert.equal((await save("unknown-token")).status, 200);
+  assert.equal(settings.get("plexRemoteAdminToken"), "unknown-token");
+  assert.equal(settings.has("plexRemoteAdminEmail"), false, "a new token with an unknown owner drops the old owner's email");
+  settings.set("plexRemoteAdminEmail", "new-owner@example.com");
+  respond = () => { throw new Error("plex.tv unreachable"); };
+  assert.equal((await save("another-token")).status, 200);
+  assert.equal(settings.has("plexRemoteAdminEmail"), false, "an unreachable plex.tv with a new token drops it too");
 
   // A cleared token: no owner either.
   settings.set("plexRemoteAdminEmail", "stale@example.com");
@@ -1728,9 +1740,20 @@ test("a named Plex server re-addressed to ANOTHER machine (or one whose identity
   assert.equal((await save("http://10.0.0.15:32400")).status, 200);
   assert.equal(settings.has(KEY), false, "the same machine at another address keeps its plays");
 
+  settings.set("upstreamWatch:status:plex:remote", JSON.stringify({ health: "ok" }));
+  upstreamEvidence = [
+    { source: "plex", serverInstance: "remote", itemKey: "ev-remote" },
+    { source: "plex", serverInstance: "keep", itemKey: "ev-keep" },
+  ];
   ids["10.0.0.25"] = "machine-b";
   assert.equal((await save("http://10.0.0.25:32400")).status, 200);
   assert.ok(settings.has(KEY), "another machine");
+  // The old machine's upstream watch records go with its coverage (guardrail
+  // 14d): a status left "ok" would lift the upstreamUnchecked hold for
+  // evidence the new machine never produced.
+  assert.equal(settings.has("upstreamWatch:status:plex:remote"), false, "the old machine's upstream status is dropped");
+  assert.deepEqual(upstreamEvidence.map((r) => r.itemKey), ["ev-keep"], "its evidence too, and only its own");
+  assert.ok(opsFor("upstreamWatchEvidence", "deleteMany").every((o) => o.txId !== null), "in the save's transaction");
 
   settings.delete(KEY);
   assert.equal((await save("http://10.0.0.35:32400")).status, 200);
@@ -1743,6 +1766,34 @@ test("a named Plex server re-addressed to ANOTHER machine (or one whose identity
   ids["10.0.0.45"] = "machine-c";
   assert.equal((await save("http://10.0.0.45:32400")).status, 200);
   assert.equal(settings.has(KEY), false, "the old address read live names the same machine");
+});
+
+test("a named Plex slug moved A→B→A before the next sync resets coverage on BOTH moves: the old address is read live, never judged by the stale stamp", async () => {
+  const admin = await mintSession("ADMIN");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  settings.set("plexRemoteServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexRemoteAdminToken", "remote-token");
+  // Stamped by the last sync, at A. Nothing syncs between the two moves.
+  settings.set("plexRemoteMachineId", "machine-x");
+  const KEY = "playHistoryTrackedSince:plex:remote";
+  const ids: Record<string, string> = { "10.0.0.5": "machine-x", "10.0.0.6": "machine-y" };
+  respond = (url) => url.pathname === "/identity" && ids[url.hostname] ? okJson({ MediaContainer: { machineIdentifier: ids[url.hostname] } }) : okJson({}, 503);
+  const save = (serverUrl: string) =>
+    POST(postReq({ service: "plex", instances: [{ slug: "remote", name: "Remote", serverUrl, adminToken: "remote-token" }] }, admin.header), undefined);
+
+  assert.equal((await save("http://10.0.0.6:32400")).status, 200);
+  assert.ok(settings.has(KEY), "A→B: another machine");
+  settings.delete(KEY);
+  assert.equal((await save("http://10.0.0.5:32400")).status, 200);
+  assert.ok(settings.has(KEY), "B→A: the slug left machine-y, so machine-x's plays since the first move were never recorded");
+  assert.equal(settings.get("plexRemoteMachineId"), "machine-x", "the save never writes the stamp (35b)");
+
+  // The old address can't be read: the stamp is the fallback.
+  settings.delete(KEY);
+  delete ids["10.0.0.5"];
+  ids["10.0.0.7"] = "machine-x";
+  assert.equal((await save("http://10.0.0.7:32400")).status, 200);
+  assert.equal(settings.has(KEY), false, "unreadable old address: the stamped id decides");
 });
 
 test("GUARDRAIL 6j: removing a Jellyfin server marks its ACTIVE identities offboarding-pending in the write that turns them inactive; already-inactive rows and Plex removals are not marked", async () => {

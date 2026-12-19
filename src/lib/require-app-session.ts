@@ -82,7 +82,9 @@ export async function enforceMaintenance(session: SummonarrSession): Promise<voi
 // reason: the layout's wall is skipped on client navigation.
 //
 // NOTE: the returned redirect() throws NEXT_REDIRECT — never wrap the call in a
-// try/catch that swallows it.
+// try/catch that swallows it. Only a MISSING session redirects: a session check
+// that failed (the DB read threw) propagates to the error boundary, so a
+// signed-in user on a DB hiccup is never sent to /login.
 export async function requireAppSession(): Promise<SummonarrSession> {
   const session = await authActive();
   if (!session) redirect("/login");

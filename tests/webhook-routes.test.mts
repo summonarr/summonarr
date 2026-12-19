@@ -498,7 +498,12 @@ shadowPrismaModel(prisma, "deletionVote", {
     deletionVoteDeletes.push(args.where);
     return { count: 0 };
   },
+  count: async () => 0,
 });
+// The wipe's arrival read: no title holds a library row here, so a flip is
+// the title's arrival and every vote on it is spent.
+shadowPrismaModel(prisma, "plexLibraryItem", { findMany: async () => [] });
+shadowPrismaModel(prisma, "jellyfinLibraryItem", { findMany: async () => [] });
 
 // Push subscriptions: empty by default so grab-completed is "skipped-no-subs"
 // (never a network send). A test that needs "failed" seeds an iOS row with no
@@ -587,7 +592,7 @@ shadowPrismaClientMethod(prisma, "$queryRaw", async (q: { sql: string; values: u
 });
 
 // $transaction: callback form (the route's advisory-lock txs) runs against the
-// shared in-memory delegates; array form (clearDeletionVotesForTmdbs) settles
+// shared in-memory delegates (the spent-votes wipe's too); array form settles
 // the already-started promises. txError makes the next callback-form tx throw
 // once — the rollback test's handle.
 let txError: Error | null = null;
@@ -612,6 +617,8 @@ const txDelegates = {
   radarrAvailableItem: radarrAvailableStub,
   sonarrWantedItem: sonarrWantedStub,
   sonarrAvailableItem: sonarrAvailableStub,
+  deletionVote: (prisma as unknown as Record<string, unknown>).deletionVote,
+  setting: (prisma as unknown as Record<string, unknown>).setting,
 };
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (typeof arg === "function") {
@@ -1162,8 +1169,8 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   assert.equal(replayDeletes.length, 0);
 
   // The void-fired deletion-vote wipe targeted this title.
-  await drainMicrotasks();
-  assert.deepEqual(deletionVoteDeletes, [{ tmdbId: { in: [603] }, mediaType: "MOVIE" }]);
+  for (let i = 0; i < 10; i++) await drainMicrotasks();
+  assert.deepEqual(deletionVoteDeletes, [{ tmdbId: 603, mediaType: "MOVIE" }]);
 });
 
 test("radarr forgery rejection: Radarr reports the movie has NO file → status flip refused", async () => {

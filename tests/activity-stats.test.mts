@@ -175,6 +175,13 @@ test("legacy Plex reason labels are rewritten on Plex rows only, in both the pag
   }
 });
 
+test("the heatmap cell's network split counts a relayed WAN stream as relay only, never as WAN too", async () => {
+  const cell = await capture(() => getHeatmapCellDetail({ mode: "hour", days: freshDays(), dow: 2, hour: 21 }));
+  const sql = flat(one(cell, "AS net_wan").sql);
+  assert.match(sql, /FILTER \(WHERE "location" = 'wan' AND "relayed" IS NOT TRUE\)::bigint AS net_wan/);
+  assert.match(sql, /FILTER \(WHERE "location" = 'relay' OR "relayed" = true\)::bigint AS net_relay/);
+});
+
 // ── result mapping ───────────────────────────────────────────────────────────
 
 test("the rewatch rate is rewatches over the SAME query's watched plays", async () => {

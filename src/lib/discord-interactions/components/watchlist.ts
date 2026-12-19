@@ -4,14 +4,14 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { addToWatchlist, takeWatchlistAddToken } from "@/lib/watchlist-add";
 import { sessionForUser } from "@/lib/auto-request";
 import { maintenanceGuard } from "@/lib/maintenance";
-import { TMDB_POSTER_BASE, editOriginal, loadPending, replyTitles, requireLinkedSiteAccount, truncateText } from "../reply";
+import { TMDB_POSTER_BASE, editOriginal, loadPending, replyTitles, requireLinkedSiteAccount, resultTitles, truncateText } from "../reply";
 import { PENDING_WATCHLIST_ADD } from "../pending-schemas";
 import { watchlistListPayload } from "../commands/watchlist";
 import type { ComponentContext } from "../types";
 
 // `wladd:<interactionId>:<discordUserId>:<index>` — a /watchlist add result button.
 export async function handleWatchlistAdd(ctx: ComponentContext): Promise<void> {
-  const { t, appId, token, customId, discordUserId } = ctx;
+  const { t, locale, appId, token, customId, discordUserId } = ctx;
   const [, pendingInteractionId, ownerId, idxStr] = customId.split(":");
   if (discordUserId !== ownerId) return;
   const pending = await loadPending(`pw:${pendingInteractionId}:${discordUserId}`, PENDING_WATCHLIST_ADD);
@@ -45,7 +45,8 @@ export async function handleWatchlistAdd(ctx: ComponentContext): Promise<void> {
     selected.mediaType === "movie" ? "MOVIE" : "TV",
     t,
   );
-  const embed: Record<string, unknown> = { title: `${selected.title} (${selected.releaseYear})` };
+  // The reply's language, from cached translations only (guardrail 40a).
+  const embed: Record<string, unknown> = { title: `${(await resultTitles([selected], locale))(selected)} (${selected.releaseYear})` };
   if (selected.posterPath) embed.thumbnail = { url: `${TMDB_POSTER_BASE}${selected.posterPath}` };
   if (!added.ok) {
     embed.color = added.reason === "already-added" ? 0x5865f2 : 0xed4245;

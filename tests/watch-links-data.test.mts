@@ -326,3 +326,79 @@ test("a first stamp is written under the address row's lock, so a removal commit
     globalThis.fetch = realFetch;
   }
 });
+
+// A NEW identity at an UNCHANGED address is a replaced server: the plays
+// recorded under the slug so far were the old one's (guardrail 14d).
+let evidenceDeletes: Array<{ source: string; serverInstance: string }> = [];
+shadowPrismaModel(prisma, "upstreamWatchEvidence", {
+  deleteMany: async ({ where }: { where: { source: string; serverInstance: string } }) => {
+    evidenceDeletes.push(where);
+    return { count: 0 };
+  },
+});
+shadowPrismaModel(prisma, "setting", {
+  findUnique: async ({ where }: { where: { key: string } }) => {
+    const row = where.key in settings ? { key: where.key, value: settings[where.key] } : null;
+    onAddressRead?.(where.key);
+    return row;
+  },
+  findMany: async ({ where }: { where: { key: { in: string[] } } }) =>
+    where.key.in.filter((k) => k in settings).map((k) => ({ key: k, value: settings[k] })),
+  upsert: async ({ where, create }: { where: { key: string }; create: { key: string; value: string } }) => {
+    settings[where.key] = create.value;
+    settingWrites.push({ key: where.key, value: create.value });
+    return create;
+  },
+  deleteMany: async ({ where }: { where: { key: string } }) => {
+    delete settings[where.key];
+    return { count: 1 };
+  },
+});
+
+test("a replaced server at an unchanged address resets the slug's never-watched coverage and drops its upstream snapshot; a first stamp or the same server does not", async () => {
+  const realFetch = globalThis.fetch;
+  let plexId = MACHINE;
+  let jfId = JF_SERVER;
+  globalThis.fetch = (async (url: unknown) => {
+    const u = new URL(String(url));
+    if (u.pathname === "/identity") return new Response(JSON.stringify({ MediaContainer: { machineIdentifier: plexId } }), { status: 200 });
+    return new Response(JSON.stringify({ Id: jfId }), { status: 200 });
+  }) as typeof fetch;
+  const targets = { plexInstances: [{ slug: "" }], jellyfinInstances: [{ slug: "" }] };
+  const PLEX_KEY = "playHistoryTrackedSince:plex:";
+  const JF_KEY = "playHistoryTrackedSince:jellyfin:";
+  try {
+    evidenceDeletes = [];
+    settings = { plexServerUrl: "http://plex.example.com:32400", plexAdminToken: "t", jellyfinUrl: "http://jf.example.com", jellyfinApiKey: "k" };
+    // First stamps: nothing to tell apart.
+    await stampMediaServerIdentities(targets);
+    assert.equal(settings.plexMachineId, MACHINE);
+    assert.equal(settings.jellyfinServerId, JF_SERVER);
+    assert.equal(settings[PLEX_KEY], undefined);
+    assert.equal(settings[JF_KEY], undefined);
+    // The same servers again: nothing.
+    await stampMediaServerIdentities(targets);
+    assert.equal(settings[PLEX_KEY], undefined);
+    assert.equal(settings[JF_KEY], undefined);
+
+    // Both replaced behind the same addresses.
+    settings["upstreamWatch:status:plex:"] = "{}";
+    settings["upstreamWatch:status:jellyfin:"] = "{}";
+    plexId = MACHINE_B;
+    jfId = "00112233445566778899aabbccddeeff";
+    const before = Date.now();
+    await stampMediaServerIdentities(targets);
+    assert.equal(settings.plexMachineId, MACHINE_B);
+    assert.equal(settings.jellyfinServerId, jfId);
+    assert.ok(Date.parse(settings[PLEX_KEY] ?? "") >= before, "the replaced Plex server starts its own coverage");
+    assert.ok(Date.parse(settings[JF_KEY] ?? "") >= before, "the replaced Jellyfin server starts its own coverage");
+    assert.equal(settings["upstreamWatch:status:plex:"], undefined, "the old server's upstream status is dropped");
+    assert.equal(settings["upstreamWatch:status:jellyfin:"], undefined);
+    assert.deepEqual(
+      evidenceDeletes.map((w) => `${w.source}:${w.serverInstance}`).sort(),
+      ["jellyfin:", "plex:"],
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

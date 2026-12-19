@@ -302,15 +302,18 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   ]);
   const unknownToArr = (r: { tmdbId: number; mediaType: string; arrInstance: string }) =>
     !(r.mediaType === "MOVIE" ? knownRadarrSet : knownSonarrSet).has(vkey(r.tmdbId, r.arrInstance));
-  const toRepush = candidates.filter(unknownToArr);
-  // A mirror whose title is no longer greenlit AND that its instance doesn't
-  // hold would otherwise sit APPROVED forever: never re-pushed, never made
-  // available. It goes back to the review queue. "Doesn't hold" is read only
-  // off a COMPLETE wanted read: on a Sonarr instance whose read was partial
-  // this run, a series it holds may have no row (guardrail 14a), so a TV
-  // mirror there waits for a run that accounted for every series.
+  // "Doesn't hold" is read only off a COMPLETE wanted read: on a Sonarr
+  // instance whose read was partial this run, a series it holds may have no
+  // row (guardrail 14a). Absence there proves nothing, so neither a re-push
+  // (which would re-run the existing-series remediation daily and re-monitor
+  // seasons an admin unmonitored) nor a return to PENDING acts on it; both
+  // wait for a run that accounted for every series.
   const absenceProven = (r: { mediaType: string; arrInstance: string }) =>
     r.mediaType !== "TV" || !arr.sonarrPartialSlugs.has(r.arrInstance);
+  const toRepush = candidates.filter((r) => unknownToArr(r) && absenceProven(r));
+  // A mirror whose title is no longer greenlit AND that its instance doesn't
+  // hold would otherwise sit APPROVED forever: never re-pushed, never made
+  // available. It goes back to the review queue.
   await returnOrphanedMirrorsToPending(orphanedMirrors.filter((r) => unknownToArr(r) && absenceProven(r)).map((r) => r.id));
   const { winners, siblingIds } = repushWinners(toRepush);
 

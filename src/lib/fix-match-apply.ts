@@ -248,7 +248,8 @@ type PlexCopies = {
   // `moved` join the corrected row and have their plays reattributed.
   // `dropped` leave the old row: the moved ones, any key Plex says is a third
   // title (never merged onto the correction or its plays rewritten), and any
-  // `unmatched` one. `failed` stay on the old row. `unmatched` lost their
+  // `unmatched` one. `failed` stay on the old row, and so does a conflated key
+  // (one item naming the old id and another title), in none of these sets. `unmatched` lost their
   // match on Plex and no re-match was confirmed: they no longer carry the old
   // id, so they leave the old row too, but join no title and keep their plays.
   moved: Set<string>;
@@ -291,6 +292,11 @@ async function remapPlexCopies(
       // A different title: drop it from this row and leave its own row, its
       // Plex item, and its plays untouched.
       if (claim === "other") { dropped.add(key); continue; }
+      // One Plex item naming the old id AND another title (guardrails
+      // 37b/37c): rematching it would take it off that other title too. It is
+      // left alone on Plex, its plays untouched, and it stays on the old row
+      // exactly as it is — never moved to the correction.
+      if (claim === "conflated") continue;
       if (claim === "old") await remap(key, idx + 2, false);
       moved.add(key);
       dropped.add(key);

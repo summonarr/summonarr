@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { AccountDeactivatedError, authorizeWithJellyfin, signInAndMintSession } from "@/lib/auth";
+import { AccountDeactivatedError, admitJellyfinSignInAttempt, authorizeWithJellyfin, signInAndMintSession } from "@/lib/auth";
 import { DEFAULT_MEDIA_INSTANCE, isValidMediaInstanceSlug } from "@/lib/media-instances";
 import { getConfiguredJellyfinUrl } from "@/lib/jellyfin-config";
 import { buildSignInResponse, disabledAccountResponse } from "@/lib/sign-in-response";
@@ -34,6 +34,12 @@ export async function POST(req: NextRequest) {
   // refusing a real user of that server.
   if (!isValidMediaInstanceSlug(instance)) {
     return NextResponse.json({ error: t("apiAuth.common.invalidServer") }, { status: 400 });
+  }
+  // The per-IP bucket before the first DB read (the configured-server check
+  // below): a flood is refused from memory. Refused like any other failed
+  // sign-in — the same 401 authorizeWithJellyfin's own refusal answered.
+  if (!admitJellyfinSignInAttempt(req)) {
+    return NextResponse.json({ error: t("apiAuth.jellyfin.invalidCredentials") }, { status: 401 });
   }
   if (!(await getConfiguredJellyfinUrl(instance))) {
     return NextResponse.json({ error: t("apiAuth.jellyfin.signInNotConfigured") }, { status: 503 });

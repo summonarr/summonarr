@@ -1186,6 +1186,32 @@ test("a continuing playing session accrues a playtimeMs increment and takes the 
 
 // ═══ Jellyfin source coverage (the poller drives both) ══════════════════════
 
+test("an absent session too short to record is removed and ledgered but NOT counted as ended, and fires no history refresh", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    const short = { playtimeMs: 1_000n, progressMs: 2_000n, lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000) };
+    seed(makeRow("abs-short", short));
+    seed(makeRow("jf-abs-short", { ...short, id: "jellyfin:jf-abs-short", source: "jellyfin", sessionKey: "jf-abs-short" }));
+    plexSnapshot = [];
+    jfSnapshot = [];
+
+    const body = await bodyOf(await POST(phReq({ headers: { ...AS_CRON, "x-forwarded-for": "10.77.0.32" } })));
+    await settle();
+    assert.equal(historyRows().length, 0, "nothing long enough to record");
+    assert.deepEqual(body.plex, { started: 0, updated: 0, ended: 0 });
+    assert.deepEqual(body.jellyfin, { started: 0, updated: 0, ended: 0 });
+    assert.equal(activeStore.has("plex:abs-short"), false, "the short row is still removed");
+    assert.equal(activeStore.has("jellyfin:jf-abs-short"), false);
+    assert.equal(isPlexSessionRecentlyFinalized("plex:abs-short"), true, "and still ledgered against re-create");
+    assert.ok(!events.includes("activity:history-updated"), `no refresh for a history row that doesn't exist: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
+});
+
 test("the jellyfin path also finalizes a session absent past the grace, keyed on its own source", async () => {
   const jfLastSeen = agoReal(SESSION_ABSENCE_GRACE_MS + 8_000);
   const stale = seed(makeRow("jf-abs", {

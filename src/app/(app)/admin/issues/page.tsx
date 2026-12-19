@@ -1,6 +1,7 @@
 import { authActive } from "@/lib/auth";
 import { enforceMaintenance } from "@/lib/require-app-session";
 import { hasPermission, Permission } from "@/lib/permissions";
+import { hasRole } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
 import { posterUrl } from "@/lib/tmdb";
 import { redirect } from "next/navigation";
@@ -239,10 +240,13 @@ export default async function AdminIssuesPage({
   // A MANAGE_ISSUES delegate is no admin: the maintenance wall applies here too.
   await enforceMaintenance(session);
   const currentUserId = session.user.id;
-  // Fix file's read-and-delete of the files on disk is ADMIN-only (its route
-  // is withAdmin, a role check — mirrored here); MANAGE_ISSUES alone keeps the
-  // search and the release list. Read from the DB-checked authActive() session above.
-  const isAdmin = hasPermission(session.user.permissions, Permission.ADMIN);
+  // Fix file's read-and-delete of the files on disk, and the Open-in-Radarr/
+  // Sonarr links, are ADMIN-only: their routes are withAdmin, which checks the
+  // exact role label (hasRole), never the ADMIN bit — so this is the same rule,
+  // or a bit-only holder would be shown controls its every call is refused.
+  // MANAGE_ISSUES alone keeps the search and the release list. Read from the
+  // DB-checked authActive() session above.
+  const isAdmin = hasRole(session.user.role, "ADMIN");
   const t = await getTranslator();
 
   const { filter: rawFilter, selected: selectedRaw } = await searchParams;

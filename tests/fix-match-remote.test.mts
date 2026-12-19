@@ -141,6 +141,20 @@ test("firstPlexMetadata and classifyPlexCopy tolerate a malformed answer", () =>
   assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://222?lang=en" }, 111, 222), "correct");
 });
 
+test("classifyPlexCopy: a copy naming the old id AND another title's id is 'conflated', never 'old' (guardrails 37b/37c)", () => {
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://999" }] }, 111, 222), "conflated");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://999" }, { id: "tmdb://111" }] }, 111, 222), "conflated",
+    "order in the Guid list does not matter");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://999?lang=en", Guid: [{ id: "tmdb://111" }] }, 111, 222), "conflated",
+    "a legacy agent guid naming another title counts too");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://222" }, { id: "tmdb://999" }] }, 111, 222), "conflated");
+  // Only the old id (and maybe the destination, and non-TMDB ids): still remapped.
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "imdb://tt0111161" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://222" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://111?lang=en", Guid: [{ id: "tmdb://111" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://1110" }] }, 111, 222), "other", "a longer id is not the old one");
+});
+
 test("classifyPlexCopy: only a copy naming ANOTHER TMDB id is 'other'; a legacy-agent copy with no TMDB id is 'unclaimed'", () => {
   assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://999" }] }, 111, 222), "other");
   assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://999?lang=en" }, 111, 222), "other");

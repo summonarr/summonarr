@@ -917,6 +917,9 @@ async function restoreInTransaction(
   keepSessionsOpt: boolean,
 ): Promise<{ rejected: { status: number; error: string } } | RestoreCounts> {
   const counts: RestoreCounts = { executed: 0, conflictSkippedByTable: {}, conflictSkippedTotal: 0 };
+  // Loaded on demand, like the cache invalidation below: it pulls in the
+  // never-watched loader, which every importer of this module doesn't need.
+  const { resetEveryInstanceCoverageInTx } = await import("@/lib/instance-coverage-reset");
   const rejection = await prisma.$transaction(async (tx) => {
     // Advisory lock 43 (setup-lock.ts) is shared with /api/auth/register and the setup
     // gates. Holding it inside the TRUNCATE+INSERT transaction guarantees a racing register
@@ -939,6 +942,12 @@ async function restoreInTransaction(
         counts.conflictSkippedTotal++;
       }
     }
+    // The restored PlayHistory lacks every play since the backup was taken,
+    // so no server's never-watched coverage may reach back over that gap
+    // (guardrail 14d): every recorded slug counts again from now, and the
+    // upstream snapshots go until their next refresh. Always — the
+    // keep-sessions option is about sessions only.
+    await resetEveryInstanceCoverageInTx(tx);
     // A restore must not bring back sessions (guardrail 6g). The dump carries
     // the AuthSession rows AND each user's sessionsRevokedAt/passwordChangedAt
     // as of when it was taken, so restoring an older backup resurrected every

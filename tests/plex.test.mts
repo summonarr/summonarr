@@ -879,7 +879,7 @@ test("getPlexEpisodesForShow pages the show's allLeaves and stamps the caller's 
   );
 });
 
-test("every single-show episode read rejects an allLeaves listing that came back short — fix-match replaces a show's cache with it", async () => {
+test("a replacing single-show episode read rejects an allLeaves listing that came back short — fix-match replaces a show's cache with it", async () => {
   const S = "http://plex-leafshort.test:32400";
   // Mid-refresh: the first page, then an empty page while the server still counts more.
   respond = (url) => {
@@ -890,10 +890,35 @@ test("every single-show episode read rejects an allLeaves listing that came back
   };
   await assert.rejects(getPlexEpisodesForShow(S, "t", "445", 777), /came back short: 2 of 6/);
   await assert.rejects(getPlexEpisodeKeys(S, "t", "445"), /came back short: 2 of 6/);
-  await assert.rejects(
-    getPlexTVEpisodes(S, "t", undefined, [], new Map([["445", [777]]]), undefined, { showsOnly: true }),
-    /came back short: 2 of 6/,
-  );
+});
+
+test("a show-by-show merge walk drops the one show whose allLeaves came back short and keeps every other show", async () => {
+  const S = "http://plex-leafshort-merge.test:32400";
+  respond = (url) => {
+    const start = url.searchParams.get("X-Plex-Container-Start");
+    if (url.pathname === "/library/metadata/445/allLeaves") {
+      if (start === "0") return mediaContainer([{ ratingKey: "9001", parentIndex: 1, index: 1 }, { ratingKey: "9002", parentIndex: 1, index: 2 }], { totalSize: 6 });
+      return mediaContainer([], { totalSize: 6 });
+    }
+    if (url.pathname === "/library/metadata/446/allLeaves") {
+      return mediaContainer([{ ratingKey: "9101", parentIndex: 2, index: 3 }], { totalSize: 1 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const episodes = await getPlexTVEpisodes(
+      S, "t", undefined, [], new Map([["445", [777]], ["446", [888]]]), undefined, { showsOnly: true },
+    );
+    assert.deepEqual(
+      episodes.map((e) => [e.tmdbId, e.seasonNumber, e.episodeNumber]),
+      [[888, 2, 3]],
+      "the short show contributes nothing (its cached rows stay); the healthy show is still merged",
+    );
+  } finally {
+    console.warn = warn;
+  }
 });
 
 // ── getPlexSessions ─────────────────────────────────────────────────────────

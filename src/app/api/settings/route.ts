@@ -33,7 +33,7 @@ import { getPlexMachineId, getPlexResources, PLEX_IDENTITY_TIMEOUT_MS } from "@/
 import { parsePlexResources } from "@/lib/plex-resources";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
 import { DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey, plexSettingKey } from "@/lib/media-instances";
-import { addressMayReachAnotherServer, stampInstanceCoverageResetInTx } from "@/lib/instance-coverage-reset";
+import { addressMayReachAnotherServer, resetInstanceCoverageInTx } from "@/lib/instance-coverage-reset";
 import { sameServerUrl } from "@/lib/server-url";
 import { lockJellyfinUrlInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
 import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
@@ -358,13 +358,16 @@ async function settleDefaultJellyfinAddressInTx(
   const restamp = await settleJellyfinAddressChangeInTx(tx, DEFAULT_MEDIA_INSTANCE, storedUrl, nextUrl, probe);
   const idAfter = (await tx.setting.findUnique({ where: { key: idKey }, select: { value: true } }))?.value ?? "";
   if (!addressMayReachAnotherServer(storedUrl, nextUrl.trim(), idBefore, idAfter)) return { restamp, coverageReset: false };
-  await stampInstanceCoverageResetInTx(tx, "jellyfin", DEFAULT_MEDIA_INSTANCE);
+  await resetInstanceCoverageInTx(tx, "jellyfin", DEFAULT_MEDIA_INSTANCE);
   return { restamp, coverageReset: true };
 }
 
 // The default Plex server's address changed: the machine ids at the old and new
-// address, read BEFORE the transaction (network). The old side prefers the
-// stamped MachineId. No token is sent, so the stored owner token never reaches
+// address, read BEFORE the transaction (network). The old side is read live
+// and falls back to the stamped MachineId only when that read fails: only the
+// sync writes the stamp (35b), so after a move it still names the server the
+// slug left, and an A→B→A move before the next sync would compare it with the
+// live id at A and miss the reset. No token is sent, so the stored owner token never reaches
 // the new address. Unknown ids read as null (the safe side: a reset).
 type PlexAddressProbe = { from: string; before: string | null; after: string | null };
 
@@ -381,8 +384,11 @@ async function probeDefaultPlexAddress(
     where: { key: plexSettingKey(DEFAULT_MEDIA_INSTANCE, "MachineId") },
     select: { value: true },
   }))?.value || null;
-  const before = stamped ?? (await getPlexMachineId(from, "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null));
-  const after = await getPlexMachineId(nextUrl.trim(), "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null);
+  const [live, after] = await Promise.all([
+    getPlexMachineId(from, "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null),
+    getPlexMachineId(nextUrl.trim(), "", PLEX_IDENTITY_TIMEOUT_MS).catch(() => null),
+  ]);
+  const before = live ?? stamped;
   return { from, before, after };
 }
 
@@ -402,7 +408,7 @@ async function settleDefaultPlexAddressInTx(
   const before = trusted ? probe.before : null;
   const after = trusted ? probe.after : null;
   if (!addressMayReachAnotherServer(storedUrl, nextUrl.trim(), before, after)) return false;
-  await stampInstanceCoverageResetInTx(tx, "plex", DEFAULT_MEDIA_INSTANCE);
+  await resetInstanceCoverageInTx(tx, "plex", DEFAULT_MEDIA_INSTANCE);
   return true;
 }
 

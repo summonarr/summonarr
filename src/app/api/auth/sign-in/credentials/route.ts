@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { AccountDeactivatedError, authorizeWithCredentials, signInAndMintSession } from "@/lib/auth";
+import { AccountDeactivatedError, authorizeWithCredentials, PasswordChangedDuringSignInError, signInAndMintSession } from "@/lib/auth";
 import { buildSignInResponse, disabledAccountResponse } from "@/lib/sign-in-response";
 import { readJsonCapped } from "@/lib/body-size";
 import { mfaChallengeFor } from "@/lib/mfa/signin-challenge";
@@ -49,6 +49,11 @@ export async function POST(req: NextRequest) {
     result = await signInAndMintSession({ user, providerId: "credentials" });
   } catch (err) {
     if (err instanceof AccountDeactivatedError) return disabledAccountResponse(t);
+    // The password changed after it was verified: a failed sign-in, answered
+    // exactly like a wrong password.
+    if (err instanceof PasswordChangedDuringSignInError) {
+      return NextResponse.json({ error: t("apiAuth.common.invalidCredentials") }, { status: 401 });
+    }
     throw err;
   }
   return buildSignInResponse(req, result);

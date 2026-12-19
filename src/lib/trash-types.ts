@@ -79,6 +79,10 @@ export interface ApplyResult {
   // spec in the same merge (see applyQualitySizes), so none of its values were
   // sent. The names are those later specs'.
   supersededBy?: string[];
+  // QUALITY_PROFILE only: the profile was written, but custom formats it
+  // scores could not be: a cascaded apply that failed, or a trash_id the
+  // catalog doesn't carry. Those CFs are absent from the profile or unscored.
+  warnings?: string[];
 }
 
 // The identity of a spec an apply records a result for.

@@ -231,7 +231,7 @@ const BASE_SETTINGS = {
   jellyfinPathStripPrefix: { type: TEXT },
   jellyfinMoviePathStripPrefix: { type: TEXT, clearable: true },
   jellyfinTvPathStripPrefix: { type: TEXT, clearable: true },
-  jellyfinRestrictSignIn: { type: BOOLEAN },
+  jellyfinRestrictSignIn: { type: BOOLEAN, cooldownExempt: true },
   // The address a BROWSER uses for the default Jellyfin server — the "Watch on
   // Jellyfin" links (watch-links.ts). Never fetched by the server. Blank = the
   // links use jellyfinUrl.
@@ -302,7 +302,7 @@ const BASE_SETTINGS = {
   sessionDefaultDuration: { type: int(60, MAX_SESSION_SECONDS), clearable: true, effects: ["sessionDurations"] },
   sessionMobileDuration: { type: int(60, MAX_SESSION_SECONDS), clearable: true, effects: ["sessionDurations"] },
   sessionMaxDuration: { type: int(60, MAX_SESSION_SECONDS), clearable: true, effects: ["sessionDurations"] },
-  enableUserEmails: { type: BOOLEAN },
+  enableUserEmails: { type: BOOLEAN, cooldownExempt: true },
   quotaLimit: { type: int(0, 10_000), clearable: true },
   // quota.ts reads anything else as a week.
   quotaPeriod: { type: { kind: "enum", values: ["day", "week", "month"], message: "oneOf" } },
@@ -316,7 +316,7 @@ const BASE_SETTINGS = {
   // The floor matters: a tiny value (or "0") would scrub identity off every
   // fresh audit row. The bounds are the read-side clamp's own constants.
   auditPiiRetentionDays: { type: int(AUDIT_PII_RETENTION_MIN_DAYS, AUDIT_PII_RETENTION_MAX_DAYS, "daysRange"), clearable: true },
-  disableLocalLogin: { type: BOOLEAN },
+  disableLocalLogin: { type: BOOLEAN, cooldownExempt: true },
   // "true" ⇒ a local-credentials ADMIN with no second factor is redirected from
   // /admin to enroll (src/lib/mfa/policy.ts; SUMMONARR_DISABLE_MFA_ENFORCEMENT
   // is the env escape hatch).
@@ -350,7 +350,7 @@ const BASE_SETTINGS = {
   watchGradeBandC: { type: WATCH_GRADE, clearable: true, effects: WATCH_GRADE_EFFECTS },
   watchGradeBandD: { type: WATCH_GRADE, clearable: true, effects: WATCH_GRADE_EFFECTS },
   watchGradeMinRequests: { type: WATCH_GRADE, clearable: true, effects: WATCH_GRADE_EFFECTS },
-  enableMachineSession: { type: BOOLEAN },
+  enableMachineSession: { type: BOOLEAN, cooldownExempt: true },
   machineSessionAllowedIps: { type: { kind: "ipAllowlist" }, clearable: true },
   // Carries push payloads and device tokens: https only.
   apnsRelayUrl: { type: { kind: "url", httpsOnly: true }, clearable: true },

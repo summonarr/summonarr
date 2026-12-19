@@ -8,7 +8,7 @@ import { notifyUserIssueMessageEmail, notifyAdminsIssueMessageEmail } from "./em
 import { resolveUserNotificationEmail } from "./notification-email";
 import { translatorForUser } from "./i18n/server-locale";
 import { effectivePermissions, hasPermission, parsePermissions, Permission } from "./permissions";
-import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, settleOutbox } from "./outbox";
+import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, holdOutboxLock, settleOutbox } from "./outbox";
 import type { AnnounceOptions } from "./request-comment-notify";
 
 // A channel that fails must not stop the others, but it should leave a line.
@@ -73,6 +73,10 @@ export async function announceIssueReply(a: IssueReplyAnnouncement, opts: Announ
   // 14f). The channels go out without being waited on; once all have returned
   // the outbox row is deleted. A failed reporter read settles nothing, so the
   // drain announces it again.
+  // The row stays owned while the channels send, however long they take (a
+  // Discord DM backlog can outlast the 30-minute lock): without the renewal the
+  // drain would take the lapsed row and announce the whole thing a second time.
+  const release = a.messageId ? holdOutboxLock(OUTBOX_ISSUE_REPLY_KIND, OUTBOX_ALL_CHANNELS, [a.messageId]) : () => {};
   const sends: Array<Promise<unknown>> = [];
   let owed = false;
   try {
@@ -81,13 +85,17 @@ export async function announceIssueReply(a: IssueReplyAnnouncement, opts: Announ
     owed = true;
     console.error("[issue-messages] announce failed:", err instanceof Error ? err.message : err);
   }
-  if (opts.awaitChannels) await Promise.allSettled(sends);
-  if (a.messageId && !owed) {
-    const id = a.messageId;
-    const settle = () => settleOutbox(OUTBOX_ISSUE_REPLY_KIND, OUTBOX_ALL_CHANNELS, [id]);
-    if (opts.awaitChannels) await settle();
-    else void Promise.allSettled(sends).then(settle);
-  }
+  const id = a.messageId;
+  const finish = async () => {
+    try {
+      await Promise.allSettled(sends);
+    } finally {
+      release();
+    }
+    if (id && !owed) await settleOutbox(OUTBOX_ISSUE_REPLY_KIND, OUTBOX_ALL_CHANNELS, [id]);
+  };
+  if (opts.awaitChannels) await finish();
+  else void finish();
 }
 
 // Starts every channel (pushed onto `sends`). True ⇒ still owed: the reporter

@@ -45,12 +45,13 @@ export {
 } from "@/lib/auth-sign-in-context";
 export { authorizeWithCredentials } from "@/lib/auth-credentials";
 export { authorizeWithPlex, findOrCreatePlexUser, type PlexUserInput } from "@/lib/auth-plex";
-export { authorizeWithJellyfin, authorizeWithJellyfinQuickConnect, findOrCreateJellyfinUser } from "@/lib/auth-jellyfin";
+export { admitJellyfinSignInAttempt, authorizeWithJellyfin, authorizeWithJellyfinQuickConnect, findOrCreateJellyfinUser } from "@/lib/auth-jellyfin";
 export { findOrCreateOidcUser, type OidcUserClaims } from "@/lib/auth-oidc";
 export { getSessionDurations, invalidateSessionDurationsCache } from "@/lib/auth-session-durations";
 export {
   AccountDeactivatedError,
   initializeTokenOnSignIn,
+  PasswordChangedDuringSignInError,
   signInAndMintSession,
   type SignInResult,
 } from "@/lib/auth-session-mint";

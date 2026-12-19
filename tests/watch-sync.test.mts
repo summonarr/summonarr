@@ -237,3 +237,38 @@ test("jellyfinIdOwners: one holder owns its id; a shared id goes to its one cano
   // A movie and a show with one tmdb id are different titles.
   assert.equal(W.jellyfinIdOwners([row(5, null, ["y"]), row(5, null, ["y"], "TV")]).has("y"), false);
 });
+
+test("nextReadPoint: a removed pair's echo floor (removal + overlap, ahead of the clock) is kept, never pulled back to an earlier play", () => {
+  const removedAt = T(100);
+  const floor = W.readPointAfterRemoval(removedAt)!;
+  const now = new Date(removedAt.getTime() + 30 * 60_000);
+  assert.equal(W.nextReadPoint(floor, new Date(now.getTime() - 10 * 60_000), now), null, "an earlier play leaves the floor alone");
+  assert.equal(W.nextReadPoint(floor, null, now), null);
+  assert.ok(W.readBackTo(floor)!.getTime() >= removedAt.getTime(), "its read starts at the removal, not before");
+  // Once a play lands after the floor, the point moves forward as usual.
+  const later = new Date(floor.getTime() + 60_000);
+  assert.deepEqual(W.nextReadPoint(floor, later, new Date(later.getTime() + 1)), later);
+});
+
+test("playsForPair / playsFromJellyfin: the oldest RECENT unresolved play is held; an old one is not", () => {
+  const holdSince = T(50);
+  const r = W.playsForPair(
+    [movie("gone", "7", T(60)), movie("gone2", "7", T(55)), movie("old", "7", T(10)), movie("m1", "7", T(70))],
+    { id: "p", plexAccountId: "7", historyReadTo: null }, null, lookup, new Set(), holdSince,
+  );
+  assert.equal(r.unresolved, 3);
+  assert.deepEqual(r.heldAt, T(55));
+  assert.equal(W.playsForPair([movie("old", "7", T(10))], { id: "p", plexAccountId: "7", historyReadTo: null }, null, lookup, new Set(), holdSince).heldAt, null);
+  const j = W.playsFromJellyfin(
+    [{ kind: "movie", itemKey: "x", showKey: null, seasonNumber: null, episodeNumber: null, lastPlayedAt: T(52) }],
+    () => null, new Set(), holdSince,
+  );
+  assert.deepEqual(j.heldAt, T(52));
+});
+
+test("heldReadTo: just before the held play, never past the read", () => {
+  assert.deepEqual(W.heldReadTo(T(70), T(55)), new Date(T(55).getTime() - 1));
+  assert.deepEqual(W.heldReadTo(T(40), T(55)), T(40));
+  assert.deepEqual(W.heldReadTo(T(70), null), T(70));
+  assert.equal(W.heldReadTo(null, null), null);
+});

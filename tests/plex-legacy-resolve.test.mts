@@ -185,14 +185,16 @@ test("the show map rejects when a legacy lookup fell short of a show the server 
   // Same shortfall, but the show has never resolved on THIS server: nothing
   // stored depends on it, so the map is built without it.
   storedRows = [{ serverInstance: "other", plexRatingKey: "11", plexRatingKeys: ["11"] }];
-  const short = await buildPlexShowKeyMap(PLEX, "t", undefined, sections, "");
+  const short = (await buildPlexShowKeyMap(PLEX, "t", undefined, sections, "")).ratingKeyToTmdb;
   assert.deepEqual([...short.keys()], ["10"]);
 
   // Every lookup answered: the legacy show is in the map.
   reset();
   cacheRows.set("imdb-to-tmdb:tt11", JSON.stringify({ movie: null, tv: 611 }));
   storedRows = [{ serverInstance: "", plexRatingKey: "11", plexRatingKeys: ["11"] }];
-  const full = await buildPlexShowKeyMap(PLEX, "t", undefined, sections, "");
+  const walked = await buildPlexShowKeyMap(PLEX, "t", undefined, sections, "");
+  const full = walked.ratingKeyToTmdb;
+  assert.deepEqual([...walked.tvIds.keys()].sort(), [500, 611], "the shows themselves come back too, for the caller's dedupe");
   assert.deepEqual(full.get("11"), [611]);
   assert.deepEqual(full.get("10"), [500]);
   storedRows = [];

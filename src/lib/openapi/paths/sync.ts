@@ -43,6 +43,12 @@ const LIBRARY_RESYNC_ANSWER = cronRunOrSkip({
     checked: { type: "integer", description: "PENDING and APPROVED requests checked against the library" },
     marked: { type: "integer", description: "Requests marked AVAILABLE" },
     full: { type: "boolean", description: "true: a full replace of this server's rows; false: the incremental add" },
+    episodeCacheCutShort: {
+      type: "boolean",
+      description:
+        "Background job only: true when the library half finished but the episode-cache refresh ran past the lock's timeout " +
+        "(X-Cron-Degraded). The next sync retries the cache. Absent otherwise",
+    },
   },
 });
 
@@ -94,7 +100,8 @@ const SYNC_RUN_ANSWER = {
       type: "boolean",
       description:
         "true when the run lost its lock and stopped at a step boundary: only checked, marked, " +
-        "reverted and repushed are present, `error` is set and X-Cron-Degraded is \"wind-down\".",
+        "reverted and repushed are present, `error` is set and X-Cron-Degraded is \"wind-down\". " +
+        "A background run whose lock timed out answers this once the lock is released, with only `error`.",
     },
   },
 } satisfies OpenApiSchema;

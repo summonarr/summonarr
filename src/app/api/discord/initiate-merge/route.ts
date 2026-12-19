@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
-import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
+import { peekRateLimit, refundHit, reserveRateLimit } from "@/lib/rate-limit";
 import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { readJsonCapped } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -46,9 +46,10 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // Global per-user cap: the per-target bucket alone lets one account DM
   // hundreds of distinct snowflakes (each unique target gets its own bucket).
   // This caps total merge-init DMs across ALL targets for one user.
-  // Both limits are PEEKED here and spent only once the step-up has passed,
-  // below: the web client's first request never carries the password, so
-  // spending here used two hits per code and refused the second code.
+  // Both limits are PEEKED here; the slots are taken only around the step-up
+  // below and kept only once it passes: the web client's first request never
+  // carries the password, so spending here used two hits per code and refused
+  // the second code.
   const globalKey = `discord-merge-init-global:${session.user.id}`;
   const targetKey = `discord-merge-init:${session.user.id}:${discordId}`;
   if (!peekRateLimit(globalKey, 10, 60 * 60_000)) {
@@ -84,34 +85,48 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // (guardrail 6c), or a pre-6c 1-year session told by its AuthSession row and
   // presented as a bearer — NOT the transport alone: a stolen browser cookie
   // replayed as a bearer token is still a web session and still gets the step-up.
-  if (!(await isNativeSessionForStepUp(session, req))) {
-    const denied = await requireStepUp({
-      req,
-      session,
-      confirmPassword: parsed.confirmPassword,
-      context: "discord-merge",
-      messages: {
-        passwordRequired: t("apiAuth.stepUp.passwordRequired"),
-        recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
-      },
-      t,
-    });
-    if (denied) return denied;
-    // An account with an active second factor also presents a fresh one, after
-    // the password and before a code is stored or DMed
-    // (step-up-second-factor.ts). Inside the web-only branch: the native
-    // exemption above covers both halves, for the same reason.
-    const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "discord-merge" });
-    if (factorDenied) return factorDenied;
-  }
-
-  // Spend both, now that this request will mint and DM a code. A concurrent
-  // request may have taken the last slot since the peek.
-  if (!checkRateLimit(globalKey, 10, 60 * 60_000)) {
+  //
+  // Both slots are TAKEN before the step-up and given back if it refuses (or
+  // throws). Taking them only after the second factor let a concurrent request
+  // that lost the last slot spend its recovery code (or TOTP step) and then
+  // answer 429 with nothing sent.
+  const globalHitAt = reserveRateLimit(globalKey, 10, 60 * 60_000);
+  if (globalHitAt === null) {
     return NextResponse.json({ error: t("apiUser.discord.merge.tooManyAttempts") }, { status: 429 });
   }
-  if (!checkRateLimit(targetKey, 3, 15 * 60 * 1000)) {
+  const targetHitAt = reserveRateLimit(targetKey, 3, 15 * 60 * 1000);
+  if (targetHitAt === null) {
+    refundHit(globalKey, globalHitAt);
     return NextResponse.json({ error: t("apiUser.discord.merge.waitFifteen") }, { status: 429 });
+  }
+  let stepUpPassed = false;
+  try {
+    if (!(await isNativeSessionForStepUp(session, req))) {
+      const denied = await requireStepUp({
+        req,
+        session,
+        confirmPassword: parsed.confirmPassword,
+        context: "discord-merge",
+        messages: {
+          passwordRequired: t("apiAuth.stepUp.passwordRequired"),
+          recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
+        },
+        t,
+      });
+      if (denied) return denied;
+      // An account with an active second factor also presents a fresh one, after
+      // the password and before a code is stored or DMed
+      // (step-up-second-factor.ts). Inside the web-only branch: the native
+      // exemption above covers both halves, for the same reason.
+      const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "discord-merge" });
+      if (factorDenied) return factorDenied;
+    }
+    stepUpPassed = true;
+  } finally {
+    if (!stepUpPassed) {
+      refundHit(globalKey, globalHitAt);
+      refundHit(targetKey, targetHitAt);
+    }
   }
 
   const botTokenRow = await prisma.setting.findUnique({ where: { key: "discordBotToken" } });

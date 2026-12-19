@@ -4,7 +4,7 @@ import { checkRateLimit, parseRateLimit } from "@/lib/rate-limit";
 import { defaultPermissionsForRole } from "@/lib/permissions";
 import { sessionForUser } from "@/lib/auto-request";
 import { createMediaRequest, loadRequestContext, type CreateMediaRequestResult } from "@/lib/request-create";
-import { TMDB_POSTER_BASE, editOriginal, loadPending, quotaWindowLabel, releaseYearOf } from "../reply";
+import { TMDB_POSTER_BASE, editOriginal, loadPending, quotaWindowLabel, releaseYearOf, resultTitles } from "../reply";
 import { PENDING_SEARCH } from "../pending-schemas";
 import { holdsAutoApproveRole, loadDiscordRequestSettings, maintenanceRefuses } from "../request-gates";
 import type { ComponentContext, PendingSearch, TmdbResult } from "../types";
@@ -26,7 +26,7 @@ function runNow(task: () => Promise<void>): void {
 
 // `pick:<interactionId>:<discordUserId>:<index>` — a /request result button.
 export async function handlePick(ctx: ComponentContext): Promise<void> {
-  const { interaction, t, appId, token, customId, discordUserId } = ctx;
+  const { interaction, t, locale, appId, token, customId, discordUserId } = ctx;
   const [, interactionId, userId, idxStr] = customId.split(":");
 
   if (discordUserId !== userId) return;
@@ -76,7 +76,10 @@ export async function handlePick(ctx: ComponentContext): Promise<void> {
     return;
   }
 
-  const confirmEmbed: Record<string, unknown> = { title: selected.title };
+  // The reply's language, from cached translations only (guardrail 40a). The
+  // request is filed with TMDB's English title (`meta` below): stored data
+  // stays English.
+  const confirmEmbed: Record<string, unknown> = { title: (await resultTitles([selected], locale))(selected) };
   if (selected.posterPath) {
     confirmEmbed.thumbnail = { url: `${TMDB_POSTER_BASE}${selected.posterPath}` };
   }

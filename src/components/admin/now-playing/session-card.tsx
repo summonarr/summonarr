@@ -309,7 +309,7 @@ export function SessionCard({ s }: { s: ActiveSessionLive }) {
   // media-instances.ts — so the badge needs no wire change. "" for the default
   // instance, and SourceTag renders nothing extra in that case.
   const serverInstance = parseActiveSessionId(s.id).serverInstance;
-  const terminateTarget = terminateTargetFor(s.id);
+  const terminateTarget = terminateTargetFor(s.id, s.sessionKey);
 
   const poster = (
     <Poster

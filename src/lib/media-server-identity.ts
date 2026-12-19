@@ -13,7 +13,15 @@
 // address takes first. A sync that read the old address before a save moved
 // the slug can't write the old server's Id back over the new one, and a first
 // stamp can't land after a removal deleted the slug.
+//
+// A NEW identity replacing a stored one at the SAME address is a replaced
+// server (a reinstall, another box behind the same name): the plays recorded
+// under the slug so far were the old server's, so the slug's never-watched
+// coverage resets in the same write (guardrail 14d, resetInstanceCoverageInTx).
+// A first stamp resets nothing: with no previous identity there is nothing
+// to tell apart (an address change is the save's to judge).
 import { prisma } from "./prisma";
+import { resetInstanceCoverageInTx } from "./instance-coverage-reset";
 import { lockJellyfinUrlInTx, recordJellyfinServerRetiredInTx, type JellyfinAddressProbe } from "./jellyfin-identity";
 import { getPlexMachineId, PLEX_IDENTITY_TIMEOUT_MS } from "./plex";
 import { getPlexConfig } from "./plex-config";
@@ -43,18 +51,26 @@ export async function getJellyfinServerId(baseUrl: string): Promise<string | nul
   }
 }
 
-async function storeIfChanged(key: string, value: string | null): Promise<void> {
-  if (value === null) return;
-  const stored = await prisma.setting.findUnique({ where: { key }, select: { value: true } });
-  if (stored?.value === value) return;
-  await prisma.setting.upsert({ where: { key }, create: { key, value }, update: { value } });
-}
-
 async function stampPlex(slug: string): Promise<void> {
   const cfg = await getPlexConfig(slug);
   if (!cfg.url || !cfg.token) return;
-  const id = await getPlexMachineId(trimServerBase(cfg.url), cfg.token, PLEX_IDENTITY_TIMEOUT_MS);
-  await storeIfChanged(plexSettingKey(slug, "MachineId"), isWatchLinkId(id) ? id : null);
+  const probedUrl = cfg.url;
+  const read = await getPlexMachineId(trimServerBase(probedUrl), cfg.token, PLEX_IDENTITY_TIMEOUT_MS);
+  if (!isWatchLinkId(read)) return;
+  const id = read;
+  const key = plexSettingKey(slug, "MachineId");
+  const stored = (await prisma.setting.findUnique({ where: { key }, select: { value: true } }))?.value || null;
+  if (stored === id) return;
+  await prisma.$transaction(async (tx) => {
+    // The address may have moved while the read was in flight: then this id is
+    // the previous server's, and the save already judged the move.
+    const url = (await tx.setting.findUnique({ where: { key: plexSettingKey(slug, "ServerUrl") }, select: { value: true } }))?.value ?? "";
+    if (url.trim() === "" || !sameServerUrl(url, probedUrl)) return;
+    const current = (await tx.setting.findUnique({ where: { key }, select: { value: true } }))?.value || null;
+    if (current === id) return;
+    await tx.setting.upsert({ where: { key }, create: { key, value: id }, update: { value: id } });
+    if (current !== null) await resetInstanceCoverageInTx(tx, "plex", slug);
+  });
 }
 
 async function stampJellyfin(slug: string): Promise<void> {
@@ -81,6 +97,7 @@ async function stampJellyfin(slug: string): Promise<void> {
     if (current === id) return;
     if (current !== null) await recordJellyfinServerRetiredInTx(tx, slug, current);
     await tx.setting.upsert({ where: { key }, create: { key, value: id }, update: { value: id } });
+    if (current !== null) await resetInstanceCoverageInTx(tx, "jellyfin", slug);
   });
 }
 

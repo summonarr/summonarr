@@ -242,12 +242,19 @@ async function verifyClaimedFactor(
       fail("mfa_locked", userId, { method: input.method });
       return NextResponse.json({ error: t("apiAuth.mfa.locked") }, { status: 429 });
     }
+    if (verdict.replay) {
+      // A right code for a step just spent (guardrail 6d): refused, but not a
+      // strike — neither the account hit nor a failure on the challenge.
+      const failures = releaseToken(claims.jti, { failed: false });
+      refund();
+      fail("mfa_invalid", userId, { method: input.method, check: verdict.reason, failures });
+      return NextResponse.json({ error: t("apiAuth.mfa.codeAlreadyUsed") }, { status: 401 });
+    }
     // The reserved account hit is KEPT (a real failed second factor), and the
     // token edges toward burning (counted synchronously at release).
     const failures = releaseToken(claims.jti, { failed: true });
     fail("mfa_invalid", userId, { method: input.method, check: verdict.reason, failures });
-    const message = verdict.replay ? t("apiAuth.mfa.codeAlreadyUsed") : t("apiAuth.mfa.invalidCode");
-    return NextResponse.json({ error: message }, { status: 401 });
+    return NextResponse.json({ error: t("apiAuth.mfa.invalidCode") }, { status: 401 });
   }
   return null;
 }

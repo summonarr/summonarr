@@ -46,6 +46,13 @@ function generateSecret(): string {
 // arr-instances-data.ts.
 
 type SaveStatus = "idle" | "saving" | "ok" | "error";
+
+function withoutKey<V>(record: Record<string, V>, key: string): Record<string, V> {
+  if (!Object.hasOwn(record, key)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
 type CardOptions = ArrOptions | "loading" | "error" | undefined;
 
 function ServiceInstances({ service }: { service: ArrService }) {
@@ -118,6 +125,11 @@ function ServiceInstances({ service }: { service: ArrService }) {
   const applyList = useCallback((list: InstanceList) => {
     setDrafts(list.named.map(toDraft));
     setVersion(list.version);
+    // Options from before this list (a server it no longer holds, or one not
+    // configured any more) go with the old drafts, and no fetch still running
+    // for them may land; the configured instances' are fetched again below.
+    for (const slug of Object.keys(optionsSeq.current)) optionsSeq.current[slug] += 1;
+    setOptionsBySlug({});
     list.named.forEach((i) => { if (i.hasApiKey && i.url) void fetchOptions(i.slug); });
     setConfirmRemove(null);
     setDirty(false);
@@ -172,6 +184,16 @@ function ServiceInstances({ service }: { service: ArrService }) {
   };
 
   const removeInstance = (id: number) => {
+    // The slug's dropdown options and last test result describe the removed
+    // server: a new draft typed with the same slug must not show them. They
+    // go unless another card still uses the slug, and an option fetch still
+    // running for it is superseded so its answer can't land afterwards.
+    const slug = drafts.find((d) => d.id === id)?.slug;
+    if (slug !== undefined && !drafts.some((d) => d.id !== id && d.slug === slug)) {
+      optionsSeq.current[slug] = (optionsSeq.current[slug] ?? 0) + 1;
+      setOptionsBySlug((prev) => withoutKey(prev, slug));
+      setTests((prev) => withoutKey(prev, slug));
+    }
     setDrafts((prev) => prev.filter((d) => d.id !== id));
     setConfirmRemove(null);
     setDirty(true);

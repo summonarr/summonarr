@@ -116,6 +116,7 @@ const {
   isSeriesDownloadingInSonarr,
   pickSeriesByTvdbCrossRef,
   resolveTmdbToTvdb,
+  resolveTmdbToTvdbChecked,
   resolveTvdbIdFromTmdbId,
   resolveTvdbIdFromTmdbIdChecked,
 } = await import("../src/lib/arr.ts");
@@ -442,5 +443,39 @@ test("issue tvdbId (checked): a Sonarr failure is 'failed', a real miss or an un
   assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "missing");
 
   settings.clear();
+  assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "missing");
+});
+
+test("resolver (checked): an outage is 'failed' and never cached; only a real answer is 'missing'", async () => {
+  process.env.TMDB_READ_TOKEN = "t";
+  for (const outage of [() => json({ status_message: "busy" }, 503), () => json({}, 429), () => { throw new Error("socket hang up"); }, () => json(["not", "an", "object"])]) {
+    tmdbExternalIds = outage;
+    assert.equal((await resolveTmdbToTvdbChecked(TMDB)).kind, "failed");
+  }
+  assert.equal(cacheWrites.length, 0, "a failed lookup caches nothing");
+
+  tmdbExternalIds = () => json({ status_message: "not found" }, 404);
+  assert.equal((await resolveTmdbToTvdbChecked(444)).kind, "missing");
+  tmdbExternalIds = () => json({ tvdb_id: null });
+  assert.equal((await resolveTmdbToTvdbChecked(555)).kind, "missing");
+  tmdbExternalIds = () => json({ tvdb_id: TVDB });
+  assert.deepEqual(await resolveTmdbToTvdbChecked(TMDB), { kind: "ok", value: TVDB });
+});
+
+test("issue tvdbId (checked): a TMDB outage the Sonarr lookup can't cover is 'failed', never 'missing'", async () => {
+  process.env.TMDB_READ_TOKEN = "t";
+  tmdbExternalIds = () => json({ status_message: "busy" }, 503);
+  tmdbLookup = [];
+  assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "failed", "TMDB could not answer, so the show is not known to be absent");
+
+  // TMDB down, but Sonarr's own lookup places the show: that answer stands.
+  _resetSeriesLookupCacheForTests();
+  tmdbLookup = [dropRow()];
+  assert.deepEqual(await resolveTvdbIdFromTmdbIdChecked(TMDB), { kind: "ok", value: TVDB });
+
+  // TMDB answered "no such show" and Sonarr's lookup misses: a real miss.
+  _resetSeriesLookupCacheForTests();
+  tmdbLookup = [];
+  tmdbExternalIds = () => json({ status_message: "not found" }, 404);
   assert.equal((await resolveTvdbIdFromTmdbIdChecked(TMDB)).kind, "missing");
 });

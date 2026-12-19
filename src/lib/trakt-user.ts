@@ -843,22 +843,26 @@ async function storeTraktConnection(
 // token at Trakt best-effort (a failed revoke never fails the disconnect — the
 // grant is already useless to us). Returns whether anything was connected.
 export async function disconnectTrakt(userId: string): Promise<boolean> {
-  const accounts = await prisma.account.findMany({
-    where: { userId, provider: "trakt" },
-    select: { access_token: true },
-  });
   // Connection row FIRST, then the Account rows: the order storeTraktConnection,
   // replaceTraktHistory and endRevokedConnection take them in. Deleting the
   // Account rows first inverted it against a concurrent reconnect or revoked-
   // grant cleanup (each holding the connection row and waiting on Account), a
   // deadlock. One query at a time on the transaction (guardrail 23c).
-  const removed = await prisma.$transaction(async (tx) => {
+  //
+  // The tokens to revoke are read UNDER that lock, from the rows this
+  // transaction deletes. Read before it, a reconnect landing in between had its
+  // new Account row deleted here while its grant was never revoked at Trakt.
+  const { removed, accounts } = await prisma.$transaction(async (tx) => {
     await lockTraktConnectionInTx(tx, userId);
+    const accounts = await tx.account.findMany({
+      where: { userId, provider: "trakt" },
+      select: { access_token: true },
+    });
     const conn = await tx.traktConnection.deleteMany({ where: { userId } });
     await tx.account.deleteMany({ where: { userId, provider: "trakt" } });
     await tx.traktWatchedItem.deleteMany({ where: { userId } });
     await tx.traktRating.deleteMany({ where: { userId } });
-    return conn.count;
+    return { removed: conn.count, accounts };
   });
   pendingDeviceAuth.delete(userId);
   const cfg = await getTraktOAuthConfig().catch(() => null);

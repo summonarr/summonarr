@@ -22,6 +22,11 @@ test("outcomes: no answer is never a failure; the route's own refusal is", () =>
   assert.deepEqual(librarySyncOutcome({ status: 404, data: { error: "gone" } }), { kind: "failed", error: "gone", status: 404 });
   assert.deepEqual(librarySyncOutcome({ status: 200, data: { skipped: true, reason: "plex sync already running" } }), { kind: "running" });
   assert.deepEqual(librarySyncOutcome({ status: 200, data: { scanned: { movies: 2, tv: 3 }, full: true } }), { kind: "synced", count: 5 });
+  assert.deepEqual(
+    librarySyncOutcome({ status: 200, data: { scanned: { movies: 2, tv: 3 }, full: true, episodeCacheCutShort: true } }),
+    { kind: "synced", count: 5, episodeCacheCutShort: true },
+    "a resync whose episode-cache refresh ran past the lock still synced, and says so",
+  );
   assert.deepEqual(librarySyncOutcome({ status: 200, data: { error: "x" } }), { kind: "failed", error: "x", status: 200 });
 });
 
@@ -145,4 +150,14 @@ test("the new library-tools strings exist in every locale", async () => {
     const catalog = JSON.parse(readFileSync(new URL(`../src/lib/i18n/messages/${locale}/adminManage.json`, import.meta.url), "utf8")) as Record<string, string>;
     for (const key of keys) assert.ok(catalog[key]?.trim(), `${locale}: ${key}`);
   }
+});
+
+test("the result line names an episode-cache refresh that was cut short", async () => {
+  const { librarySyncText } = await import("../src/components/admin/library-sync-text.ts");
+  const t = ((key: string) => key) as never;
+  const server: LibrarySyncServer = { service: "plex", slug: "", name: "Plex" };
+  const cut = librarySyncText(server, { kind: "synced", count: 5, episodeCacheCutShort: true }, t, "en");
+  assert.match(cut, /adminManage\.library\.btn\.episodeCacheCutShort$/);
+  const whole = librarySyncText(server, { kind: "synced", count: 5 }, t, "en");
+  assert.doesNotMatch(whole, /episodeCacheCutShort/);
 });

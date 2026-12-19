@@ -45,6 +45,8 @@
   "trash.applyLog.ok_other": "{count} 个成功",
   "trash.applyLog.failed_one": "{count} 个失败",
   "trash.applyLog.failed_other": "{count} 个失败",
+  "trash.applyLog.warnings_one": "{count} 个有警告",
+  "trash.applyLog.warnings_other": "{count} 个有警告",
   "trash.nav.overview": "概览",
   "trash.nav.namingSizes": "命名与大小",
   "trash.nav.settings": "设置",

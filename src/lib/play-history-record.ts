@@ -251,13 +251,16 @@ async function resumeReferenceId(session: ActiveSession, stoppedAt: Date): Promi
 // could stomp a row the sync just rewrote (same `id`, new `lastSeenAt`, new
 // `startedAt`) for a fresh playback, leaving the new watch with no
 // ActiveSession — its trailing time and finalize then never fire.
-async function deleteFinalizedSession(session: ActiveSession): Promise<void> {
-  await prisma.activeSession
+// Resolves whether a row was removed.
+async function deleteFinalizedSession(session: ActiveSession): Promise<boolean> {
+  return prisma.activeSession
     .deleteMany({ where: { id: session.id, lastSeenAt: session.lastSeenAt } })
+    .then((r) => r.count > 0)
     .catch((err: unknown) => {
       // The row stays; cleanupStaleSessions finalizes it later (and the
       // history write it would repeat is deduplicated).
       console.warn(`[play-history] could not remove finalized session ${session.id}:`, err);
+      return false;
     });
 }
 
@@ -281,7 +284,14 @@ export async function recordCompletedSession(
 
   // The short-circuit uses the same lastSeenAt CAS as the delete after a write.
   if (play.playDurationS < MIN_PLAY_DURATION_S) {
-    await deleteFinalizedSession(session);
+    const removed = await deleteFinalizedSession(session);
+    // Nothing was recorded, so no history-updated — but the session left the
+    // now-playing grid, and the card must go now rather than at the next poll.
+    if (removed && !opts.skipSSE) {
+      await emitActiveSessionsSnapshot().catch((err: unknown) => {
+        console.warn("[play-history] sessions snapshot after a short play failed:", err);
+      });
+    }
     return false;
   }
 
@@ -570,8 +580,10 @@ export async function cleanupStaleSessions(maxAgeMinutes: number): Promise<void>
     // at the loop boundary so connected clients don't refetch N times per run.
     (session) => recordCompletedSession(session, { skipSSE: true }),
   );
-  // If anything actually finalized, emit one SSE for the whole batch.
-  if (results.some((r) => r.status === "fulfilled")) {
+  // If anything was actually recorded, emit one SSE for the whole batch. A
+  // play too short to record (false) wrote no history, so it is not an end
+  // worth a refetch.
+  if (results.some((r) => r.status === "fulfilled" && r.value)) {
     emitSSE({ type: "activity:history-updated" });
   }
   for (const r of results) {

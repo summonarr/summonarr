@@ -74,7 +74,9 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   // client navigations. authActive() checks the database, so a revoked session
   // or a demoted role is honored, not just the JWT's signature and expiry.
   // Keep this redirect outside any try/catch: redirect() works by throwing,
-  // and a catch around it would swallow the redirect.
+  // and a catch around it would swallow the redirect. A check that could not
+  // be made (the DB read threw) throws too, to the error boundary — never a
+  // /login redirect for a signed-in user.
   const session = await authActive();
   if (!session) redirect("/login");
   const isAdmin = hasPermission(session.user.permissions, Permission.ADMIN);

@@ -113,7 +113,9 @@ export function readBackTo(readTo: Date | null): Date | undefined {
 // play's date, a Plex scrobble its own time, and the removal waits out any run
 // in flight). null = never removed: the full backfill, as for any new pair.
 // Plays from before the removal that the old pair never planned are not
-// re-read — the price of never echoing.
+// re-read — the price of never echoing. The stored point is ahead of the clock
+// until the overlap has passed; nextReadPoint keeps it there (never pulls it
+// back to an earlier play), so no later read reaches behind the removal.
 export function readPointAfterRemoval(removedAt: Date | null): Date | null {
   return removedAt === null ? null : new Date(removedAt.getTime() + WATCH_SYNC_HISTORY_OVERLAP_MS);
 }
@@ -157,6 +159,37 @@ export interface PairPlaysResult {
   // This account's plays whose title is not in the Plex library cache (or that
   // carry no usable key/episode numbers) — counted, never guessed at.
   unresolved: number;
+  // The oldest dated unresolved play at or after `holdSince`, if any: the read
+  // point must not move past it (heldReadTo).
+  heldAt: Date | null;
+}
+
+// A source play whose title the SOURCE server's library cache can't name yet
+// (added since the last library sync) is held for this long: the read point
+// stops just before it, so it is read again — and planned — once the library
+// sync indexes the title. Past this the play is taken as never resolving
+// (deleted, unmatched, in a library Summonarr doesn't sync), so a dead item
+// can't hold the read point for good. The For You import's rule (40c).
+export const WATCH_SYNC_UNRESOLVED_HOLD_MS = 48 * 60 * 60 * 1000;
+
+// From when an unresolved play is still held, at `now`.
+export function unresolvedHoldSince(now: Date): Date {
+  return new Date(now.getTime() - WATCH_SYNC_UNRESOLVED_HOLD_MS);
+}
+
+function noteUnresolved(acc: { unresolved: number; heldAt: Date | null }, at: Date | null, holdSince: Date | null): void {
+  acc.unresolved++;
+  if (holdSince === null || at === null || !Number.isFinite(at.getTime()) || at.getTime() < holdSince.getTime()) return;
+  if (acc.heldAt === null || at.getTime() < acc.heldAt.getTime()) acc.heldAt = at;
+}
+
+// The read point a read may move to when it held an unresolved play: just
+// before that play, never past `readTo`. nextReadPoint still never moves a
+// point backwards. null heldAt = no hold.
+export function heldReadTo(readTo: Date | null, heldAt: Date | null): Date | null {
+  if (heldAt === null) return readTo;
+  const before = new Date(heldAt.getTime() - 1);
+  return readTo === null || before.getTime() < readTo.getTime() ? before : readTo;
 }
 
 // The plays in one Plex server's history read that belong to `pair`: its
@@ -172,10 +205,12 @@ export function playsForPair(
   // Plex items THIS sync marked watched for the account (Jellyfin → Plex): their
   // history entries are our own echo, never a source.
   skipItemKeys: ReadonlySet<string> = new Set(),
+  // Unresolved plays at or after this are held (unresolvedHoldSince); null = none.
+  holdSince: Date | null = null,
 ): PairPlaysResult {
   const since = pair.historyReadTo === null ? null : pair.historyReadTo.getTime() - WATCH_SYNC_HISTORY_OVERLAP_MS;
   const plays: WatchSyncPlay[] = [];
-  let unresolved = 0;
+  const acc = { unresolved: 0, heldAt: null as Date | null };
   for (const e of entries) {
     if (normalizePlexAccountId(e.accountId, ownerAccountId) !== pair.plexAccountId) continue;
     // An undated entry on an incremental run can't be placed in the window;
@@ -184,9 +219,9 @@ export function playsForPair(
     if (skipItemKeys.has(e.itemKey)) continue;
     const play = resolvePlay(e, e.viewedAt, plexTitleForKey);
     if (play) plays.push(play);
-    else unresolved++;
+    else noteUnresolved(acc, e.viewedAt, holdSince);
   }
-  return { plays, unresolved };
+  return { plays, ...acc };
 }
 
 // ── Jellyfin → Plex ─────────────────────────────────────────────────────────
@@ -212,16 +247,18 @@ export function playsFromJellyfin(
   items: readonly JellyfinPlayedInput[],
   jellyfinTitleForId: (itemId: string) => PlexTitle | null,
   skipItemIds: ReadonlySet<string> = new Set(),
+  // Unresolved plays at or after this are held (unresolvedHoldSince); null = none.
+  holdSince: Date | null = null,
 ): PairPlaysResult {
   const plays: WatchSyncPlay[] = [];
-  let unresolved = 0;
+  const acc = { unresolved: 0, heldAt: null as Date | null };
   for (const it of items) {
     if (skipItemIds.has(it.itemKey)) continue;
     const play = resolvePlay(it, it.lastPlayedAt, jellyfinTitleForId);
     if (play) plays.push(play);
-    else unresolved++;
+    else noteUnresolved(acc, it.lastPlayedAt, holdSince);
   }
-  return { plays, unresolved };
+  return { plays, ...acc };
 }
 
 // The TV titles a set of plays needs episode lists for (specials excluded —
@@ -465,12 +502,16 @@ export function chunkReadTo(chunk: ReadonlyArray<{ viewedAt: Date | null }>): Da
 // would otherwise push the read point ahead of every real play to come, and
 // each later read, which starts at the read point minus the overlap, would skip
 // them until the clock caught up — for good, since nothing reads behind a read
-// point. A point already stored ahead of `now` is pulled back to it (or to the
-// newest real play) so a pair that hit this before heals on its next read.
-// null = leave the stored point alone.
+// point. A point stored more than the overlap ahead of `now` is pulled back to
+// it (or to the newest real play) so a pair that hit this before heals on its
+// next read. A point at most the overlap ahead is KEPT: that is a removed
+// pair's echo floor (readPointAfterRemoval — the removal plus the overlap), and
+// pulling it back to an earlier play would send the next read behind the
+// removal, onto the old pair's own marks (19e). Keeping it skips nothing: its
+// read still starts at or before `now`. null = leave the stored point alone.
 export function nextReadPoint(current: Date | null, readTo: Date | null, now: Date): Date | null {
   const capped = readTo !== null && readTo.getTime() > now.getTime() ? now : readTo;
-  if (current !== null && current.getTime() > now.getTime()) return capped ?? now;
+  if (current !== null && current.getTime() > now.getTime() + WATCH_SYNC_HISTORY_OVERLAP_MS) return capped ?? now;
   if (capped === null || (current !== null && capped.getTime() <= current.getTime())) return null;
   return capped;
 }

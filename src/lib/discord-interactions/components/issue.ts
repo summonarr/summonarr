@@ -5,7 +5,7 @@ import { createIssue } from "@/lib/issue-create";
 import { sessionForUser } from "@/lib/auto-request";
 import { maintenanceGuard } from "@/lib/maintenance";
 import type { Translator } from "@/lib/i18n/translate";
-import { TMDB_POSTER_BASE, editOriginal, loadPending, requireLinkedSiteAccount, savePending } from "../reply";
+import { TMDB_POSTER_BASE, editOriginal, loadPending, requireLinkedSiteAccount, resultTitles, savePending } from "../reply";
 import { PENDING_ISSUE } from "../pending-schemas";
 import type { ComponentContext, PendingIssue, TmdbResult } from "../types";
 
@@ -42,7 +42,7 @@ function reportedWhere(t: Translator, scope: IssueScope, pending: PendingIssue):
 
 // `issuepick:<interactionId>:<discordUserId>:<index>` — an /issue result button.
 export async function handleIssuePick(ctx: ComponentContext): Promise<void> {
-  const { t, appId, token, customId, discordUserId } = ctx;
+  const { t, locale, appId, token, customId, discordUserId } = ctx;
   const reply = (content: string) => editOriginal(appId, token, { content, embeds: [], components: [] });
   const [, pendingInteractionId, ownerId, idxStr] = customId.split(":");
   if (discordUserId !== ownerId) return;
@@ -81,7 +81,9 @@ export async function handleIssuePick(ctx: ComponentContext): Promise<void> {
     await giveBack();
     throw err;
   }
-  const embed: Record<string, unknown> = { title: `${selected.title} (${selected.releaseYear})` };
+  // The reply's language (cached translations only); the issue itself was
+  // filed by id, its stored title English (guardrail 40a).
+  const embed: Record<string, unknown> = { title: `${(await resultTitles([selected], locale))(selected)} (${selected.releaseYear})` };
   if (selected.posterPath) embed.thumbnail = { url: `${TMDB_POSTER_BASE}${selected.posterPath}` };
   if (!created.ok) {
     await giveBack();

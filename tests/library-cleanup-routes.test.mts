@@ -308,7 +308,14 @@ shadowPrismaModel(prisma, "auditLog", {
 });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (Array.isArray(arg)) return Promise.all(arg);
-  throw new Error("interactive transaction not expected in cleanup routes");
+  // The only interactive one: the spent-votes wipe (clearDeletionVotesForTmdbs)
+  // — its deletes, the title's vote lock, then the re-arm reads.
+  const p = prisma as unknown as Record<string, unknown>;
+  return (arg as (tx: unknown) => Promise<unknown>)({
+    deletionVote: p.deletionVote,
+    setting: p.setting,
+    $executeRaw: async () => 0,
+  });
 });
 
 const report = await import("../src/app/api/admin/cleanup/route.ts");

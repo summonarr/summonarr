@@ -253,7 +253,7 @@ async function reconcileStamps(
 async function retireTitle(row: CleanupRow, ctx: CleanupExecuteContext, note: Note): Promise<boolean> {
   const { tmdbId, mediaType, title } = row;
   try {
-    await clearDeletionVotesForTmdbs([{ tmdbId, mediaType }]);
+    await clearDeletionVotesForTmdbs([{ tmdbId, mediaType }], { all: true });
   } catch (err) {
     console.error(`[cleanup] clearing deletion votes for ${mediaType}:${tmdbId} after its delete failed:`, err);
     note(err);

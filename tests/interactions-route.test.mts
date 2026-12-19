@@ -2431,3 +2431,59 @@ test("pick: the result button spends the web request budget — a click past it 
   assert.deepEqual(lastEdit().components, []);
   assert.equal(opsOf("mediaRequest.create").length, 1, "the second click filed nothing");
 });
+
+// ── result cards and confirmations in the reply's language (guardrail 40a) ───
+// The search result cards and the embed a pick leaves behind print the title in
+// the reply's language from CACHED translations only — like /status, /recent
+// and the watchlist list — while what is stored and filed stays English. The
+// TMDB overview renders as markdown in an embed description, so it is escaped.
+// Their own Discord user: the read budget (20 a minute) is spent by the tests above.
+const READER = "777777777777777771";
+
+test("result cards: titles in the reply's language from the cache, an uncached one in English, the overview escaped — and no TMDB translation call", async () => {
+  linkMember({ discordId: READER });
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  tmdbSearchResults = [
+    { ...MATRIX, overview: "Neo meets [Morpheus](https://evil.example) @everyone" },
+    { id: 604, title: "The Matrix Reloaded", release_date: "2003-05-15", poster_path: null, overview: "", vote_average: 7 },
+  ];
+  const cmd = slash("watchlist", [sub("add", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }])], READER, { locale: "es-ES" });
+  await run(cmd);
+  const embeds = lastEdit().embeds ?? [];
+  assert.equal(embeds[0].title, "1. Matrix en español (1999)");
+  assert.equal(embeds[1].title, "2. The Matrix Reloaded (2003)", "an uncached title keeps TMDB's English");
+  const desc = String(embeds[0].description);
+  assert.match(desc, /\\\[Morpheus\\\]\\\(https:\/\/evil\.example\\\) \\@everyone/, "a masked link or mention shows as typed");
+  assert.doesNotMatch(desc, /[^\\]\[Morpheus\]\(/);
+
+  // The confirmation the Add click leaves behind, also localized.
+  await run({ ...click(`wladd:${cmd.id}:${READER}:0`, READER), locale: "es-ES" }, () => opsOf("watchlistItem.create").length > 0);
+  await waitFor(() => String(lastEdit().embeds?.[0]?.title ?? "").length > 0, 400);
+  assert.equal(lastEdit().embeds?.[0]?.title, "Matrix en español (1999)");
+  assert.equal(fetchCalls.filter(isTmdbHost).filter((u) => /translations/.test(u.pathname)).length, 0, "cache only");
+});
+
+test("an issue pick's confirmation is in the reply's language", async () => {
+  linkMember({ discordId: READER });
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  tmdbSearchResults = [MATRIX];
+  libraryTmdbIds = new Set([603]);
+  const cmd = slash("issue", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }, { name: "problem", value: "BAD_VIDEO" }], READER, { locale: "es-ES" });
+  await run(cmd);
+  assert.equal(lastEdit().embeds?.[0]?.title, "1. Matrix en español (1999)");
+  await run({ ...click(`issuepick:${cmd.id}:${READER}:0`, READER), locale: "es-ES" }, () => opsOf("issue.create").length > 0);
+  await waitFor(() => String(lastEdit().embeds?.[0]?.title ?? "").length > 0, 400);
+  assert.equal(lastEdit().embeds?.[0]?.title, "Matrix en español (1999)");
+});
+
+test("a /request pick's confirmation is in the reply's language; the request is filed with the English title", async () => {
+  const sid = seedPick("ADMIN");
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  await post({ ...button(`pick:${sid}:${PICKER}:0`, PICKER), locale: "es-ES" });
+  await waitFor(pickReplied, 400);
+  const edit = discordEdits.find((e) => Array.isArray(e.embeds) && e.embeds.length > 0);
+  assert.equal(edit?.embeds?.[0]?.title, "Matrix en español");
+  for (const c of opsOf("mediaRequest.create")) {
+    assert.equal((c.args as { data: { title: string } }).data.title, "The Matrix", "stored data stays English");
+  }
+});

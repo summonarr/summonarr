@@ -21,7 +21,7 @@ import { check, v } from "./validate";
 import { upstreamFailed, upstreamMissing, upstreamOk, type UpstreamResult } from "./upstream-result";
 import { arrErrorMessage, arrFetch, ArrItemNotFoundError, asRecord, unusableAnswer, type ArrCfg } from "./arr-client";
 import { getArrCfg, getCfg, requireArrCfg, type ArrVariant } from "./arr-config";
-import { lookupSeriesByTmdbId, lookupSeriesIdsCached, resolveTmdbToTvdb, resolveTvdbToTmdb } from "./arr-id-map";
+import { lookupSeriesByTmdbId, lookupSeriesIdsCached, resolveTmdbToTvdbChecked, resolveTvdbToTmdb } from "./arr-id-map";
 import { findEpisodeId, findRadarrMovie, findSonarrSeries, requireRadarrMovie, requireSonarrSeries } from "./arr-lookup";
 
 export {
@@ -54,6 +54,7 @@ export {
   pickSeriesByTvdbCrossRef,
   resolveSingleTvdbToTmdb,
   resolveTmdbToTvdb,
+  resolveTmdbToTvdbChecked,
   resolveTvdbToTmdb,
   resolveTvdbToTmdbCached,
 } from "./arr-id-map";
@@ -212,16 +213,19 @@ const ReleaseInfo = v.object({
 });
 type ReleaseInfo = { digital: string | null; physical: string | null; primary: string | null };
 
+// `release_dates.results` is REQUIRED: the request appends release_dates, so an
+// answer without the list (`{}`, an error body sent with a 200) is not "no home
+// date" but a failed fetch — read as one, it would be cached for the full TTL.
 const TmdbReleaseDates = v.object({
   release_date: v.optional(v.nullable(v.string())),
-  release_dates: v.optional(v.nullable(v.object({
-    results: v.optional(v.nullable(v.array(v.object({
+  release_dates: v.object({
+    results: v.array(v.object({
       release_dates: v.optional(v.nullable(v.array(v.object({
         type: v.optional(v.nullable(v.number())),
         release_date: v.optional(v.nullable(v.string())),
       })))),
-    })))),
-  }))),
+    })),
+  }),
 });
 
 /**
@@ -539,13 +543,17 @@ export async function resolveTvdbIdFromTmdbIdChecked(tmdbId: number, variant: Ar
   try {
     const cfg = await getCfg("sonarr", variant);
     if (!cfg) return upstreamMissing();
-    const candidate = await resolveTmdbToTvdb(tmdbId);
-    if (candidate !== null) {
-      const row = await findSonarrSeries(cfg, candidate);
-      if (row && row.tmdbId === tmdbId) return upstreamOk(candidate);
+    // TMDB's cross-reference first. A TMDB outage is not a miss: when the
+    // Sonarr lookup below can't place the show either, the answer is "failed"
+    // (could not tell), never "missing".
+    const crossRef = await resolveTmdbToTvdbChecked(tmdbId);
+    if (crossRef.kind === "ok") {
+      const row = await findSonarrSeries(cfg, crossRef.value);
+      if (row && row.tmdbId === tmdbId) return upstreamOk(crossRef.value);
     }
     const tvdbId = (await lookupSeriesIdsCached(cfg, tmdbId))?.tvdbId ?? null;
-    return tvdbId === null ? upstreamMissing() : upstreamOk(tvdbId);
+    if (tvdbId !== null) return upstreamOk(tvdbId);
+    return crossRef.kind === "failed" ? crossRef : upstreamMissing();
   } catch (err) {
     return upstreamFailed(err);
   }

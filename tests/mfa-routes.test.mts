@@ -326,6 +326,17 @@ shadowPrismaClientMethod(prisma, "$executeRaw", async (q: RawQuery | readonly st
   return 1;
 });
 
+// The credentials mint re-reads the stored password hash under the user row's
+// lock; answer it from the in-memory users.
+shadowPrismaClientMethod(prisma, "$queryRaw", async (q: RawQuery | readonly string[], ...values: unknown[]) => {
+  const raw = asRawQuery(q, values);
+  if (raw.strings.join("?").includes('SELECT "passwordHash" FROM "User"')) {
+    const u = users.find((row) => row.id === raw.values[0]);
+    return u ? [{ passwordHash: (u.passwordHash as string | null | undefined) ?? null }] : [];
+  }
+  throw new Error(`unexpected $queryRaw: ${renderSql(raw)}`);
+});
+
 const credentialsRoute = await import("../src/app/api/auth/sign-in/credentials/route.ts");
 const mfaRoute = await import("../src/app/api/auth/sign-in/mfa/route.ts");
 const profileMfa = await import("../src/app/api/profile/mfa/route.ts");
@@ -655,6 +666,37 @@ test("TOTP replay is refused but is not a guess: no persistent strike, and only 
     assert.deepEqual(await res.json(), { error: "Invalid verification code." });
     assert.equal(u.mfaFailedAttempts, 1);
   }
+  assert.equal(sessionWrites, 1);
+});
+
+test("TOTP replay at sign-in keeps neither the account hit nor a strike on the challenge; a wrong code costs both", async (t) => {
+  // Freeze the clock mid-step: a step boundary crossed during the loop would turn the replayed
+  // code into an older in-window step (a strike, not a replay) and make this test flaky.
+  t.mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / 30_000) * 30_000 + 15_000 });
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  assert.equal((await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code })).status, 200);
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), true, "the right code gave its hit back");
+  // More replays on ONE challenge than it has failures to spend: none counts.
+  const ch = await challengeFor(u);
+  for (let i = 0; i < MAX_TOKEN_FAILURES + 1; i++) {
+    const replay = await mfa({ mfaToken: ch.mfaToken, method: "totp", code });
+    assert.equal(replay.status, 401);
+    assert.match(((await replay.json()) as { error: string }).error, /just used/);
+  }
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), true, "a replay kept the account hit");
+  // The challenge is still alive: a wrong code is judged, not answered "expired".
+  const wrong = await mfa({ mfaToken: ch.mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
+  assert.equal(wrong.status, 401);
+  assert.deepEqual(await wrong.json(), { error: "Invalid verification code." });
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), false, "a wrong code keeps its account hit");
+  // ...and it does count against the challenge: MAX_TOKEN_FAILURES wrong answers burn it.
+  for (let i = 1; i < MAX_TOKEN_FAILURES; i++) {
+    await mfa({ mfaToken: ch.mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
+  }
+  const burnt = await mfa({ mfaToken: ch.mfaToken, method: "totp", code });
+  assert.equal((await burnt.json()).mfaExpired, true);
   assert.equal(sessionWrites, 1);
 });
 

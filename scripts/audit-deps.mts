@@ -533,7 +533,7 @@ export function exceptionCovers(exception: SecurityException, pkg: string, advis
 }
 
 /** An exception is expired once the day AFTER `expires` has begun (UTC). */
-function isExpired(exception: SecurityException, now: Date): boolean {
+export function isExpired(exception: SecurityException, now: Date): boolean {
   return now.getTime() > Date.parse(`${exception.expires}T23:59:59Z`);
 }
 

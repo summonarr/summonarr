@@ -356,16 +356,18 @@ export async function finalizeBootstrapAbsentSessions(stale: Array<Parameters<ty
   if (stale.length === 0) return;
   const finalized = await mapLimit(stale, STALE_FINALIZE_CONCURRENCY, async (session) => {
     try {
-      await recordCompletedSession(session, { skipSSE: true });
+      const recorded = await recordCompletedSession(session, { skipSSE: true });
       markPlexSessionFinalized(session.id, nowMs);
-      return true;
+      // A play too short to record wrote no history: not an end worth a
+      // history refetch, but its row is gone, so the snapshot below still goes.
+      return recorded ? "recorded" : "dropped";
     } catch (err) {
       console.warn(`[plex-events] bootstrap finalize failed for ${session.id}:`, err);
-      return false;
+      return "failed";
     }
   });
-  if (!finalized.some(Boolean)) return;
-  emitSSE({ type: "activity:history-updated" });
+  if (!finalized.some((r) => r !== "failed")) return;
+  if (finalized.includes("recorded")) emitSSE({ type: "activity:history-updated" });
   // The plays are recorded by now; a failed snapshot read must not reject the
   // bootstrap. The next poll pushes a fresh snapshot anyway.
   await emitActiveSessionsSnapshot().catch((err: unknown) => {
@@ -1247,7 +1249,17 @@ class PlexEventStreamManager {
       // PlayHistory row is already written; force-clean the ActiveSession so
       // the now-playing UI clears on the next sessions snapshot. The ledger
       // entry above prevents a re-create race with the concurrent poller.
-      await prisma.activeSession.deleteMany({ where: { id } }).catch(() => {});
+      const forced = await prisma.activeSession.deleteMany({ where: { id } })
+        .then((r) => (r?.count ?? 0) > 0)
+        .catch(() => false);
+      // recordCompletedSession's own snapshot (or, for a short play, the one
+      // after its CAS delete) ran before this force-clean; when the force-clean
+      // is what removed the row, push the snapshot again so the card clears now.
+      if (forced) {
+        await emitActiveSessionsSnapshot().catch((snapErr: unknown) => {
+          console.warn("[plex-events] sessions snapshot after a stop failed:", snapErr instanceof Error ? snapErr.message : snapErr);
+        });
+      }
     } catch (err) {
       console.warn(`[plex-events] finalize stop failed for ${id}:`, err);
     }

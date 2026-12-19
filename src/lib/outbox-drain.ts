@@ -337,7 +337,10 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
     // ANNOUNCEMENT_DRAIN_CONCURRENCY run at once: a backlog of hundreds would
     // otherwise open every SMTP/Discord/push send together, a mail relay
     // refuses most of them, and an announcement is settled whatever its
-    // channels answered — so those sends would be lost, not retried.
+    // channels answered — so those sends would be lost, not retried. Each
+    // announcement's manager mail fans out too; the process-wide send gate in
+    // email.ts (EMAIL_SEND_CONCURRENCY) is what keeps ALL of it, with the live
+    // senders beside it, under the relay's connection cap.
     const announcements: Array<() => Promise<void>> = [
       ...comments.filter((c) => liveComments.has(c.a.commentId)).map((c) => () => announceRequestComment(c.a, { awaitChannels: true })),
       ...replies.filter((r) => liveReplies.has(r.a.messageId)).map((r) => () => announceIssueReply(r.a, { awaitChannels: true })),

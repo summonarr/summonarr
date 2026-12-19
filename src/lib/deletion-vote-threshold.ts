@@ -110,6 +110,14 @@ export async function rearmLockedVoteAlerts(
     const key = deletionVoteMarkerKey(tmdbId, mediaType);
     const marker = await tx.setting.findUnique({ where: { key } });
     if (!marker) continue;
+    // A pre-upgrade marker never recorded what it fired at. With the threshold
+    // on it stands for the current one (voteMarkerFiredAt); with it off it
+    // stands for nothing, and its old threshold can't be read back to compare
+    // against — so a caller that removed votes drops it, as the doc above says.
+    if (threshold <= 0 && !marker.value.startsWith(VOTE_MARKER_PREFIX)) {
+      await tx.setting.deleteMany({ where: { key } });
+      continue;
+    }
     const firedAt = voteMarkerFiredAt(marker.value, threshold);
     const remaining = await tx.deletionVote.count({ where: { tmdbId, mediaType } });
     if (remaining < Math.max(threshold, firedAt)) await tx.setting.deleteMany({ where: { key } });
@@ -185,11 +193,11 @@ export async function alertIfVoteThresholdReached(media: {
     return true;
   });
   if (!won) return;
-  // Re-count after winning the claim. The dismiss and the un-votes take the
-  // title's lock, so they can't land between the locked count and the claim;
-  // the "now available" wipe (notify-available.ts) deletes the votes and the
-  // marker without it, and a wipe committing just after the claim would leave
-  // a false alert for a title whose votes are gone. Only notify if still over.
+  // Re-count after winning the claim. Every vote remover takes the title's
+  // lock, so none can land between the locked count and the claim; one that
+  // commits just after it (an un-vote, the "now available" wipe in
+  // notify-available.ts) would leave a false alert for a title whose votes are
+  // gone. Only notify if still over.
   const recount = await prisma.deletionVote.count({ where: { tmdbId, mediaType } });
   if (recount < threshold) {
     // The race wiped the votes, so give the claim back. Left in place, the key

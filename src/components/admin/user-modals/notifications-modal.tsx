@@ -16,6 +16,7 @@ import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { requestFailureText } from "@/components/admin/request-failure-text";
 import { useModalA11y } from "@/hooks/use-modal-a11y";
 import { AdminToggleRow, type User } from "./shared";
+import { createSavedFields } from "./saved-fields";
 import { useT } from "@/components/i18n/i18n-provider";
 
 const NOTIF_KEYS = [
@@ -46,10 +47,19 @@ function prefsOf(u: User): Record<NotifKey, boolean> {
   return out;
 }
 
+// What this editor saved for a user, kept until the page's re-read on close
+// delivers it: reopened before then, the modal starts from these, not from the
+// row's older copy (saved-fields.ts — the permissions editor's rule).
+const savedPrefsByUser = createSavedFields<Record<NotifKey, boolean>>();
+
 export function NotificationsModal({ u, onClose }: { u: User; onClose: () => void }) {
   const t = useT();
   const router = useRouter();
-  const [prefs, setPrefs] = useState<Record<NotifKey, boolean>>(() => prefsOf(u));
+  const [start] = useState<Record<NotifKey, boolean>>(() => savedPrefsByUser.seed(u.id, prefsOf(u)));
+  const [prefs, setPrefs] = useState(start);
+  // What the server holds now, as far as this editor knows: the seed, plus
+  // every save it accepted.
+  const serverPrefs = useRef(start);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const titleId = `notif-modal-title-${u.id}`;
@@ -90,6 +100,8 @@ export function NotificationsModal({ u, onClose }: { u: User; onClose: () => voi
       const res = await save;
       if (res.ok) {
         dirty.current = true;
+        serverPrefs.current = { ...serverPrefs.current, [key]: newVal };
+        savedPrefsByUser.remember(u.id, prefsOf(u), serverPrefs.current);
         return;
       }
       // Refused, or no answer: undo the optimistic flip, or the switch would

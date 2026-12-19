@@ -194,7 +194,8 @@ export function selectStaleSessions(
  * route emits one batched activity:history-updated per run. Bounded (guardrail
  * 31): a media-server outage ages every active session into one sweep. A failed
  * finalize is warned and retried next tick. `afterFinalize` runs only once the
- * history row exists (guardrail 27). Returns how many were finalized.
+ * history row exists or the play was dropped as too short (guardrail 27).
+ * Returns how many plays were recorded — a too-short drop is not counted.
  */
 export async function finalizeAbsentSessions(opts: {
   source: "plex" | "jellyfin";
@@ -212,9 +213,12 @@ export async function finalizeAbsentSessions(opts: {
   const stale = selectStaleSessions(rows, opts.seen, opts.reanchored, opts.nowMs);
   const finalized = await mapLimit(stale, STALE_FINALIZE_CONCURRENCY, (session) =>
     recordCompletedSession(session, { skipSSE: true })
-      .then(() => {
+      .then((recorded) => {
+        // The ledger/cleanup hook runs for every finalized row, recorded or
+        // dropped as too short; only a recorded play counts as an end (the
+        // count drives the route's activity:history-updated).
         opts.afterFinalize?.(session);
-        return true;
+        return recorded;
       })
       .catch((err) => {
         console.warn(`[play-history] Failed to finalize ${opts.source} session ${session.id}:`, err);

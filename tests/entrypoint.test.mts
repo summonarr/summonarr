@@ -358,6 +358,19 @@ test("the schedule table: one row per job, short-cadence jobs in their own loop,
   }
 });
 
+test("the System tab reads an interval exactly as _cron_int does", async () => {
+  const { effectiveIntervalSeconds } = await import("../src/app/(app)/settings/_tabs/cron-jobs.ts");
+  const cases = ["7200", "0", "0900", "00", "7200.0", "1e3", "1h", " 3600", "3600 ", "", "-60", "+60", "08"];
+  const script = `${shFunction("_cron_int")}\nfor v in "$@"; do printf '%s\\n' "$(_cron_int "$v" 3600)"; done`;
+  const r = spawnSync("sh", ["-c", script, "sh", ...cases], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const shell = r.stdout.split("\n").slice(0, cases.length);
+  assert.deepEqual(
+    cases.map((v) => effectiveIntervalSeconds(v, "3600")),
+    shell,
+  );
+});
+
 function schedulerHarness(dir: string): string {
   const defs = [shFunction("_cron_int"), shFunction("_cron_next"), cronTable(), shFunction("_cron_banner"), shFunction("_cron_loop")].join("\n");
   writeFileSync(join(dir, "defs.sh"), defs);
@@ -649,6 +662,15 @@ test("the source-build compose reads .env.local for Postgres through env_file, s
   const svc = c.slice(start, end);
   assert.match(svc, /^    env_file:\n      - \.env\.local$/m);
   assert.doesNotMatch(read("README.md"), /--env-file \.env\.local/);
+});
+
+test("the README's manual health probe runs in the container's shell, past any proxy", () => {
+  const doc = read("docker-container/README.md");
+  assert.match(
+    doc,
+    /docker compose exec summonarr sh -c 'wget -Y off -qO- "http:\/\/127\.0\.0\.1:\$\{PORT:-3000\}\$\{BASE_PATH\}\/api\/health"'/,
+  );
+  assert.doesNotMatch(doc, /exec summonarr wget [^\n]*"[^"\n]*\$\{BASE_PATH\}/, "a host-quoted BASE_PATH expands on the host");
 });
 
 test("the image healthcheck probes with busybox wget, not a node process per probe", () => {

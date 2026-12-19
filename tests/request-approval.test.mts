@@ -447,7 +447,9 @@ test("computed-status writes: a copy records no approval of its own, bulk stamps
   while (!ts.isConditionalExpression(conditional) && conditional !== bulk.data) conditional = conditional.parent;
   assert.ok(ts.isConditionalExpression(conditional), "the bulk stamp sits under a condition");
   assert.equal(conditional.condition.getText(), "isAutoApproved", "only an auto-approved bulk row records approval");
-  assert.match(sourceFile(bulk.file).getText(), /const isAutoApproved = !mirror && p\.autoApprove;/, "a mirrored bulk row is never auto-approved");
+  // Auto-approve is decided before the mirror, as in request-create.ts: an
+  // auto-approved row is never a mirror, and a mirror never auto-approved.
+  assert.match(sourceFile(bulk.file).getText(), /const mirror = !isAutoApproved && greenlitKeys\.has\(k\);/, "an auto-approved bulk row is never a mirror copy");
 });
 
 // The batch claim used to compute its status (`typedStatus === "APPROVED" ? new

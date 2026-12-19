@@ -114,6 +114,6 @@ export async function handleWatchlistCommand(ctx: CommandContext): Promise<void>
   await editOriginal(
     appId,
     token,
-    buildResultsPayload(t, query, results, interactionId, discordUserId, { prefix: "wladd", labelKey: "notify.bot.watchlist.select" }),
+    await buildResultsPayload(t, locale, query, results, interactionId, discordUserId, { prefix: "wladd", labelKey: "notify.bot.watchlist.select" }),
   );
 }

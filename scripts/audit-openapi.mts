@@ -78,6 +78,7 @@ const EXCEPTIONS: Array<{ route: string; reason: string }> = [
   { route: "/setup/import", reason: "first-run import (userCount===0 gated)" },
   { route: "/setup/import-chunk", reason: "first-run chunked import" },
   { route: "/admin/backup/db-import-chunk", reason: "chunked backup upload internal" },
+  { route: "/backup/restore-job", reason: "chunked backup upload internal: the admin restore job's capability poll" },
   // Admin-internal actions not part of the documented client surface.
   { route: "/admin/activity-warm", reason: "admin cache warm trigger" },
   { route: "/admin/blacklist", reason: "admin blacklist management" },

@@ -64,6 +64,8 @@ let affectedForInsert = 1;
 let failOnSqlIncludes: string | null = null;
 let setupCompletedRow: { key: string; value: string } | null = null;
 let userCount = 0;
+let restoredPlaySlugs: Array<[string, string]> = [];
+const coverageStamps = new Map<string, string>();
 
 const fakeTx = {
   $executeRawUnsafe: async (sql: string): Promise<number> => {
@@ -77,6 +79,15 @@ const fakeTx = {
     findUnique: async (args: unknown) => {
       freshnessReads.push({ kind: "setting.findUnique", args });
       return setupCompletedRow;
+    },
+    upsert: async (args: { where: { key: string }; create: { value: string } }) => {
+      txOps.push(`setting.upsert(${args.where.key})`);
+      coverageStamps.set(args.where.key, args.create.value);
+      return {};
+    },
+    deleteMany: async (args: unknown) => {
+      txOps.push(`setting.deleteMany(${JSON.stringify(args)})`);
+      return { count: 0 };
     },
   },
   user: {
@@ -94,6 +105,21 @@ const fakeTx = {
   authSession: {
     deleteMany: async (args: unknown) => {
       txOps.push(`authSession.deleteMany(${JSON.stringify(args)})`);
+      return { count: 0 };
+    },
+  },
+  // The never-watched coverage reset (guardrail 14d): every slug with plays in
+  // the restored history, and both defaults, count again from the restore,
+  // and every upstream snapshot goes.
+  playHistory: {
+    groupBy: async (args: { by: string[] }) => {
+      txOps.push(`playHistory.groupBy(${args.by.join(",")})`);
+      return restoredPlaySlugs.map(([source, serverInstance]) => ({ source, serverInstance }));
+    },
+  },
+  upstreamWatchEvidence: {
+    deleteMany: async (args: unknown) => {
+      txOps.push(`upstreamWatchEvidence.deleteMany(${JSON.stringify(args ?? {})})`);
       return { count: 0 };
     },
   },
@@ -305,6 +331,8 @@ beforeEach(() => {
   failOnSqlIncludes = null;
   setupCompletedRow = null;
   userCount = 0;
+  restoredPlaySlugs = [];
+  coverageStamps.clear();
   warns.length = 0;
   errors.length = 0;
   delete process.env.TRUST_PROXY;
@@ -444,6 +472,16 @@ test("setup mode on a genuinely fresh server proceeds to the full restore", asyn
 
 // ── keep sessions (guardrail 6g exception: first-run transfer only) ─────────
 
+// No plays in the restored history: only the two defaults are stamped.
+const COVERAGE_RESET_DEFAULTS = [
+  "playHistory.groupBy(source,serverInstance)",
+  "setting.upsert(playHistoryTrackedSince:plex:)",
+  "setting.upsert(playHistoryTrackedSince:jellyfin:)",
+  'setting.deleteMany({"where":{"key":{"startsWith":"upstreamWatch:status:plex:"}}})',
+  'setting.deleteMany({"where":{"key":{"startsWith":"upstreamWatch:status:jellyfin:"}}})',
+  "upstreamWatchEvidence.deleteMany({})",
+];
+
 const SESSION_WIPE = [
   "authSession.deleteMany({})",
   "pushSubscription.deleteMany({})",
@@ -477,6 +515,37 @@ test("an ADMIN restore ignores keepSessions: the wipe always runs", async () => 
   const res = expectSuccess(await runImport([new Uint8Array(HAPPY_ENC)], { mode: "admin", keepSessions: true }));
   for (const w of SESSION_WIPE) assert.ok(txOps.includes(w), `${w} must run`);
   assert.match(res.warning ?? "", /^Every account was signed out by the restore/);
+});
+
+test("a restore resets never-watched coverage for every recorded slug and both defaults, and drops every upstream snapshot, inside the restore's transaction after the replay — with or without keepSessions", async () => {
+  for (const opts of [{ mode: "admin" as const }, { mode: "setup" as const, keepSessions: true }]) {
+    txOps.length = 0;
+    txCalls.length = 0;
+    coverageStamps.clear();
+    restoredPlaySlugs = [["plex", ""], ["plex", "west"], ["jellyfin", "remote"], ["trakt", "x"]];
+    const before = Date.now();
+    expectSuccess(await runImport([new Uint8Array(HAPPY_ENC)], opts));
+    // Plays between the backup and the restore are gone: an older window must
+    // not claim those days were observed (guardrail 14d).
+    assert.deepEqual(
+      [...coverageStamps.keys()].sort(),
+      [
+        "playHistoryTrackedSince:jellyfin:",
+        "playHistoryTrackedSince:jellyfin:remote",
+        "playHistoryTrackedSince:plex:",
+        "playHistoryTrackedSince:plex:west",
+      ],
+      JSON.stringify(opts),
+    );
+    for (const v of coverageStamps.values()) assert.ok(Date.parse(v) >= before, "stamped at the restore");
+    assert.ok(txOps.includes('setting.deleteMany({"where":{"key":{"startsWith":"upstreamWatch:status:plex:"}}})'));
+    assert.ok(txOps.includes('setting.deleteMany({"where":{"key":{"startsWith":"upstreamWatch:status:jellyfin:"}}})'));
+    assert.ok(txOps.includes("upstreamWatchEvidence.deleteMany({})"), "the upstream evidence goes until its next refresh");
+    const lastReplay = txOps.findLastIndex((o) => o.startsWith("INSERT"));
+    const reset = txOps.indexOf("playHistory.groupBy(source,serverInstance)");
+    assert.ok(reset > lastReplay, "after the replay, so it reads the restored history");
+    assert.equal(txCalls.length, 1, "one transaction");
+  }
 });
 
 test("keepsSessions is true only for setup mode with the flag exactly true", () => {
@@ -672,6 +741,9 @@ test("happy path: exact op order (lock → full TRUNCATE → dump order), ON CON
     // Legacy dumps without the clause get it appended for duplicate tolerance.
     `${STMT.settingInsert} ON CONFLICT DO NOTHING`,
     `${STMT.requestInsert} ON CONFLICT DO NOTHING`,
+    // Guardrail 14d: plays since the backup are gone, so every coverage
+    // window restarts now and the upstream snapshots go.
+    ...COVERAGE_RESET_DEFAULTS,
     // Guardrail 6g: the restore never brings sessions back. The dump's
     // AuthSession rows go, and every account's cutoff moves to now, so no token
     // from before the restore (a device signed out since the backup was taken)

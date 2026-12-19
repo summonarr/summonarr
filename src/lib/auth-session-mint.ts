@@ -10,6 +10,8 @@ import { lockSetupInTx } from "@/lib/setup-lock";
 import { hashAuditEmail, logBestEffortFailure } from "@/lib/auth-provider";
 import { getSessionDurations, sessionDeadline } from "@/lib/auth-session-durations";
 import type { AuthorizedSignIn } from "@/lib/auth-sign-in-context";
+import { passwordVersion } from "@/lib/mfa/mfa-store";
+import { safeCompareStrings } from "@/lib/safe-compare";
 
 // Session minting. The sign-in route handlers under /api/auth/sign-in/* (and the
 // OIDC callback) call signInAndMintSession after the provider-specific
@@ -65,6 +67,59 @@ export class AccountDeactivatedError extends Error {
   }
 }
 
+// Refusal for a credentials sign-in whose password changed between the verify
+// and the mint. The credentials route answers it as a failed sign-in (the
+// generic invalid-credentials 401), never a session.
+export class PasswordChangedDuringSignInError extends Error {
+  constructor() {
+    super("The password changed while signing in.");
+    this.name = "PasswordChangedDuringSignInError";
+  }
+}
+
+// Writes the AuthSession row. For a password sign-in (`_passwordVersion` set by
+// authorizeWithCredentials) the write runs in one transaction with a re-check
+// of the stored hash under the user row's lock: a password change committing
+// between the verify and here deletes the user's AuthSession rows and stamps its
+// cutoff at whole-second precision, so a row written after it — and a JWT signed
+// in a later second — would survive the change. Holding the row lock orders the
+// two: a change that committed first is seen (refused here); one that commits
+// after waits for this row and then deletes it. Other providers have no
+// password to re-check and write as before.
+async function writeAuthSessionRow(
+  sessionId: string,
+  user: AuthorizedSignIn,
+  expiresAt: number,
+  device: { isMobile?: boolean; deviceLabel?: string },
+): Promise<void> {
+  const upsert = {
+    where: { sessionId },
+    update: { lastSeenAt: new Date(), expiresAt: new Date(expiresAt * 1000) },
+    create: {
+      sessionId,
+      userId: user.id,
+      deviceType: device.isMobile ? "mobile" : "desktop",
+      deviceLabel: device.deviceLabel || null,
+      ipAddress: user._auditIp,
+      expiresAt: new Date(expiresAt * 1000),
+    },
+  };
+  const verified = user._passwordVersion;
+  if (verified === undefined) {
+    await prisma.authSession.upsert(upsert);
+    return;
+  }
+  await prisma.$transaction(async (tx) => {
+    const rows = await tx.$queryRaw<{ passwordHash: string | null }[]>`
+      SELECT "passwordHash" FROM "User" WHERE "id" = ${user.id} FOR UPDATE`;
+    const stored = rows[0]?.passwordHash;
+    if (!stored || !safeCompareStrings(passwordVersion(stored), verified)) {
+      throw new PasswordChangedDuringSignInError();
+    }
+    await tx.authSession.upsert(upsert);
+  });
+}
+
 // Is this sign-in from a native client? The never-expiring native-app session
 // is reserved for one, identified by the X-Summonarr-Client header it presents
 // (a custom header a cross-origin web page cannot forge on a credentialed
@@ -108,18 +163,7 @@ export async function initializeTokenOnSignIn(token: SignInToken, user: Authoriz
   // reader refuses the token on the other one.
   const transport: SessionTransport = native ? "bearer" : "cookie";
 
-  await prisma.authSession.upsert({
-    where: { sessionId },
-    update: { lastSeenAt: new Date(), expiresAt: new Date(expiresAt * 1000) },
-    create: {
-      sessionId,
-      userId: user.id,
-      deviceType: token.isMobile ? "mobile" : "desktop",
-      deviceLabel: token.deviceLabel || null,
-      ipAddress: user._auditIp,
-      expiresAt: new Date(expiresAt * 1000),
-    },
-  });
+  await writeAuthSessionRow(sessionId, user, expiresAt, { isMobile: token.isMobile, deviceLabel: token.deviceLabel });
 
   return { ...token, sessionId, expiresAt, transport };
 }

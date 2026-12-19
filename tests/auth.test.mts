@@ -518,6 +518,17 @@ const txFacade = {
     dbOp("$executeRawUnsafe");
     return 0; // advisory lock — a no-op in a single-process harness
   },
+  // The credentials mint's locked re-read of the stored password hash
+  // (`SELECT "passwordHash" FROM "User" WHERE "id" = $1 FOR UPDATE`).
+  $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    dbOp("$queryRaw");
+    const sql = strings.join("?");
+    if (!/SELECT "passwordHash" FROM "User" WHERE "id" = \? FOR UPDATE/.test(sql.replace(/\s+/g, " ").trim())) {
+      throw new Error(`unexpected $queryRaw: ${sql}`);
+    }
+    const row = users.find((u) => u.id === values[0]);
+    return row ? [{ passwordHash: row.passwordHash }] : [];
+  },
 };
 
 const fakePrisma = {
@@ -609,6 +620,7 @@ const {
   findOrCreateOidcUser,
   signInAndMintSession,
   AccountDeactivatedError,
+  PasswordChangedDuringSignInError,
   revokeSessionById,
   revokeAllUserSessions,
   PROVIDER_REBIND_REQUIRED,
@@ -1004,6 +1016,34 @@ test("credentials: a tripped PER-IP bucket refuses valid credentials before the 
   assert.ok(!dbCalls.includes("user.findUnique"));
   await flushAsync();
   assert.equal(auditDetails().reason, "rate_limited");
+});
+
+test("credentials: the per-IP bucket refuses before ANY DB read — the disableLocalLogin Setting included", async () => {
+  const ua = chromeUa("ipflood-nodb");
+  const ipKey = `login-ip:${untrustedBucketFor(ua)}`;
+  for (let i = 0; i < 20; i++) checkRateLimit(ipKey, 20, 5 * 60 * 1000);
+  dbCalls.length = 0;
+  assert.equal(await authorizeWithCredentials({ email: "flood@example.com", password: "guess" }, makeReq(ua)), null);
+  // The refusal's own audit row is the only DB touch; nothing is READ.
+  assert.deepEqual(dbCalls.filter((c) => c !== "auditLog.create"), [], "a refused attempt must cost no DB read");
+  // The account bucket was never reserved for it.
+  assert.equal(peekRateLimit(`login-email:${hashAuditEmail("flood@example.com")}`, 1, ACCOUNT_WINDOW_MS), true);
+  await flushAsync();
+  assert.equal(auditDetails().reason, "rate_limited");
+});
+
+test("credentials: disableLocalLogin still refuses before the user lookup, after the IP gate charged the attempt", async () => {
+  const ua = chromeUa("disabled-ip");
+  seedUser({ id: "u-dl", email: "dl@example.com", passwordHash: PASSWORD_HASH });
+  settings.set("disableLocalLogin", "true");
+  const ipKey = `login-ip:${untrustedBucketFor(ua)}`;
+  assert.equal(await authorizeWithCredentials({ email: "dl@example.com", password: PASSWORD }, makeReq(ua)), null);
+  assert.ok(!dbCalls.includes("user.findUnique"));
+  // One attempt was charged: 19 more fit, the 20th does not.
+  for (let i = 0; i < 19; i++) assert.equal(checkRateLimit(ipKey, 20, 5 * 60 * 1000), true);
+  assert.equal(checkRateLimit(ipKey, 20, 5 * 60 * 1000), false);
+  // No account-bucket hit for an attempt that was never judged.
+  assert.equal(peekRateLimit(`login-email:${hashAuditEmail("dl@example.com")}`, 1, ACCOUNT_WINDOW_MS), true);
 });
 
 // ── authorizeWithPlex ───────────────────────────────────────────────────────
@@ -2146,6 +2186,42 @@ function mintableUser(id: string, opts: { ua?: string; rememberMe?: string } = {
     ...device,
   };
 }
+
+test("mint (credentials): a password change landing between the verify and the mint refuses the sign-in — no AuthSession row, no token", async () => {
+  seedUser({ id: "u-race", email: "race@example.com", passwordHash: PASSWORD_HASH });
+  const user = await authorizeWithCredentials({ email: "race@example.com", password: PASSWORD }, makeReq(chromeUa("race")));
+  assert.ok(user, "the password verified");
+
+  // The owner changes the password before this sign-in mints.
+  userById("u-race").passwordHash = await hashPassword("a brand new passphrase");
+  const before = authSessions.size;
+  await assert.rejects(signInAndMintSession({ user, providerId: "credentials" }), PasswordChangedDuringSignInError);
+  assert.equal(authSessions.size, before, "no session row may survive the change");
+  assert.ok(dbCalls.includes("$queryRaw"), "the stored hash is re-read under the row lock");
+
+  // A purge (hash nulled) refuses the same way.
+  const user2 = await authorizeWithCredentials({ email: "race@example.com", password: "a brand new passphrase" }, makeReq(chromeUa("race2")));
+  assert.ok(user2);
+  userById("u-race").passwordHash = null;
+  await assert.rejects(signInAndMintSession({ user: user2, providerId: "credentials" }), PasswordChangedDuringSignInError);
+});
+
+test("mint (credentials): an unchanged password mints inside the locked re-check; SSO mints never take it", async () => {
+  seedUser({ id: "u-steady", email: "steady@example.com", passwordHash: PASSWORD_HASH });
+  const user = await authorizeWithCredentials({ email: "steady@example.com", password: PASSWORD }, makeReq(chromeUa("steady")));
+  assert.ok(user);
+  dbCalls.length = 0;
+  const result = await signInAndMintSession({ user, providerId: "credentials" });
+  assert.ok(authSessions.has(result.sessionId));
+  assert.ok(dbCalls.includes("$queryRaw"));
+
+  // A provider with no verified password writes the row without the re-check.
+  seedUser({ id: "u-sso", email: "sso@example.com" });
+  dbCalls.length = 0;
+  const sso = await signInAndMintSession({ user: mintableUser("u-sso"), providerId: "plex" });
+  assert.ok(authSessions.has(sso.sessionId));
+  assert.ok(!dbCalls.includes("$queryRaw"));
+});
 
 test("mint (credentials): SignInResult + JWT claims, the AuthSession row, an emailHash-only audit, and the DB-resolved vs provider-pinned mediaServer", async () => {
   seedUser({

@@ -36,7 +36,7 @@ const CODE = SRC.split("\n").map((l) => l.replace(/\/\/.*$/, "")).join("\n");
 test("bulk: the create tx never writes availableAt — a mirrored peer is APPROVED, not AVAILABLE", () => {
   assert.doesNotMatch(CODE, /availableAt\s*:/, "no row is created AVAILABLE, so none carries availableAt");
   // The status literal is a peer-blind binary: greenlit OR auto-approve → APPROVED.
-  assert.match(CODE, /const status = mirror \|\| p\.autoApprove \? "APPROVED" : "PENDING"/);
+  assert.match(CODE, /const status = mirror \|\| isAutoApproved \? "APPROVED" : "PENDING"/);
   // "AVAILABLE" survives only inside the greenlit lookup predicate; copying a
   // peer's status (`g.status as "APPROVED" | "AVAILABLE"`, `mirror === "AVAILABLE"`)
   // would add occurrences.

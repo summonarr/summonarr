@@ -152,6 +152,28 @@ async function migrateShadowAuthorship(tx: MergeTx, shadowId: string, webUserId:
   await tx.issueGrab.updateMany({ where: { triggeredById: shadowId }, data: { triggeredById: webUserId } });
 }
 
+// What is still owed to the shadow account, or queued in its name: its inbox
+// rows (Notification cascades with the user, so the delete below would take the
+// bell's history with it) and its pending Outbox rows. An Outbox row names the
+// account in `userId` (the recipient of a request notice, the AUTHOR of a
+// comment or reply) and again inside its payload (`requestedBy`, a grab's
+// `userId`, an announcement's author or the request/issue it is about), and the
+// drain reads the recipient from the payload — left on the deleted id, the row
+// is dropped as "recipient missing" and the notice is lost. Every exact string
+// value equal to the shadow id is rewritten (a cuid: no JSON escaping, no
+// LIKE wildcard — `strpos`, not LIKE). One statement at a time (guardrail 23c).
+async function migrateShadowInboxAndOutbox(tx: MergeTx, shadowId: string, webUserId: string): Promise<void> {
+  await tx.notification.updateMany({ where: { userId: shadowId }, data: { userId: webUserId } });
+  const quotedShadow = `"${shadowId}"`;
+  const quotedWeb = `"${webUserId}"`;
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "Outbox"
+    SET "userId" = CASE WHEN "userId" = ${shadowId} THEN ${webUserId} ELSE "userId" END,
+        payload = replace(payload::text, ${quotedShadow}, ${quotedWeb})::jsonb
+    WHERE "userId" = ${shadowId} OR strpos(payload::text, ${quotedShadow}) > 0
+  `);
+}
+
 // For any (tmdbId, mediaType) the merge either moves a vote from the shadow user
 // to the web user (tally unchanged) or deletes it as a conflict because the web
 // user already voted (tally down by one). The tally never INCREASES, so the
@@ -225,6 +247,7 @@ async function mergeInTx(
     migrated = await migrateShadowRequests(tx, existing.id, webUserId);
     await migrateShadowAuthorship(tx, existing.id, webUserId);
     await migrateShadowVotes(tx, existing.id, webUserId);
+    await migrateShadowInboxAndOutbox(tx, existing.id, webUserId);
     await tx.user.delete({ where: { id: existing.id } });
   }
   await tx.user.update({ where: { id: webUserId }, data: { discordId: discordUserId } });

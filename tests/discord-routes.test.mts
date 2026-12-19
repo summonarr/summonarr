@@ -106,6 +106,7 @@ const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { NEVER_EXPIRES_AT_SEC } = await import("../src/lib/session-lifetime.ts");
 const { hashPassword } = await import("../src/lib/password-hash.ts");
 const { base32Decode, generateTotpSecret, hotp, totpStep } = await import("../src/lib/mfa/totp.ts");
+const { checkRateLimit, peekRateLimit } = await import("../src/lib/rate-limit.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
 const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
@@ -206,6 +207,9 @@ type TotpRow = { userId: string; secret: string; enabledAt: Date | null; lastUse
 let totps: TotpRow[] = [];
 // When set, the factor read fails: it must surface, never read as "no 2FA".
 let factorReadThrows = false;
+// Runs right after a TOTP step is spent: stands in for a concurrent request
+// landing while this one is between its factor check and its mint.
+let onTotpSpent: (() => void) | null = null;
 shadowPrismaModel(prisma, "userTotp", {
   findUnique: async (args: { where: { userId: string } }) => {
     if (factorReadThrows) throw new Error("simulated factor read failure");
@@ -217,6 +221,7 @@ shadowPrismaModel(prisma, "userTotp", {
     const row = totps.find((t) => t.userId === args.where.userId && t.enabledAt !== null);
     if (!row || (row.lastUsedStep !== null && row.lastUsedStep >= args.data.lastUsedStep)) return { count: 0 };
     row.lastUsedStep = args.data.lastUsedStep;
+    onTotpSpent?.();
     return { count: 1 };
   },
 });
@@ -454,6 +459,7 @@ beforeEach(async () => {
   appUsers = [];
   totps = [];
   factorReadThrows = false;
+  onTotpSpent = null;
   linkTokens = [];
   mergeCodes = [];
   settings.clear();
@@ -685,6 +691,54 @@ test("initiate-merge: the password prompt's first round trip spends no code; thr
   // The fourth is refused before the password is even asked for.
   const fourth = await doInitiate(web.token, { discordId: VALID_SNOWFLAKE });
   assert.equal(fourth.status, 429);
+});
+
+// A request that will be refused by the rate limit must not spend its second
+// factor first: the slot is held from before the step-up, so a concurrent
+// request taking the remaining slots mid-verify cannot turn a spent code into
+// a 429 with nothing minted.
+test("second factor: generate-link holds its rate-limit slot across the step-up — a spent code is never answered 429", async () => {
+  const { userId, token } = await mintSession({ passwordHash: await hashPassword(STEP_UP_PASSWORD) });
+  const key = seedTotp(userId);
+  for (let i = 0; i < 4; i++) assert.equal(checkRateLimit(`discord-link:${userId}`, 5, 10 * 60_000), true);
+  onTotpSpent = () => { while (checkRateLimit(`discord-link:${userId}`, 5, 10 * 60_000)); };
+  const res = await doGenerate(token, { confirmPassword: STEP_UP_PASSWORD, secondFactor: { method: "totp", code: currentCode(key) } });
+  assert.equal(res.status, 200, "the code was spent, so this request keeps the slot it took and mints");
+  assert.equal(opsOf("discordLinkToken.upsert").length, 1);
+});
+
+test("second factor: a refused step-up gives generate-link's slot back", async () => {
+  const { userId, token } = await mintSession({ passwordHash: await hashPassword(STEP_UP_PASSWORD) });
+  seedTotp(userId);
+  for (let i = 0; i < 4; i++) assert.equal(checkRateLimit(`discord-link:${userId}`, 5, 10 * 60_000), true);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await doGenerate(token, { confirmPassword: STEP_UP_PASSWORD })).status, 400, "asks for the factor");
+    assert.equal((await doGenerate(token, { confirmPassword: "nope-nope-nope" })).status, 401);
+  }
+  assert.equal(peekRateLimit(`discord-link:${userId}`, 5, 10 * 60_000), true, "the fifth slot is still free");
+});
+
+test("second factor: initiate-merge holds both rate-limit slots across the step-up — a spent code is never answered 429", async () => {
+  const web = await mintSession({ passwordHash: await hashPassword(STEP_UP_PASSWORD) });
+  const key = seedTotp(web.userId);
+  const targetKey = `discord-merge-init:${web.userId}:${VALID_SNOWFLAKE}`;
+  for (let i = 0; i < 2; i++) assert.equal(checkRateLimit(targetKey, 3, 15 * 60_000), true);
+  onTotpSpent = () => { while (checkRateLimit(targetKey, 3, 15 * 60_000)); };
+  const res = await doInitiate(web.token, {
+    discordId: VALID_SNOWFLAKE, confirmPassword: STEP_UP_PASSWORD, secondFactor: { method: "totp", code: currentCode(key) },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(opsOf("discordMergeCode.upsert").length, 1);
+  // A refused step-up gives both slots back.
+  const other = await mintSession({ passwordHash: await hashPassword(STEP_UP_PASSWORD) });
+  seedTotp(other.userId);
+  const otherTarget = `discord-merge-init:${other.userId}:${VALID_SNOWFLAKE}`;
+  for (let i = 0; i < 2; i++) assert.equal(checkRateLimit(otherTarget, 3, 15 * 60_000), true);
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await doInitiate(other.token, { discordId: VALID_SNOWFLAKE, confirmPassword: STEP_UP_PASSWORD })).status, 400);
+  }
+  assert.equal(peekRateLimit(otherTarget, 3, 15 * 60_000), true, "the target slot came back");
+  assert.equal(peekRateLimit(`discord-merge-init-global:${other.userId}`, 1, 60 * 60_000), true, "the global slot came back");
 });
 
 // ── 1: generate-link fails CLOSED on a malformed snowflake ───────────────────

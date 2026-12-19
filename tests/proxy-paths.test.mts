@@ -30,6 +30,7 @@ test("public API paths, machine paths and the anonymous resources stay public", 
     "/api/setup/import",
     "/api/health",
     "/api/config/compat",
+    "/api/backup/restore-job",
     "/api/profile/notification-email/confirm",
     "/api/calendar/feed/abc.ics",
     "/api/webhooks/radarr",
@@ -42,7 +43,9 @@ test("public API paths, machine paths and the anonymous resources stay public", 
   ]) {
     assert.equal(isPublicPath(path), true, `${path} is public`);
   }
-  for (const path of ["/api/syncx", "/api/calendar/other", "/api/profile/calendar", "/api/healthz", "/api/interactions/x"]) {
+  for (const path of ["/api/syncx", "/api/calendar/other", "/api/profile/calendar", "/api/healthz", "/api/interactions/x",
+    // The admin restore's capability read is exempt by its exact path only.
+    "/api/backup", "/api/backup/restore-job/x", "/api/backup/restore-jobs"]) {
     assert.equal(isPublicPath(path), false, `${path} is gated`);
   }
 });

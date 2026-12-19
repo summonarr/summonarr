@@ -41,3 +41,11 @@ test("IssueActions and its claim are built in one place each", () => {
   assert.match(page, /issueActionsFor\(sel, \{ key: `actions-\$\{sel\.id\}`, align: "start", claim: claimFor\(sel\) \}\)/);
   assert.match(page, /issueActionsFor\(selectedIssue, \{\s*key: `actions-\$\{selectedIssue\.id\}`,\s*align: "start",\s*claim: claimFor\(selectedIssue\),\s*\}\)/);
 });
+
+test("the ADMIN-only file controls follow withAdmin's rule: the exact role label, not the ADMIN bit", () => {
+  assert.match(page, /const isAdmin = hasRole\(session\.user\.role, "ADMIN"\);/);
+  assert.doesNotMatch(page, /hasPermission\([^)]*Permission\.ADMIN\)/);
+  const files = readFileSync(new URL("../src/app/api/issues/[id]/files/route.ts", import.meta.url), "utf8");
+  assert.match(files, /export const GET = withAdmin\(/);
+  assert.match(files, /export const POST = withAdmin\(/);
+});

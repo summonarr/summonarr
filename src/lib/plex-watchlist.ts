@@ -144,6 +144,9 @@ export function __plexMetadataCacheForTests(): Map<string, PlexMetadataCacheEntr
 }
 
 export class PlexTokenRevokedError extends Error {
+  // The stored token plex.tv refused, set by the cron's per-user read so only
+  // THAT token is removed — never one a sign-in stored meanwhile.
+  rejectedToken: string | undefined = undefined;
   constructor() {
     super("plex.tv rejected the stored token (401)");
     this.name = "PlexTokenRevokedError";
@@ -329,11 +332,44 @@ export async function rememberPlexWatchlistToken(userId: string, plexToken: stri
   if (!user.plexWatchlistAutoRequest) return;
   const perms = effectivePermissions(user.role, user.permissions);
   if ((perms & (AUTO_REQUEST_MASK | Permission.ADMIN)) === 0n) return;
-  // Raw token — the Prisma extension encrypts access_token on upsert (guardrail 7a).
-  await prisma.account.upsert({
-    where: { provider_providerAccountId: { provider: "plex", providerAccountId: user.plexUserId } },
-    create: { userId, type: "plex", provider: "plex", providerAccountId: user.plexUserId, access_token: plexToken },
-    update: { userId, access_token: plexToken },
+  const plexUserId = user.plexUserId;
+  // The opt-in is re-read under the user row's lock, in the transaction that
+  // stores the token. The opt-out writes that row before it deletes the token,
+  // in one transaction too, so the two are decided one after the other: an
+  // opt-out that committed first is seen here and nothing is stored, and one
+  // that comes after waits for this write and then deletes it. Read only above,
+  // an opt-out landing between the read and the write left a credential stored
+  // for a user who had just opted out.
+  await prisma.$transaction(async (tx) => {
+    const locked = await tx.$queryRaw<Array<{ optedIn: boolean }>>`
+      SELECT "plexWatchlistAutoRequest" AS "optedIn" FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+    if (locked[0]?.optedIn !== true) return;
+    // Raw token — the Prisma extension encrypts access_token on upsert (guardrail 7a).
+    // The transaction's last statement (guardrail 23).
+    await tx.account.upsert({
+      where: { provider_providerAccountId: { provider: "plex", providerAccountId: plexUserId } },
+      create: { userId, type: "plex", provider: "plex", providerAccountId: plexUserId, access_token: plexToken },
+      update: { userId, access_token: plexToken },
+    });
+  });
+}
+
+/**
+ * Remove the user's stored Plex token that plex.tv refused — only if it is
+ * still the stored one. A Plex sign-in during the run stores a fresh token in
+ * the same row (upsert by plex account id), and deleting by user alone threw
+ * that one away too. The rows are locked before the decrypted values are
+ * compared, so a capture can't land between the compare and the delete.
+ * Answers how many rows went.
+ */
+async function forgetRejectedPlexToken(userId: string, rejected: string | undefined): Promise<number> {
+  if (!rejected) return 0;
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Account" WHERE "userId" = ${userId} AND "provider" = 'plex' FOR UPDATE`;
+    const rows = await tx.account.findMany({ where: { userId, provider: "plex" }, select: { id: true, access_token: true } });
+    const stale = rows.filter((r) => r.access_token === rejected).map((r) => r.id);
+    if (stale.length === 0) return 0;
+    return (await tx.account.deleteMany({ where: { id: { in: stale }, userId, provider: "plex" } })).count;
   });
 }
 
@@ -509,8 +545,7 @@ export async function syncPlexWatchlists(opts: { signal?: AbortSignal } = {}): P
       if (err instanceof PlexTokenRevokedError) {
         result.tokensRevoked++;
         console.warn(`[plex-watchlist] plex.tv rejected the stored token for user ${user.id} — removed; they must sign in with Plex again`);
-        await prisma.account
-          .deleteMany({ where: { userId: user.id, provider: "plex" } })
+        await forgetRejectedPlexToken(user.id, err.rejectedToken)
           .catch((e: unknown) =>
             console.error(`[plex-watchlist] token removal failed for user ${user.id}: ${sanitizeForLog(e instanceof Error ? e.message : String(e))}`),
           );
@@ -764,7 +799,14 @@ async function syncServerPath(
 async function syncOneUser(user: CronUser, result: PlexWatchlistSyncResult, signal: AbortSignal | undefined): Promise<void> {
   const token = await storedPlexToken(user.id);
   if (!token) return;
-  const { items, lookups } = await fetchPlexWatchlistWithStats(token, { signal });
+  let read: Awaited<ReturnType<typeof fetchPlexWatchlistWithStats>>;
+  try {
+    read = await fetchPlexWatchlistWithStats(token, { signal });
+  } catch (err) {
+    if (err instanceof PlexTokenRevokedError) err.rejectedToken = token;
+    throw err;
+  }
+  const { items, lookups } = read;
   if (signal?.aborted) return;
   if (metadataLookupsDefeatedRead(items, lookups)) {
     throw new Error(`${lookups.failed} of ${lookups.attempted} metadata lookup(s) failed and nothing on the watchlist could be resolved`);

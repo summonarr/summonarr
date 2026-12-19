@@ -1633,6 +1633,35 @@ test("cleanupStaleSessions: every stale row is finalized with at most STALE_FINA
   assert.equal(sseEvents.filter((e) => e.type === "activity:history-updated").length, 1, "one batched SSE, not one per session");
 });
 
+test("cleanupStaleSessions: a batch of plays too short to record fires no history refresh", async () => {
+  staleSessionRows = Array.from({ length: 3 }, (_, i) =>
+    makeSession({
+      id: `plex:short-${i}`, sessionKey: `short-${i}`, tmdbId: null, sourceItemId: null,
+      playtimeMs: 1_000n, progressMs: 0n, lastSeenAt: new Date(BASE_STARTED_AT.getTime() + 1_000),
+    }),
+  );
+  await cleanupStaleSessions(30);
+  assert.equal(historyCreates.length, 0, "nothing long enough to record");
+  assert.equal(activeSessionDeletes.length, 3, "every short row is still removed");
+  assert.equal(sseEvents.filter((e) => e.type === "activity:history-updated").length, 0, "no history row, no refetch");
+});
+
+test("recordCompletedSession: a play too short to record still pushes a sessions snapshot once its row is gone, and no history refresh", async () => {
+  setSettings({});
+  const short = makeSession({
+    playtimeMs: 1_000n,
+    progressMs: 0n,
+    lastSeenAt: new Date(BASE_STARTED_AT.getTime() + 1_000),
+  });
+  assert.equal(await recordCompletedSession(short), false);
+  assert.equal(historyCreates.length, 0);
+  assert.deepEqual(sseEvents.map((e) => e.type), ["activity:sessions"], "the card leaves the grid now, not at the next poll");
+
+  sseEvents.length = 0;
+  await recordCompletedSession(short, { skipSSE: true });
+  assert.equal(sseEvents.length, 0, "a batching caller still gets no per-session event");
+});
+
 // ═══ guardrail-7 silence ════════════════════════════════════════════════════
 // `errors` is never reset in beforeEach: every path exercised above must have
 // completed without a single console.error (warns are the only sanctioned

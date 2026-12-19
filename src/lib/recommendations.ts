@@ -1578,7 +1578,11 @@ async function buildFallbackCandidates(
   try {
     // Trending first (fetchFallbackPool): the dedupe below keeps the first copy,
     // so a title on both lists reads as trending.
-    pool = await fetchFallbackPool();
+    const read = await fetchFallbackPool();
+    // A list that did not fully answer makes the whole pool an outage: a shelf
+    // built from the lists that did would replace a good one as if conclusive.
+    if (!read.complete) return { candidates: [], poolAvailable: false };
+    pool = read.items;
   } catch (err) {
     console.warn("[recommendations] fallback pool unavailable; leaving the shelf as-is:", err);
     return { candidates: [], poolAvailable: false };
@@ -1737,14 +1741,23 @@ export interface WarmRecommendationsResult {
 //     where nobody happened to change.
 //   - A history import cut short by its budget counts: server users were left
 //     unread, and a first import that never fits would otherwise stay silent.
+//   - So does a history import that threw, and each server or identity it
+//     could not read: their seeds go stale, so the run is not a clean one.
 export function warmRunProblems(result: WarmRecommendationsResult): { problems: number; error: string } {
   const historyCut = result.serverHistory.aborted;
+  const historyThrew = result.serverHistoryFailed === true;
+  const unreadServers = result.serverHistory.failedServers;
+  const unreadIdentities = result.serverHistory.failedIdentities;
+  const historyProblems = (historyCut ? 1 : 0) + (historyThrew ? 1 : 0) + unreadServers + unreadIdentities;
   const messages: string[] = [];
   if (result.graphFailed) messages.push("the recommendation graph refresh failed — no user was recomputed and every shelf was left as-is");
-  else if (result.usersFailed > 0 || !historyCut) messages.push(`${result.usersFailed} user(s) failed to warm`);
+  else if (result.usersFailed > 0 || historyProblems === 0) messages.push(`${result.usersFailed} user(s) failed to warm`);
+  if (historyThrew) messages.push("the media servers' history import failed; seeds read what was stored before");
+  if (unreadServers > 0) messages.push(`${unreadServers} media server(s) could not be read for their history`);
+  if (unreadIdentities > 0) messages.push(`${unreadIdentities} server user(s) could not be read for their history`);
   if (historyCut) messages.push("the media servers' history import ran out of time before every server user was read; the rest is read next run");
   return {
-    problems: result.usersFailed + (result.graphFailed ? 1 : 0) + (historyCut ? 1 : 0),
+    problems: result.usersFailed + (result.graphFailed ? 1 : 0) + historyProblems,
     error: messages.join("; "),
   };
 }
@@ -2077,7 +2090,20 @@ export async function getUserRecommendations(
   // drift-excluded rows BACKFILL from ranks below the serve line instantly —
   // but the slice must stay, or every render's availability/ratings enrichment
   // fan-out grows by the reserve's size for no visible benefit.
-  const surviving = cached.filter((row) => !currentlyKnown.has(candidateKey(row.tmdbId, row.mediaType)));
+  //
+  // A title held only on servers the viewer has no grant for NOW is dropped too
+  // (guardrail 35a): the shelf was computed under the grants of its run, and a
+  // co-watch pick (indistinguishable once stored) can name a restricted
+  // server's holding. Nothing restricted, an ADMIN or a fully granted viewer
+  // reads no library row.
+  const hiddenNow = new Set(
+    (await titlesHiddenFromUserId(userId, cached.map((row) => ({ tmdbId: row.tmdbId, mediaType: row.mediaType }))))
+      .map((h) => candidateKey(h.tmdbId, h.mediaType)),
+  );
+  const surviving = cached.filter((row) => {
+    const k = candidateKey(row.tmdbId, row.mediaType);
+    return !currentlyKnown.has(k) && !hiddenNow.has(k);
+  });
   const served = surviving.slice(0, MAX_SERVED_RECOMMENDATIONS);
 
   // Match tiers are computed over the REAL picks only. Fallback rows are

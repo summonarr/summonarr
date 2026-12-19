@@ -353,11 +353,14 @@ export async function cancelSession(uploadId: string): Promise<void> {
 // the route still answers synchronously.
 //
 // The job's owner is the upload id: a random UUID only the uploader holds, sent
-// as a header on every poll. The admin poll is also behind withAdmin — a
-// committed restore deletes every session, so the admin's poll then answers
-// 401 and the uploader reads that as "restored, sign in again". The setup poll
-// has no session to check, and can't re-run the first-run gate (a restore
-// closes setup); the 128-bit job id plus the upload id is the capability.
+// as a header on every poll. Neither poll checks a session: a committed restore
+// deletes every session, the restoring admin's included, so a session-gated
+// poll would answer 401 and lose the summary and its warning; and the setup poll
+// can't re-run the first-run gate (a restore closes setup). The 128-bit job id
+// plus the upload id is the capability — the web uploader polls the admin job
+// at GET /api/backup/restore-job, the setup job at GET /api/setup/import-chunk.
+// (GET /api/admin/backup/db-import-chunk still reads the admin job behind
+// withAdmin, for a caller whose session outlives the restore.)
 //
 // The import slot stays held until the job ends: the route's own run clears
 // it in its finally, and a cancel never touches an importing session.

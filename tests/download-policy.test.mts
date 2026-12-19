@@ -234,13 +234,16 @@ shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Pro
 
 type MsuWhere = {
   source?: string;
-  serverInstance?: string;
+  serverInstance?: string | { in: string[] };
   active?: boolean;
   OR?: Array<{ sourceUserId?: string; userId?: string }>;
 };
 function msuMatches(r: MsuRow, where: MsuWhere): boolean {
   return (where.source === undefined || r.source === where.source)
-    && (where.serverInstance === undefined || r.serverInstance === where.serverInstance)
+    && (where.serverInstance === undefined
+      || (typeof where.serverInstance === "string"
+        ? r.serverInstance === where.serverInstance
+        : where.serverInstance.in.includes(r.serverInstance)))
     && (where.active === undefined || r.active === where.active)
     && (where.OR === undefined || where.OR.some((c) =>
       (c.sourceUserId !== undefined && r.sourceUserId === c.sourceUserId)
@@ -770,6 +773,48 @@ test("offboarding: a STALE server (rows stored, fetch failed) does not hold it b
 
   await syncDownloadPolicies();
   assert.equal(sessionsOf("u-gone"), 0);
+});
+
+test("offboarding: a named server removed and re-added under the same slug, whose user fetch then fails, holds its identities pending until it answers", async () => {
+  resetOffboarding();
+  settings.set("jellyfinRemoteUrl", REMOTE_URL);
+  settings.set("jellyfinRemoteApiKey", "key-remote");
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  seedRow("row-keep", "j-keep");
+  // What the removal left (markRemovedJellyfinUsersInTx): every row on the slug
+  // inactive and pending, though the server never said anyone left. j-left is
+  // also gone from the default server; u-mixed's id lives only on remote.
+  seedRow("row-r1", "j-back", { serverInstance: "remote", userId: "u-back", active: false, offboardPending: true });
+  seedRow("row-r2", "j-left", { serverInstance: "remote", userId: "u-left", active: false, offboardPending: true });
+  seedUser({ id: "u-back", jellyfinUserId: "j-back" });
+  seedUser({ id: "u-left", jellyfinUserId: "j-left" });
+  // An identity pending on the ANSWERING server, with no row on remote, is
+  // still decided: one silent server doesn't stall everyone.
+  seedRow("row-gone", "j-gone", { userId: "u-gone" });
+  seedUser({ id: "u-gone", jellyfinUserId: "j-gone" });
+  let remoteUp = false;
+  respond = (url) => {
+    if (url === `${DEFAULT_URL}/Users`) return okJson([user("j-keep")]);
+    if (url === `${REMOTE_URL}/Users`) {
+      return remoteUp ? okJson([user("j-back")]) : new Response("down", { status: 503 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  await syncDownloadPolicies();
+  assert.equal(sessionsOf("u-back"), 2, "a re-added server that didn't answer never signs its members out");
+  assert.equal(sessionsOf("u-left"), 2);
+  assert.equal(msuStore.get("row-r1")!.offboardPending, true, "held, not decided");
+  assert.equal(msuStore.get("row-r2")!.offboardPending, true);
+  assert.equal(sessionsOf("u-gone"), 0, "an identity with no row on the silent server is still decided");
+
+  // The re-added server answers: j-back is on it again, j-left is not.
+  remoteUp = true;
+  await syncDownloadPolicies();
+  assert.equal(msuStore.get("row-r1")!.active, true);
+  assert.equal(sessionsOf("u-back"), 2, "still a member once the server answered");
+  assert.equal(sessionsOf("u-left"), 0, "gone from every server that answered");
+  assert.equal(msuStore.get("row-r2")!.offboardPending, false);
 });
 
 test("offboarding: a failed revoke is reported and retried on the next run", async () => {

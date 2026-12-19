@@ -45,6 +45,8 @@
   "trash.applyLog.ok_other": "{count} réussis",
   "trash.applyLog.failed_one": "{count} en échec",
   "trash.applyLog.failed_other": "{count} en échec",
+  "trash.applyLog.warnings_one": "{count} avec avertissements",
+  "trash.applyLog.warnings_other": "{count} avec avertissements",
   "trash.nav.overview": "Vue d'ensemble",
   "trash.nav.namingSizes": "Nommage et tailles",
   "trash.nav.settings": "Paramètres",

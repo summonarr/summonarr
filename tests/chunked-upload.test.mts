@@ -13,7 +13,7 @@
 // only touches a mkdtemp directory, which every test cleans up.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { promises as fs } from "node:fs";
+import { promises as fs, readFileSync } from "node:fs";
 import {
   startSession,
   appendChunk,
@@ -905,6 +905,33 @@ test("a 401 poll after the restore started reads as signed out by the restore, n
   const outcome = await uploadInChunks({ file: new File(["x"], "d"), endpoint: "/api/x", pollSleep: noWait });
   assert.deepEqual(outcome, { kind: "error", status: 401, code: "signedOut" });
   assert.equal(calls.filter((c) => c.method === "DELETE").length, 0);
+});
+
+test("the admin restore's answer is read from the capability poll, so the restore's sign-out no longer loses it", async () => {
+  // The session-gated upload endpoint answers 401 once the restore commits
+  // (every session deleted); the capability route answers the stored result.
+  const answer = { ok: true, complete: true, summary: { total: 3, executed: 3, skipped: 0, errors: 0 }, warning: "Re-enter secrets." };
+  const { calls } = scriptRestoreJob(
+    () => jsonResponse(202, { job: JOB }),
+    () => jsonResponse(401, { error: "Unauthorized" }),
+  );
+  const gated = fetchImpl!;
+  fetchImpl = (input, init) =>
+    String(input).startsWith("/api/backup/restore-job?") ? Promise.resolve(jsonResponse(200, answer) as unknown as Response) : gated(input, init);
+  const outcome = await uploadInChunks({
+    file: new File(["x"], "d"),
+    endpoint: "/api/admin/backup/db-import-chunk",
+    jobEndpoint: "/api/backup/restore-job",
+    pollSleep: noWait,
+  });
+  assert.deepEqual(outcome, { kind: "complete", ok: true, data: answer });
+  const uploadId = calls.find((c) => c.method === "POST")!.headers["X-Upload-Id"];
+  assert.ok(uploadId);
+});
+
+test("the backup page polls the admin restore through the capability route", () => {
+  const src = readFileSync(new URL("../src/components/admin/backup-ui.tsx", import.meta.url), "utf8");
+  assert.match(src, /jobEndpoint:\s*withBasePath\("\/api\/backup\/restore-job"\)/);
 });
 
 test("polls that time out while the restore holds the database are waited out, far past the usual failure limit", async () => {

@@ -250,13 +250,33 @@ shadowPrismaModel(prisma, "account", {
     const t = plexTokens.get(args.where.userId);
     return args.where.provider === "plex" && t ? { id: `acct-${args.where.userId}`, access_token: t } : null;
   },
-  deleteMany: async (args: { where: { userId: string; provider: string } }) => {
+  // The 401 branch's locked re-read: the decrypted token(s) the user holds now.
+  findMany: async (args: { where: { userId: string; provider: string } }) => {
+    const t = plexTokens.get(args.where.userId);
+    return args.where.provider === "plex" && t ? [{ id: `acct-${args.where.userId}`, access_token: t }] : [];
+  },
+  deleteMany: async (args: { where: { userId: string; provider: string; id?: { in: string[] } } }) => {
     rec("account.deleteMany", args.where);
+    if (args.where.id && !args.where.id.in.includes(`acct-${args.where.userId}`)) return { count: 0 };
     plexTokens.delete(args.where.userId);
     return { count: 1 };
   },
   upsert: async (args: unknown) => { rec("account.upsert", args); return {}; },
 });
+// Raw statements inside a transaction: the capture's locked opt-in re-read
+// (answered from the user map, after `beforeOptInLock` runs) and the 401
+// branch's row lock.
+let beforeOptInLock: (() => void) | null = null;
+const txQueryRaw = async (strings: TemplateStringsArray, ...values: unknown[]) => {
+  const sql = strings.join("?");
+  rec("tx.$queryRaw", sql);
+  if (sql.includes('FROM "User"')) {
+    beforeOptInLock?.();
+    const u = users.get(values[0] as string);
+    return u ? [{ optedIn: u.plexWatchlistAutoRequest }] : [];
+  }
+  return [];
+};
 
 // ── Trakt connections ───────────────────────────────────────────────────────
 type TraktConn = { watchlistAutoRequest: boolean; historySeeds: boolean; historyActivityAt: Date | null; historyImportedAt: Date | null };
@@ -330,7 +350,11 @@ const mediaRequestModel = {
 shadowPrismaModel(prisma, "mediaRequest", mediaRequestModel);
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (Array.isArray(arg)) return Promise.all(arg);
-  return (arg as (tx: unknown) => Promise<unknown>)({ mediaRequest: mediaRequestModel });
+  return (arg as (tx: unknown) => Promise<unknown>)({
+    mediaRequest: mediaRequestModel,
+    account: (prisma as unknown as { account: unknown }).account,
+    $queryRaw: txQueryRaw,
+  });
 });
 shadowPrismaModel(prisma, "tmdbMediaCore", {
   findUnique: async (args: { where: Record<string, unknown> }) => ({ title: `Title ${JSON.stringify(args.where)}`, posterPath: null, releaseYear: "2000" }),
@@ -728,8 +752,27 @@ test("cron: a revoked token (401) is deleted, not counted as a run error, and th
   assert.equal(r.tokensRevoked, 1);
   assert.equal(r.errors, 0);
   assert.equal(r.requested, 1);
-  assert.deepEqual(opsOf("account.deleteMany").map((o) => o.args), [{ userId: revoked.id, provider: "plex" }]);
+  assert.deepEqual(opsOf("account.deleteMany").map((o) => o.args), [{ id: { in: [`acct-${revoked.id}`] }, userId: revoked.id, provider: "plex" }]);
   assert.equal(plexTokens.has(revoked.id), false);
+});
+
+test("cron: a 401 removes only the token plex.tv refused — a fresh one stored by a sign-in during the run is kept", async () => {
+  settings.set(FLAG, "true");
+  const u = addUser();
+  plexTokens.set(u.id, "tok-old");
+  respond = plexWatchlistResponder({}, new Set(), new Set(["tok-old"]));
+  // The user signs in with Plex while their list is being read: the capture
+  // rewrites the same Account row with a new token before the 401 is handled.
+  const realFetch = respond;
+  respond = async (...a: Parameters<typeof realFetch>) => {
+    const res = await realFetch(...a);
+    plexTokens.set(u.id, "tok-new");
+    return res;
+  };
+  const r = await inScope(() => plexWatchlist.syncPlexWatchlists());
+  assert.equal(r.tokensRevoked, 1);
+  assert.equal(opsOf("account.deleteMany").length, 0, "the stored token is no longer the refused one");
+  assert.equal(plexTokens.get(u.id), "tok-new");
 });
 
 test("cron: users without an AUTO_REQUEST bit are skipped; ADMIN passes via the superbit; per-type bits filter titles", async () => {
@@ -1343,6 +1386,26 @@ test("rememberPlexWatchlistToken never stores a token for a user without the per
   await plexWatchlist.rememberPlexWatchlistToken(noPerm.id, "tok-a");
   await plexWatchlist.rememberPlexWatchlistToken(optedOut.id, "tok-b");
   assert.equal(opsOf("account.upsert").length, before, "a full-account Plex credential is kept only when the cron would use it");
+});
+
+test("rememberPlexWatchlistToken stores nothing when the user opts out between its checks and its write", async () => {
+  settings.set(FLAG, "true");
+  invalidateFeatureFlagCache();
+  const u = addUser({ plexUserId: "803" });
+  const before = opsOf("account.upsert").length;
+  // The opt-out (PATCH /api/profile/auto-request) commits after the first read
+  // passed: the locked re-read inside the write's transaction must see it.
+  beforeOptInLock = () => { u.plexWatchlistAutoRequest = false; };
+  try {
+    await plexWatchlist.rememberPlexWatchlistToken(u.id, "tok-c");
+  } finally {
+    beforeOptInLock = null;
+  }
+  assert.equal(opsOf("account.upsert").length, before, "no credential is stored for a user who has opted out");
+  // Control: still opted in ⇒ stored.
+  u.plexWatchlistAutoRequest = true;
+  await plexWatchlist.rememberPlexWatchlistToken(u.id, "tok-c");
+  assert.equal(opsOf("account.upsert").length, before + 1);
 });
 
 // ═══ language of the user-facing text ═════════════════════════════════════════

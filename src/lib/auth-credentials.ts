@@ -64,11 +64,20 @@ const IP_WINDOW_MS = 5 * 60 * 1000;
 // reserving (and never refunding) an account slot for it would charge the
 // account bucket for an attempt it never judged.
 //
-// Returns the reserved account hit (refunded on success), or null when either
-// bucket refused — audited as rate_limited.
+// The per-IP gate runs FIRST, before any DB read (the disableLocalLogin
+// Setting included): an anonymous flood is refused from memory, exactly as
+// /api/auth/register and QuickConnect refuse theirs. Audited as rate_limited.
+function admitCredentialIp(ctx: SignInRequestContext, emailHash: string): boolean {
+  if (checkRateLimit(`login-ip:${ipBucketKey(ctx.ip)}`, IP_LIMIT, IP_WINDOW_MS)) return true;
+  auditLoginFailure(ctx, "credentials", "rate_limited", { emailHash });
+  return false;
+}
+
+// Returns the reserved account hit (refunded on success), or null when the
+// account bucket refused — audited as rate_limited. Only reached once the IP
+// gate admitted the attempt.
 function reserveCredentialAttempt(ctx: SignInRequestContext, accountKey: string, emailHash: string): number | null {
-  const ipAllowed = checkRateLimit(`login-ip:${ipBucketKey(ctx.ip)}`, IP_LIMIT, IP_WINDOW_MS);
-  const accountHitAt = ipAllowed ? reserveRateLimit(accountKey, ACCOUNT_LIMIT, ACCOUNT_WINDOW_MS) : null;
+  const accountHitAt = reserveRateLimit(accountKey, ACCOUNT_LIMIT, ACCOUNT_WINDOW_MS);
   if (accountHitAt === null) {
     auditLoginFailure(ctx, "credentials", "rate_limited", { emailHash });
     return null;
@@ -150,12 +159,14 @@ export async function authorizeWithCredentials(
   if (typeof rawEmail !== "string" || typeof password !== "string" || !rawEmail || !password) return null;
   if (password.length > MAX_PASSWORD_LENGTH) return null;
 
-  const disableRow = await prisma.setting.findUnique({ where: { key: "disableLocalLogin" } });
-  if (disableRow?.value === "true") return null;
-
   const ctx = signInRequestContext(req);
   const email = normalizeEmail(rawEmail);
   const emailHash = hashAuditEmail(email);
+  if (!admitCredentialIp(ctx, emailHash)) return null;
+
+  const disableRow = await prisma.setting.findUnique({ where: { key: "disableLocalLogin" } });
+  if (disableRow?.value === "true") return null;
+
   const accountKey = `login-email:${emailHash}`;
   const accountHitAt = reserveCredentialAttempt(ctx, accountKey, emailHash);
   if (accountHitAt === null) return null;

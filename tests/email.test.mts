@@ -114,6 +114,8 @@ const {
   sendTestEmail,
   sendNotificationEmailVerification,
   notifyUserSecurityEventEmail,
+  EMAIL_SEND_CONCURRENCY,
+  emailSendGateStats,
 } = await import("../src/lib/email.ts");
 
 // ── prisma stubs ────────────────────────────────────────────────────────────
@@ -784,4 +786,44 @@ test("smtp backend: a per-user fan-out sharing one batch reads the config and re
   } finally {
     (net as unknown as { connect: unknown }).connect = guard;
   }
+});
+
+// ── process-wide send concurrency (guardrail 27a) ───────────────────────────
+
+test("every send of the process shares ONE concurrency cap, however many callers fan out at once", async () => {
+  configureResend();
+  userRows = [1, 2, 3, 4, 5].map((n) => adminUser(`admin${n}@example.com`));
+  const realFetch = globalThis.fetch;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return await realFetch(input, init);
+    } finally {
+      inFlight--;
+    }
+  }) as typeof fetch;
+  try {
+    // Three admin fan-outs (each bounded per call) plus three single-user sends,
+    // all at once — the outbox drain's shape.
+    await Promise.all([
+      notifyAdminsNewRequest({ title: "A", mediaType: "MOVIE", requestedBy: "P", note: null }),
+      notifyAdminsNewRequest({ title: "B", mediaType: "MOVIE", requestedBy: "P", note: null }),
+      notifyAdminsNewRequest({ title: "C", mediaType: "MOVIE", requestedBy: "P", note: null }),
+      notifyUserRequestAvailableEmail({ toEmail: "u1@example.com", title: "D", mediaType: "MOVIE" }),
+      notifyUserRequestAvailableEmail({ toEmail: "u2@example.com", title: "E", mediaType: "MOVIE" }),
+      notifyUserRequestAvailableEmail({ toEmail: "u3@example.com", title: "F", mediaType: "MOVIE" }),
+    ]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.equal(fetchCalls.length, 18, "every send still goes out");
+  assert.ok(maxInFlight <= EMAIL_SEND_CONCURRENCY, `at most ${EMAIL_SEND_CONCURRENCY} sends at once, saw ${maxInFlight}`);
+  assert.equal(maxInFlight, EMAIL_SEND_CONCURRENCY, "the cap is used, not serialized below it");
+  const gate = emailSendGateStats();
+  assert.deepEqual([gate.active, gate.queued], [0, 0], "every slot is handed back");
+  assert.deepEqual(errors, []);
 });

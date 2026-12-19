@@ -241,9 +241,10 @@ async function chunkAnswerOutcome(
   return null;
 }
 
-// The restore job's answer as the upload's outcome. Status 0 is no answer;
-// a 401 means the restore committed and signed everyone out — nothing else on
-// the admin route ends the session of the admin who started it while it runs.
+// The restore job's answer as the upload's outcome. Status 0 is no answer. The
+// admin uploader polls a capability route (jobEndpoint) that needs no session,
+// so a committed restore's sign-out no longer hides its answer; a 401 can only
+// come from a session-gated poll, and still reads as "restored, sign in again".
 function restoreAnswerOutcome(status: number, data: unknown): ChunkedUploadOutcome {
   const body = typeof data === "object" && data !== null && !Array.isArray(data) ? (data as Record<string, unknown>) : {};
   if (status === 0) return { kind: "error", status: null, code: "lostTrack" };
@@ -254,14 +255,14 @@ function restoreAnswerOutcome(status: number, data: unknown): ChunkedUploadOutco
 }
 
 async function awaitRestoreJob(opts: {
-  endpoint: string;
+  pollEndpoint: string;
   uploadId: string;
   jobId: string;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<ChunkedUploadOutcome | "aborted"> {
-  const { endpoint, uploadId, jobId, signal } = opts;
-  const sep = endpoint.includes("?") ? "&" : "?";
+  const { pollEndpoint, uploadId, jobId, signal } = opts;
+  const sep = pollEndpoint.includes("?") ? "&" : "?";
   // The upload id is the job's owner: the status read is bound to it, sent as a
   // header so it stays out of URLs and access logs.
   // A 502/503/504 is never the restore's own answer (every one carries
@@ -273,7 +274,7 @@ async function awaitRestoreJob(opts: {
     if (isGatewayStatus(res.status)) throw new Error(`restore poll answered ${res.status}`);
     return res;
   };
-  const answer = await pollJob(fetchWithUpload, `${endpoint}${sep}job=${encodeURIComponent(jobId)}`, {
+  const answer = await pollJob(fetchWithUpload, `${pollEndpoint}${sep}job=${encodeURIComponent(jobId)}`, {
     intervalMs: RESTORE_POLL_INTERVAL_MS,
     maxPolls: RESTORE_MAX_POLLS,
     failLimit: RESTORE_MAX_POLLS,
@@ -295,6 +296,11 @@ export async function uploadInChunks(opts: {
   signal?: AbortSignal;
   // Headers added to every chunk's request.
   extraHeaders?: Record<string, string>;
+  // Where the background restore's answer is polled (GET ?job=, X-Upload-Id),
+  // when not the upload endpoint itself. The admin restore polls
+  // /api/backup/restore-job: the restore signs every session out, so a
+  // session-gated poll would never read the summary it waits for.
+  jobEndpoint?: string;
   // Tuning seams (tests): the waits before each retry, and the per-chunk timeout.
   retryDelaysMs?: readonly number[];
   chunkTimeoutMs?: number;
@@ -308,6 +314,7 @@ export async function uploadInChunks(opts: {
     onProgress,
     signal,
     extraHeaders,
+    jobEndpoint,
     retryDelaysMs = RETRY_DELAYS_MS,
     chunkTimeoutMs = CHUNK_TIMEOUT_MS,
   } = opts;
@@ -345,7 +352,7 @@ export async function uploadInChunks(opts: {
         // DELETE leaves it alone), and nothing here cancels on a failed poll.
         const jobId = jobIdOf(await jsonObject(sent.res));
         if (!jobId) return { kind: "error", status: 202, code: "nonJson" };
-        const done = await awaitRestoreJob({ endpoint, uploadId, jobId, signal, sleep: opts.pollSleep });
+        const done = await awaitRestoreJob({ pollEndpoint: jobEndpoint ?? endpoint, uploadId, jobId, signal, sleep: opts.pollSleep });
         return done === "aborted" ? { kind: "error", status: null, code: "cancelled" } : done;
       }
       if (sent.kind === "answer") {

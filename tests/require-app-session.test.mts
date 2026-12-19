@@ -80,15 +80,19 @@ type DbUser = {
 };
 const usersById = new Map<string, DbUser>();
 const sessionRows = new Set<string>();
+// Models a DB hiccup on the session check's AuthSession read.
+let sessionReadFails = false;
 
 shadowPrismaModel(prisma, "authSession", {
   // createdAt is the row's birth; nothing time-based keys off it any more (the
   // former ADMIN 7-day ceiling did — guardrail 6c removed it), but keep it a
   // real Date so the row shape stays faithful to production.
-  findUnique: async (args: { where: { sessionId: string } }) =>
-    sessionRows.has(args.where.sessionId)
+  findUnique: async (args: { where: { sessionId: string } }) => {
+    if (sessionReadFails) throw new Error("db unreachable");
+    return sessionRows.has(args.where.sessionId)
       ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId, createdAt: new Date() }
-      : null,
+      : null;
+  },
   // A privilege change ROTATES the sessionId in place. Modelled for real rather
   // than no-opped: the rotation runs in a transaction whose failure makes the
   // whole verify return null, so a no-op stub turns every role-change test into
@@ -222,6 +226,7 @@ beforeEach(() => {
   sessionRows.clear();
   settings.clear();
   settingReadFails = false;
+  sessionReadFails = false;
 });
 
 // ── the happy path ───────────────────────────────────────────────────────────
@@ -241,6 +246,23 @@ test("the returned session carries what a page needs for personalization, so cal
   assert.equal(res.session.user.id, userId);
   assert.equal(res.session.user.role, "ADMIN");
   assert.equal(res.session.user.permissions, Permission.ADMIN);
+});
+
+// ── a failed check is not a missing session ─────────────────────────────────
+
+test("a session check that FAILS (the DB read throws) propagates the error — never a /login redirect", async () => {
+  const { token } = await mint();
+  sessionReadFails = true;
+  try {
+    const res = await outcome(token);
+    assert.equal(res.kind, "threw", "a DB hiccup must reach the error boundary, not sign the user out");
+    assert.match(String((res as { error: unknown }).error), /db unreachable/);
+  } finally {
+    sessionReadFails = false;
+  }
+  // A genuinely missing session still redirects.
+  const missing = await outcome(undefined);
+  assert.equal(missing.kind === "redirect" && missing.to, "/login");
 });
 
 // ── it redirects, and it THROWS to do it ─────────────────────────────────────

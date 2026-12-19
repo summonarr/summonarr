@@ -7,8 +7,10 @@ import { librarySyncLabel, type LibrarySyncOutcome, type LibrarySyncServer } fro
 export function librarySyncText(server: LibrarySyncServer, outcome: LibrarySyncOutcome, t: Translator, locale: string): string {
   const label = librarySyncLabel(server);
   switch (outcome.kind) {
-    case "synced":
-      return `${label} ${t("adminManage.library.btn.items", { count: outcome.count, formatted: outcome.count.toLocaleString(locale) })}`;
+    case "synced": {
+      const line = `${label} ${t("adminManage.library.btn.items", { count: outcome.count, formatted: outcome.count.toLocaleString(locale) })}`;
+      return outcome.episodeCacheCutShort ? `${line} ${t("adminManage.library.btn.episodeCacheCutShort")}` : line;
+    }
     case "running":
       return `${label} ${t("adminManage.library.btn.alreadyRunning")}`;
     case "noAnswer":

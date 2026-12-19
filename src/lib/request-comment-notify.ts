@@ -8,7 +8,7 @@ import { notifyUserRequestComment, notifyAdminsRequestComment } from "./discord-
 import { notifyUserRequestCommentPush, notifyAdminsRequestCommentPush } from "./push";
 import { notifyUserRequestCommentEmail, notifyAdminsRequestCommentEmail } from "./email";
 import { translatorForUser } from "./i18n/server-locale";
-import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, settleOutbox } from "./outbox";
+import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, holdOutboxLock, settleOutbox } from "./outbox";
 
 export interface AnnounceOptions {
   /**
@@ -82,6 +82,10 @@ function logFailure(channel: string) {
 // returned the outbox row is deleted. A failed recipient read settles nothing,
 // so the drain announces it again; a disabled recipient is settled (dropped).
 export async function announceRequestComment(a: RequestCommentAnnouncement, opts: AnnounceOptions = {}): Promise<void> {
+  // The row stays owned while the channels send, however long they take (a
+  // Discord DM backlog can outlast the 30-minute lock): without the renewal the
+  // drain would take the lapsed row and announce the whole thing a second time.
+  const release = a.commentId ? holdOutboxLock(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [a.commentId]) : () => {};
   const sends: Array<Promise<unknown>> = [];
   let owed = false;
   try {
@@ -90,13 +94,17 @@ export async function announceRequestComment(a: RequestCommentAnnouncement, opts
     owed = true;
     console.error("[request-comments] announce failed:", err instanceof Error ? err.message : err);
   }
-  if (opts.awaitChannels) await Promise.allSettled(sends);
-  if (a.commentId && !owed) {
-    const id = a.commentId;
-    const settle = () => settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]);
-    if (opts.awaitChannels) await settle();
-    else void Promise.allSettled(sends).then(settle);
-  }
+  const id = a.commentId;
+  const finish = async () => {
+    try {
+      await Promise.allSettled(sends);
+    } finally {
+      release();
+    }
+    if (id && !owed) await settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]);
+  };
+  if (opts.awaitChannels) await finish();
+  else void finish();
 }
 
 // Starts every channel (pushed onto `sends`, each already swallowing its own

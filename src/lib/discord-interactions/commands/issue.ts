@@ -46,7 +46,7 @@ function parseIssueOptions(options: unknown): IssueOptions | "invalid" | "season
 }
 
 export async function handleIssueCommand(ctx: CommandContext): Promise<void> {
-  const { t, appId, token, interactionId, discordUserId, data } = ctx;
+  const { t, locale, appId, token, interactionId, discordUserId, data } = ctx;
   if (!(await isFeatureEnabled("feature.page.issues"))) {
     await editOriginal(appId, token, { content: t("notify.bot.issue.disabled") });
     return;
@@ -102,6 +102,6 @@ export async function handleIssueCommand(ctx: CommandContext): Promise<void> {
   await editOriginal(
     appId,
     token,
-    buildResultsPayload(t, query, inLibrary, interactionId, discordUserId, { prefix: "issuepick", labelKey: "notify.bot.issue.select" }),
+    await buildResultsPayload(t, locale, query, inLibrary, interactionId, discordUserId, { prefix: "issuepick", labelKey: "notify.bot.issue.select" }),
   );
 }

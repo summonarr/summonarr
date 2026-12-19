@@ -81,6 +81,8 @@ const settings = new Map<string, string>();
 type UpsertArgs = { where: { key: string }; update: { value: string }; create: { key: string; value: string } };
 const upsertCalls: UpsertArgs[] = [];
 const deleteManyCalls: Array<{ where: { key: string } }> = [];
+const upstreamStatusDeletes: string[] = [];
+const upstreamEvidenceDeletes: Array<{ source: string; serverInstance: string }> = [];
 const auditAttempts: Array<Record<string, unknown>> = [];
 const auditRows: Array<Record<string, unknown>> = [];
 let auditThrows = false;
@@ -122,9 +124,18 @@ function makeTx() {
         return { key: args.where.key, value: args.create.value };
       },
       deleteMany: async (args: { where: { key: string } }) => {
-        deleteManyCalls.push(args);
+        // A coverage reset drops the slug's upstream watch status; recorded on
+        // its own so the stamp-row assertions below count only those.
+        if (args.where.key.startsWith("upstreamWatch:status:")) upstreamStatusDeletes.push(args.where.key);
+        else deleteManyCalls.push(args);
         settings.delete(args.where.key);
         return { count: 1 };
+      },
+    },
+    upstreamWatchEvidence: {
+      deleteMany: async (args: { where: { source: string; serverInstance: string } }) => {
+        upstreamEvidenceDeletes.push(args.where);
+        return { count: 0 };
       },
     },
     // lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`.
@@ -247,6 +258,8 @@ beforeEach(() => {
   auditThrows = false;
   upsertCalls.length = 0;
   deleteManyCalls.length = 0;
+  upstreamStatusDeletes.length = 0;
+  upstreamEvidenceDeletes.length = 0;
   auditAttempts.length = 0;
   auditRows.length = 0;
   fetchCalls.length = 0;
@@ -2004,6 +2017,38 @@ test("PATCH: moving the default Plex URL to ANOTHER machine (or an unread one) r
   }
 });
 
+test("PATCH: the default Plex URL moved A→B→A before the next sync resets coverage on both moves — the old address is read live, the stale stamp is only the fallback", async () => {
+  const KEY = "playHistoryTrackedSince:plex:";
+  const admin = await mintSession("ADMIN");
+  settings.delete("plexAdminToken");
+  settings.set("plexServerUrl", "http://192.168.1.10:32400");
+  // Stamped by the last sync, at A; nothing syncs between the moves.
+  settings.set("plexMachineId", "machine-x");
+  try {
+    await withPublicDns(async () => {
+      respond = plexRespond({ "192.168.1.10": "machine-x", "192.168.1.20": "machine-y" }, []);
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.20:32400" }, admin.header)).status, 200);
+      assert.ok(settings.has(KEY), "A→B: another machine");
+      assert.deepEqual(upstreamEvidenceDeletes, [{ source: "plex", serverInstance: "" }], "the old machine's upstream evidence goes with its coverage");
+      assert.deepEqual(upstreamStatusDeletes, ["upstreamWatch:status:plex:"]);
+      settings.delete(KEY);
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.10:32400" }, admin.header)).status, 200);
+      assert.ok(settings.has(KEY), "B→A: the slug left machine-y");
+      assert.equal(settings.get("plexMachineId"), "machine-x", "the save never writes the stamp (35b)");
+
+      // An unreadable old address falls back to the stamp.
+      settings.delete(KEY);
+      respond = plexRespond({ "192.168.1.30": "machine-x" }, []);
+      assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.30:32400" }, admin.header)).status, 200);
+      assert.equal(settings.has(KEY), false, "the stamped id decides when the old address can't be read");
+    });
+  } finally {
+    restorePlexFetch();
+    settings.delete("plexMachineId");
+    settings.delete(KEY);
+  }
+});
+
 test("PATCH: plex.tv unreadable while checking a new Plex address is a 502, nothing written", async () => {
   const admin = await mintSession("ADMIN");
   settings.set("plexAdminToken", "owner-plex-token");
@@ -2097,11 +2142,14 @@ test("PATCH: moving the default Jellyfin URL to ANOTHER server (or an unread one
   settings.set("jellyfinApiKey", "working-key");
   settings.set("jellyfinServerId", OLD_JELLYFIN_SERVER_ID);
 
+  settings.set("upstreamWatch:status:jellyfin:", JSON.stringify({ health: "ok" }));
   // The same server at another address: its plays are still its own.
   reportCache.value = { cached: true };
   assert.equal((await patchDefaultJellyfinUrl("http://10.0.0.19:8096", { "10.0.0.19": OLD_JELLYFIN_SERVER_ID })).status, 200);
   assert.equal(settings.has(KEY), false);
   assert.deepEqual(reportCache.value, { cached: true }, "nothing the report reads changed");
+  assert.ok(settings.has("upstreamWatch:status:jellyfin:"), "the same server keeps its upstream snapshot");
+  assert.deepEqual(upstreamEvidenceDeletes, []);
 
   // Another server.
   const before = Date.now();
@@ -2109,6 +2157,11 @@ test("PATCH: moving the default Jellyfin URL to ANOTHER server (or an unread one
   const stamp = settings.get(KEY);
   assert.ok(stamp && Date.parse(stamp) >= before, "plays recorded so far were the old server's");
   assert.ok(upsertFor(KEY).length === 1, "stamped inside the save's transaction");
+  // The old server's upstream watch records go with its coverage: a status
+  // left "ok" would lift the upstreamUnchecked hold on evidence the new server
+  // never produced (guardrail 14d).
+  assert.equal(settings.has("upstreamWatch:status:jellyfin:"), false, "the old server's upstream status is dropped");
+  assert.deepEqual(upstreamEvidenceDeletes, [{ source: "jellyfin", serverInstance: "" }], "and its evidence rows");
   assert.equal(reportCache.value, null, "the cached report is dropped");
 
   // A new address whose server can't be read may be another server.

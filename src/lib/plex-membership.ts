@@ -29,9 +29,10 @@ import { processSingleton } from "@/lib/process-singleton";
 // shrinks to its admin alone: two refreshes in a row in which the server
 // identifies itself and plex.tv answers with nobody shared on it (the admin
 // unshared the last friend). One such answer is served stale. A COLD instance
-// given that same confirmed answer (a server shared with nobody) caches its
-// owner-only set at once rather than staying indeterminate — otherwise one
-// private server would poison the union below forever.
+// given that same confirmed answer twice in a row, a backoff apart (a server
+// shared with nobody), caches its owner-only set rather than staying
+// indeterminate — otherwise one private server would poison the union below
+// forever. Its first such answer only leaves it indeterminate for one window.
 //
 // THE partial-failure rule: a configured instance that is INDETERMINATE — cold
 // (no prior good set) with its fetch failing, or empty without the server
@@ -73,7 +74,7 @@ const CONFIRM_WINDOW_MS = 60 * 1000;
 type CacheEntry = { ids: Set<string>; emails: Set<string>; fetchedAt: number };
 
 // "ok" — a scoped set was cached (on a cold slug, possibly the owner-only set
-// of a server shared with nobody). "unconfigured" — no url/token for the slug;
+// of a server shared with nobody, after its second confirmed-empty answer). "unconfigured" — no url/token for the slug;
 // contributes nothing, never poisons. "indeterminate" — configured but the
 // fetch failed or came back empty without confirmation; a COLD slug in this
 // state poisons the whole call.
@@ -94,9 +95,10 @@ type SlugState = {
   // generation (with the old admin token) settles without touching the cache.
   generation: number;
   // Consecutive CONFIRMED-empty answers (the server identified, plex.tv
-  // answered, nobody shared) while a prior set is cached. One is served stale
-  // (a truncated list must not log everyone out); the second replaces the
-  // cache, so removing the last friend does take effect.
+  // answered, nobody shared). One is served stale, or on a cold slug leaves it
+  // indeterminate (a truncated list must not log everyone out); the second
+  // replaces or first sets the cache, so removing the last friend does take
+  // effect and a server shared with nobody does get its owner-only set.
   emptyStreak: number;
   // When the plex.tv read that produced `cache` STARTED (0: none, or read with
   // a replaced token). A set says nothing about a share made after this.
@@ -169,15 +171,18 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
       return { outcome: "indeterminate" };
     }
     const ownerOnly: CacheEntry = { ids: await adminIds(), emails: adminEmails(), fetchedAt: Date.now() };
-    // With a prior set cached, one such answer is served stale and the second
-    // replaces it (applyFetchResult): a truncated list must not log everyone out.
-    if (hasPriorSet) return { outcome: "indeterminate", confirmedEmpty: ownerOnly };
-    // Cold: an owner-only server (shared with nobody) is trusted at once. Left
-    // indeterminate it would never get a set, and its poison would switch the
-    // un-share sign-out off for EVERY Plex server, for good. Only when the
-    // owner can be named — an owner-only set that admits nobody is no answer.
-    if (ownerOnly.ids.size === 0 && ownerOnly.emails.size === 0) return { outcome: "indeterminate" };
-    return { outcome: "ok", entry: ownerOnly };
+    // Cold: an owner-only set that admits nobody is no answer at all.
+    if (!hasPriorSet && ownerOnly.ids.size === 0 && ownerOnly.emails.size === 0) {
+      return { outcome: "indeterminate" };
+    }
+    // Warm or cold, one such answer is only PENDING: the second in a row, a
+    // retry backoff later, replaces (or, cold, first sets) the cache
+    // (applyFetchResult). A truncated list must not log everyone out, and a
+    // restart must not turn one bad answer into a confirmed set that revokes.
+    // A cold owner-only server (shared with nobody) still gets its set on that
+    // second answer — left indeterminate for good, its poison would switch the
+    // un-share sign-out off for EVERY Plex server.
+    return { outcome: "indeterminate", confirmedEmpty: ownerOnly };
   }
   for (const email of adminEmails()) members.emails.add(email);
   for (const id of await adminIds()) members.ids.add(id);
@@ -189,7 +194,7 @@ function applyFetchResult(state: SlugState, res: FetchResult): AttemptOutcome {
   if (res.entry) {
     state.cache = res.entry;
     state.emptyStreak = 0;
-  } else if (res.confirmedEmpty && state.cache) {
+  } else if (res.confirmedEmpty) {
     state.emptyStreak += 1;
     if (state.emptyStreak >= 2) {
       state.cache = res.confirmedEmpty;

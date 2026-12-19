@@ -264,6 +264,24 @@ test("a failing translation fetch leaves the items in English and never throws",
   assert.equal(out.length, 1);
 });
 
+test("an answer missing its translations is a failure: English is served and nothing is cached", async () => {
+  // A 200 whose appended (or own) translations section is absent is a degraded
+  // answer. Read as "nothing translated", it was cached as {} for 30 days.
+  respond = (url) => {
+    if (url.pathname === "/3/movie/12") return json({ images: { posters: [] } });
+    if (url.pathname === "/3/collection/71/translations") return json({ id: 71 });
+    if (url.pathname === "/3/person/81/translations") return json({ id: 81 });
+    throw new Error(`unexpected ${url.pathname}`);
+  };
+  const out = await localizeMedia([movie(12)], "fr");
+  assert.equal(out[0].title, "Movie 12");
+  assert.equal(await localizedCollectionName(71, "Thing Collection", "fr"), "Thing Collection");
+  assert.equal(await localizedBiography(81, "fr"), null);
+  // The late answers finish in the background; let them settle first.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cacheRows.size, 0, "a degraded answer is never cached as 'nothing translated'");
+});
+
 test("detail-row genres are renamed by id from the localized list, cached under its own key", async () => {
   seed("movie:30:i18n:v2", {});
   respond = (url) => {
