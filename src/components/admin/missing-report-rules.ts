@@ -49,6 +49,17 @@ export function unmonitoredCount(rows: ReadonlyArray<Filterable>, f: Omit<Filter
 }
 
 /** A missing-movies list in the admin's order; the server sends the default ("recent"). */
+/**
+ * What an empty list on screen says. "filtered": rows exist but the filters
+ * hide them. "unread": nothing listed while some instance could not be read —
+ * that instance was never checked, so the green all-clear would read a failure
+ * as "nothing missing". "clean": every instance answered and none listed a row.
+ */
+export function emptyListState(itemCount: number, errorCount: number): "filtered" | "unread" | "clean" {
+  if (itemCount > 0) return "filtered";
+  return errorCount > 0 ? "unread" : "clean";
+}
+
 export function sortMovies<T extends { title: string; releasedAt: string }>(rows: T[], sort: MovieSort, locale: string): T[] {
   if (sort === "oldest") rows.sort((a, b) => a.releasedAt.localeCompare(b.releasedAt));
   else if (sort === "title") rows.sort((a, b) => a.title.localeCompare(b.title, locale));

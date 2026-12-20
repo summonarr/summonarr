@@ -11,6 +11,7 @@ import {
   RETRY_AFTER_HEADER,
 } from "../shared";
 import type { OpenApiSchema, OpenApiPaths } from "../types";
+import { MAX_SINGLE_RESTORE_BODY_BYTES } from "@/lib/backup-import";
 
 // One AuditLog row — the whole prisma row, as GET /admin/audit-log pages it and
 // the JSON export streams it (JSON.stringify of each row).
@@ -50,7 +51,40 @@ const BACKUP_IMPORT_SUMMARY = {
 const LIBRARY_WARM_RESULT = {
   type: "object",
   required: Object.keys(LIBRARY_PREWARM_COUNTS),
-  properties: LIBRARY_PREWARM_COUNTS,
+  properties: {
+    ...LIBRARY_PREWARM_COUNTS,
+    tmdbUnconfigured: { type: "boolean", description: "Present (true) only when no TMDB credentials are configured: the warm did nothing and every count is 0" },
+  },
+} satisfies OpenApiSchema;
+
+// What the MDBList prewarm answers (prewarmMdblistCache, src/lib/mdblist-prewarm.ts)
+// — POST /admin/mdblist-warm's 200 and, replayed, its background job's.
+const MDBLIST_WARM_RESULT = {
+  type: "object",
+  required: ["total", "fetched", "skipped", "failed", "purged"],
+  properties: {
+    total: { type: "integer" },
+    fetched: { type: "integer" },
+    skipped: { type: "integer" },
+    failed: { type: "integer" },
+    purged: { type: "integer" },
+    quotaExhausted: { type: "boolean", description: "Present when MDBList's limit (or the background reserve) stopped the run" },
+  },
+} satisfies OpenApiSchema;
+
+// What the OMDb prewarm answers (OmdbPrewarmResult, src/lib/omdb-prewarm.ts)
+// — POST /admin/omdb-warm's 200 and, replayed, its background job's.
+const OMDB_WARM_RESULT = {
+  type: "object",
+  required: ["total", "fetched", "notFound", "skipped", "failed"],
+  properties: {
+    total: { type: "integer" },
+    fetched: { type: "integer" },
+    notFound: { type: "integer", description: "Authoritative misses only (negative-cached); a transient failure counts in `failed`" },
+    skipped: { type: "integer" },
+    failed: { type: "integer" },
+    quotaExhausted: { type: "boolean", description: "Present when the OMDb quota lockout cut the run short" },
+  },
 } satisfies OpenApiSchema;
 
 // GET /admin/stats pieces (src/app/api/admin/stats/route.ts and
@@ -264,6 +298,75 @@ export const adminMaintenancePaths: OpenApiPaths = {
       },
     },
   },
+  "/admin/mdblist-warm": {
+    get: {
+      tags: ["Admin – Stats"],
+      summary: "Poll a background MDBList warm (ADMIN)",
+      description: "The answer of a warm started with `async: true`, for the admin who started it.",
+      parameters: [
+        { name: "job", in: "query", required: true, schema: { type: "string", pattern: "^[0-9a-f]{32}$" }, description: "The job id from the POST's 202" },
+      ],
+      responses: {
+        "200": {
+          description: "The finished warm's own answer (any of the POST's statuses and bodies)",
+          content: { "application/json": { schema: MDBLIST_WARM_RESULT } },
+        },
+        "202": jobAnswer("Still running: { job, running: true }", JOB_RUNNING),
+        "404": { description: "{ error } — the job is unknown: expired, another admin's, or dropped by a restart" },
+      },
+    },
+    post: {
+      tags: ["Admin – Stats"],
+      summary: "Pre-warm the MDBList ratings cache (ADMIN)",
+      description: "Admin session only (a bare CRON_SECRET bearer is rejected; the cron twin is POST /cron/warm-mdblist). Takes the same advisory lock as that cron, and a 5-minute cooldown claimed inside the lock; `force: true` skips the cooldown check (and re-fetches fresh rows) but still starts a new 5-minute window. Audited CACHE_WARM. No body is the synchronous run; `{ async: true }` answers 202 `{ job }` at once — poll GET `?job=`. A forced and a plain warm are separate jobs.",
+      requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {
+        force: { type: "boolean", description: "Re-fetch every title and skip the cooldown check. Default: false" },
+        async: { type: "boolean", description: "Run as a background job: 202 { job }, poll GET ?job=. Default: synchronous" },
+      } } } } },
+      responses: {
+        "200": { description: "The prewarm result (counts)", content: { "application/json": { schema: MDBLIST_WARM_RESULT } } },
+        "202": jobAnswer("{ job } — `async: true`: the warm runs in the background", JOB_STARTED),
+        "409": { description: "{ ok: false, error, retryAfter: 30 } — an MDBList warm is already running (Retry-After: 30)" },
+        "413": tooLargeAnswer(8192),
+        "429": { description: "{ error, retryAfter } — within 5 minutes of the last warm (seconds until the next is allowed); never for `force: true`" },
+        "500": { description: "{ error } — the warm failed; its cooldown claim is released" },
+      },
+    },
+  },
+  "/admin/omdb-warm": {
+    get: {
+      tags: ["Admin – Stats"],
+      summary: "Poll a background OMDb warm (ADMIN)",
+      description: "The answer of a warm started with `async: true`, for the admin who started it.",
+      parameters: [
+        { name: "job", in: "query", required: true, schema: { type: "string", pattern: "^[0-9a-f]{32}$" }, description: "The job id from the POST's 202" },
+      ],
+      responses: {
+        "200": {
+          description: "The finished warm's own answer (any of the POST's statuses and bodies)",
+          content: { "application/json": { schema: OMDB_WARM_RESULT } },
+        },
+        "202": jobAnswer("Still running: { job, running: true }", JOB_RUNNING),
+        "404": { description: "{ error } — the job is unknown: expired, another admin's, or dropped by a restart" },
+      },
+    },
+    post: {
+      tags: ["Admin – Stats"],
+      summary: "Pre-warm the OMDb ratings cache (ADMIN)",
+      description: "Admin session only (a bare CRON_SECRET bearer is rejected; the cron twin is POST /cron/warm-omdb). Takes the same advisory lock as that cron, and a 5-minute cooldown claimed inside the lock. Audited CACHE_WARM. No body is the synchronous run; `{ async: true }` answers 202 `{ job }` at once — poll GET `?job=`.",
+      requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {
+        async: { type: "boolean", description: "Run as a background job: 202 { job }, poll GET ?job=. Default: synchronous" },
+      } } } } },
+      responses: {
+        "200": { description: "The prewarm result (counts)", content: { "application/json": { schema: OMDB_WARM_RESULT } } },
+        "202": jobAnswer("{ job } — `async: true`: the warm runs in the background", JOB_STARTED),
+        "409": { description: "{ ok: false, error, retryAfter: 30 } — an OMDb warm is already running (Retry-After: 30)" },
+        "413": tooLargeAnswer(1024),
+        "429": { description: "{ error, retryAfter } — within 5 minutes of the last warm (seconds until the next is allowed)" },
+        "500": { description: "{ error } — the warm failed; its cooldown claim is released" },
+      },
+    },
+  },
   "/admin/library-sample-paths": {
     get: {
       tags: ["Admin – Stats"],
@@ -437,7 +540,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
     get: {
       tags: ["Admin – Backup"],
       summary: "Export encrypted database backup (ADMIN)",
-      description: "Streams the whole database as an AES-encrypted SQL dump (key from the BACKUP_DB_PASSWORD env var, at least 12 characters). Audited BACKUP_EXPORT (the row records how the export ended). 5 per hour per admin; one export at a time.",
+      description: "Streams the whole database as an AES-encrypted SQL dump (key from the BACKUP_DB_PASSWORD env var, at least 12 characters). Audited BACKUP_EXPORT before any row is read (refused with 500 when that row can't be written); the row records how the export ended. 5 per hour per admin; one export at a time.",
       responses: {
         "200": {
           description: "Encrypted dump, application/octet-stream, attachment `summonarr-full-backup-<date>.sql.enc`",
@@ -445,6 +548,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
         },
         "409": { description: "Another export is still streaming" },
         "429": { description: "More than 5 exports in an hour" },
+        "500": { description: "{ error } — the export's audit row could not be written; nothing was exported" },
         "503": { description: "BACKUP_DB_PASSWORD is unset or shorter than 12 characters" },
       },
     },
@@ -453,7 +557,7 @@ export const adminMaintenancePaths: OpenApiPaths = {
     post: {
       tags: ["Admin – Backup"],
       summary: "Import database backup (ADMIN)",
-      description: "DESTRUCTIVE: truncates and replaces the database from an encrypted dump. The body is the raw encrypted dump bytes (not multipart), at most BACKUP_MAX_RESTORE_MB (default 4096 MB) plus 4 KB. The dump's schema fingerprint must match this server's. Audited BACKUP_IMPORT, failed attempts included. 5 per hour per admin.",
+      description: `DESTRUCTIVE: truncates and replaces the database from an encrypted dump. The body is the raw encrypted dump bytes (not multipart), at most ${Math.round(MAX_SINGLE_RESTORE_BODY_BYTES / (1024 * 1024))} MB in this one request: a larger dump goes through the chunked upload (POST /admin/backup/db-import-chunk), up to BACKUP_MAX_RESTORE_MB (default 4096 MB) plus 4 KB. The dump's schema fingerprint must match this server's. Audited BACKUP_IMPORT, failed attempts included. 5 per hour per admin.`,
       requestBody: {
         required: true,
         content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } },
@@ -490,7 +594,9 @@ export const adminMaintenancePaths: OpenApiPaths = {
         },
         "400": { description: "Empty body, not an encrypted Summonarr dump, or unreadable" },
         "409": { description: "Schema fingerprint mismatch — nothing touched" },
-        "413": { description: "Body (or decrypted SQL) over the size cap" },
+        "413": {
+          description: `${tooLargeAnswer(MAX_SINGLE_RESTORE_BODY_BYTES).description} — use the chunked upload (POST /admin/backup/db-import-chunk) for a larger dump; or the decrypted SQL is over BACKUP_MAX_RESTORE_MB`,
+        },
         "429": { description: "More than 5 restores in an hour" },
         "500": { description: "Restore failed" },
         "503": { description: "BACKUP_DB_PASSWORD is unset or shorter than 12 characters" },

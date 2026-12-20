@@ -341,7 +341,7 @@ test("structural: the issue dialog's reads are checked, abortable and labelled",
   // The Plex candidates: dropped with the dialog (and on reset), never written after it.
   const candidates = src.slice(src.indexOf("async function fetchPlexCandidates("), src.indexOf("async function resolveIssue("));
   // One shared client reads and checks the candidates for both fix-match dialogs.
-  assert.match(candidates, /await reads\.run\("candidates", \(signal\) =>\s*fetchFixMatchCandidates\(\s*\{[^}]*serverInstance: plexInstance \?\? undefined \},\s*signal,/);
+  assert.match(candidates, /await reads\.run\("candidates", \(signal\) =>\s*fetchFixMatchCandidates\(\s*\{[^}]*serverInstance: readInstance \|\| undefined \},\s*signal,/);
   assert.match(candidates, /if \(!res\) return;/);
   assert.match(src, /reads\.abort\("candidates"\);/);
   // Every answer goes through its schema — no cast of a response.
@@ -424,4 +424,18 @@ test("only a rate-limited start asks a bulk run to wait: Retry-After when sent, 
   assert.equal(fixMatchRetryAfterMs(new FixMatchClientError("failed", { status: 409, message: "busy" })), null);
   assert.equal(fixMatchRetryAfterMs(new FixMatchClientError("failed", { status: 404 })), null);
   assert.equal(fixMatchRetryAfterMs(new Error("429")), null);
+});
+
+test("structural: the issue dialog applies a Plex fix on the server its candidates were read from, and reads the hint before file-info answers", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "../src/components/admin/issue-fix-match-button.tsx"), "utf8");
+  const candidates = src.slice(src.indexOf("async function fetchPlexCandidates("), src.indexOf("async function resolveIssue("));
+  // Not the default while the picker is still unseeded.
+  assert.match(candidates, /const readInstance = plexInstance \?\? serverInstance;/);
+  const apply = src.slice(src.indexOf("async function applyFix("), src.indexOf("const anyFixDone"));
+  // A late file-info re-seed of the picker never moves the apply off the list's server.
+  assert.match(apply, /const instance = side === "plex" \? \(plexCandidates\?\.serverInstance \?\? plexInstance\) : jellyfinInstance;/);
+  assert.match(apply, /\.\.\.\(instance \? \{ serverInstance: instance \} : \{\}\)/);
+  // The list's "on <server>" names the server it was read from.
+  assert.match(src, /<PlexCandidatesList[\s\S]*?instanceLabel=\{instanceLabelOf\("plex", plexCandidates\.serverInstance\)\}/);
 });

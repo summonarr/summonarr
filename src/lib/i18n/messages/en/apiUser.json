@@ -116,6 +116,7 @@
   "apiUser.push.endpointUnrecognized": "Push endpoint is not from a recognized push service",
   "apiUser.push.fieldsRequired": "endpoint, keys.p256dh, and keys.auth are required",
   "apiUser.push.fieldsTooLong": "Push subscription fields exceed maximum length",
+  "apiUser.push.keysInvalid": "Push subscription keys are not valid Web Push keys",
   "apiUser.push.idOrEndpointRequired": "id or endpoint is required",
   "apiUser.push.noSubscription": "No push subscription found for your account — register the app or subscribe in a browser first.",
   "apiUser.push.subscriptionRemoved": "This device's push registration was removed. Turn notifications on again to use it.",

@@ -12,7 +12,7 @@ import {
   type TmdbMedia,
 } from "@/lib/tmdb";
 import { attachAllAvailability } from "@/lib/attach-all";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { getUserRecommendations } from "@/lib/recommendations";
 import { getFeatureFlags } from "@/lib/features";
@@ -94,7 +94,7 @@ export const GET = withAuth(async (request, _ctx, session) => {
             })
           : Promise.resolve([] as TmdbMedia[]),
       }),
-      getShow4kVisibility(session),
+      getShow4kVisibilityByType(session),
     ]);
 
     // The TMDB rails, each cut to the RAIL_OVERFETCH window: projectRail drops

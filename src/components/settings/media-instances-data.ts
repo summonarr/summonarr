@@ -113,6 +113,18 @@ export function newDraft(): Draft {
   };
 }
 
+/**
+ * Whether a card's library picker may list libraries. The list comes from the
+ * server's STORED address and token (librariesPath reads them server-side), so
+ * it is offered only for a saved server whose address and token on screen are
+ * the saved ones: with a retyped address it would list the OLD server's
+ * libraries, and the card would save their ids beside the new address.
+ * `savedUrl` is the address the draft was loaded with (undefined for none).
+ */
+export function libraryPickerCanLoad(d: Pick<Draft, "isNew" | "hasToken" | "url" | "token">, savedUrl: string | undefined): boolean {
+  return !d.isNew && d.hasToken && d.token === "" && savedUrl !== undefined && d.url.trim() === savedUrl.trim();
+}
+
 export interface InstanceList {
   named: InstanceView[];
   version: string | undefined;
@@ -204,7 +216,8 @@ export function instancesPayload(drafts: Draft[], service: MediaServerService) {
       ? {
           serverUrl: d.url.trim(),
           adminToken: secretField(d),
-          adminEmail: d.adminEmail.trim(),
+          // No adminEmail: the server reads the owner's email from plex.tv
+          // with the token, so a typed one is never stored.
         }
       : {
           url: d.url.trim(),

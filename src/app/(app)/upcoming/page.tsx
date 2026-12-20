@@ -11,7 +11,7 @@ import { Suspense } from "react";
 import { HideAvailableToggle } from "@/components/media/hide-available-toggle";
 import { requireAppSession } from "@/lib/require-app-session";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { isFeatureEnabled, requireFeature } from "@/lib/features";
 import { LiveRefresh } from "@/components/live-refresh";
 import { PageHeader, EmptyState } from "@/components/ui/design";
@@ -58,7 +58,8 @@ export default async function UpcomingPage({
   const canRequestTv = canRequest(session.user.permissions, "TV", false);
   const { titles: raw, failed: loadFailed } = await loadUpcomingTitles();
 
-  const show4k = await getShow4kVisibility(session);
+  // Per type, applied by each title's own type: the list mixes movies and TV.
+  const show4k = await getShow4kVisibilityByType(session);
   // Availability for the whole list (hideAvailable filters on it, and the page
   // count follows the filter); ratings and translations only for the page
   // shown, below — a cold language would otherwise fetch every title's.

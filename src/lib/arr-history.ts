@@ -15,6 +15,7 @@ import {
   namesOf,
   nonNegInt,
   posInt,
+  PROJECTION_SCAN_FACTOR,
   protocolOf,
   qualityOf,
   safeMessage,
@@ -202,11 +203,19 @@ export function projectHistoryRecord(service: ArrService, instance: string, raw:
   };
 }
 
-export function projectHistoryRecords(service: ArrService, instance: string, raw: unknown): ArrHistoryEvent[] {
+/**
+ * The most events one history projection keeps. A title's or a page's history
+ * is far shorter; arrFetch caps an answer only by size, so the projection keeps
+ * at most `max` events and reads at most PROJECTION_SCAN_FACTOR times that of
+ * the raw list — junk records never reach the output cap (guardrail 5i).
+ */
+export const MAX_HISTORY_RECORDS = 100_000;
+
+export function projectHistoryRecords(service: ArrService, instance: string, raw: unknown, max = MAX_HISTORY_RECORDS): ArrHistoryEvent[] {
   if (!Array.isArray(raw)) return [];
   const out: ArrHistoryEvent[] = [];
-  for (const r of raw) {
-    const e = projectHistoryRecord(service, instance, r);
+  for (let i = 0, n = Math.min(raw.length, max * PROJECTION_SCAN_FACTOR); i < n && out.length < max; i++) {
+    const e = projectHistoryRecord(service, instance, raw[i]);
     if (e) out.push(e);
   }
   return out;

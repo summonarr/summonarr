@@ -12,8 +12,11 @@
 // operator decision: evaluateLocalOnlyStartup() below refuses to boot unless
 // there is a trusted proxy or SUMMONARR_ALLOW_LOCAL_ONLY=true.
 //
-// PURE — zero imports, so proxy.ts (request path) and instrumentation.ts (boot)
-// share one definition of "is this local" and it stays unit-testable.
+// PURE — its one import is the zero-import IPv6 parser — so proxy.ts (request
+// path) and instrumentation.ts (boot) share one definition of "is this local"
+// and it stays unit-testable.
+
+import { ipv6Groups } from "./ipv6-parse";
 
 function isLoopbackOrPrivateIPv4(ip: string): boolean {
   const parts = ip.split(".");
@@ -30,11 +33,19 @@ function isLoopbackOrPrivateIPv4(ip: string): boolean {
   return false;
 }
 
+// Read through the one IPv6 parser (ipv6-parse.ts), so an IPv4-mapped literal
+// (`::ffff:192.168.1.5`, `::ffff:c0a8:105`) is judged as the IPv4 address it
+// carries, and a prefix is matched on the parsed value, not on the text.
 function isLoopbackOrPrivateIPv6(ip: string): boolean {
-  const lower = ip.toLowerCase();
-  if (lower === "::1" || lower === "::") return true;
-  if (lower.startsWith("fe80:")) return true;
-  if (lower.startsWith("fc") || lower.startsWith("fd")) return true;
+  const g = ipv6Groups(ip);
+  if (!g) return false;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = g;
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0) {
+    if (g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true; // :: and ::1
+    if (g5 === 0xffff) return isLoopbackOrPrivateIPv4(`${g6 >> 8}.${g6 & 0xff}.${g7 >> 8}.${g7 & 0xff}`);
+  }
+  if ((g0 & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+  if ((g0 & 0xfe00) === 0xfc00) return true; // unique local fc00::/7
   return false;
 }
 
@@ -76,7 +87,7 @@ export function isLocalHost(host: string | null | undefined): boolean {
 // ── startup policy ──────────────────────────────────────────────────────────
 
 // Suffixes that mean "this name only resolves inside a private network".
-const PRIVATE_SUFFIXES = [".local", ".lan", ".internal", ".home", ".home.arpa", ".localhost"];
+const PRIVATE_SUFFIXES = [".local", ".localdomain", ".lan", ".internal", ".home", ".home.arpa", ".localhost"];
 
 /**
  * Does AUTH_URL name a host reachable from the public internet?

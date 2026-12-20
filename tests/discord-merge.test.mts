@@ -65,7 +65,7 @@ const opNames = () => ops.filter((o) => !o.op.startsWith("top.") && o.op !== "au
 type ReqRow = { id: string; tmdbId: number; mediaType: string; arrInstance: string; status?: string; cleanedUpAt?: Date | null };
 type VoteRow = { id: string; tmdbId: number; mediaType: string };
 
-let existingUser: { id: string; email: string } | null = null;
+let existingUser: { id: string; email: string; deactivatedAt?: Date | null } | null = null;
 // The web user's own row, read inside the tx for its CURRENT discordId (the
 // id a re-link supersedes). Null discordId = not linked yet.
 let webRow: { id: string; discordId: string | null } = { id: WEB, discordId: null };
@@ -90,8 +90,10 @@ type SqlArg = { strings?: readonly string[]; values?: unknown[] };
 const sqlText = (q: SqlArg) => (q.strings ?? []).join("?");
 
 const fakeTx = {
-  $executeRaw: async (strings: readonly string[], ...values: unknown[]) => {
-    ops.push({ op: "$executeRaw", args: { sql: strings.join("?"), values } });
+  // Both call shapes: a tagged template, or one Prisma.sql value (guardrail 23a).
+  $executeRaw: async (strings: readonly string[] | SqlArg, ...values: unknown[]) => {
+    if (Array.isArray(strings)) ops.push({ op: "$executeRaw", args: { sql: strings.join("?"), values } });
+    else ops.push({ op: "$executeRaw", args: { sql: sqlText(strings as SqlArg), values: (strings as SqlArg).values } });
     return 0;
   },
   // The web row's current link, read FOR UPDATE.
@@ -119,6 +121,7 @@ const fakeTx = {
   issueMessage: { updateMany: record("issueMessage", "updateMany") },
   requestComment: { updateMany: record("requestComment", "updateMany") },
   issueGrab: { updateMany: record("issueGrab", "updateMany") },
+  notification: { updateMany: record("notification", "updateMany") },
   deletionVote: {
     findMany: async (args: { where: { userId: string } }) => {
       ops.push({ op: "deletionVote.findMany", args });
@@ -191,7 +194,7 @@ async function settle(turns = 40): Promise<void> {
   for (let i = 0; i < turns; i++) await new Promise((r) => setTimeout(r, 0));
 }
 
-const { mergeDiscordIntoWebAccount, DiscordCodeAlreadyUsedError, DiscordAlreadyLinkedError } = await import("../src/lib/discord-merge.ts");
+const { mergeDiscordIntoWebAccount, DiscordCodeAlreadyUsedError, DiscordAlreadyLinkedError, DiscordIdentityDisabledError } = await import("../src/lib/discord-merge.ts");
 
 // Every link spends a one-time code (MergeOptions.claimCode). Most tests here
 // are about the merge itself, so their claim always wins and issues no op; the
@@ -300,6 +303,29 @@ test("a discordId owned by ANOTHER real web account refuses the merge before any
   // Lock + lookup only — the throw precedes every mutation, so the real
   // transaction rolls back having changed nothing.
   assert.deepEqual(opNames(), ["$executeRaw", "user.findUnique"]);
+});
+
+test("a DEACTIVATED shadow account is never folded in: refused before any write, the code claim rolled back with it", async () => {
+  // Folding it in would delete the disabled row and bind its Discord id to an
+  // active account — lifting an admin's deactivation with no trace (guardrail 33).
+  existingUser = { id: SHADOW, email: `${DISCORD_ID}@discord.local`, deactivatedAt: new Date() };
+  await assert.rejects(
+    () => mergeDiscordIntoWebAccount(WEB, DISCORD_ID, {
+      claimCode: async () => { ops.push({ op: "claimCode" }); return true; },
+    }),
+    (err: unknown) => err instanceof DiscordIdentityDisabledError,
+  );
+  // The claim ran inside the transaction, so the throw rolls it back: the code
+  // is not consumed. Nothing after the lookup ran.
+  assert.deepEqual(opNames(), ["$executeRaw", "claimCode", "user.findUnique"]);
+  await settle();
+  assert.equal(ops.filter((o) => o.op === "auditLog.create").length, 0, "no link is audited");
+});
+
+test("an ACTIVE shadow account still merges (deactivatedAt null)", async () => {
+  existingUser = { id: SHADOW, email: `${DISCORD_ID}@discord.local`, deactivatedAt: null };
+  await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  assert.ok(opNames().includes("user.delete"));
 });
 
 test("the double-click guard: a per-discordUserId transaction lock, hashed in the two-key space, taken FIRST", async () => {
@@ -604,4 +630,31 @@ test("PIN: a LOST claim throws DiscordCodeAlreadyUsedError and links, audits and
   assert.deepEqual(writes, [], "no write may follow a lost claim");
   assert.equal(ops.filter((o) => o.op === "auditLog.create").length, 0, "nothing was linked, so nothing is audited");
   assert.deepEqual(roleDeletes(), [], "and no superseded member is revoked");
+});
+
+// ── what is owed to the shadow account moves with it ────────────────────────
+
+test("the shadow's inbox rows and pending Outbox rows move to the web user BEFORE the shadow row is deleted", async () => {
+  seedShadow();
+  await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  const names = opNames();
+  assert.deepEqual(opArgs("notification.updateMany"), { where: { userId: SHADOW }, data: { userId: WEB } });
+  const outbox = ops.find((o) => o.op === "$executeRaw" && /UPDATE "Outbox"/.test((o.args as { sql: string }).sql));
+  assert.ok(outbox, "the pending Outbox rows are re-pointed");
+  const { sql, values } = outbox.args as { sql: string; values: unknown[] };
+  // The row's own userId AND every payload value naming the shadow (the drain
+  // reads the recipient from the payload).
+  assert.match(sql, /SET "userId" = CASE WHEN "userId" = \? THEN \? ELSE "userId" END/);
+  assert.match(sql, /payload = replace\(payload::text, \?, \?\)::jsonb/);
+  assert.match(sql, /WHERE "userId" = \? OR strpos\(payload::text, \?\) > 0/);
+  assert.deepEqual(values, [SHADOW, WEB, `"${SHADOW}"`, `"${WEB}"`, SHADOW, `"${SHADOW}"`]);
+  const del = names.indexOf("user.delete");
+  assert.ok(names.indexOf("notification.updateMany") < del, "the inbox moves before the cascade would take it");
+  assert.ok(ops.indexOf(outbox) < ops.findIndex((o) => o.op === "user.delete"), "the outbox moves before the delete");
+});
+
+test("a plain link (no shadow) moves no inbox or Outbox rows", async () => {
+  await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  assert.ok(!opNames().includes("notification.updateMany"));
+  assert.equal(ops.filter((o) => o.op === "$executeRaw").length, 1, "only the lock");
 });

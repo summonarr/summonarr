@@ -82,9 +82,13 @@ export async function getJellyfinAllUsers(
   return users;
 }
 
-/** How many users the server lists (the settings page's count); 0 for an unreadable list. */
-export async function getJellyfinUserCount(baseUrl: string, apiKey: string): Promise<number> {
-  return (await fetchJellyfinUsersRaw(baseUrl, apiKey, 10_000))?.length ?? 0;
+/**
+ * How many users the server lists (the settings page's count); null for an
+ * unreadable list — the server didn't answer, which is not "0 users". Throws
+ * on a non-2xx or an unreachable server.
+ */
+export async function getJellyfinUserCount(baseUrl: string, apiKey: string): Promise<number | null> {
+  return (await fetchJellyfinUsersRaw(baseUrl, apiKey, 10_000))?.length ?? null;
 }
 
 export async function setJellyfinDownloadPolicy(

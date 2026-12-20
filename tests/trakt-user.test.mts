@@ -199,6 +199,7 @@ const connModel = {
     return { count: 1 };
   },
   deleteMany: async (args: { where: { userId: string } }) => {
+    rec("traktConnection.deleteMany", args.where);
     const before = conns.length;
     conns = conns.filter((c) => c.userId !== args.where.userId);
     return { count: before - conns.length };
@@ -245,9 +246,15 @@ shadowPrismaModel(prisma, "autoRequestLedger", {
 // The history replace locks the connection row (SELECT … FOR UPDATE) and re-reads
 // its toggle; the stub answers from the same in-memory row.
 let lockedReads = 0;
-const queryRawInTx = async () => {
+// Runs just before the connection lock is granted: stands in for a reconnect
+// that committed while this transaction waited on the row.
+let onConnLock: ((userId: unknown) => void) | null = null;
+const queryRawInTx = async (sql: { text?: string; values?: unknown[] }) => {
   lockedReads++;
-  return conns.length > 0 ? conns.map((c) => ({ historySeeds: c.historySeeds })).slice(0, 1) : [];
+  const userId = sql?.values?.[0];
+  onConnLock?.(userId);
+  rec("traktConnection.lock", { userId, forUpdate: /FOR UPDATE/.test(sql?.text ?? "") });
+  return conns.filter((c) => c.userId === userId).map((c) => ({ historySeeds: c.historySeeds })).slice(0, 1);
 };
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   rec("$transaction");
@@ -490,7 +497,7 @@ test("device flow: reconnecting a DIFFERENT Trakt account drops the old account'
   mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
   addUser("u1");
   addUser("u2");
-  connect("u1", { providerAccountId: "uuid-OLD" });
+  connect("u1", { providerAccountId: "uuid-OLD", access_token: "acc-old" });
   connect("u2");
   watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "old-watched", plays: 1, lastWatchedAt: new Date() });
   ratings.push({ userId: "u1", tmdbId: 2, mediaType: "MOVIE", title: "old-rated", rating: 2, ratedAt: new Date() });
@@ -499,15 +506,39 @@ test("device flow: reconnecting a DIFFERENT Trakt account drops the old account'
     if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
     if (c.path === "/oauth/device/token") return json({ access_token: "acc-new", refresh_token: "ref-new", expires_in: 86_400 });
     if (c.path === "/users/settings") return json({ user: { username: "newacct", ids: { uuid: "uuid-NEW" } } });
+    if (c.path === "/oauth/revoke") return json({});
     throw new Error(`unexpected ${c.path}`);
   };
   await trakt.startTraktDeviceAuth("u1", CFG);
   mock.timers.tick(1_000);
   assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "newacct" });
   assert.deepEqual(accounts.filter((a) => a.userId === "u1").map((a) => a.providerAccountId), ["uuid-NEW"]);
+  // The old account's grant is handed back at Trakt, not left live with
+  // nothing here holding it; the new one is not.
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["acc-old"]);
   assert.equal(watched.filter((w) => w.userId === "u1").length, 0);
   assert.deepEqual(ratings.filter((r) => r.userId === "u1"), [], "the old account's ratings would keep vetoing For You seeds");
   assert.deepEqual(ratings.map((r) => r.title), ["u2-rated"], "another user's ratings are untouched");
+});
+
+test("device flow: reconnecting the SAME Trakt account revokes the grant its tokens overwrite", async () => {
+  mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+  addUser("u1");
+  connect("u1", { providerAccountId: "uuid-neo", access_token: "acc-before" });
+  respond = (c) => {
+    if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
+    if (c.path === "/oauth/device/token") return json({ access_token: "acc-after", refresh_token: "ref-after", expires_in: 86_400 });
+    if (c.path === "/users/settings") return json({ user: { username: "neo", ids: { uuid: "uuid-neo" } } });
+    if (c.path === "/oauth/revoke") return json({});
+    throw new Error(`unexpected ${c.path}`);
+  };
+  await trakt.startTraktDeviceAuth("u1", CFG);
+  mock.timers.tick(1_000);
+  assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "neo" });
+  assert.deepEqual(accounts.map((a) => a.access_token), ["acc-after"]);
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["acc-before"]);
 });
 
 test("device flow: a refusal on trakt.tv (418) reads denied and ends the pending grant", async () => {
@@ -577,6 +608,47 @@ test("disconnect deletes the grant, the connection and the imported history, the
   assert.equal(calls.filter((c) => c.path === "/oauth/revoke").length, 1);
   assert.equal(calls.find((c) => c.path === "/oauth/revoke")!.body!.token, "access-1");
   assert.ok(warns.some((w) => w.includes("revoke")), "a failed revoke is warned, never thrown");
+});
+
+test("disconnect takes the connection row before the Account rows, one query at a time in one transaction", async () => {
+  configure();
+  addUser("u1");
+  connect("u1");
+  respond = (c) => {
+    if (c.path === "/oauth/revoke") return new Response(null, { status: 200 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  ops.length = 0;
+  assert.equal(await trakt.disconnectTrakt("u1"), true);
+  const order = ops.map((o) => o.op).filter((op) => op === "$transaction" || op.startsWith("traktConnection.") || op.startsWith("account.") || op.startsWith("trakt"));
+  assert.deepEqual(order.slice(0, 4), ["$transaction", "traktConnection.lock", "traktConnection.deleteMany", "account.deleteMany"],
+    "the same lock order as a reconnect and the revoked-grant cleanup");
+  assert.equal(opsOf("traktConnection.lock")[0].args && (opsOf("traktConnection.lock")[0].args as { forUpdate: boolean }).forUpdate, true);
+  assert.equal(opsOf("$transaction").length, 1);
+});
+
+test("disconnect revokes the grant it deletes: a reconnect that lands before the lock is revoked, not the stale token", async () => {
+  configure();
+  addUser("u1");
+  connect("u1");
+  respond = (c) => {
+    if (c.path === "/oauth/revoke") return new Response(null, { status: 200 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  onConnLock = () => {
+    // The reconnect wrote a new grant over the old Account row.
+    const a = accounts.find((x) => x.userId === "u1" && x.provider === "trakt")!;
+    a.access_token = "access-2";
+  };
+  try {
+    assert.equal(await trakt.disconnectTrakt("u1"), true);
+  } finally {
+    onConnLock = null;
+  }
+  assert.equal(accounts.length, 0);
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["access-2"],
+    "the deleted row's grant is the one revoked at Trakt");
 });
 
 // ═══ the sync ════════════════════════════════════════════════════════════════
@@ -728,6 +800,42 @@ test("sync: the watchlist is read newest-first per type and each title meets the
   assert.equal(result.alreadyHandled, 2);
   assert.equal(result.requested, 0);
   assert.ok(calls.every((c) => c.apiKey === "client-id"), "every call names the Trakt app");
+});
+
+test("sync: a history or ratings answer that is not a list fails the user's run — the stored rows and the stamp stay", async () => {
+  for (const broken of ["/sync/watched/movies", "/sync/watched/shows?extended=noseasons", "/sync/ratings/movies", "/sync/ratings/shows"]) {
+    mock.timers.reset();
+    mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+    users = [];
+    accounts = [];
+    conns = [];
+    watched = [];
+    ratings = [];
+    settings.clear();
+    invalidateFeatureFlagCache();
+    configure();
+    settings.set(FLAG_AUTO, "false");
+    settings.set(FLAG_FOR_YOU, "true");
+    addUser("u1");
+    const oldStamp = new Date("2026-10-01T00:00:00.000Z");
+    connect("u1", {}, { historyActivityAt: oldStamp });
+    watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "kept", plays: 1, lastWatchedAt: new Date() });
+    ratings.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "kept", rating: 9, ratedAt: new Date() });
+    respond = (c) => {
+      if (c.path === "/sync/last_activities") {
+        return json({ movies: { watched_at: "2026-10-08T10:00:00.000Z", rated_at: "2026-10-08T10:00:00.000Z" }, episodes: { watched_at: "2026-01-01T00:00:00.000Z" }, shows: { rated_at: "2026-01-01T00:00:00.000Z" } });
+      }
+      if (c.path === broken) return json({ error: "not a list" });
+      if (c.path.startsWith("/sync/watched/") || c.path.startsWith("/sync/ratings/")) return json([]);
+      throw new Error(`unexpected ${c.path}`);
+    };
+    const result = await trakt.syncTraktUsers();
+    assert.equal(result.errors, 1, `${broken}: the user's run failed`);
+    assert.equal(result.historyImported, 0, broken);
+    assert.deepEqual(watched.map((w) => w.title), ["kept"], `${broken}: history not wiped`);
+    assert.deepEqual(ratings.map((r) => r.title), ["kept"], `${broken}: ratings not wiped`);
+    assert.equal(conns[0].historyActivityAt!.getTime(), oldStamp.getTime(), `${broken}: stamp not advanced`);
+  }
 });
 
 test("sync: history is imported on a moved stamp, skipped on an unchanged one, and spaced by TRAKT_HISTORY_MIN_INTERVAL_MS", async () => {
@@ -1089,4 +1197,76 @@ test("sync: a reconnect to ANOTHER Trakt account mid-read writes none of the old
 
 test("no success logs (guardrail 7) and nothing unexpected reached console.error", () => {
   assert.deepEqual(errors.filter((e) => !e.includes("sync failed for user")), []);
+});
+
+test("lock order: a reconnect and a revoked-grant cleanup lock the connection row BEFORE deleting any history, like the history import", async () => {
+  mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+  addUser("u1");
+  connect("u1", { providerAccountId: "uuid-OLD" });
+  watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "old", plays: 1, lastWatchedAt: new Date() });
+  respond = (c) => {
+    if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
+    if (c.path === "/oauth/device/token") return json({ access_token: "acc-new", refresh_token: "ref-new", expires_in: 86_400 });
+    if (c.path === "/users/settings") return json({ user: { username: "newacct", ids: { uuid: "uuid-NEW" } } });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  await trakt.startTraktDeviceAuth("u1", CFG);
+  mock.timers.tick(1_000);
+  ops.length = 0;
+  assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "newacct" });
+  const names = ops.map((o) => o.op);
+  const lockAt = names.indexOf("traktConnection.lock");
+  assert.ok(lockAt >= 0, "the reconnect locks the connection row");
+  assert.deepEqual(ops[lockAt].args, { userId: "u1", forUpdate: true });
+  assert.ok(lockAt < names.indexOf("account.deleteMany"), "before the old grant is deleted");
+  assert.ok(lockAt < names.indexOf("traktWatchedItem.deleteMany"), "before the history is deleted");
+  assert.ok(lockAt < names.indexOf("traktRating.deleteMany"), "before the ratings are deleted");
+  mock.timers.reset();
+
+  // The refused-grant cleanup takes the same order.
+  configure();
+  settings.set(FLAG_AUTO, "true");
+  settings.set(FLAG_FOR_YOU, "true");
+  accounts = [];
+  conns = [];
+  connect("u1", { expires_at: 0, refresh_token: "refresh-revoked" });
+  respond = (c) => {
+    if (c.path === "/oauth/token") return json({ error: "invalid_grant" }, 400);
+    throw new Error(`unexpected ${c.path}`);
+  };
+  ops.length = 0;
+  const result = await trakt.syncTraktUsers();
+  assert.equal(result.tokensRevoked, 1);
+  const after = ops.map((o) => o.op);
+  const lock2 = after.indexOf("traktConnection.lock");
+  assert.ok(lock2 >= 0, "the cleanup locks the connection row");
+  assert.ok(lock2 < after.indexOf("account.deleteMany"), "before the refused grant is deleted");
+  assert.ok(lock2 < after.indexOf("traktWatchedItem.deleteMany"), "before the history is deleted");
+});
+
+test("sync: a 401 AFTER a successful refresh is transient — the grant, history and ratings stay, the run reads error, not reauth", async () => {
+  configure();
+  settings.set(FLAG_AUTO, "true");
+  settings.set(FLAG_FOR_YOU, "false");
+  addUser("u1");
+  connect("u1");
+  watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "x", plays: 1, lastWatchedAt: new Date() });
+  ratings.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "x", rating: 9, ratedAt: new Date() });
+  respond = (c) => {
+    if (c.path === "/oauth/token") {
+      return json({ access_token: "access-2", refresh_token: "refresh-2", expires_in: 86_400, created_at: Math.floor(Date.now() / 1000) });
+    }
+    // Trakt's API flaps: 401 for the stored token AND the one it just issued.
+    if (c.path.startsWith("/sync/watchlist/")) return new Response(null, { status: 401 });
+    throw new Error(`unexpected ${c.path}`);
+  };
+  const result = await trakt.syncTraktUsers();
+  assert.equal(calls.filter((c) => c.path === "/oauth/token").length, 1, "the refresh itself succeeded");
+  assert.equal(result.tokensRevoked, 0, "only invalid_grant on a refresh ends a grant (guardrail 34c)");
+  assert.equal(result.errors, 1);
+  assert.equal(accounts.length, 1, "the grant is kept");
+  assert.equal(accounts[0].refresh_token, "refresh-2", "and holds the rotated pair");
+  assert.equal(watched.length, 1, "the history is kept");
+  assert.equal(ratings.length, 1, "the ratings are kept");
+  assert.equal(conns[0].status, "error");
 });

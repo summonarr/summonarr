@@ -615,6 +615,12 @@ _cron_next() {
 #              CRON_CALL_TIMEOUT) doesn't hold them back. Not one loop per job:
 #              the app's database pool is five connections, and the server's
 #              advisory locks already stop a job overlapping itself.
+#              watch-sync runs often but is NOT a fast-loop job: one run may
+#              last up to its 20-minute budget (a first run, a big backlog),
+#              and in the fast loop that held the Radarr/Sonarr monitor's
+#              alerts and the arr snapshot refresh back for as long. A played
+#              mark landing a few minutes late costs nothing, so it waits
+#              behind the main loop's jobs instead.
 #
 # Keep the defaults in step with docker-container/docker-compose.yml and the
 # Settings page (tests/entrypoint.test.mts checks both).
@@ -635,7 +641,7 @@ trash-sync|TRASH_SYNC_URL|/api/cron/trash-sync|TRASH_SYNC_INTERVAL|86400||360|ma
 sync-plex-watchlists|PLEX_WATCHLIST_SYNC_URL|/api/cron/sync-plex-watchlists|PLEX_WATCHLIST_SYNC_INTERVAL|1800|quiet|420|main
 sync-trakt|TRAKT_SYNC_URL|/api/cron/sync-trakt|TRAKT_SYNC_INTERVAL|1800|quiet|540|main
 refresh-upstream-watch|UPSTREAM_WATCH_SYNC_URL|/api/cron/refresh-upstream-watch|UPSTREAM_WATCH_SYNC_INTERVAL|86400|quiet|1020|main
-watch-sync|WATCH_SYNC_URL|/api/cron/watch-sync|WATCH_SYNC_INTERVAL|300|quiet|780|fast
+watch-sync|WATCH_SYNC_URL|/api/cron/watch-sync|WATCH_SYNC_INTERVAL|300|quiet|780|main
 arr-watch|ARR_WATCH_URL|/api/cron/arr-watch|ARR_WATCH_INTERVAL|900|quiet|660|fast
 arr-snapshots|ARR_SNAPSHOT_URL|/api/cron/refresh-arr-snapshots|ARR_SNAPSHOT_INTERVAL|300|quiet|300|fast
 '
@@ -662,6 +668,11 @@ EOF
 # One scheduler loop: every 60s, run the jobs of loop $1 that are due, one after
 # another. A job's next run is kept in _next_<its interval var>. Each call is
 # `&& rc=0 || rc=$?` so a failed job never trips set -e and kills the loop.
+# "Due?" is judged against the tick's start (NOW), but the next run counts from
+# when the job RETURNED: the jobs run in sequence and one can take many
+# minutes, so counting from NOW made a failed long job retry about a minute
+# later instead of CRON_RETRY_INTERVAL, and every job after it come due again
+# early.
 _cron_loop() {
   _this_loop="$1"
   _start=$(date +%s)
@@ -681,7 +692,8 @@ EOF
       eval "_url=\${${_urlvar}:-\${CRON_BASE}\${_path}}"
       eval "_raw=\${${_ivar}:-}"
       _cron_sync "$_url" "$_label" "$_quiet" && rc=0 || rc=$?
-      eval "_next_${_ivar}=\$(_cron_next \"\$rc\" \"\$NOW\" \"\$_raw\" \"\$_def\")"
+      _done=$(date +%s)
+      eval "_next_${_ivar}=\$(_cron_next \"\$rc\" \"\$_done\" \"\$_raw\" \"\$_def\")"
     done <<EOF
 $_CRON_JOBS
 EOF

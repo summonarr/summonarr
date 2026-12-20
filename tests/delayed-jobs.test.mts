@@ -363,3 +363,89 @@ test("unset knobs use the defaults: 4 concurrent workers", async () => {
   await waitFor(() => finished === 6, "all six jobs to finish");
   assert.equal(started, 6);
 });
+
+// ── the agent-retry lane: its own share of every cap ───────────────────────
+// The notify-agents retry chain runs in the "agent-retry" lane so a failing
+// channel's retries can't crowd the download checks and other follow-ups out
+// of the shared pool. With pending 10 / queue 4 / concurrency 2 the agents get
+// 5 timers, 2 queue slots and 1 worker; the default lane keeps the rest.
+const laned = await loadWithEnv({ pending: "10", queue: "4", concurrency: "2" });
+
+test("agent retries hold at most every worker but one: a default job still starts beside them", async () => {
+  const g = gate();
+  let agentStarted = 0;
+  let agentFinished = 0;
+  let defaultRan = false;
+  const agentJob = async () => {
+    agentStarted += 1;
+    await g.promise;
+    agentFinished += 1;
+  };
+  for (let i = 0; i < 3; i++) {
+    assert.equal(laned.scheduleDelayed(1, agentJob, { name: `agent-${i}`, lane: "agent-retry" }), true);
+  }
+  await waitFor(() => agentStarted === 1, "one agent retry to start");
+  await sleep(30); // a pool without the share would have started a second one
+  assert.equal(agentStarted, 1, "agent retries take at most concurrency - 1 workers");
+  assert.equal(laned.scheduleDelayed(1, async () => {
+    defaultRan = true;
+  }, { name: "download-check" }), true);
+  await waitFor(() => defaultRan, "the default job to run on the free worker while agents wait");
+  assert.equal(agentStarted, 1);
+  g.open();
+  await waitFor(() => agentFinished === 3, "the agent retries to drain");
+});
+
+test("agent retries are held to their share of the pending timers; the default lane keeps the rest", async () => {
+  const warn = capture("warn");
+  let ran = 0;
+  const fn = async () => {
+    ran += 1;
+  };
+  try {
+    for (let i = 0; i < 5; i++) {
+      assert.equal(laned.scheduleDelayed(50, fn, { name: `ap-${i}`, lane: "agent-retry" }), true);
+    }
+    assert.equal(laned.scheduleDelayed(50, fn, { name: "ap-over", lane: "agent-retry" }), false);
+    assert.match(warn.messages.at(-1) ?? "", /dropping "ap-over": agent-retry pending share reached \(5\)/);
+    for (let i = 0; i < 5; i++) {
+      assert.equal(laned.scheduleDelayed(50, fn, { name: `dp-${i}` }), true, "the default lane keeps its half");
+    }
+    await waitFor(() => ran === 10, "every admitted job to run");
+  } finally {
+    warn.restore();
+  }
+});
+
+test("agent retries are held to their share of the run queue; a default job still queues", async () => {
+  const err = capture("error");
+  const g = gate();
+  let started = 0;
+  const blocker = async () => {
+    started += 1;
+    await g.promise;
+  };
+  const drops: string[] = [];
+  let defaultRan = false;
+  try {
+    // Fill both workers with default jobs, then queue agent retries.
+    assert.equal(laned.scheduleDelayed(1, blocker, { name: "w-1" }), true);
+    assert.equal(laned.scheduleDelayed(1, blocker, { name: "w-2" }), true);
+    await waitFor(() => started === 2, "both workers busy");
+    for (let i = 0; i < 3; i++) {
+      assert.equal(laned.scheduleDelayed(1, async () => {}, { name: `aq-${i}`, lane: "agent-retry", onDrop: () => drops.push(`aq-${i}`) }), true);
+    }
+    await waitFor(() => drops.length === 1, "the third agent retry to be dropped at fire time");
+    assert.deepEqual(drops, ["aq-2"]);
+    assert.match(err.messages.at(-1) ?? "", /dropping "aq-2" at fire time: queue cap reached \(2\)/);
+    assert.equal(laned.scheduleDelayed(1, async () => {
+      defaultRan = true;
+    }, { name: "dq" }), true);
+    await sleep(30);
+    assert.equal(err.messages.length, 1, "the default job was queued, not dropped");
+    g.open();
+    await waitFor(() => defaultRan, "the default job to run");
+  } finally {
+    err.restore();
+  }
+});

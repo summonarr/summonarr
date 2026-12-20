@@ -3,7 +3,7 @@
 // judged by the pure rules in arr-missing.ts. Every call goes through
 // arrFetch (guardrail 5). Nothing is cached and nothing is written.
 import { arrErrorMessage, arrFetch, getArrCfg, type ArrCfg } from "./arr";
-import { asRecord } from "./arr-client";
+import { asRecord, unusableAnswer } from "./arr-client";
 import { ArrInstanceError, commandIdsOf, configuredArrCfg, postArrCommand } from "./arr-admin";
 import type { ArrErrorKind } from "./arr-error-kind";
 import { settleArrInstances } from "./arr-instance-fanout";
@@ -48,6 +48,24 @@ function recordRows<T>(rows: unknown, maxRead = Infinity): T[] {
     // Each rule reads its fields through guards, so T is a reading aid.
     const rec = asRecord(rows[i]);
     if (rec) out.push(rec as T);
+  }
+  return out;
+}
+
+// One series' episode or episodefile rows, read a bounded prefix deep. A row
+// that names ANOTHER series is dropped: Sonarr (or a proxy in front of it) that
+// ignored the `seriesId` filter answers with the whole library, and planning
+// from that would search every series for one row's Search (guardrails 5e, 5i).
+// The same rule as the title manager's `ownRows` — a row without the field is
+// kept, since the filter is the only thing that put it in this list.
+// An answer that isn't a list throws: read as [] it would say "nothing missing"
+// (or "nothing to upgrade") for a series whose list never arrived.
+function seriesRows<T>(rows: unknown, seriesId: number, maxRead: number, what = "episode list"): T[] {
+  if (!Array.isArray(rows)) throw unusableAnswer("Sonarr", what);
+  const out: T[] = [];
+  for (const rec of recordRows<Record<string, unknown>>(rows, maxRead)) {
+    const id = rec.seriesId;
+    if (id === undefined || id === null || id === seriesId) out.push(rec as T);
   }
   return out;
 }
@@ -160,7 +178,10 @@ function listAndJudge<T>(
 ) {
   return async (cfg: ArrCfg, instance: string): Promise<T[]> => {
     const rows = await arrFetch<unknown>(cfg, path);
-    const listing = judge(Array.isArray(rows) ? rows : [], instance);
+    // A listing that isn't a list is the instance's error, never "nothing
+    // missing" — settleArrInstances records it in `errors`.
+    if (!Array.isArray(rows)) throw unusableAnswer(path === "/api/v3/movie" ? "Radarr" : "Sonarr", path === "/api/v3/movie" ? "movie list" : "series list");
+    const listing = judge(rows, instance);
     if (listing.truncated) truncated.push({ instance, read: listing.read, total: listing.total });
     return listing.items;
   };
@@ -206,7 +227,11 @@ export async function readCutoffPages(cfg: ArrCfg, service: MissingService): Pro
     const res = await arrFetch<{ records?: unknown; totalRecords?: unknown }>(
       cfg, `/api/v3/wanted/cutoff?page=${page}&pageSize=${CUTOFF_PAGE_SIZE}&monitored=true${include}`,
     );
-    const batch = Array.isArray(res?.records) ? res.records : [];
+    // A page that isn't a paging resource is unusable, never the end of the
+    // list: read as empty it would end the walk and call it complete.
+    const body = asRecord(res);
+    if (!body || !Array.isArray(body.records)) throw unusableAnswer(service === "radarr" ? "Radarr" : "Sonarr", "cutoff page");
+    const batch: unknown[] = body.records;
     // At most a page's worth per page (an honest arr never sends more), appended
     // one by one: a spread push of a hostile page past ~125k records throws
     // RangeError, and an uncapped page would let one answer outgrow the page cap.
@@ -316,7 +341,7 @@ export async function findSeriesIdOnInstance(instance: string, tvdbId: number): 
 export async function loadMissingEpisodes(instance: string, seriesId: number, now: Date): Promise<MissingEpisode[]> {
   const cfg = await configuredCfg("sonarr", instance);
   const rows = await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${seriesId}`);
-  return missingEpisodes(recordRows<SonarrEpisodeRow>(rows, MAX_EPISODE_ROWS_READ), now.getTime());
+  return missingEpisodes(seriesRows<SonarrEpisodeRow>(rows, seriesId, MAX_EPISODE_ROWS_READ), now.getTime());
 }
 
 export interface MissingSearchResult {
@@ -370,7 +395,7 @@ async function searchMissingMovie(cfg: ArrCfg, instance: string, arrId: number, 
 
 async function searchMissingSeries(cfg: ArrCfg, instance: string, arrId: number, now: Date): Promise<TrackedSearch> {
   const rows = await arrFetch<unknown>(cfg, `/api/v3/episode?seriesId=${arrId}`);
-  const episodeRows = recordRows<SonarrEpisodeRow>(rows, MAX_EPISODE_ROWS_READ);
+  const episodeRows = seriesRows<SonarrEpisodeRow>(rows, arrId, MAX_EPISODE_ROWS_READ);
   // Sonarr answers an UNKNOWN seriesId's episode list with 200 [] — not a 404 —
   // so an empty list can't tell "nothing to search" from "this series is gone".
   // The series read can: a 404 there propagates (ArrResponseError), which both
@@ -402,8 +427,9 @@ async function searchMissingSeries(cfg: ArrCfg, instance: string, arrId: number,
     console.warn(`[missing] sonarr instance "${instance}" search for series ${arrId} stopped after ${queued.length} command(s):`, arrErrorMessage(err));
     return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
   }
-  // A plan a cap cut short is a search that started only in part, too.
-  if (plan.truncated) return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
+  // A plan a cap cut short, or an episode list longer than what was read, is a
+  // search that started only in part, too (the Cutoff twin's rule).
+  if (plan.truncated || rowsBeyond(rows, MAX_EPISODE_ROWS_READ)) return { commands: queued.length, seasons, episodes, partial: true, commandIds: commandIdsOf(queued) };
   return { commands: queued.length, seasons, episodes, commandIds: commandIdsOf(queued) };
 }
 
@@ -440,8 +466,8 @@ export async function searchCutoffTracked(service: MissingService, instance: str
   ]);
   // Both lists are read a bounded prefix deep, like the Missing search's (guardrail 5i).
   const plan = cutoffSearchPlan(
-    recordRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes, MAX_EPISODE_ROWS_READ),
-    recordRows<SonarrEpisodeFileRow>(files, MAX_EPISODE_ROWS_READ),
+    seriesRows<SonarrEpisodeRow & { episodeFileId?: unknown }>(episodes, arrId, MAX_EPISODE_ROWS_READ),
+    seriesRows<SonarrEpisodeFileRow>(files, arrId, MAX_EPISODE_ROWS_READ, "episode file list"),
   );
   const ids = plan.episodeIds;
   if (ids.length === 0) throw new NothingToUpgradeError();

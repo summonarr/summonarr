@@ -53,6 +53,18 @@ export class DiscordAlreadyLinkedError extends Error {
   }
 }
 
+// Thrown inside the merge transaction, before any write, when the Discord id
+// belongs to a @discord.local shadow account an admin DEACTIVATED. Folding it in
+// would delete the disabled row and bind the Discord id to an active account —
+// lifting the ban with no trace (guardrail 33: deactivation is undone only by an
+// admin). The throw rolls the code claim back with the rest (guardrail 23).
+export class DiscordIdentityDisabledError extends Error {
+  constructor() {
+    super("This Discord account has been deactivated.");
+    this.name = "DiscordIdentityDisabledError";
+  }
+}
+
 // An admin already said yes to it: APPROVED, or AVAILABLE and not a cleanup
 // removal (guardrail 14b — a stamped row records a deliberate delete).
 function isGreenlit(r: { status: RequestStatus; cleanedUpAt: Date | null }): boolean {
@@ -140,6 +152,28 @@ async function migrateShadowAuthorship(tx: MergeTx, shadowId: string, webUserId:
   await tx.issueGrab.updateMany({ where: { triggeredById: shadowId }, data: { triggeredById: webUserId } });
 }
 
+// What is still owed to the shadow account, or queued in its name: its inbox
+// rows (Notification cascades with the user, so the delete below would take the
+// bell's history with it) and its pending Outbox rows. An Outbox row names the
+// account in `userId` (the recipient of a request notice, the AUTHOR of a
+// comment or reply) and again inside its payload (`requestedBy`, a grab's
+// `userId`, an announcement's author or the request/issue it is about), and the
+// drain reads the recipient from the payload — left on the deleted id, the row
+// is dropped as "recipient missing" and the notice is lost. Every exact string
+// value equal to the shadow id is rewritten (a cuid: no JSON escaping, no
+// LIKE wildcard — `strpos`, not LIKE). One statement at a time (guardrail 23c).
+async function migrateShadowInboxAndOutbox(tx: MergeTx, shadowId: string, webUserId: string): Promise<void> {
+  await tx.notification.updateMany({ where: { userId: shadowId }, data: { userId: webUserId } });
+  const quotedShadow = `"${shadowId}"`;
+  const quotedWeb = `"${webUserId}"`;
+  await tx.$executeRaw(Prisma.sql`
+    UPDATE "Outbox"
+    SET "userId" = CASE WHEN "userId" = ${shadowId} THEN ${webUserId} ELSE "userId" END,
+        payload = replace(payload::text, ${quotedShadow}, ${quotedWeb})::jsonb
+    WHERE "userId" = ${shadowId} OR strpos(payload::text, ${quotedShadow}) > 0
+  `);
+}
+
 // For any (tmdbId, mediaType) the merge either moves a vote from the shadow user
 // to the web user (tally unchanged) or deletes it as a conflict because the web
 // user already voted (tally down by one). The tally never INCREASES, so the
@@ -167,7 +201,8 @@ async function migrateShadowVotes(tx: MergeTx, shadowId: string, webUserId: stri
 }
 
 // The merge itself, inside its transaction: lock, claim the code, refuse a real
-// account holding the Discord id, then fold a shadow account into the web user.
+// account holding the Discord id or a deactivated shadow, then fold a shadow
+// account into the web user.
 async function mergeInTx(
   tx: MergeTx,
   webUserId: string,
@@ -186,6 +221,9 @@ async function mergeInTx(
   // bot-created shadow — refuse the merge before any read of the web row or write.
   if (existing && existing.id !== webUserId && !existing.email.endsWith(DISCORD_SYNTHETIC_EMAIL_SUFFIX)) {
     throw new DiscordAlreadyLinkedError();
+  }
+  if (existing && existing.id !== webUserId && existing.deactivatedAt) {
+    throw new DiscordIdentityDisabledError();
   }
 
   // The web user's CURRENT link, read inside the tx: a re-link (generate-link
@@ -209,6 +247,7 @@ async function mergeInTx(
     migrated = await migrateShadowRequests(tx, existing.id, webUserId);
     await migrateShadowAuthorship(tx, existing.id, webUserId);
     await migrateShadowVotes(tx, existing.id, webUserId);
+    await migrateShadowInboxAndOutbox(tx, existing.id, webUserId);
     await tx.user.delete({ where: { id: existing.id } });
   }
   await tx.user.update({ where: { id: webUserId }, data: { discordId: discordUserId } });

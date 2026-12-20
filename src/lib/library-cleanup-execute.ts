@@ -18,7 +18,9 @@
 // them, as a delete that went through does: the arr may have taken the delete,
 // and an unstamp on a deleted title re-downloads it. Status and approvedAt are
 // never touched (guardrails 34a, 14b).
+import type { Prisma } from "@/generated/prisma";
 import { prisma } from "./prisma";
+import { processSingleton } from "./process-singleton";
 import { logAudit, type AuditParams } from "./audit";
 import { ArrResponseError, arrErrorKind, arrErrorMessage, arrWriteOutcomeUnknown } from "./arr";
 import type { ArrErrorKind } from "./arr-error-kind";
@@ -50,6 +52,12 @@ export type CleanupTitleResult = {
   failed: CleanupTargetFailure[];
   blacklisted: boolean;
   uncertain?: true;
+  // The title changed between the confirmation and its turn in the run (an
+  // admin protected it, or someone started playing it): nothing was stamped or
+  // deleted. `reason` is the translated sentence the page shows — also set,
+  // without the flag, when that re-check could not be read.
+  changedSinceConfirmation?: true;
+  reason?: string;
   // Every bookkeeping write that failed, joined in the order they ran — never
   // the first or the last alone, so one failure can't mask another (an unstamp
   // or re-assert failure is the one guardrail 14b cares about).
@@ -61,6 +69,15 @@ export type CleanupExecuteContext = {
   blacklist: boolean;
   // Already translated: the stored reason follows the instance language.
   blacklistReason: string;
+  // Already translated: shown on a title skipped because it changed after the
+  // admin confirmed (titleChangedSinceConfirmation).
+  changedReason: string;
+  // Already translated: shown on a title held back because that re-check
+  // could not be read (fail closed — nothing stamped or deleted).
+  recheckFailedReason: string;
+  // Already translated: shown on a title held back because marking its
+  // requests as cleaned up failed (nothing is deleted before that mark).
+  stampFailedReason: string;
   // Who is deleting, for the audit row and the blacklist entry.
   actor: Omit<AuditParams, "action" | "target" | "details"> & { userId: string };
 };
@@ -92,10 +109,31 @@ export function requestsToUnstamp(stamped: readonly StampedRequest[], outcome: P
   return stamped.filter((r) => outcome.stillHeldOn.has(r.arrInstance)).map((r) => r.id);
 }
 
+// Every title's stamp time is its OWN, distinct from every other stamp this
+// process has written: the unstamp and the re-assert are keyed on it, so a
+// title only ever unstamps rows that still carry ITS stamp. With one shared
+// `now`, two titles of one run whose requests overlap (one TVDB series under
+// two TMDB ids on two Sonarr instances), run side by side, both read request R
+// as theirs; A's delete went through, B's was refused, and B's unstamp — keyed
+// on the shared time — cleared the only stamp on a title that is gone, so the
+// next sync demoted and re-pushed it (guardrail 14b). Postgres keeps the
+// column to the millisecond, so each allocation is at least 1 ms past the last.
+// Process-wide (27a): two concurrent executes are told apart too.
+const stampClock = processSingleton("cleanup:stamp-clock", () => ({ last: 0 }));
+
+/** A stamp time no other title of this process has used, at or after `base`. */
+export function allocateCleanupStamp(base: Date): Date {
+  const at = Math.max(base.getTime(), stampClock.last + 1);
+  stampClock.last = at;
+  return new Date(at);
+}
+
 // Stamp FIRST: if the stamp can't be written the delete must not happen, or the
 // next sync would put the title straight back. Only rows not already stamped
-// are touched, so an unstamp later never clears an older stamp. Throws.
-async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[], now: Date): Promise<StampedRequest[]> {
+// are touched, so an unstamp later never clears an older stamp. Answers the
+// rows THIS call's write stamped — never the rows it merely read: a concurrent
+// title that stamped a row between the read and the write owns it. Throws.
+async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[], stampAt: Date): Promise<StampedRequest[]> {
   const toStamp = await prisma.mediaRequest.findMany({
     where: {
       ...cleanupRequestIdentity(row.tmdbId, row.mediaType, targets.map((e) => e.tvdbId)),
@@ -103,10 +141,13 @@ async function stampRequests(row: CleanupRow, targets: readonly ArrLibraryEntry[
     },
     select: { id: true, arrInstance: true },
   });
-  if (toStamp.length > 0) {
-    await prisma.mediaRequest.updateMany({ where: { id: { in: toStamp.map((r) => r.id) }, cleanedUpAt: null }, data: { cleanedUpAt: now } });
-  }
-  return toStamp;
+  if (toStamp.length === 0) return [];
+  const ids = toStamp.map((r) => r.id);
+  const { count } = await prisma.mediaRequest.updateMany({ where: { id: { in: ids }, cleanedUpAt: null }, data: { cleanedUpAt: stampAt } });
+  if (count === toStamp.length) return toStamp;
+  // Some row was stamped by someone else meanwhile: the ones carrying this
+  // call's (unique) time are exactly the ones it stamped.
+  return prisma.mediaRequest.findMany({ where: { id: { in: ids }, cleanedUpAt: stampAt }, select: { id: true, arrInstance: true } });
 }
 
 // The title manager's kept views of a title that is gone would 404 on every
@@ -212,7 +253,7 @@ async function reconcileStamps(
 async function retireTitle(row: CleanupRow, ctx: CleanupExecuteContext, note: Note): Promise<boolean> {
   const { tmdbId, mediaType, title } = row;
   try {
-    await clearDeletionVotesForTmdbs([{ tmdbId, mediaType }]);
+    await clearDeletionVotesForTmdbs([{ tmdbId, mediaType }], { all: true });
   } catch (err) {
     console.error(`[cleanup] clearing deletion votes for ${mediaType}:${tmdbId} after its delete failed:`, err);
     note(err);
@@ -232,6 +273,54 @@ async function retireTitle(row: CleanupRow, ctx: CleanupExecuteContext, note: No
   }
 }
 
+// The run re-judges every title ONCE, then deletes two at a time, one target
+// after another — a large selection takes minutes, and the judgement can go
+// stale meanwhile. Right before a title's stamp and delete, the two cheap
+// holds that can appear in that time are checked again: an admin's
+// protection, and a session playing the title now (by its tmdb id, or by any
+// of its library copies' item/show keys on that server — a session whose
+// tmdb id was never resolved still names the copy it plays). Anything found ⇒
+// the title is left alone. Throws on a failed read; the caller fails closed.
+export async function titleChangedSinceConfirmation(row: Pick<CleanupRow, "tmdbId" | "mediaType">): Promise<boolean> {
+  const { tmdbId, mediaType } = row;
+  const protection = await prisma.cleanupProtection.findUnique({
+    where: { tmdbId_mediaType: { tmdbId, mediaType } },
+    select: { tmdbId: true },
+  });
+  if (protection) return true;
+  const plexRows = await prisma.plexLibraryItem.findMany({
+    where: { tmdbId, mediaType },
+    select: { serverInstance: true, plexRatingKey: true, plexRatingKeys: true },
+  });
+  const jellyfinRows = await prisma.jellyfinLibraryItem.findMany({
+    where: { tmdbId, mediaType },
+    select: { serverInstance: true, jellyfinItemId: true, jellyfinItemIds: true },
+  });
+  // A movie session names the movie's own item; an episode session the show.
+  const byCopy: Prisma.ActiveSessionWhereInput[] = [];
+  const addCopies = (source: "plex" | "jellyfin", serverInstance: string, one: string | null, all: readonly string[] | null | undefined) => {
+    const keys = [...new Set([...(one ? [one] : []), ...(all ?? []).filter(Boolean)])];
+    if (keys.length === 0) return;
+    byCopy.push(mediaType === "MOVIE"
+      ? { source, serverInstance, sourceItemId: { in: keys } }
+      : { source, serverInstance, sourceShowId: { in: keys } });
+  };
+  for (const r of plexRows) addCopies("plex", r.serverInstance, r.plexRatingKey, r.plexRatingKeys);
+  for (const r of jellyfinRows) addCopies("jellyfin", r.serverInstance, r.jellyfinItemId, r.jellyfinItemIds);
+  const session = await prisma.activeSession.findFirst({
+    where: {
+      OR: [
+        // A session with no media type is counted too: refusing a delete is
+        // the safe side of a movie/show tmdb id collision.
+        { tmdbId, OR: [{ mediaType }, { mediaType: null }] },
+        ...byCopy,
+      ],
+    },
+    select: { id: true },
+  });
+  return session !== null;
+}
+
 /**
  * Runs one planned title. Never throws: everything past the upstream delete is
  * bookkeeping for a delete that is already durable, and a throw would reject
@@ -243,14 +332,37 @@ export async function executeCleanupTitle(
   ctx: CleanupExecuteContext,
 ): Promise<CleanupTitleResult> {
   const { tmdbId, mediaType, title } = row;
+  // Re-checked before anything is written: a title that changed since the
+  // admin confirmed is not deleted, and a failed check deletes nothing either.
+  let changed: boolean;
+  try {
+    changed = await titleChangedSinceConfirmation(row);
+  } catch (err) {
+    console.error(`[cleanup] re-checking ${mediaType}:${tmdbId} before its delete failed — not deleting it:`, err);
+    return {
+      tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      reason: ctx.recheckFailedReason,
+      bookkeepingError: err instanceof Error ? err.message : String(err),
+    };
+  }
+  if (changed) {
+    return {
+      tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      changedSinceConfirmation: true, reason: ctx.changedReason,
+    };
+  }
+  // This title's own stamp time (allocateCleanupStamp): stamp, unstamp and
+  // re-assert are all keyed on it, never on the run's shared `now`.
+  const stampAt = allocateCleanupStamp(ctx.now);
   let stamped: StampedRequest[];
   try {
-    stamped = await stampRequests(row, targets, ctx.now);
+    stamped = await stampRequests(row, targets, stampAt);
   } catch (err) {
     // This title's failure, not the batch's. Nothing was deleted for it.
     console.error(`[cleanup] stamping ${mediaType}:${tmdbId}'s requests failed — not deleting it:`, err);
     return {
       tmdbId, mediaType, title, status: "failed", deleted: [], failed: [], blacklisted: false,
+      reason: ctx.stampFailedReason,
       bookkeepingError: err instanceof Error ? err.message : String(err),
     };
   }
@@ -260,7 +372,7 @@ export async function executeCleanupTitle(
 
   const outcome = await deleteTargets(row, targets);
   const { deleted, failed, uncertain } = outcome;
-  const requestsStamped = await reconcileStamps(row, targets, stamped, outcome, ctx.now, note);
+  const requestsStamped = await reconcileStamps(row, targets, stamped, outcome, stampAt, note);
   const status: CleanupTitleResult["status"] = deleted.length === 0 ? "failed" : failed.length === 0 ? "deleted" : "partial";
   const blacklisted = status === "deleted" ? await retireTitle(row, ctx, note) : false;
 

@@ -58,3 +58,12 @@ test("a priority that is not a number is sent as typed, never as a null from NaN
   assert.equal(JSON.parse(JSON.stringify(bodyFrom(d))).config.priority, "e");
   assert.equal((bodyFrom({ ...d, priority: "7" }).config as Record<string, unknown>).priority, 7);
 });
+
+test("a whitespace-only secret keeps the saved one, like a blank field; only Clear sends null", () => {
+  const [view] = readAgents({ agents: [agent] })!;
+  const d = draftFrom(view);
+  assert.equal("secret" in bodyFrom({ ...d, secret: "" }), false);
+  assert.equal("secret" in bodyFrom({ ...d, secret: "   " }), false, "the server would read it as a clear");
+  assert.equal(bodyFrom({ ...d, secret: " tok " }).secret, " tok ");
+  assert.equal(bodyFrom({ ...d, secret: "   ", clearSecret: true }).secret, null);
+});

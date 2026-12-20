@@ -110,8 +110,10 @@ const {
   getPopularMoviesPage,
   getMovieGenres,
   getWatchProviders,
+  getDetailsWithoutRatings,
   __resetTmdbBackoffsForTests,
 } = await import("../src/lib/tmdb.ts");
+const { resolvePopularTitles } = await import("../src/lib/popular-titles.ts");
 const { upcomingCutoffDate } = await import("../src/lib/format-release-date.ts");
 
 // ── prisma stubs ────────────────────────────────────────────────────────────
@@ -121,9 +123,13 @@ type UpsertArgs = { where: { key: string }; create: CacheRow };
 const cacheRows = new Map<string, CacheRow>();
 const cacheUpserts: CacheRow[] = [];
 const cacheDeletes: string[] = [];
+// Every key a point read asked for (the ratings tiers read theirs this way).
+const cacheReadKeys: string[] = [];
 shadowPrismaModel(prisma, "tmdbCache", {
-  findUnique: async (args: { where: { key: string } }): Promise<CacheRow | null> =>
-    cacheRows.get(args.where.key) ?? null,
+  findUnique: async (args: { where: { key: string } }): Promise<CacheRow | null> => {
+    cacheReadKeys.push(args.where.key);
+    return cacheRows.get(args.where.key) ?? null;
+  },
   upsert: async (args: UpsertArgs): Promise<CacheRow> => {
     cacheUpserts.push(args.create);
     cacheRows.set(args.where.key, args.create);
@@ -155,6 +161,9 @@ shadowPrismaModel(prisma, "tmdbMediaCore", {
     return args;
   },
   updateMany: async () => ({ count: 0 }),
+  // resolvePopularTitles' fresh-core read: no core rows, so every title is read
+  // as details.
+  findMany: async () => [],
 });
 shadowPrismaClientMethod(prisma, "$transaction", async (ops: unknown): Promise<unknown> =>
   Array.isArray(ops) ? Promise.all(ops) : (ops as (tx: unknown) => unknown)(prisma),
@@ -227,6 +236,7 @@ beforeEach(() => {
   cacheRows.clear();
   cacheUpserts.length = 0;
   cacheDeletes.length = 0;
+  cacheReadKeys.length = 0;
   coreUpserts.length = 0;
   fetchCalls.length = 0;
   warns.length = 0;
@@ -1278,4 +1288,50 @@ test("a non-socket network failure is NOT retried — it surfaces after exactly 
   };
   await assert.rejects(() => searchMulti("hard fail query"), /fetch failed for/);
   assert.equal(fetchCalls.length, 1);
+});
+
+// ── empty appended lists; details without the ratings step ──────────────────
+
+const ratingsReads = () => cacheReadKeys.filter((k) => k.startsWith("mdblist:") || k.startsWith("omdb:"));
+
+test("movie details: an EMPTY appended cast or suggestion list is never cached — the standalone readers would fetch the real one", async () => {
+  respond = () => jsonResponse({
+    ...rawMovie(781, "Bare Answer"),
+    credits: { cast: [] },
+    recommendations: { results: [] },
+    similar: { results: [] },
+  });
+  await getMovieDetails(781);
+  assert.deepEqual(cacheUpserts.map((u) => u.key), ["movie:781:details"]);
+});
+
+test("getDetailsWithoutRatings: a cold title is read and stored with no ratings lookup; the ratings fields stay undefined for the lazy upgrade", async () => {
+  respond = () => jsonResponse({ ...rawMovie(782, "No Ratings Step"), external_ids: { imdb_id: "tt0000782" } });
+  const result = await getDetailsWithoutRatings("movie", 782);
+  assert.equal(result.title, "No Ratings Step");
+  assert.equal(fetchCalls.length, 1);
+  assert.deepEqual(ratingsReads(), [], "no ratings provider was consulted");
+  const stored = JSON.parse(upsertFor("movie:782:details")!.data) as { imdbRating?: unknown; imdbId?: string };
+  assert.equal("imdbRating" in stored, false);
+  assert.equal(stored.imdbId, "tt0000782");
+});
+
+test("the popular list reads a title's details with no ratings lookup, even for a cached row the ratings getters would upgrade", async () => {
+  // A cached row whose ratings were never fetched: getMovieDetails would start
+  // its ratings upgrade (and a stale provider row's detached refresh, which the
+  // list's concurrency limit never reaches — guardrail 31a).
+  seedCache("movie:783:details", {
+    id: 783, mediaType: "movie", title: "Most Played", overview: "o", posterPath: "/p.jpg", backdropPath: null,
+    releaseDate: "2010-01-01", releaseYear: "2010", voteAverage: 7, voteCount: 10, trailerKey: null,
+  });
+  const out = await resolvePopularTitles(
+    [{ tmdbId: 783, mediaType: "movie", title: "Most Played", year: "2010", plays: 5, allTimePlays: 9, viewers: 2, episodes: 0, totalHours: 3 }] as unknown as Parameters<typeof resolvePopularTitles>[0],
+    "movie",
+    4,
+  );
+  assert.equal(out.length, 1);
+  assert.equal(out[0].title, "Most Played");
+  assert.equal(out[0].plays, 5);
+  assert.equal(fetchCalls.length, 0);
+  assert.deepEqual(ratingsReads(), [], "no ratings provider was consulted");
 });

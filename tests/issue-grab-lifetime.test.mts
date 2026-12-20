@@ -82,6 +82,7 @@ shadowPrismaModel(prisma, "webhookReplay", {
 });
 const mediaRequestStub = {
   updateMany: async () => ({ count: 0 }),
+  updateManyAndReturn: async () => [],
   findMany: async () => [],
   findFirst: async () => null,
 };
@@ -109,7 +110,7 @@ const txDelegates = {
 shadowPrismaModel(prisma, "outbox", { create: async () => ({}), deleteMany: async () => ({ count: 0 }) });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
   typeof arg === "function"
-    ? (arg as (tx: unknown) => Promise<unknown>)({ ...txDelegates, issueGrab: prisma.issueGrab, outbox: prisma.outbox })
+    ? (arg as (tx: unknown) => Promise<unknown>)({ ...txDelegates, issueGrab: prisma.issueGrab, outbox: prisma.outbox, issue: issueStub })
     : Promise.all(arg as Promise<unknown>[]),
 );
 
@@ -132,6 +133,10 @@ type GrabRow = {
 const grabs: GrabRow[] = [];
 const issueStatus = new Map<string, "OPEN" | "IN_PROGRESS" | "RESOLVED">();
 const seq: string[] = [];
+// The grab claim reads its issue's status inside its transaction.
+const issueStub = {
+  findUnique: async (args: { where: { id: string } }) => ({ status: issueStatus.get(args.where.id) ?? "OPEN" }),
+};
 let clock = Date.parse("2026-10-01T00:00:00Z");
 let createThrows = false;
 let retireThrows = false;

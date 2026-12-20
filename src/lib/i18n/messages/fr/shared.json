@@ -65,6 +65,9 @@
   "shared.upload.nonJson": "Le serveur a envoyé une réponse inattendue. La requête a probablement été redirigée, par exemple vers la page de connexion.",
   "shared.upload.noCompletion": "L’envoi est terminé, mais le serveur n’a jamais confirmé la restauration.",
   "shared.upload.empty": "Le fichier de sauvegarde est vide.",
+  "shared.upload.signedOut": "La restauration est terminée et a déconnecté tout le monde, vous compris. Reconnectez-vous pour voir les données restaurées.",
+  "shared.upload.lostTrack": "Le serveur a cessé de répondre pendant la restauration. Elle peut encore aboutir : attendez quelques minutes, puis rechargez la page et vérifiez avant de réessayer.",
+  "shared.upload.importFailed": "La restauration a échoué sur le serveur. Consultez les journaux du serveur pour plus de détails.",
   "shared.upload.network": "L’envoi a échoué. Vérifiez votre connexion et réessayez.",
   "shared.upload.cancelled": "Envoi annulé."
 }

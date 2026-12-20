@@ -88,6 +88,11 @@
 #    body whose token value is the self-describing placeholder
 #    "s3cr3t-in-the-body", to prove a bad body is a 400 and the body is
 #    never echoed. Allowlisted (not edited) because gitleaks scans history.
+#
+# 9. tests/arr-missing-unusable.test.mts sets the self-describing
+#    NEXTAUTH_SECRET fixture "missing-unusable-test-secret-0123456789"
+#    (the item-5 shape, short of the full counting run). Allowlisted (not
+#    edited) because gitleaks scans history.
 
 [extend]
 useDefault = true
@@ -116,4 +121,5 @@ regexes = [
   '''555444333000111222''',
   '''SECRET1234567890''',
   '''s3cr3t-in-the-body''',
+  '''missing-unusable-test-secret-0123456789''',
 ]

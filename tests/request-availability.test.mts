@@ -57,7 +57,7 @@ test("buildMediaTypeWhere: mixed input partitions ids by type", () => {
 
 type Row = { tmdbId: number; mediaType: "MOVIE" | "TV" };
 type FindManyArgs = {
-  where: { requestedBy?: string; arrInstance?: string; status?: unknown; OR?: unknown; permanentlyDeclined?: boolean };
+  where: { requestedBy?: string; arrInstance?: unknown; status?: unknown; OR?: unknown; permanentlyDeclined?: boolean };
 };
 
 let globalRows: Row[] = [];
@@ -131,7 +131,7 @@ test("attachRequestedStatus: without a userId the per-user query is skipped", as
 // never be re-requested (the bulk route answers `skipped-declined`), so the
 // button used to count and send those titles again on every visit.
 
-test("permanentlyDeclinedKeys: the viewer's permanent declines on the default instance, keyed for the client", async () => {
+test("permanentlyDeclinedKeys: the viewer's permanent declines on any non-4K instance, keyed for the client", async () => {
   calls.length = 0;
   mineRows = [{ tmdbId: 603, mediaType: "MOVIE" }, { tmdbId: 1399, mediaType: "TV" }];
   const keys = await permanentlyDeclinedKeys([media(603, "movie"), media(604, "movie"), media(1399, "tv")], "u_1");
@@ -140,7 +140,9 @@ test("permanentlyDeclinedKeys: the viewer's permanent declines on the default in
   const where = calls[0].where;
   assert.equal(where.requestedBy, "u_1", "only the viewer's own declines");
   assert.equal(where.permanentlyDeclined, true, "an ordinary decline is re-requestable and must stay offered");
-  assert.equal(where.arrInstance, "");
+  // The bulk route never files on 4K, so a 4K-only decline leaves the title
+  // requestable there; a decline on any other instance refuses it.
+  assert.deepEqual(where.arrInstance, { not: "4k" });
   assert.deepEqual(where.OR, [
     { mediaType: "MOVIE", tmdbId: { in: [603, 604] } },
     { mediaType: "TV", tmdbId: { in: [1399] } },

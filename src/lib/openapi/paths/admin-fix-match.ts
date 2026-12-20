@@ -1,5 +1,6 @@
 // Manual metadata correction (guardrails 37/37a).
 
+import { FIX_MATCH_ONLY_KEYS_MAX } from "@/lib/api-body-limits";
 import { tooLargeAnswer } from "../shared";
 import type { OpenApiSchema, OpenApiPaths } from "../types";
 
@@ -47,6 +48,14 @@ export const adminFixMatchPaths: OpenApiPaths = {
                   type: "string",
                   description:
                     "Item mode: remap ONE server item (Plex ratingKey / Jellyfin item id) that the last library match check flagged (/admin/library/match-check), never the other copies of its title. Its current TMDB id, media type and path are read from the stored flag — `tmdbId` is ignored. 404 when the last check didn't flag it.",
+                },
+                onlyKeys: {
+                  type: "array",
+                  minItems: 1,
+                  maxItems: FIX_MATCH_ONLY_KEYS_MAX,
+                  items: { type: "string" },
+                  description:
+                    "Title mode only: remap just these copies of `tmdbId` (Plex ratingKeys / Jellyfin item ids) instead of every copy holding it — e.g. the one copy a Plex↔Jellyfin bad match names, when the title's other copies are correctly matched. Each must be on the title's library row for that instance (else 404, re-sync first). Not with `itemKey`. Absent: every copy.",
                 },
                 mediaType: { $ref: "#/components/schemas/MediaType" },
                 correctTmdbId: { type: "integer" },
@@ -96,8 +105,8 @@ export const adminFixMatchPaths: OpenApiPaths = {
             },
           },
         },
-        "400": { description: "Bad body, an invalid serverInstance slug, or a malformed itemKey" },
-        "404": { description: "No library row for that tmdbId on that instance — re-sync first; in item mode, the last match check didn't flag that item" },
+        "400": { description: `Bad body, an invalid serverInstance slug, a malformed itemKey, or a malformed onlyKeys (empty, more than ${FIX_MATCH_ONLY_KEYS_MAX} keys, a key of the wrong shape, or sent with itemKey)` },
+        "404": { description: "No library row for that tmdbId on that instance, or an `onlyKeys` key no longer on it — re-sync first; in item mode, the last match check didn't flag that item" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "Rate limited (10/min/admin), or too many fix-match operations already queued" },
         "409": { description: "Another fix-match job for the same item (a different target) is still running or queued — wait for it to finish, then send this again" },

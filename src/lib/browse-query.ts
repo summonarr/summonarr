@@ -12,7 +12,8 @@ import { getBadgeVisibility } from "@/lib/badge-visibility";
 import { getShow4kVisibility } from "@/lib/four-k-visibility";
 import { isFeatureEnabled } from "@/lib/features";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
-import { hasQueryFilters } from "@/lib/browse-filters";
+import { hasQueryFilters, isRatingFilter } from "@/lib/browse-filters";
+import { USER_MAX_BLOCKING_MISSES } from "@/lib/ratings-cold-budget";
 
 // The discover + enrichment pipeline behind /movies, /tv and /api/browse.
 //
@@ -155,7 +156,11 @@ export function browseHasFilters(f: DiscoverFilters, ratingFilter?: string): boo
 }
 
 export async function runBrowseQuery(input: BrowseQueryInput): Promise<BrowseQueryResult> {
-  const { mediaType, page, filters, hideAvailable, ratingFilter, session } = input;
+  const { mediaType, page, filters, hideAvailable, session } = input;
+  // Only a filter applyExternalRatingFilter can apply: junk would otherwise
+  // widen the window and block on ratings for a filter that filters nothing.
+  // parseBrowseFilters already drops it; this keeps any other caller honest.
+  const ratingFilter = input.ratingFilter && isRatingFilter(input.ratingFilter) ? input.ratingFilter : undefined;
   const isTv = mediaType === "tv";
   const hasFilters = browseHasFilters(filters, ratingFilter);
 
@@ -213,9 +218,15 @@ export async function runBrowseQuery(input: BrowseQueryInput): Promise<BrowseQue
 
   // Blocking on ratings is required when a rating filter is active — a
   // non-blocking read leaves uncached items unrated, and they would then be
-  // filtered out, emptying the page on a cold cache.
+  // filtered out, emptying the page on a cold cache. A signed-in viewer waits
+  // for at most USER_MAX_BLOCKING_MISSES OMDb chains (guardrail 31b); the rest
+  // are warmed after the response.
   const enriched = applyWindowFilters(
-    await attachAllAvailability(rawItems, session.user.id, { show4k, blockRatings: !!ratingFilter }),
+    await attachAllAvailability(rawItems, session.user.id, {
+      show4k,
+      blockRatings: !!ratingFilter,
+      maxBlockingRatingMisses: USER_MAX_BLOCKING_MISSES,
+    }),
     { ratingFilter, hideAvailable, showPlex, showJellyfin },
   );
 

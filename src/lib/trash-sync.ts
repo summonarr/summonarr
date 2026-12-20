@@ -9,6 +9,7 @@ import { applyQualityProfiles } from "./trash-apply-profile";
 import { formatArrError, recordAllFailed, storedPayload, toApplyResult, toArrInstance } from "./trash-apply-common";
 import { fetchTrashTree, type TrashTree } from "./trash-github";
 import { refreshCatalog, type RefreshResult } from "./trash-refresh";
+import { describeSchemaError } from "./trash-schema-error";
 import { isCustomFormatGroupPayload } from "./trash-validators";
 import { foldedApplyError } from "./trash-sync-text";
 import type { ApplyOptions, ApplyResult, SpecIdentity } from "./trash-types";
@@ -48,10 +49,13 @@ function appendTo<K>(map: Map<K, string[]>, key: K, id: string): void {
   else map.set(key, [id]);
 }
 
-// The CUSTOM_FORMAT specs a requested CF-Group of the same service lists: a
-// group's apply cascade pushes them, so a standalone apply would double the
-// Radarr/Sonarr round-trips.
-async function cfSpecsCascadedByGroups(specs: readonly SpecRow[]): Promise<Set<string>> {
+// The CUSTOM_FORMAT specs a requested CF-Group of the same service lists AND
+// will push: a group's apply cascade pushes them, so a standalone apply would
+// double the Radarr/Sonarr round-trips. A member paused on this instance is not
+// one of them — the group skips it (applyCustomFormatGroupsWithMembers), so a
+// CF requested by name beside its group is applied directly, exactly as it is
+// when requested alone, instead of getting no result and no push.
+async function cfSpecsCascadedByGroups(specs: readonly SpecRow[], arrInstance: string): Promise<Set<string>> {
   const memberTrashIdsByService = new Map<TrashService, Set<string>>();
   for (const g of specs) {
     if (g.kind !== "CUSTOM_FORMAT_GROUP") continue;
@@ -64,9 +68,11 @@ async function cfSpecsCascadedByGroups(specs: readonly SpecRow[]): Promise<Set<s
   const allMemberTrashIds = [...memberTrashIdsByService.values()].flatMap((s) => [...s]);
   const memberCfSpecs = await prisma.trashSpec.findMany({
     where: { kind: "CUSTOM_FORMAT", trashId: { in: allMemberTrashIds } },
-    select: { id: true, service: true, trashId: true },
+    select: { id: true, service: true, trashId: true, applications: { where: { arrInstance }, select: { enabled: true } } },
   });
   for (const m of memberCfSpecs) {
+    // The group's own paused rule: any disabled application on this instance.
+    if (m.applications.some((a) => !a.enabled)) continue;
     if (memberTrashIdsByService.get(m.service)?.has(m.trashId)) cascaded.add(m.id);
   }
   return cascaded;
@@ -115,7 +121,7 @@ export async function applySpecs(
     select: { id: true, service: true, kind: true, trashId: true, name: true, payload: true },
   });
   const specById = new Map(specs.map((s) => [s.id, s]));
-  const cascaded = await cfSpecsCascadedByGroups(specs);
+  const cascaded = await cfSpecsCascadedByGroups(specs, arrInstance);
 
   // kind → service → spec ids, services in first-seen order.
   const byKind = new Map<TrashSpecKind, Map<TrashService, string[]>>();
@@ -220,10 +226,20 @@ async function refreshServices(signal: AbortSignal | undefined, errors: string[]
       refreshed.push(r);
       errors.push(...r.errors.map((e) => `${service}: ${e}`));
     } catch (err) {
-      errors.push(`${service} refresh: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[trash] ${service} catalog refresh failed:`, err);
+      errors.push(`${service} refresh: ${storeFailureText(err, "could not read or save the catalog")}`);
     }
   }
   return refreshed;
+}
+
+// What a run's errors[] says about a thrown failure past the tree fetch. These
+// lines reach the SETTINGS_CHANGE audit row and the Run-now answer, and a
+// store failure's text can name the database host or a query, so the text
+// stays in the log — as the admin refresh route answers it. A missing-schema
+// error keeps its actionable "run prisma db push" hint.
+function storeFailureText(err: unknown, what: string): string {
+  return describeSchemaError(err) ?? `${what} (see the server log)`;
 }
 
 async function stampLastRefresh(): Promise<void> {
@@ -265,7 +281,9 @@ async function applyEveryInstance(
         if (applications.length === 0) continue;
         applied.push(...(await applySpecs(applications.map((a) => a.trashSpecId), inst.slug, { signal })));
       } catch (err) {
-        errors.push(`${service}${inst.slug ? ` (${inst.slug})` : ""} apply: ${err instanceof Error ? err.message : String(err)}`);
+        const label = `${service}${inst.slug ? ` (${inst.slug})` : ""}`;
+        console.error(`[trash] ${label} apply failed:`, err);
+        errors.push(`${label} apply: ${storeFailureText(err, "the apply stopped")}`);
       }
     }
   }

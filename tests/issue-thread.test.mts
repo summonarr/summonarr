@@ -124,6 +124,27 @@ test("both threads load older messages from the oldest one shown, and read wheth
   }
 });
 
+test("issue thread: the first read offers older messages only when the route says it cut the list (X-Truncated), never from the list's length", () => {
+  const src = read("src/components/issues/issue-thread.tsx");
+  const load = src.slice(src.indexOf("const loadMessages = useCallback("), src.indexOf("useEffect(() => {", src.indexOf("const loadMessages = useCallback(")));
+  assert.match(load, /truncated = res\.headers\.get\(TRUNCATED_HEADER\) === "true";/);
+  assert.match(load, /setOlderState\(\(s\) => \(s === "unknown" \? \(truncated \? "more" : "none"\) : s\)\);/);
+  assert.doesNotMatch(src, /THREAD_READ_CAP/, "a thread of exactly the cap has nothing older to load");
+  const route = read("src/app/api/issues/[id]/messages/route.ts");
+  assert.match(route, /return NextResponse\.json\(rows\.reverse\(\), \{ headers: truncationHeaders\(truncated, MAX_THREAD_MESSAGES\) \}\);/);
+});
+
+test("request thread: the first read offers older comments only when the route says it cut the list (X-Truncated), never from the list's length", () => {
+  const src = read("src/components/requests/request-thread.tsx");
+  const load = src.slice(src.indexOf("const load = useCallback("), src.indexOf("useEffect(() => {", src.indexOf("const load = useCallback(")));
+  assert.match(load, /truncated = res\.headers\.get\(TRUNCATED_HEADER\) === "true";/);
+  assert.match(load, /setOlderState\(\(s\) => \(s === "unknown" \? \(truncated \? "more" : "none"\) : s\)\);/);
+  assert.doesNotMatch(src, /THREAD_READ_CAP/, "a thread of exactly the cap has nothing older to load");
+  // The route sets the header on the first read too, not only on a `before` page.
+  const route = read("src/app/api/requests/[id]/comments/route.ts");
+  assert.match(route, /return NextResponse\.json\(rows\.reverse\(\), \{ headers: truncationHeaders\(truncated, MAX_THREAD_MESSAGES\) \}\);/);
+});
+
 test("request thread: the reply box stays focusable while sending (read-only, never disabled by a send), and focus returns after it", () => {
   const src = read("src/components/requests/request-thread.tsx");
   assert.match(src, /readOnly=\{sending\}/);
@@ -154,7 +175,7 @@ test("both threads announce a failed send to a screen reader", () => {
 test("issue thread: a reload that misses the viewer's own new message keeps it", () => {
   const src = read("src/components/issues/issue-thread.tsx");
   assert.match(src, /pendingRef\.current\.add\(msg\.id\);\s*setMessages\(\(prev\) => \(prev\.some/);
-  assert.match(src, /for \(const m of res\.data\) pendingRef\.current\.delete\(m\.id\);\s*const pending = new Set\(pendingRef\.current\);\s*setMessages\(\(prev\) => mergeThreadReload\(res\.data, prev, pending\)\);/);
+  assert.match(src, /for \(const m of data\) pendingRef\.current\.delete\(m\.id\);\s*const pending = new Set\(pendingRef\.current\);\s*setMessages\(\(prev\) => mergeThreadReload\(data, prev, pending\)\);/);
   assert.doesNotMatch(src, /NO_PENDING/);
   // The shared rule the two threads now both feed.
   const mk = (id: string, createdAt: string) => ({ id, createdAt });

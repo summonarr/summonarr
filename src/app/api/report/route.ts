@@ -5,6 +5,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 import { logAuditTx, auditContext } from "@/lib/audit";
 import { sanitizeText } from "@/lib/sanitize";
 import { prisma } from "@/lib/prisma";
+import { lockContentReportsInTx } from "@/lib/advisory-lock";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { hasPermission, Permission } from "@/lib/permissions";
@@ -96,7 +97,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
 
   // One report per reporter per item: a repeat adds nothing for the admin to
   // review, so it answers ok without a second row. The check and the write run
-  // under a per-reporter lock (two-key form, 4640 + hashtext(reporter)), so two
+  // under a per-reporter lock (lockContentReportsInTx: 4640 + hashtext(reporter)), so two
   // concurrent submits of one item cannot both pass the check.
   const target = `${contentType}:${contentId}`;
   const context = typeof body.context === "string" ? sanitizeText(body.context).slice(0, 200) : undefined;
@@ -107,7 +108,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // the transaction back and propagates (guardrail 26 bars a swallowed audit
   // only AFTER a committed mutation, which this is not).
   await prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(4640, hashtext(${session.user.id}))`;
+    await lockContentReportsInTx(tx, session.user.id);
     const already = await tx.auditLog.findFirst({
       where: { action: "CONTENT_REPORT", target, userId: session.user.id },
       select: { id: true },

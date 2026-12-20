@@ -15,8 +15,11 @@ const {
   isSelfPrivilegeField,
   storedQuotaValue,
   contentCapBeyondOwn,
+  instanceGrantsBeyondOwn,
+  mediaServerGrantsBeyondOwn,
   USER_NOTIF_KEYS,
 } = await import("../src/lib/admin-user-fields.ts");
+const { Permission } = await import("../src/lib/permissions.ts");
 const { parseTerminateRequest, upstreamFailureDetail, SESSION_KEY_MAX_LEN } = await import("../src/lib/terminate-session-request.ts");
 const { SafeFetchError } = await import("../src/lib/safe-fetch.ts");
 const { plexDeviceValue } = await import("../src/lib/plex-pin.ts");
@@ -84,6 +87,52 @@ test("a capped delegate may not clear a cap or loosen it; an uncapped one may se
   assert.equal(contentCapBeyondOwn(null, "PG-13"), true);
   assert.equal(contentCapBeyondOwn("R", "PG-13"), true);
   assert.equal(contentCapBeyondOwn("PG", "PG-13"), false);
+});
+
+test("a delegate's auto-approve grant must hold for BOTH movies and TV: the grant is type-agnostic", () => {
+  const movieOnly = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE_MOVIE | Permission.AUTO_APPROVE_4K_MOVIE;
+  const both = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE | Permission.AUTO_APPROVE_4K;
+  // The legacy 4k slug reads the per-type bits: a movie-only delegate holds half of it.
+  assert.equal(instanceGrantsBeyondOwn({ "4k": { autoApprove: true } }, movieOnly, {}, {}), true);
+  assert.equal(instanceGrantsBeyondOwn({ "4k": { autoApprove: true } }, both, {}, {}), false);
+  // An explicit named grant is type-agnostic, so holding it is holding both.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { autoApprove: true } }, movieOnly, { anime: { autoApprove: true } }, {}), false);
+});
+
+test("a delegate may not plant a grant on an instance it holds no explicit grant for, whatever the registry says", () => {
+  // Every entry is judged as RESTRICTED: a grant on an OPEN instance goes live
+  // the moment an admin restricts it.
+  const delegate = Permission.MANAGE_USERS | Permission.REQUEST | Permission.AUTO_APPROVE;
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true } }, delegate, {}, {}), true);
+  assert.equal(instanceGrantsBeyondOwn({ anime: { autoApprove: true } }, delegate, {}, {}), true);
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true, autoApprove: true } }, delegate, { anime: { request: true, autoApprove: true } }, {}), false);
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, delegate, {}, {}), true);
+  assert.equal(mediaServerGrantsBeyondOwn({ jellyfin: { den: { view: true } } }, delegate, {}, {}), true);
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, delegate, { plex: { remote: { view: true } } }, {}), false);
+  // An ADMIN caller is never bounded.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true, autoApprove: true } }, Permission.ADMIN, {}, {}), false);
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, Permission.ADMIN, {}, {}), false);
+});
+
+test("a delegate's grant edit is judged only on what it adds over the target's stored grants", () => {
+  const delegate = Permission.MANAGE_USERS | Permission.REQUEST;
+  const storedArr = { anime: { request: true } };
+  // Kept, narrowed or removed: nothing new is handed out.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true } }, delegate, {}, storedArr), false);
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: false } }, delegate, {}, storedArr), false);
+  assert.equal(instanceGrantsBeyondOwn({}, delegate, {}, storedArr), false);
+  // Widened or new: judged against the delegate's own grants.
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true, autoApprove: true } }, delegate, {}, storedArr), true);
+  assert.equal(instanceGrantsBeyondOwn({ anime: { request: true }, kids: { request: true } }, delegate, {}, storedArr), true);
+  // A stored flag on ANOTHER slug, or one inherited from the prototype, is not this entry's.
+  assert.equal(instanceGrantsBeyondOwn({ kids: { request: true } }, delegate, {}, storedArr), true);
+  assert.equal(instanceGrantsBeyondOwn({ toString: { request: true } }, delegate, {}, {}), true);
+
+  const storedMedia = { plex: { remote: { view: true } } };
+  assert.equal(mediaServerGrantsBeyondOwn({ plex: { remote: { view: true } } }, delegate, {}, storedMedia), false);
+  assert.equal(mediaServerGrantsBeyondOwn({}, delegate, {}, storedMedia), false);
+  // The same slug on the other service is a different server.
+  assert.equal(mediaServerGrantsBeyondOwn({ jellyfin: { remote: { view: true } } }, delegate, {}, storedMedia), true);
 });
 
 // ── terminate playback ───────────────────────────────────────────────────────

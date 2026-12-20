@@ -34,8 +34,10 @@ export async function resolveIssueArrInstance(
   service: IssueArrService,
   t: Translator,
 ): Promise<string | NextResponse> {
-  const instance = typeof raw === "string" ? raw.trim() : "";
-  if (!isValidInstanceSlug(instance)) {
+  // Absent (undefined/null) means the default ""; any other non-string (a
+  // number, an array, an object) is malformed and refused, never coerced to "".
+  const instance = raw === undefined || raw === null ? "" : typeof raw === "string" ? raw.trim() : null;
+  if (instance === null || !isValidInstanceSlug(instance)) {
     return NextResponse.json({ error: t("apiUser.common.invalidInstance") }, { status: 400 });
   }
   if (!(await isFeatureEnabled(`feature.integration.${service}`))) {

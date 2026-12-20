@@ -324,7 +324,9 @@ test("a cron URL override may be https: the call speaks TLS instead of refusing 
 
 // ── the cron scheduler ───────────────────────────────────────────────────────
 
-const SHORT_CADENCE = ["watch-sync", "arr-watch", "arr-snapshots"];
+// watch-sync runs every 300s too, but one run may last its 20-minute budget, so
+// it is a main-loop job: in the fast loop it held the monitor and snapshots back.
+const SHORT_CADENCE = ["arr-watch", "arr-snapshots"];
 
 test("the schedule table: one row per job, short-cadence jobs in their own loop, defaults in step with compose and Settings", () => {
   const rows = jobs();
@@ -356,6 +358,19 @@ test("the schedule table: one row per job, short-cadence jobs in their own loop,
   }
 });
 
+test("the System tab reads an interval exactly as _cron_int does", async () => {
+  const { effectiveIntervalSeconds } = await import("../src/app/(app)/settings/_tabs/cron-jobs.ts");
+  const cases = ["7200", "0", "0900", "00", "7200.0", "1e3", "1h", " 3600", "3600 ", "", "-60", "+60", "08"];
+  const script = `${shFunction("_cron_int")}\nfor v in "$@"; do printf '%s\\n' "$(_cron_int "$v" 3600)"; done`;
+  const r = spawnSync("sh", ["-c", script, "sh", ...cases], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const shell = r.stdout.split("\n").slice(0, cases.length);
+  assert.deepEqual(
+    cases.map((v) => effectiveIntervalSeconds(v, "3600")),
+    shell,
+  );
+});
+
 function schedulerHarness(dir: string): string {
   const defs = [shFunction("_cron_int"), shFunction("_cron_next"), cronTable(), shFunction("_cron_banner"), shFunction("_cron_loop")].join("\n");
   writeFileSync(join(dir, "defs.sh"), defs);
@@ -369,6 +384,8 @@ _cron_sync() {
   _t=$(cat "$DIR/clock")
   if [ "$_t" -gt "$STOP_AT" ]; then exit 0; fi
   echo "$_t $2 $1 $3" >> "$DIR/calls"
+  # A job takes time: SLOW_JOB runs for SLOW_SECS, every other call is instant.
+  if [ "$2" = "\${SLOW_JOB:-}" ]; then echo $(( _t + SLOW_SECS )) > "$DIR/clock"; fi
   if [ "$2" = "\${FAIL_JOB:-}" ]; then return 1; fi
   return 0
 }
@@ -429,8 +446,36 @@ test("the fast loop runs only the short-cadence jobs, each on its interval, and 
   const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
   assert.deepEqual([...new Set(calls.map((c) => c.split(" ")[1]))].sort(), [...SHORT_CADENCE].sort());
   assert.deepEqual(at("arr-snapshots"), [1300, 1600, 1900, 2200, 2500], "every 300s after +300");
-  assert.deepEqual(at("watch-sync"), [1780, 2080, 2380], "every 300s after +780");
   assert.deepEqual(at("arr-watch"), [1660, 1780, 1900, 2020, 2140, 2260, 2380, 2500], "failing: CRON_RETRY_INTERVAL, not 900s");
+});
+
+test("watch-sync is a main-loop job, so a long run never holds the Radarr/Sonarr monitor or the snapshots back", () => {
+  assert.equal(jobs().find((j) => j.label === "watch-sync")?.loop, "main");
+  const { calls } = runScheduler("main", { STOP_AT: "2400" });
+  const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
+  assert.deepEqual(at("watch-sync"), [1780, 2080, 2380], "every 300s after +780");
+});
+
+// The jobs of one loop run in sequence, so a tick's later jobs start well after
+// the tick did. The next run counts from when the job RETURNED.
+test("a job's next run counts from when it finished, not from the tick it started in", () => {
+  const { calls } = runScheduler("main", {
+    STOP_AT: "2000",
+    SLOW_JOB: "sync",
+    SLOW_SECS: "600",
+    FAIL_JOB: "sync",
+    CRON_RETRY_INTERVAL: "300",
+    WARM_ACTIVITY_INTERVAL: "900",
+  });
+  const at = (label: string) => calls.filter((c) => c.split(" ")[1] === label).map((c) => Number(c.split(" ")[0]));
+  // Started at 1060, failed at 1660: the retry is 300s after that, not the
+  // next tick (counting from 1060 put it at 1360, already past).
+  assert.deepEqual(at("sync"), [1060, 1960]);
+  // The jobs after it in that tick started at 1660 and come due from there:
+  // warm-activity (900s here) is next due at 2560, not at 1060 + 900.
+  assert.deepEqual(at("warm-activity"), [1660]);
+  // upcoming came due during the slow run and runs on the next tick.
+  assert.deepEqual(at("upcoming"), [1720]);
 });
 
 // ── play history ─────────────────────────────────────────────────────────────
@@ -617,6 +662,15 @@ test("the source-build compose reads .env.local for Postgres through env_file, s
   const svc = c.slice(start, end);
   assert.match(svc, /^    env_file:\n      - \.env\.local$/m);
   assert.doesNotMatch(read("README.md"), /--env-file \.env\.local/);
+});
+
+test("the README's manual health probe runs in the container's shell, past any proxy", () => {
+  const doc = read("docker-container/README.md");
+  assert.match(
+    doc,
+    /docker compose exec summonarr sh -c 'wget -Y off -qO- "http:\/\/127\.0\.0\.1:\$\{PORT:-3000\}\$\{BASE_PATH\}\/api\/health"'/,
+  );
+  assert.doesNotMatch(doc, /exec summonarr wget [^\n]*"[^"\n]*\$\{BASE_PATH\}/, "a host-quoted BASE_PATH expands on the host");
 });
 
 test("the image healthcheck probes with busybox wget, not a node process per probe", () => {

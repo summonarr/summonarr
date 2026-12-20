@@ -277,3 +277,10 @@ test("POST /profile/notification-email documents its answer, its step-up and its
   for (const status of ["403", "502", "503"]) assert.ok(op.responses[status], status);
   assert.equal(op.requestBody?.content["application/json"].schema.properties?.confirmPassword?.writeOnly, true);
 });
+
+test("confirm-merge's 403 names the deactivated Discord-only account the route refuses", async () => {
+  const src = routeSource("/discord/confirm-merge");
+  assert.match(src, /DiscordIdentityDisabledError[\s\S]*?status: 403/);
+  const op = await specOp("/discord/confirm-merge", "post");
+  assert.match(op.responses["403"].description, /deactivated/);
+});

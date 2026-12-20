@@ -35,6 +35,7 @@ import { countSpecs, filterSpecs, specMatches, SPEC_FILTERS, SPEC_FILTER_LABEL_K
 import { StatusNote } from "./status-note";
 import { useTrashRun, type TrashRun } from "./use-trash-run";
 import { withBasePath } from "@/lib/base-path";
+import { profileScoreSet } from "@/lib/trash-validators";
 
 interface SpecSectionProps {
   title: string;
@@ -80,8 +81,14 @@ export function useSpecStatus(service: TrashService, variant: string, enabled = 
   const [specs, setSpecs] = useState<SpecStatus[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Every read (the mount read and each reload) takes a number; only the
+  // newest one's answer is applied. Overlapping reloads (two row actions, or
+  // an Apply in one section and a pause in the other) can answer out of order,
+  // and an older read must never overwrite a newer one.
+  const latestRead = useRef(0);
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const mine = ++latestRead.current;
     const res = await fetchJson(
       withBasePath(`/api/admin/trash-guides/status?service=${service.toLowerCase()}&variant=${encodeURIComponent(variant)}`),
       { schema: SPEC_STATUS_ANSWER, signal },
@@ -89,6 +96,8 @@ export function useSpecStatus(service: TrashService, variant: string, enabled = 
     // A superseded request (service/variant switched) must not overwrite
     // the newer selection's specs.
     if (signal?.aborted || (!res.ok && res.kind === "aborted")) return;
+    // A newer read started after this one: its answer is the current one.
+    if (mine !== latestRead.current) return;
     if (res.ok && res.data.schemaDiagnostic) {
       // A 200 that carries the db-push hint has no catalog to show: the hint is
       // the load error, never "no specs pulled yet".
@@ -988,6 +997,7 @@ function QualityProfileDetail({ detail }: { detail: SpecDetail }) {
     cutoffFormatScore?: number;
     minFormatScore?: number;
     minUpgradeFormatScore?: number;
+    trash_score_set?: string;
     score_set?: string;
     language?: string;
     items?: Array<{ name?: string; allowed?: boolean; items?: string[] }>;
@@ -1007,7 +1017,7 @@ function QualityProfileDetail({ detail }: { detail: SpecDetail }) {
         {payload.minUpgradeFormatScore != null && (
           <div><span className="text-zinc-500">{t("trash.spec.detail.minUpgradeScore")}</span> {payload.minUpgradeFormatScore}</div>
         )}
-        <div><span className="text-zinc-500">{t("trash.spec.detail.scoreSet")}</span> {payload.score_set ?? "default"}</div>
+        <div><span className="text-zinc-500">{t("trash.spec.detail.scoreSet")}</span> {profileScoreSet(payload)}</div>
         <div><span className="text-zinc-500">{t("trash.spec.detail.language")}</span> {payload.language ?? "Original"}</div>
       </div>
 

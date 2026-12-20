@@ -18,7 +18,9 @@ name: Trivy
 #
 # Release enforcement lives elsewhere and is unconditional: the
 # `security-gate` job in docker-publish.yml blocks publishing on the same
-# severities, with a dated exception file as the only way past.
+# severities, with a dated exception file as the only way past. Both scans
+# here honour the same exceptions (scripts/trivy-ignores.mts), so a live,
+# dated exception keeps the weekly run green too.
 
 on:
   push:
@@ -53,6 +55,18 @@ jobs:
           # Trivy fs scan is read-only. (zizmor:artipacked)
           persist-credentials: false
 
+      # Only for the Trivy ignore file below (no `npm ci`: the generator uses
+      # node builtins only). No cache, as in docker-publish.yml.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
+        with:
+          node-version: '26'
+
+      # The same live, dated exceptions docker-publish.yml's Trivy gates honour
+      # (guardrail 18a), so an accepted risk never turns the weekly run red.
+      - name: Write Trivy ignore file from the security exceptions
+        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
+
       - name: Run Trivy filesystem scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -68,6 +82,7 @@ jobs:
           # Generated Prisma client is regenerated on every build
           # (CLAUDE.md guardrail 12). Skip it to avoid upstream noise.
           skip-dirs: 'node_modules,.next,src/generated'
+          trivyignores: ${{ runner.temp }}/trivyignore
 
       - name: Upload SARIF
         if: always()
@@ -95,6 +110,18 @@ jobs:
           # (zizmor:artipacked)
           persist-credentials: false
 
+      # Only for the Trivy ignore file below (no `npm ci`: the generator uses
+      # node builtins only). No cache, as in docker-publish.yml.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
+        with:
+          node-version: '26'
+
+      # The same live, dated exceptions docker-publish.yml's Trivy gates honour
+      # (guardrail 18a), so an accepted risk never turns the weekly run red.
+      - name: Write Trivy ignore file from the security exceptions
+        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
+
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -113,6 +140,7 @@ jobs:
           output: trivy-image.sarif
           # Blocking on the weekly heartbeat only — see the header.
           exit-code: ${{ github.event_name == 'schedule' && '1' || '0' }}
+          trivyignores: ${{ runner.temp }}/trivyignore
 
       - name: Upload SARIF
         if: always()

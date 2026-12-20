@@ -290,6 +290,8 @@ function defaultCreate(args: { data: Record<string, unknown> }): Record<string, 
 let createImpls: Array<(args: { data: Record<string, unknown> }) => Record<string, unknown>> = [];
 let requestCounts: number[] = []; // shifted per mediaRequest.count call
 let existingRow: Record<string, unknown> | null = null; // the caller's own prior request
+// The caller's permanently declined request for this title on ANOTHER instance.
+let otherInstanceBan: { id: string; arrInstance: string } | null = null;
 let greenlitRow: { status: string; cleanedUpAt?: Date | null } | null = null; // any APPROVED/AVAILABLE peer
 let earlierPendingRow: { id: string } | null = null; // a pending peer (notify dedupe)
 // Scripted answers for successive PENDING-peer reads (shifted per read); empty ⇒
@@ -303,6 +305,14 @@ const mediaRequestModel = {
   findFirst: async (args: { where: Record<string, unknown> }) => {
     rec("mediaRequest.findFirst", args);
     const w = args.where ?? {};
+    // The cross-instance permanent-decline check, honouring its arrInstance scope
+    // (`{ not: "4k" }` for a non-4K target, absent for a 4K one).
+    if (w.permanentlyDeclined === true) {
+      const scope = w.arrInstance as { not?: string } | undefined;
+      const inScope = (row: { arrInstance?: unknown }) => !scope || row.arrInstance !== scope.not;
+      if (otherInstanceBan && inScope(otherInstanceBan)) return otherInstanceBan;
+      return existingRow?.permanentlyDeclined === true && inScope(existingRow) ? existingRow : null;
+    }
     if ("requestedBy" in w) return existingRow; // the pre-tx duplicate check
     if (w.status && typeof w.status === "object" && "in" in (w.status as object)) {
       // A lookup carrying `cleanedUpAt: null` never sees a stamped (removed) peer.
@@ -452,10 +462,10 @@ shadowPrismaModel(prisma, "sonarrAvailableItem", {
   findUnique: async () => null,
 });
 // LAZY thenable, mirroring a real PrismaPromise: the query is dispatched only once
-// a continuation is attached. An eager `async` stub cannot tell a detached
-// `void deleteMany(...)` (which never runs in production) from one terminating in
-// `.catch` — this shape pins that the route's `.catch` is load-bearing.
-shadowPrismaModel(prisma, "deletionVote", {
+// a continuation is attached, so a detached delete that nothing awaits (which
+// never runs in production) records nothing here. The vote clear runs in its own
+// small transaction with the threshold re-arm (request-create.ts).
+const deletionVoteModel = {
   deleteMany: (args: unknown) => {
     const run = async (): Promise<{ count: number }> => {
       rec("deletionVote.deleteMany", args);
@@ -467,7 +477,8 @@ shadowPrismaModel(prisma, "deletionVote", {
       finally: (onDone?: unknown) => run().finally(onDone as never),
     };
   },
-});
+};
+shadowPrismaModel(prisma, "deletionVote", deletionVoteModel);
 // The pending-branch notify fan-out reads push subscriptions; empty ⇒ the push
 // channel short-circuits (channel internals are owned by tests/push.test.mts).
 shadowPrismaModel(prisma, "pushSubscription", {
@@ -477,7 +488,7 @@ shadowPrismaModel(prisma, "pushSubscription", {
 // $transaction stub: callback form (the request insert) tags ops inTx and
 // PROPAGATES the callback's rejection — the abort semantics the route's outer
 // catch depends on. Array form covers any batched shape.
-const txObj = { mediaRequest: mediaRequestModel, requestComment: requestCommentModel };
+const txObj = { mediaRequest: mediaRequestModel, requestComment: requestCommentModel, deletionVote: deletionVoteModel };
 // Serializable aborts at COMMIT for this many transactions (Postgres SSI often
 // reports the read/write cycle there, after the callback has run to the end).
 let commitFailures = 0;
@@ -485,11 +496,16 @@ shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   txCalls++;
   if (Array.isArray(arg)) return Promise.all(arg);
   txDepth++;
+  const firstOp = ops.length;
   let result: unknown;
   try {
     result = await (arg as (tx: typeof txObj) => Promise<unknown>)(txObj);
   } finally {
     txDepth--;
+    // The detached deletion-vote clear is its own transaction; `txCalls`
+    // counts the request insert's attempts only.
+    const own = ops.slice(firstOp);
+    if (own.length > 0 && own.every((o) => o.op.startsWith("deletionVote."))) txCalls--;
   }
   if (commitFailures > 0) {
     commitFailures--;
@@ -576,6 +592,7 @@ beforeEach(() => {
   createImpls = [];
   requestCounts = [];
   existingRow = null;
+  otherInstanceBan = null;
   staleThread = [];
   staleDeleteCount = 1;
   greenlitRow = null;
@@ -901,7 +918,7 @@ test("quality-profile override: gated on REQUEST_ADVANCED, integer-validated, re
 
 // ── quota ───────────────────────────────────────────────────────────────────
 
-test("the quota pre-check 429s an over-quota user with the per-user override's window label, before any TMDB/library work", async () => {
+test("the quota pre-check 429s an over-quota user with the per-user override's window label, before the transaction", async () => {
   const { userId, token } = await mintSession({ movieQuotaLimit: 1, movieQuotaDays: 3 });
   requestCounts = [1]; // already at the override limit
   const res = await post(token, requestBody(userId));
@@ -917,6 +934,17 @@ test("the quota pre-check 429s an over-quota user with the per-user override's w
   assert.deepEqual(countArgs.where.status, { notIn: ["DECLINED"] }, "declined rows never consume quota");
   assert.equal(txCalls, 0);
   assert.equal(opsOf("mediaRequest.create").length, 0);
+});
+
+test("an over-quota user asking for a title already in a library is answered 200 { alreadyAvailable }, not 429", async () => {
+  plexHas = true;
+  const { userId, token } = await mintSession({ movieQuotaLimit: 1, movieQuotaDays: 3 });
+  requestCounts = [1, 1]; // at the limit for both the pre-check and the in-tx re-check
+  const res = await post(token, requestBody(userId));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { alreadyAvailable: true, tmdbId: 603, mediaType: "MOVIE", title: "The Matrix" });
+  assert.equal(opsOf("mediaRequest.create").length, 0);
+  assert.deepEqual(sseEvents, []);
 });
 
 test("the IN-TX quota re-check catches a concurrent race: pre-check passes, tx count is at the limit → 429 with no row created", async () => {
@@ -977,6 +1005,47 @@ test("a title already in a library short-circuits with 200 { alreadyAvailable } 
   assert.equal(opsOf("mediaRequest.create").length, 0);
   assert.deepEqual(sseEvents, []);
   assert.equal(afterTasks.length, 0);
+});
+
+test("a permanent decline on another non-4K instance refuses the title with the same 403", async () => {
+  const a = await mintSession();
+  otherInstanceBan = { id: "req-banned-anime", arrInstance: "anime" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 403);
+  assert.deepEqual(await res.json(), { error: "This request has been permanently denied" });
+  assert.equal(txCalls, 0, "a refused request never opens the tx");
+  const ban = opsOf("mediaRequest.findFirst").map((o) => (o.args as { where: Record<string, unknown> }).where)
+    .find((w) => w.permanentlyDeclined === true);
+  assert.ok(ban, "the permanent-decline lookup ran");
+  assert.deepEqual(ban.arrInstance, { not: "4k" }, "only a 4K decline is left out of a non-4K request's check");
+  assert.equal(ban.requestedBy, a.userId);
+});
+
+test("a permanent decline on the 4K instance refuses only 4K: the default instance stays requestable", async () => {
+  const a = await mintSession();
+  otherInstanceBan = { id: "req-banned-4k", arrInstance: "4k" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 201, "a 4K-only decline does not refuse the title elsewhere");
+});
+
+test("a permanent decline on a non-4K instance refuses 4K too", async () => {
+  seedFourKInstance();
+  const a = await mintSession({ permissions: String(Permission.REQUEST | Permission.REQUEST_4K) });
+  otherInstanceBan = { id: "req-banned-default", arrInstance: "" };
+  const res = await post(a.token, requestBody(a.userId, { is4k: true }));
+  assert.equal(res.status, 403);
+  const ban = opsOf("mediaRequest.findFirst").map((o) => (o.args as { where: Record<string, unknown> }).where)
+    .find((w) => w.permanentlyDeclined === true);
+  assert.equal(ban && "arrInstance" in ban, false, "a 4K request is refused by a decline on any instance");
+});
+
+test("a live request on the instance answers 409 even when a decline elsewhere would refuse a new one", async () => {
+  const a = await mintSession();
+  existingRow = { id: "req-live", status: "PENDING", permanentlyDeclined: false };
+  otherInstanceBan = { id: "req-banned-anime", arrInstance: "anime" };
+  const res = await post(a.token, requestBody(a.userId));
+  assert.equal(res.status, 409);
+  assert.deepEqual(await res.json(), { error: "Already requested" });
 });
 
 test("duplicates: PENDING → 409; permanently declined → 403; a plain DECLINED row is CAS-deleted and re-requested fresh", async () => {

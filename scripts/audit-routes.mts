@@ -93,6 +93,10 @@ const ROUTE_EXCEPTIONS: Array<{ route: string; reason: string }> = [
   // /api/admin route, where requireAuth alone is NOT enough; it is listed in
   // INLINE_GUARDED_ADMIN_ROUTES below.
   {
+    route: "/api/backup/restore-job",
+    reason: "an admin background restore's answer: a committed restore deletes every session, so the poll can't need one; the 128-bit job id plus the uploader's upload id are the capability (a map lookup, no DB) — pre-auth via isPublicPath in proxy.ts",
+  },
+  {
     route: "/api/config/compat",
     reason: "intentionally public, coarse API-version descriptor (no secrets/DB) — native clients gate BEFORE sign-in; pre-auth via isPublicPath in proxy.ts",
   },

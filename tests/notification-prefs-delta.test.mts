@@ -33,3 +33,22 @@ test("the component sends the delta, not the whole set, and no longer refreshes 
   assert.doesNotMatch(flush, /router\.refresh\(\)/, "a pref save re-rendered the whole profile page");
   assert.match(src, /body: JSON\.stringify\(pending\),\s*keepalive: true/, "the unmount save sends the pending delta");
 });
+
+test("removing the verified notification email asks for the password when the server wants a step-up", () => {
+  const src = readFileSync(new URL("../src/components/profile/notification-prefs.tsx", import.meta.url), "utf8");
+  const clear = src.slice(src.indexOf("async function clearNotificationEmail("), src.indexOf("  return (\n    <div className=\"py-3 border-b border-zinc-800\">"));
+  assert.match(clear, /withStepUpPassword\(\{ notificationEmail: null \}, confirmPassword\)/, "the password rides the PATCH");
+  assert.match(clear, /stepUpNeedOf\(res\.status, data\)/, "a password-required answer opens the prompt");
+  assert.match(clear, /setStepUpClear\(true\)/);
+  assert.match(src, /stepUpClear \? clearNotificationEmail\(password\)/, "the prompt's submit retries the removal");
+});
+
+test("a removal that fails for any reason but the step-up closes the password prompt", () => {
+  const src = readFileSync(new URL("../src/components/profile/notification-prefs.tsx", import.meta.url), "utf8");
+  const clear = src.slice(src.indexOf("async function clearNotificationEmail("), src.indexOf("  return (\n    <div className=\"py-3 border-b border-zinc-800\">"));
+  const needEnd = clear.indexOf("return;", clear.indexOf("if (need)"));
+  const otherFailure = clear.slice(needEnd, clear.indexOf("setEmailSavingState(\"error\")", needEnd));
+  assert.match(otherFailure, /setStepUpClear\(false\)/, "a 429 or server error after the step-up left the prompt open");
+  const network = clear.slice(clear.indexOf("} catch {"));
+  assert.match(network, /setStepUpClear\(false\)/, "a network failure left the prompt open");
+});

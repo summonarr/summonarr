@@ -5,17 +5,25 @@ import type { StarterPackItem, TrashService } from "./types";
 /** A row whose spec is in the local catalog. */
 export type ResolvedStarterItem = StarterPackItem & { spec: NonNullable<StarterPackItem["spec"]> };
 
+/** The row's application on the default instance is paused (by an admin, or because upstream withdrew the spec). */
+export function isPausedStarterItem(item: StarterPackItem): boolean {
+  return item.application?.enabled === false;
+}
+
 /**
- * The rows an Apply can send: in the local catalog, and on a service with a
- * configured connection. A row of an unconfigured service is neither
- * pre-selected nor selectable, so the default Apply never sends a spec to an
- * instance that isn't there (and fails it on first use).
+ * The rows an Apply can send: in the local catalog, on a service with a
+ * configured connection, and not paused. A row of an unconfigured service is
+ * neither pre-selected nor selectable, so the default Apply never sends a spec
+ * to an instance that isn't there (and fails it on first use). A paused row is
+ * left alone the same way, as the nightly sync and the starter-pack POST leave
+ * it: pushing it would overwrite the arr and erase its lastError.
  */
 export function appliableStarterItems(
   items: readonly StarterPackItem[],
   serviceConfigured: (service: TrashService) => boolean,
 ): ResolvedStarterItem[] {
-  return items.filter((i): i is ResolvedStarterItem => i.spec !== null && serviceConfigured(i.item.service));
+  return items.filter((i): i is ResolvedStarterItem =>
+    i.spec !== null && serviceConfigured(i.item.service) && !isPausedStarterItem(i));
 }
 
 /**

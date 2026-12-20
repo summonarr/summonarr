@@ -85,8 +85,11 @@ export function VariantRequestButton({
     // Refreshes the page-minted token once if it expired while the tab sat
     // open (postMediaRequest). The title's own fields last, so the extras can
     // never replace them. Aborted on unmount.
-    const outcome = await action.run("request", (signal) =>
-      submitMediaRequest({ ...extras, tmdbId, mediaType }, requestToken, t, signal),
+    // Never twice: a second click while the first is in flight does nothing.
+    const outcome = await action.run(
+      "request",
+      (signal) => submitMediaRequest({ ...extras, tmdbId, mediaType }, requestToken, t, signal),
+      { ifBusy: "skip" },
     );
     if (outcome === undefined) return;
     if (outcome === "duplicate") {

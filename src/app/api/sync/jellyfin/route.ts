@@ -7,7 +7,8 @@ import { mapLimit } from "@/lib/concurrency";
 import { getJellyfinConfig } from "@/lib/jellyfin-config";
 import { jellyfinLibraryRow } from "@/lib/library-rows";
 import { type MediaInstanceKey, DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey } from "@/lib/media-instances";
-import { getMediaInstances } from "@/lib/media-instance-registry";
+import { getMediaInstancesChecked } from "@/lib/media-instance-registry";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { getCronActor, type CronActor } from "@/lib/cron-auth";
 import { cronSkippedResponse, withCronRunRecording } from "@/lib/cron-history";
 import { BATCH_TX_TIMEOUT, batchCreateMany } from "@/lib/batch-write";
@@ -80,6 +81,22 @@ export async function GET(request: NextRequest) {
 
 type JellyfinServer = { baseUrl: string; apiKey: string; selectedIds: Set<string> | undefined };
 
+// The episode-cache owner note, or — when the registry could not be read — why
+// the cache was left alone this run (guardrail 7b: once per change).
+function noteRegistryForEpisodeCache(readable: boolean, registeredServers: number): void {
+  const key = "sync/jellyfin:episode-cache-registry";
+  if (readable) {
+    forgetWarnOnChange(key);
+    noteEpisodeCacheOwner("jellyfin", registeredServers);
+    return;
+  }
+  warnOnChange(
+    key,
+    "unreadable",
+    "[sync/jellyfin] the Jellyfin server registry could not be read — leaving the shared TVEpisodeCache to the orchestrator.",
+  );
+}
+
 // Fetches the Jellyfin library (movies + TV), writes JellyfinLibraryItem rows
 // (recentOnly insert-only within the 2h window, or a full delete+replace), then
 // flips matching pending/approved requests to AVAILABLE and fires notifications.
@@ -102,14 +119,20 @@ async function syncJellyfin(request: NextRequest, rawBody: Record<string, unknow
   }
   const { recentOnly, instance } = target;
 
-  // getMediaInstances, NOT getSyncableMediaInstances: this path is held to the
+  // getMediaInstancesChecked, NOT getSyncableMediaInstances: this path is held to the
   // findUnique-only read shape of the other per-instance config readers
   // (guardrail 35).
-  const [jellyfinConfig, librariesRow, jellyfinInstances] = await Promise.all([
+  const [jellyfinConfig, librariesRow, jellyfinInstancesRead] = await Promise.all([
     getJellyfinConfig(instance),
     prisma.setting.findUnique({ where: { key: jellyfinSettingKey(instance, "Libraries") } }),
-    getMediaInstances("jellyfin"),
+    getMediaInstancesChecked("jellyfin"),
   ]);
+  const jellyfinInstances = jellyfinInstancesRead.instances;
+  // An unreadable registry lists only the default server. Counted as it is, this
+  // resync would read as the episode cache's sole owner and rewrite the shared
+  // namespace from this one server, wiping every named server's episodes; nor is
+  // it a complete picture for the orchestrator's success stamp.
+  const registryReadable = jellyfinInstancesRead.readable;
 
   if (!jellyfinConfig.url || !jellyfinConfig.apiKey) {
     return NextResponse.json({ error: t("apiAdmin.common.jellyfinNotConfigured") }, { status: 400 });
@@ -156,8 +179,8 @@ async function syncJellyfin(request: NextRequest, rawBody: Record<string, unknow
   // Episode in the library first, then threw the result away on any
   // multi-server install. The refresh runs beside the library write below and
   // is HELD: the lock stays taken until it has written.
-  noteEpisodeCacheOwner("jellyfin", jellyfinInstances.length);
-  if (ownsEpisodeCache(jellyfinInstances.length)) {
+  noteRegistryForEpisodeCache(registryReadable, jellyfinInstances.length);
+  if (registryReadable && ownsEpisodeCache(jellyfinInstances.length)) {
     hold(refreshJellyfinEpisodes(server, buildSeriesItemIdIndex(tvIds), { recentOnly, signal }));
   }
 
@@ -180,7 +203,7 @@ async function syncJellyfin(request: NextRequest, rawBody: Record<string, unknow
 
   // Keeps the orchestrator's 24h-stale fallback from firing falsely when the
   // admin resyncs more recently than the orchestrator runs.
-  await stampResyncSuccess("jellyfin", { instance, recentOnly, registeredServers: jellyfinInstances.length });
+  if (registryReadable) await stampResyncSuccess("jellyfin", { instance, recentOnly, registeredServers: jellyfinInstances.length });
 
   if (signal.aborted) return resyncWindDownResponse(t);
 

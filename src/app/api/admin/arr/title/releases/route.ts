@@ -125,7 +125,7 @@ export const POST = withAdmin(async (req, _ctx, session) => {
     if (!progress.sent) releaseReleaseHandle(handle);
     else if (grabDefinitelyRefused(err)) releaseReleaseHandle(handle);
     else forgetReleaseHandle(handle);
-    const refused = grabRefusalResponse(err, ARR_SERVICE_LABEL[target.service], t);
+    const refused = grabRefusalResponse(err, ARR_SERVICE_LABEL[target.service], t, { audience: "admin" });
     if (refused) return refused;
     return arrFailure(err, target, t, "release grab");
   }

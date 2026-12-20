@@ -201,7 +201,9 @@ test("getPlayHistoryStats: window, watched-only plays, unfiltered analytics, and
     ],
   );
   assert.deepEqual(s.topWatched.find((t) => t.tmdbId === 100 && t.mediaType === "MOVIE")?.plays, 3);
-  assert.deepEqual(s.topRewatched.map((t) => [t.tmdbId, t.plays, t.viewers]), [[100, 3, 2]]);
+  // Alice watched tmdb 100 twice (a rewatch); Bob watched it once (a first watch,
+  // not a rewatch of Alice's): the verdict is per viewer.
+  assert.deepEqual(s.topRewatched.map((t) => [t.tmdbId, t.plays, t.viewers]), [[100, 2, 1]]);
 });
 
 test("getPlayHistoryStats with a source + mediaType filter: every dynamic $N lands on the right value", async () => {
@@ -224,8 +226,10 @@ test("getPlayHistoryStats: a wider window reaches further back, a narrower one t
 test("getMostRewatched and getTranscodeOffenders: filter + limit placeholders", async () => {
   const { alice } = await seedStats();
   const re = await getMostRewatched({ days: 30 }, 5);
-  assert.deepEqual(re.map((r) => [r.tmdbId, r.plays, r.viewers]), [[100, 3, 2]]);
-  // a second rewatched title with fewer plays: the LIMIT keeps the most-played one
+  assert.deepEqual(re.map((r) => [r.tmdbId, r.plays, r.viewers]), [[100, 2, 1]], "Bob's single watch is not a rewatch");
+  // a third watch by Alice, then a second rewatched title with fewer plays: the
+  // LIMIT keeps the most-played one
+  await play(alice.id, "plex", daysAgo(5));
   const bob = (await prisma.mediaServerUser.findFirstOrThrow({ where: { username: "bob" } })).id;
   await play(bob, "jellyfin", daysAgo(2), { tmdbId: 400, title: "Twice" });
   await play(bob, "jellyfin", daysAgo(1), { tmdbId: 400, title: "Twice" });

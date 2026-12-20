@@ -4,6 +4,7 @@ import { readJsonCapped } from "@/lib/body-size";
 import { attachRatingsUnified } from "@/lib/omdb-availability";
 import type { TmdbMedia, MediaType } from "@/lib/tmdb-types";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { tooManyRequests } from "@/lib/http";
 import { isTmdbIdInRange } from "@/lib/tmdb-id";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { RATINGS_BATCH_MAX_ITEMS } from "@/lib/api-body-limits";
@@ -92,7 +93,7 @@ function projectRatings(item: TmdbMedia): RatingsEntry {
 export const POST = withAuth(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
   if (!checkRateLimit(`ratings-batch:${session.user.id}`, 10, 60_000)) {
-    return NextResponse.json({ error: t("apiUser.common.tooManyRequests") }, { status: 429 });
+    return tooManyRequests(60, t("apiUser.common.tooManyRequests"));
   }
 
   const parsed = await readJsonCapped(req, 1048576);

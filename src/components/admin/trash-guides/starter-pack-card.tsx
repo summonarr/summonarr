@@ -27,7 +27,7 @@ import { answerOf, applyOutcome } from "./outcomes";
 import { StatusNote } from "./status-note";
 import { useCatalogRefresh } from "./use-catalog-refresh";
 import { useTrashRun } from "./use-trash-run";
-import { appliableStarterItems, mergeStarterSelection } from "./starter-pack-select";
+import { appliableStarterItems, isPausedStarterItem, mergeStarterSelection } from "./starter-pack-select";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
@@ -435,11 +435,15 @@ function StarterPackRow({
 }) {
   const t = useT();
   const { item, spec, application } = row;
+  // A paused row can't be ticked: Apply leaves it alone (starter-pack-select.ts).
+  const paused = isPausedStarterItem(row);
   let status: { icon: React.ReactNode; label: string; tone: string };
   if (!spec) {
     status = { icon: <AlertTriangle className="w-3.5 h-3.5" />, label: t("trash.status.missing"), tone: "text-amber-400" };
   } else if (!configured) {
     status = { icon: <AlertTriangle className="w-3.5 h-3.5" />, label: t("trash.status.notConfigured"), tone: "text-zinc-400" };
+  } else if (paused) {
+    status = { icon: <CircleDashed className="w-3.5 h-3.5" />, label: t("trash.spec.status.paused"), tone: "text-zinc-400" };
   } else if (application?.lastError) {
     status = { icon: <XCircle className="w-3.5 h-3.5" />, label: t("trash.status.error"), tone: "text-red-400" };
   } else if (application?.appliedAt) {
@@ -448,7 +452,7 @@ function StarterPackRow({
     status = { icon: <CircleDashed className="w-3.5 h-3.5" />, label: t("trash.status.ready"), tone: "text-zinc-300" };
   }
 
-  const interactive = !!spec && configured;
+  const interactive = !!spec && configured && !paused;
   return (
     <label
       className={`block rounded-md border p-3 transition-colors ${

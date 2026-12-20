@@ -53,3 +53,11 @@ test("the buttons and the action row are wired to the rule and the page state", 
   // The decline reason is on the /requests row itself, not only in the thread.
   assert.match(src("src/app/(app)/requests/page.tsx"), /r\.status === "DECLINED" && r\.adminNote && \(/);
 });
+
+test("Confirm and the note panel's Request wait while the shown profile picker loads", () => {
+  const button = readFileSync("src/components/media/request-button.tsx", "utf8");
+  assert.match(button, /const profilesLoading = canChooseProfile && profilesState === "loading";/);
+  assert.match(button, /onClick=\{onConfirm\} disabled=\{profilesLoading\}/);
+  assert.match(button, /onClick=\{onSubmit\} disabled=\{profilesLoading\}/);
+  assert.equal(button.match(/profilesLoading=\{profilesLoading\}/g)?.length, 2, "both panels are told");
+});

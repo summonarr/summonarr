@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Filme",
   "notify.media.tv": "Série",
+  "notify.user.unnamed": "Usuário sem nome",
   "notify.issueType.BAD_VIDEO": "VÍDEO RUIM",
   "notify.issueType.WRONG_AUDIO": "ÁUDIO ERRADO",
   "notify.issueType.MISSING_SUBTITLES": "LEGENDAS AUSENTES",
@@ -101,6 +102,7 @@
   "notify.account.event.signed-out-all": "Todos os dispositivos foram desconectados da sua conta do Summonarr, inclusive o que fez o pedido.",
   "notify.account.event.signed-out-others": "Todos os outros dispositivos foram desconectados da sua conta do Summonarr.",
   "notify.account.event.discord-linked": "Uma conta do Discord foi vinculada à sua conta do Summonarr. Agora ela pode fazer pedidos e relatar problemas em seu nome.",
+  "notify.account.event.notification-email-cleared": "O endereço de e-mail de notificações da sua conta Summonarr foi removido, por isso os e-mails de conta e segurança deixam de chegar a este endereço. Se não foi você, altere a sua senha e termine a sessão em todos os dispositivos.",
   "notify.account.event.app-signed-in": "Um app do Summonarr fez login na sua conta. Dispositivo: {device}. Um app continua conectado até que a sessão seja encerrada.",
   "notify.account.unknownDevice": "dispositivo desconhecido",
   "notify.account.event.sign-in-locked": "Foram inseridas muitas senhas incorretas na sua conta do Summonarr, por isso o login com senha está pausado por até {minutes} minutos. Alguém pode estar tentando adivinhar sua senha.",
@@ -264,6 +266,7 @@
   "notify.bot.admin.tooMany": "Muitas tentativas — aguarde.",
   "notify.bot.admin.handled": "Esta solicitação já foi tratada.",
   "notify.bot.admin.requestFallback": "Solicitação",
+  "notify.bot.admin.unnamedAdmin": "um administrador",
   "notify.bot.admin.approvedTitle": "✅ Aprovada — {title}",
   "notify.bot.admin.approvedArrFailedTitle": "⚠️ Aprovada (falha no arr) — {title}",
   "notify.bot.admin.approvedBy": "Aprovada por **{admin}**",

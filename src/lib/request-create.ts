@@ -20,8 +20,10 @@ import type { TmdbMedia } from "@/lib/tmdb-types";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclined, restoreThread } from "@/lib/request-comment-carry";
+import { permanentDeclineScopeWhere } from "@/lib/request-availability";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
 import { pushApproval } from "@/lib/request-transition";
+import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import {
   QuotaExceededError,
   alertAdminsNewRequest,
@@ -32,6 +34,7 @@ import {
   hasEarlierPending,
   quotaUsed,
   ratingCapVerdict,
+  requesterLabel,
   resolveTargetInstance,
   type AfterResponse,
 } from "@/lib/request-policy";
@@ -223,15 +226,16 @@ export async function createMediaRequest(
   if (profile.kind === "refused") return profile.refusal;
 
   // Per-media-type quota. QUOTA_UNLIMITED (and ADMIN) bypass; otherwise resolve
-  // the per-user override → global Settings window and pre-check before the
-  // (more expensive) Radarr/Sonarr and TMDB reads below. Re-checked inside the tx.
+  // the per-user override → global Settings window and pre-check it here, so a
+  // full window skips the Radarr/Sonarr profile read below. Re-checked inside the
+  // tx. The refusal itself waits for the availability check: a title the user
+  // can already watch is answered "already available" (no row either way), never
+  // a quota 429 — the watchlist auto-request reads the same answer.
   const quota = enforcedQuota(session.user.permissions, mediaType, userRecord, settings);
-  if (quota && (await quotaUsed(prisma, session.user.id, mediaType, quota)) >= quota.limit) {
-    return quotaRefusal(t, quota);
-  }
+  const overQuota = quota !== null && (await quotaUsed(prisma, session.user.id, mediaType, quota)) >= quota.limit;
 
   const chosenQualityProfileId = profile.kind === "verify" ? profile.qualityProfileId : undefined;
-  if (chosenQualityProfileId !== undefined) {
+  if (chosenQualityProfileId !== undefined && !overQuota) {
     const refusal = await verifyQualityProfile(service, instanceSlug, chosenQualityProfileId, t);
     if (refusal) return refusal;
   }
@@ -260,6 +264,8 @@ export async function createMediaRequest(
   const isAutoApprove = rating !== "unverified" &&
     autoApprovesOn(session.user.permissions, instance, grants, mediaType, opts.autoApprove === true);
   const availability = await availabilityFor(session, instance, tmdbId, mediaType, isAutoApprove);
+  if (availability.alreadyAvailable) return { ok: true, kind: "already-available", title: meta.title };
+  if (overQuota && quota) return quotaRefusal(t, quota);
 
   const baseData = { tmdbId, mediaType, arrInstance: instanceSlug, qualityProfileId: chosenQualityProfileId ?? null, title: meta.title, posterPath: meta.posterPath, releaseYear: meta.releaseYear, note: sanitizedNote ?? null, requestedBy: session.user.id } as const;
 
@@ -297,7 +303,7 @@ export async function createMediaRequest(
       title: meta.title,
       posterPath: meta.posterPath ?? null,
       releaseYear: meta.releaseYear ?? null,
-      requestedBy: session.user.name ?? session.user.email ?? session.user.id,
+      requestedBy: requesterLabel(session.user.name),
       note: sanitizedNote ?? null,
       excludeUserId: session.user.id,
     }, opts.afterResponse ?? after);
@@ -413,11 +419,16 @@ async function verifiedMeta(tmdbId: number, mediaType: "MOVIE" | "TV"): Promise<
 }
 
 // The requester's own earlier request for this title on this instance.
-// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403. An
-// ordinary decline is not terminal: its row is remembered and deleted in the
-// create transaction (commitRequest) — deleting it here destroyed the row (and
-// the admin's adminNote) on every path that then aborts without creating a
-// replacement: alreadyAvailable, the in-tx quota re-check 429, and the P2002 409.
+// APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403.
+// The permanent decline is read across instances by ONE scope rule
+// (permanentDeclineBlocks): one on the 4K instance refuses only 4K, one on any
+// other instance refuses the title everywhere — another instance is not a way
+// around it. The instance's own live request is answered first, so a title
+// already requested here answers 409, never "declined". An ordinary decline is
+// not terminal: its row is remembered and deleted in the create transaction
+// (commitRequest) — deleting it here destroyed the row (and the admin's
+// adminNote) on every path that then aborts without creating a replacement:
+// alreadyAvailable, the in-tx quota re-check 429, and the P2002 409.
 async function priorRequestGate(
   userId: string,
   tmdbId: number,
@@ -425,15 +436,20 @@ async function priorRequestGate(
   instanceSlug: string,
   t: Translator,
 ): Promise<{ ok: true; staleDeclinedId: string | null } | { ok: false; refusal: Refusal }> {
+  const declined = () => ({ ok: false as const, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") });
   const existing = await prisma.mediaRequest.findFirst({
     where: { tmdbId, mediaType, requestedBy: userId, arrInstance: instanceSlug },
   });
-  if (!existing) return { ok: true, staleDeclinedId: null };
-  if (existing.permanentlyDeclined) {
-    return { ok: false, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") };
+  if (existing?.permanentlyDeclined) return declined();
+  if (existing && existing.status !== "DECLINED") {
+    return { ok: false, refusal: fail(409, t("apiUser.create.alreadyRequested"), "already-requested") };
   }
-  if (existing.status === "DECLINED") return { ok: true, staleDeclinedId: existing.id };
-  return { ok: false, refusal: fail(409, t("apiUser.create.alreadyRequested"), "already-requested") };
+  const banned = await prisma.mediaRequest.findFirst({
+    where: { tmdbId, mediaType, requestedBy: userId, permanentlyDeclined: true, ...permanentDeclineScopeWhere(instanceSlug) },
+    select: { id: true },
+  });
+  if (banned) return declined();
+  return { ok: true, staleDeclinedId: existing ? existing.id : null };
 }
 
 interface Availability {
@@ -507,13 +523,15 @@ async function commitRequest(args: {
   const { alreadyAvailable, arrHasInstance } = args.availability;
   try {
     const result = await runWithSerializableRetry(() => prisma.$transaction(async (tx): Promise<CreateTxResult> => {
-      // Re-check quota inside the transaction to prevent races on concurrent
-      // requests. A full window throws, rolling the transaction back (guardrail 23).
-      if (quota) await assertQuotaInTx(tx, userId, mediaType, quota);
-
+      // Availability first: a title the user can already watch is answered as
+      // such whatever their quota (no row is created either way).
       if (alreadyAvailable) {
         return { kind: "available" };
       }
+
+      // Re-check quota inside the transaction to prevent races on concurrent
+      // requests. A full window throws, rolling the transaction back (guardrail 23).
+      if (quota) await assertQuotaInTx(tx, userId, mediaType, quota);
 
       // Clear the stale DECLINED row only now that a create is guaranteed to follow, in
       // the same tx — an abort past this point rolls the delete back with it.
@@ -616,15 +634,21 @@ async function commitRequest(args: {
 // A request and a deletion vote for the same title are contradictory. The vote route
 // already blocks voting when you've requested; mirror it here by clearing the caller's
 // own delete-vote on request, so a vote-then-request can't leave both rows persisting.
-// .catch is required, not decorative: a Prisma model method returns a LAZY
-// PrismaPromise that only dispatches once a continuation is attached, so a bare
-// `void deleteMany(...)` never ran at all. It also handles the rejection, which —
-// detached after the response — would otherwise escape as a process-level
+// A removed vote can take the title back under the deletion threshold, so the
+// threshold marker is re-armed in the SAME transaction as the delete (the un-vote
+// route's rule, rearmVoteAlertsBelowThreshold): a marker left behind would block
+// the alert the next time the title crosses the threshold.
+// .catch is required, not decorative: it handles the rejection, which — detached
+// after the response — would otherwise escape as a process-level
 // unhandledRejection with no request context (same shape as requests/bulk).
-function clearOwnDeletionVote(userId: string, tmdbId: number, mediaType: "MOVIE" | "TV"): void {
-  void prisma.deletionVote
-    .deleteMany({ where: { userId, tmdbId, mediaType } })
-    .catch((err) =>
+// Exported for its test only.
+export function clearOwnDeletionVote(userId: string, tmdbId: number, mediaType: "MOVIE" | "TV"): void {
+  void prisma
+    .$transaction(async (tx) => {
+      const removed = await tx.deletionVote.deleteMany({ where: { userId, tmdbId, mediaType } });
+      if (removed.count > 0) await rearmVoteAlertsBelowThreshold(tx, [{ tmdbId, mediaType }]);
+    })
+    .catch((err: unknown) =>
       console.error(
         `[requests] deletionVote cleanup failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       ),

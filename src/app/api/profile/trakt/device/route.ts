@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { maintenanceGuard } from "@/lib/maintenance";
-import { checkRateLimit } from "@/lib/rate-limit";
+import { peekRateLimit, refundHit, reserveRateLimit } from "@/lib/rate-limit";
 import { sanitizeForLog } from "@/lib/sanitize";
 import {
   TraktRateLimitedError,
@@ -22,7 +22,13 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
   const maint = await maintenanceGuard(session);
   if (maint) return maint;
-  if (!checkRateLimit(`trakt-device:${session.user.id}`, 5, 10 * 60_000)) {
+  // PEEKED here; the slot is taken only around the step-ups below and kept only
+  // once they pass: the web client's first request never carries the password
+  // (and a 2FA account's second carries no code), so spending here cost two or
+  // three hits per connect — the generate-link pattern.
+  const limitKey = `trakt-device:${session.user.id}`;
+  const limitWindowMs = 10 * 60_000;
+  if (!peekRateLimit(limitKey, 5, limitWindowMs)) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
   const [cfg, uses] = await Promise.all([getTraktOAuthConfig(), traktUsesFor(session.user.permissions)]);
@@ -35,22 +41,36 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // calls this route.)
   const parsed = await readJsonCappedOr<{ confirmPassword?: unknown; secondFactor?: unknown }>(req, 16 * 1024, {});
   if (parsed instanceof NextResponse) return parsed;
-  const denied = await requireStepUp({
-    req,
-    session,
-    confirmPassword: parsed.confirmPassword,
-    context: "trakt-connect",
-    messages: {
-      passwordRequired: t("apiAuth.stepUp.passwordRequired"),
-      recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
-    },
-    t,
-  });
-  if (denied) return denied;
-  // An account with an active second factor also presents a fresh one, after
-  // the password and before Trakt is asked for a code (step-up-second-factor.ts).
-  const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "trakt-connect" });
-  if (factorDenied) return factorDenied;
+  // The slot is TAKEN before the step-ups and given back if either refuses (or
+  // throws). Taking it only after the second factor let a concurrent request
+  // that lost the last slot spend its recovery code (or TOTP step) and then
+  // answer 429 with nothing started.
+  const hitAt = reserveRateLimit(limitKey, 5, limitWindowMs);
+  if (hitAt === null) {
+    return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
+  }
+  let stepUpPassed = false;
+  try {
+    const denied = await requireStepUp({
+      req,
+      session,
+      confirmPassword: parsed.confirmPassword,
+      context: "trakt-connect",
+      messages: {
+        passwordRequired: t("apiAuth.stepUp.passwordRequired"),
+        recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
+      },
+      t,
+    });
+    if (denied) return denied;
+    // An account with an active second factor also presents a fresh one, after
+    // the password and before Trakt is asked for a code (step-up-second-factor.ts).
+    const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "trakt-connect" });
+    if (factorDenied) return factorDenied;
+    stepUpPassed = true;
+  } finally {
+    if (!stepUpPassed) refundHit(limitKey, hitAt);
+  }
   try {
     return NextResponse.json(await startTraktDeviceAuth(session.user.id, cfg));
   } catch (err) {

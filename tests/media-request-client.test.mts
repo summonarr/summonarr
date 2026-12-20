@@ -11,10 +11,10 @@
 //     `_token: undefined` and show "invalid request token" instead.
 //
 // fetch is scripted; no network.
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 
-type Call = { url: string; method: string; body: Record<string, unknown> | null };
+type Call = { url: string; method: string; body: Record<string, unknown> | null; signal: AbortSignal | null };
 let calls: Call[] = [];
 let tokenAnswers: Array<() => Response> = [];
 let postAnswers: Array<() => Response> = [];
@@ -25,7 +25,7 @@ const json = (status: number, body: unknown) =>
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = String(input);
   const method = init?.method ?? "GET";
-  calls.push({ url, method, body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null });
+  calls.push({ url, method, body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null, signal: init?.signal ?? null });
   if (url.startsWith("/api/requests/token")) {
     const next = tokenAnswers.shift();
     assert.ok(next, `unexpected token fetch: ${url}`);
@@ -48,6 +48,14 @@ beforeEach(() => {
   calls = [];
   tokenAnswers = [];
   postAnswers = [];
+  // timedFetch's deadline runs until a body is read to its end, and most tests
+  // here never read one: on real timers each would hold the run open for the
+  // full two-minute POST budget.
+  mock.timers.enable({ apis: ["setTimeout"] });
+});
+
+afterEach(() => {
+  mock.timers.reset();
 });
 
 test("a page-minted token that the server refuses is refreshed and the request resent ONCE", async () => {
@@ -178,4 +186,35 @@ test("the rate limiter's 429 (with Retry-After) still names the wait; a bodyless
   ];
   assert.deepEqual(await submitMediaRequest({ tmdbId: 1, mediaType: "TV" }, "tok", t), { error: 'shared.rateLimited.seconds:{"seconds":60}' });
   assert.deepEqual(await submitMediaRequest({ tmdbId: 1, mediaType: "TV" }, "tok", t), { error: "shared.rateLimited.generic" });
+});
+
+test("the POST waits as long as an arr write, not a plain write's 30 s", async () => {
+  // An auto-approved request is pushed to Radarr/Sonarr before the route answers.
+  {
+    let sent: AbortSignal | null = null;
+    postAnswers = [() => {
+      sent = calls[calls.length - 1].signal;
+      return new Promise<Response>((_resolve, reject) => {
+        sent?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+      }) as unknown as Response;
+    }];
+    const pending = postMediaRequest({ tmdbId: 1, mediaType: "MOVIE" }, "tok");
+    pending.catch(() => {});
+    await Promise.resolve();
+    assert.ok(sent, "the POST was sent");
+    mock.timers.tick(60_000);
+    assert.equal((sent as AbortSignal).aborted, false, "still waiting a minute in");
+    mock.timers.tick(60_000);
+    assert.equal((sent as AbortSignal).aborted, true, "gives up at the arr write budget");
+    await assert.rejects(pending);
+  }
+});
+
+test("a POST that ran out of time is no answer yet; a failed connection is a network error", async () => {
+  const t = (key: string) => key;
+  const payload = { tmdbId: 1, mediaType: "MOVIE" as const };
+  postAnswers = [() => { throw new DOMException("aborted", "AbortError"); }];
+  assert.deepEqual(await submitMediaRequest(payload, "tok", t, new AbortController().signal), { error: "request.noAnswer" });
+  postAnswers = [() => { throw new TypeError("Failed to fetch"); }];
+  assert.deepEqual(await submitMediaRequest(payload, "tok", t), { error: "request.networkError" });
 });

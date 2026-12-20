@@ -7,7 +7,7 @@ import { prisma } from "@/lib/prisma";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { logAudit, auditContext } from "@/lib/audit";
 import { revokeOtherUserSessionsInTx } from "@/lib/auth";
-import { markSessionForceRevoked } from "@/lib/session-revocation";
+import { markSessionForceRevoked, markUserForceRevalidate } from "@/lib/session-revocation";
 import { confirmTotpEnrollmentInTx, ensureRecoveryCodesInTx, getMfaStateInTx, lockUserMfaInTx, type ConfirmTotpResult } from "@/lib/mfa/mfa-store";
 import { mfaEligibleUser } from "@/lib/mfa/step-up";
 import { notifyMfaSecurityEvent } from "@/lib/mfa/notify";
@@ -72,6 +72,10 @@ export const POST = withAuth(async (req, _ctx, session) => {
   // Committed: only now mark the revoked sessions in memory (guardrail 27).
   for (const sessionId of outcome.revokedSessionIds) markSessionForceRevoked(sessionId);
   const revoked = outcome.revokedSessionIds.length;
+  // A revoked row renamed by a privilege rotation mid-transaction carries an id
+  // nobody marked; sending the user's next request on each session to the DB
+  // check closes that, as signOutEverywhere does.
+  if (revoked > 0) markUserForceRevalidate(user.id);
   void notifyMfaSecurityEvent(user.id, "totp-enabled");
   void logAudit({
     userId: user.id,

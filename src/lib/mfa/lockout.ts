@@ -32,7 +32,7 @@ import "server-only";
 import { prisma } from "@/lib/prisma";
 import { logAudit } from "@/lib/audit";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
-import { verifySecondFactor, type SecondFactorInput } from "./mfa-store";
+import { TOTP_REPLAY_REASON, verifySecondFactor, type SecondFactorInput } from "./mfa-store";
 import { notifyMfaSecurityEvent } from "./notify";
 import type { WebAuthnConfig } from "./webauthn";
 
@@ -105,9 +105,14 @@ async function recordMfaCodeSuccess(userId: string, nowMs = Date.now()): Promise
   });
 }
 
+// `replay`: a right authenticator code for a step already spent (mfa-store's
+// checkTotpForUser). Refused, but counted as no strike: producing it needs the
+// current code, so it is not a guess — the owner pressed submit twice, or
+// re-typed the code an earlier step-up just used. Routes answer it with "wait
+// for the next code" instead of "invalid code".
 export type GuardedVerdict =
   | { ok: true }
-  | { ok: false; reason: string; locked: boolean };
+  | { ok: false; reason: string; locked: boolean; replay?: true };
 
 export interface GuardContext {
   webauthnChallenge?: string;
@@ -173,9 +178,17 @@ async function reportLockout(userId: string, ctx: GuardContext, lockedUntil: Dat
 //
 // Concurrency: the lockout check, the verify and the count are separate DB
 // round trips, so parallel guesses could each pass the check before any is
-// counted. Every caller charges a per-account in-memory bucket synchronously
-// before it gets here (mfa-user: at sign-in; mfa-stepup:, profile-password: or
-// profile-delete: at a step-up — guardrail 6e), which bounds that overlap.
+// counted. Most callers charge a per-account in-memory bucket synchronously
+// before they get here (mfa-user: at sign-in; mfa-stepup:, profile-password: or
+// profile-delete: at a step-up — guardrail 6e), which bounds that overlap. The
+// 6g foothold step-ups (Discord generate-link and initiate-merge, the Trakt
+// device start — requireStepUpSecondFactor) charge no per-account CODE bucket
+// and have no per-IP limit. There the overlap is bounded by the route's own
+// per-account slot (discord-link:, discord-merge-init:, trakt-device:), which
+// is reserved before the step-up and held across this verify, so only that
+// many attempts are in flight at once; by the password step-up each attempt
+// must pass first, whose scrypt runs in the process-wide hash slot; and by
+// this persistent counter.
 export async function verifySecondFactorGuarded(
   userId: string,
   input: SecondFactorInput,
@@ -194,6 +207,7 @@ export async function verifySecondFactorGuarded(
     return { ok: true };
   }
   if (!isCode) return { ok: false, reason: verdict.reason, locked: false };
+  if (verdict.reason === TOTP_REPLAY_REASON) return { ok: false, reason: verdict.reason, locked: false, replay: true };
 
   ctx.onWrongCode?.();
   const outcome = await recordMfaCodeFailure(userId);

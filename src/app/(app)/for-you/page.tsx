@@ -8,7 +8,7 @@ import { Suspense } from "react";
 import { requireAppSession } from "@/lib/require-app-session";
 import { isFeatureEnabled, requireFeature } from "@/lib/features";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import {
   getUserRecommendations,
   getRecommendationsComputedAt,
@@ -86,7 +86,7 @@ export default async function ForYouPage({
     // seedCount — don't copy this flag there.
     getUserRecommendations(session.user.id, { includeSeeds: true }),
     getRecommendationsComputedAt(session.user.id),
-    getShow4kVisibility(session),
+    getShow4kVisibilityByType(session),
   ]);
 
   // Enrich the WHOLE ranked set (≤ MAX_SERVED_RECOMMENDATIONS, 200 — the store

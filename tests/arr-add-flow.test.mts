@@ -46,7 +46,8 @@ let tagPost: "create" | "fail" | "fail-but-created" = "create";
 // Answers for POST /api/v3/movie|series, in order; then 201.
 let addAnswers: Response[] = [];
 let existingMovie: Record<string, unknown> | null = null;
-let movieLookup: unknown[] | null = null;
+let movieLookup: unknown | null = null;
+let existingSeries: Record<string, unknown> | null = null;
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -79,6 +80,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return addAnswers.shift() ?? json({ id: 1 }, 201);
   }
   if (url.pathname === "/api/v3/movie" && method === "GET") return json(existingMovie ? [existingMovie] : []);
+  if (url.pathname === "/api/v3/series" && method === "GET") return json(existingSeries ? [existingSeries] : []);
+  if (url.pathname.startsWith("/api/v3/series/") && method === "PUT") return json(JSON.parse(body!));
   if (url.pathname.startsWith("/api/v3/movie/") && method === "PUT") return json(JSON.parse(body!));
   if (url.pathname === "/api/v3/command" && method === "POST") return json({ id: 99 });
   throw new Error(`unexpected fetch ${method} ${url}`);
@@ -120,6 +123,7 @@ beforeEach(() => {
   addAnswers = [];
   existingMovie = null;
   movieLookup = null;
+  existingSeries = null;
   settings.clear();
   // A fresh Radarr per test: the tag find-or-create is keyed by the instance URL.
   instance += 1;
@@ -244,4 +248,57 @@ test("collision: Sonarr's SeriesPathValidator is retried at the {tvdb-<id>} path
   assert.equal(adds.length, 2);
   assert.equal(bodyOf(adds[1]).path, "/tv/Game of Thrones {tvdb-121361}");
   assert.deepEqual(bodyOf(adds[1]).seasons, [{ seasonNumber: 0, monitored: false }, { seasonNumber: 1, monitored: true }]);
+});
+
+// A monitored series can hold unmonitored regular seasons ("latest season" /
+// "future only" adds). Sonarr never grabs those, and completion counts only
+// monitored episodes, so "already added" must still re-monitor them.
+const sonarrAlreadyAdded = () => json([{ propertyName: "TvdbId", errorMessage: "This series has already been added" }], 400);
+
+test("duplicate: a MONITORED series with an unmonitored regular season is re-monitored", async () => {
+  addAnswers = [sonarrAlreadyAdded()];
+  existingSeries = {
+    id: 12, tvdbId: 121361, tmdbId: 1399, monitored: true, title: "Game of Thrones",
+    seasons: [{ seasonNumber: 0, monitored: false }, { seasonNumber: 1, monitored: true }, { seasonNumber: 2, monitored: false }],
+  };
+  assert.equal(await addSeriesToSonarr(1399), 121361);
+  const put = calls.find((c) => c.method === "PUT");
+  assert.equal(put?.url.pathname, "/api/v3/series/12");
+  assert.equal(bodyOf(put!).monitored, true);
+  assert.deepEqual(bodyOf(put!).seasons, [
+    { seasonNumber: 0, monitored: false },
+    { seasonNumber: 1, monitored: true },
+    { seasonNumber: 2, monitored: true },
+  ]);
+});
+
+test("duplicate: the re-monitor never switches off an admin's monitored Specials", async () => {
+  addAnswers = [sonarrAlreadyAdded()];
+  existingSeries = {
+    id: 12, tvdbId: 121361, tmdbId: 1399, monitored: true, title: "Game of Thrones",
+    seasons: [{ seasonNumber: 0, monitored: true }, { seasonNumber: 1, monitored: true }, { seasonNumber: 2, monitored: false }],
+  };
+  await addSeriesToSonarr(1399);
+  const put = calls.find((c) => c.method === "PUT");
+  assert.deepEqual(bodyOf(put!).seasons, [
+    { seasonNumber: 0, monitored: true },
+    { seasonNumber: 1, monitored: true },
+    { seasonNumber: 2, monitored: true },
+  ]);
+});
+
+test("duplicate: a monitored series whose regular seasons are all monitored is left as it is", async () => {
+  addAnswers = [sonarrAlreadyAdded()];
+  existingSeries = {
+    id: 12, tvdbId: 121361, tmdbId: 1399, monitored: true, title: "Game of Thrones",
+    seasons: [{ seasonNumber: 0, monitored: false }, { seasonNumber: 1, monitored: true }],
+  };
+  await addSeriesToSonarr(1399);
+  assert.equal(calls.filter((c) => c.method === "PUT").length, 0);
+});
+
+test("lookup: a Radarr lookup answer that is not a list is an unusable answer, never 'no movie found'", async () => {
+  movieLookup = { message: "something else" };
+  await assert.rejects(addMovieToRadarr(603), /Radarr sent an unusable movie lookup answer/);
+  assert.equal(posts("/api/v3/movie").length, 0);
 });

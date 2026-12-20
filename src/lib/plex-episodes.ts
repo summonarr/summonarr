@@ -4,9 +4,9 @@
 import { mapLimit } from "./concurrency";
 import { v, type Infer } from "./validate";
 import { idKey, loose, looseList, looseString, numberish, parseEach } from "./media-server-payload";
-import { plexFetchAllPages, plexUrl } from "./plex-http";
+import { assertPlexWalkComplete, plexFetchAllPages, plexUrl } from "./plex-http";
 import { extractAllTmdbIds, firstPartFile, PlexMetadataItemSchema } from "./plex-metadata";
-import { getPlexLibrarySections, walkPlexSection, type PlexSection } from "./plex-library";
+import { getPlexLibrarySections, plexAddedAtDate, walkPlexSection, type PlexSection } from "./plex-library";
 
 export interface PlexTVEpisodeData {
   tmdbId: number;
@@ -47,13 +47,29 @@ function isWholeNumber(n: unknown): n is number {
 }
 
 function episodeAddedAt(ep: PlexEpisode): Date | null {
-  return ep.addedAt !== undefined && ep.addedAt > 0 ? new Date(ep.addedAt * 1000) : null;
+  // Out of the Date range reads as missing (plexAddedAtDate), never an
+  // Invalid Date that fails the episode-cache write.
+  return ep.addedAt !== undefined && ep.addedAt > 0 ? plexAddedAtDate(ep.addedAt) : null;
 }
 
 /** getPlexTVEpisodes' optional inputs and outputs. */
 export interface PlexTVEpisodeOptions {
   signal?: AbortSignal;
+  /**
+   * The precomputed map names ONLY the shows to refresh (a recent-only Resync's
+   * window, a file-path patch of the shows just written), not a whole library.
+   * When it holds at most PLEX_PER_SHOW_EPISODE_MAX shows each one is read
+   * through its own allLeaves instead of paging every show section's type=4
+   * listing and filtering it here. Never set by the full sync, which wants
+   * every show anyway.
+   */
+  showsOnly?: boolean;
 }
+
+// The most shows a `showsOnly` walk reads one by one; past it the section
+// listing is fewer requests. The twin of the Jellyfin Resync's
+// PER_SERIES_EPISODE_REFRESH_MAX.
+export const PLEX_PER_SHOW_EPISODE_MAX = 50;
 
 export async function getPlexTVEpisodes(
   serverUrl: string,
@@ -74,6 +90,22 @@ export async function getPlexTVEpisodes(
   opts: PlexTVEpisodeOptions = {},
 ): Promise<PlexTVEpisodeData[]> {
   const { signal } = opts;
+  if (opts.showsOnly && precomputedRatingKeyToTmdb && precomputedRatingKeyToTmdb.size <= PLEX_PER_SHOW_EPISODE_MAX) {
+    // At most 3 shows at once, like the section walk below. Each read checks the
+    // envelope (plexFetchAllPages) and REJECTS at its next page once `signal`
+    // aborts (guardrail 41), so a lost lock never yields a partial list.
+    //
+    // A show whose own listing came back short (Plex mid-refresh on that show)
+    // is DROPPED from the list, not thrown: every caller of this path merges
+    // (insert-only, scoped to the tuples it re-inserts) or patches paths, so a
+    // dropped show keeps its stored rows, while a throw would cancel every
+    // other show of the window too. A replacing caller (fix-match's recache,
+    // getPlexEpisodesForShow) keeps the throw.
+    const perShow = await mapLimit(Array.from(precomputedRatingKeyToTmdb), 3, ([showKey, tmdbIds]) =>
+      walkShowEpisodes(serverUrl, token, showKey, tmdbIds, episodeFilePathsOut, signal, "drop"),
+    );
+    return mergeEpisodeCopies(perShow.flat());
+  }
   const allSections = sections ?? await getPlexLibrarySections(serverUrl, token, signal);
   const showSections = allSections.filter(
     (s) => s.type === "show" && (!selectedKeys?.size || selectedKeys.has(s.key))
@@ -138,6 +170,56 @@ async function walkSectionEpisodes(
   return episodes;
 }
 
+// One show's episodes through its allLeaves, mapped exactly as the section
+// walk maps them (every tmdb id the show answers to, the first file path).
+async function walkShowEpisodes(
+  serverUrl: string,
+  token: string,
+  showKey: string,
+  tmdbIds: readonly number[],
+  episodeFilePathsOut: Map<string, string> | undefined,
+  signal: AbortSignal | undefined,
+  // What a short listing means. "throw": the caller REPLACES the show's cached
+  // episodes, so a cut list must fail. "drop": the caller merges, so the show
+  // is left out (an empty list) and its stored rows stay.
+  onShort: ShortShowListing,
+): Promise<PlexTVEpisodeData[]> {
+  const episodes: PlexTVEpisodeData[] = [];
+  if (tmdbIds.length === 0) return episodes;
+  const walk = await plexFetchAllPages(
+    plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(showKey)}/allLeaves`),
+    token,
+    (raw) => {
+      for (const ep of parseEach(PlexEpisodeSchema, raw)) {
+        if (episodeFilePathsOut && !episodeFilePathsOut.has(showKey)) {
+          const file = firstPartFile(ep);
+          if (file) episodeFilePathsOut.set(showKey, file);
+        }
+        const numbered = regularEpisode(ep);
+        if (!numbered) continue;
+        const addedAt = episodeAddedAt(ep);
+        for (const tmdbId of tmdbIds) {
+          episodes.push({ tmdbId, seasonNumber: numbered.season, episodeNumber: numbered.episode, addedAt });
+        }
+      }
+    },
+    signal,
+  );
+  // A short listing (Plex mid-refresh) is a failed read, never a show with
+  // fewer episodes — the same rule as the section walk (walkPlexSection).
+  try {
+    assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
+  } catch (err) {
+    if (onShort === "throw") throw err;
+    console.warn(`[plex] ${err instanceof Error ? err.message : String(err)}; show left out of this merge, its cached episodes kept`);
+    return [];
+  }
+  return episodes;
+}
+
+/** What walkShowEpisodes does with a show whose listing came back short. */
+type ShortShowListing = "throw" | "drop";
+
 // One row per (tmdb id, season, episode); a show in several sections keeps
 // the earliest arrival, which dates its season.
 function mergeEpisodeCopies(all: readonly PlexTVEpisodeData[]): PlexTVEpisodeData[] {
@@ -158,23 +240,12 @@ export async function getPlexEpisodesForShow(
   tmdbId: number,
   opts: { signal?: AbortSignal } = {},
 ): Promise<PlexTVEpisodeData[]> {
-  const episodes: PlexTVEpisodeData[] = [];
-  await plexFetchAllPages(
-    plexUrl(serverUrl, `/library/metadata/${encodeURIComponent(ratingKey)}/allLeaves`),
-    token,
-    (raw) => {
-      for (const ep of parseEach(PlexEpisodeSchema, raw)) {
-        const numbered = regularEpisode(ep);
-        if (!numbered) continue;
-        // Mapped exactly as getPlexTVEpisodes does: fix-match rebuilds a show's
-        // TVEpisodeCache rows from this helper, and one undated episode makes
-        // its season `unobservable` on the never-watched report (14d).
-        episodes.push({ tmdbId, seasonNumber: numbered.season, episodeNumber: numbered.episode, addedAt: episodeAddedAt(ep) });
-      }
-    },
-    opts.signal,
-  );
-  return episodes;
+  // Mapped exactly as getPlexTVEpisodes does: fix-match rebuilds a show's
+  // TVEpisodeCache rows from this helper, and one undated episode makes its
+  // season `unobservable` on the never-watched report (14d). Fix-match
+  // REPLACES the show's cached episodes with this list: a short one (a walk
+  // during the refresh it just started) must fail, not drop episodes.
+  return walkShowEpisodes(serverUrl, token, ratingKey, [tmdbId], undefined, opts.signal, "throw");
 }
 
 export interface PlexEpisodeKey {
@@ -186,13 +257,13 @@ export interface PlexEpisodeKey {
 
 /**
  * Every episode of a show with its own ratingKey (season 0 included). `signal`
- * REJECTS the walk at its next page (guardrail 41): a cut listing never reads
- * as the whole show.
+ * REJECTS the walk at its next page (guardrail 41), and a listing that came back
+ * short throws: a cut listing never reads as the whole show.
  */
 export async function getPlexEpisodeKeys(serverUrl: string, token: string, showKey: string, signal?: AbortSignal): Promise<PlexEpisodeKey[]> {
   if (!/^\d{1,20}$/.test(showKey)) return [];
   const out: PlexEpisodeKey[] = [];
-  await plexFetchAllPages(
+  const walk = await plexFetchAllPages(
     plexUrl(serverUrl, `/library/metadata/${showKey}/allLeaves`),
     token,
     (raw) => {
@@ -207,5 +278,6 @@ export async function getPlexEpisodeKeys(serverUrl: string, token: string, showK
     },
     signal,
   );
+  assertPlexWalkComplete(walk, `show ${showKey} allLeaves`);
   return out;
 }

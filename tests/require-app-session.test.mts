@@ -65,7 +65,7 @@ const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { extractUaFingerprint, serializeFingerprint } = await import("../src/lib/ua-fingerprint.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
-const { requireAppSession } = await import("../src/lib/require-app-session.ts");
+const { requireAppSession, enforceMaintenance, MAINTENANCE_PATH } = await import("../src/lib/require-app-session.ts");
 
 // ── in-memory DB ─────────────────────────────────────────────────────────────
 type DbUser = {
@@ -80,15 +80,19 @@ type DbUser = {
 };
 const usersById = new Map<string, DbUser>();
 const sessionRows = new Set<string>();
+// Models a DB hiccup on the session check's AuthSession read.
+let sessionReadFails = false;
 
 shadowPrismaModel(prisma, "authSession", {
   // createdAt is the row's birth; nothing time-based keys off it any more (the
   // former ADMIN 7-day ceiling did — guardrail 6c removed it), but keep it a
   // real Date so the row shape stays faithful to production.
-  findUnique: async (args: { where: { sessionId: string } }) =>
-    sessionRows.has(args.where.sessionId)
+  findUnique: async (args: { where: { sessionId: string } }) => {
+    if (sessionReadFails) throw new Error("db unreachable");
+    return sessionRows.has(args.where.sessionId)
       ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId, createdAt: new Date() }
-      : null,
+      : null;
+  },
   // A privilege change ROTATES the sessionId in place. Modelled for real rather
   // than no-opped: the rotation runs in a transaction whose failure makes the
   // whole verify return null, so a no-op stub turns every role-change test into
@@ -109,6 +113,16 @@ shadowPrismaModel(prisma, "user", {
     const u = usersById.get(args.where.id);
     if (u && args.data.sessionsRevokedAt) u.sessionsRevokedAt = args.data.sessionsRevokedAt;
     return {};
+  },
+});
+// Maintenance mode's two Setting rows. Empty by default (maintenance off);
+// `settingReadFails` models a DB hiccup on that read.
+const settings = new Map<string, string>();
+let settingReadFails = false;
+shadowPrismaModel(prisma, "setting", {
+  findMany: async (args: { where: { key: { in: string[] } } }) => {
+    if (settingReadFails) throw new Error("settings read failed");
+    return args.where.key.in.filter((k) => settings.has(k)).map((key) => ({ key, value: settings.get(key)! }));
   },
 });
 // The rotation's interactive transaction — run the callback against the same
@@ -210,6 +224,9 @@ async function outcome(token?: string, ua?: string): Promise<Outcome> {
 beforeEach(() => {
   usersById.clear();
   sessionRows.clear();
+  settings.clear();
+  settingReadFails = false;
+  sessionReadFails = false;
 });
 
 // ── the happy path ───────────────────────────────────────────────────────────
@@ -229,6 +246,23 @@ test("the returned session carries what a page needs for personalization, so cal
   assert.equal(res.session.user.id, userId);
   assert.equal(res.session.user.role, "ADMIN");
   assert.equal(res.session.user.permissions, Permission.ADMIN);
+});
+
+// ── a failed check is not a missing session ─────────────────────────────────
+
+test("a session check that FAILS (the DB read throws) propagates the error — never a /login redirect", async () => {
+  const { token } = await mint();
+  sessionReadFails = true;
+  try {
+    const res = await outcome(token);
+    assert.equal(res.kind, "threw", "a DB hiccup must reach the error boundary, not sign the user out");
+    assert.match(String((res as { error: unknown }).error), /db unreachable/);
+  } finally {
+    sessionReadFails = false;
+  }
+  // A genuinely missing session still redirects.
+  const missing = await outcome(undefined);
+  assert.equal(missing.kind === "redirect" && missing.to, "/login");
 });
 
 // ── it redirects, and it THROWS to do it ─────────────────────────────────────
@@ -362,4 +396,83 @@ test("a machine: fingerprint skips the UA binding by design", async () => {
   const { token } = await mint({ uaFingerprint: "machine:ci-runner" });
   const res = await outcome(token, OTHER_UA);
   assert.equal(res.kind, "session");
+});
+
+// ── maintenance mode ─────────────────────────────────────────────────────────
+// (app)/layout.tsx shows the maintenance wall on a full load, but Next skips a
+// layout on client navigation, so the page-level gate must apply it too.
+
+test("maintenance ON redirects a non-admin to the maintenance page", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint();
+  const res = await outcome(token);
+  assert.equal(res.kind, "redirect");
+  assert.equal(res.kind === "redirect" && res.to, MAINTENANCE_PATH);
+});
+
+test("maintenance ON redirects a delegate (management bits, no ADMIN bit) too", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint({ permissions: Permission.MANAGE_REQUESTS | Permission.MANAGE_ISSUES | Permission.MANAGE_USERS });
+  const res = await outcome(token);
+  assert.equal(res.kind === "redirect" && res.to, MAINTENANCE_PATH);
+});
+
+test("an admin bypasses maintenance, as in the layout", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const { token } = await mint({ role: "ADMIN", permissions: Permission.ADMIN });
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("maintenance OFF (or any value but \"true\") renders the page", async () => {
+  const { token } = await mint();
+  assert.equal((await outcome(token)).kind, "session");
+  settings.set("maintenanceEnabled", "false");
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("a failed maintenance read fails OPEN, like the layout — a DB hiccup does not wall off every page", async () => {
+  settingReadFails = true;
+  const { token } = await mint();
+  assert.equal((await outcome(token)).kind, "session");
+});
+
+test("signed-out still goes to /login, not the maintenance page", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const res = await outcome(undefined);
+  assert.equal(res.kind === "redirect" && res.to, "/login");
+});
+
+test("enforceMaintenance alone (the pages that read authActive themselves) throws the same redirect", async () => {
+  settings.set("maintenanceEnabled", "true");
+  const user = { user: { id: "u", role: "USER", permissions: Permission.MANAGE_ISSUES } } as unknown as Parameters<typeof enforceMaintenance>[0];
+  await assert.rejects(enforceMaintenance(user), (err: { digest?: string }) => String(err.digest).split(";")[2] === MAINTENANCE_PATH);
+  const admin = { user: { id: "a", role: "ADMIN", permissions: Permission.ADMIN } } as unknown as Parameters<typeof enforceMaintenance>[0];
+  await enforceMaintenance(admin);
+});
+
+// Structural: every (app) page a non-admin can reach applies the wall. A page
+// does so through requireAppSession or enforceMaintenance; a page gated on the
+// ADMIN bit needs neither, since admins bypass maintenance.
+test("every (app) page either applies the maintenance wall or is ADMIN-only", async () => {
+  const { readFileSync, readdirSync } = await import("node:fs");
+  const { join, relative } = await import("node:path");
+  const root = join(process.cwd(), "src", "app", "(app)");
+  const pages: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name === "page.tsx") pages.push(full);
+    }
+  };
+  walk(root);
+  assert.ok(pages.length >= 40, "the page walk found too few pages");
+  const offenders = pages.filter((f) => {
+    const src = readFileSync(f, "utf8");
+    if (/\b(requireAppSession|enforceMaintenance)\(/.test(src)) return false;
+    if (/hasPermission\([^)]*Permission\.ADMIN\)\)\s*redirect\(/.test(src)) return false;
+    if (/\bloadTrashPageContext\(/.test(src)) return false; // ADMIN-gated loader
+    return true;
+  }).map((f) => relative(process.cwd(), f));
+  assert.deepEqual(offenders, [], "a non-admin-reachable page skips the maintenance wall");
 });

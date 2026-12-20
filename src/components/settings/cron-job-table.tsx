@@ -8,7 +8,8 @@ import { useHasMounted } from "@/hooks/use-has-mounted";
 import { formatRelativeTimeLocalized } from "@/lib/relative-time";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { withBasePath } from "@/lib/base-path";
-import { manualRunOutcome } from "@/lib/cron-run-outcome";
+import { CRON_DEGRADED_HEADER, manualRunOutcome } from "@/lib/cron-run-outcome";
+import { isGatewayStatus } from "@/lib/gateway-status";
 import { LONG_RUN_TIMEOUT_MS, timedFetch } from "@/lib/client/fetch-json";
 
 export interface CronJobInfo {
@@ -54,8 +55,9 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
   // Why the last MANUAL run of each job failed. Kept client-side only: the
   // server-rendered rows carry no reason, so scheduled failures show none.
   const [runErrors, setRunErrors] = useState<Record<string, string>>({});
-  // Why the last manual Run was skipped (busy lock, unconfigured job). A skip
-  // is not a run: the row's last run, status and runs/h stay as they were.
+  // Why the last manual Run was skipped (busy lock, unconfigured job), or that
+  // it got no answer. Neither is a known run: the row's last run, status and
+  // runs/h stay as they were.
   const [skipNotes, setSkipNotes] = useState<Record<string, string>>({});
   const mounted = useHasMounted();
   const t = useT();
@@ -83,6 +85,13 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
     try {
       const res = await timedFetch(withBasePath(endpoint), { method: "POST" }, LONG_RUN_TIMEOUT_MS);
       const parsed: unknown = await res.json().catch(() => null);
+      // A proxy's own 502/503/504 page (not the route's JSON) means the proxy
+      // gave up waiting, not that the job failed: it may still be running, and
+      // the server will record how it ends (guardrail 37a).
+      if (isGatewayStatus(res.status) && parsed === null) {
+        setSkipNote(t("settings.cron.noAnswer"));
+        return;
+      }
       const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
       // Real failures come back as a non-2xx status (e.g. upcoming's 502) or
       // as an `error` field on a 200 (a partly failed sync); a skip carries
@@ -99,12 +108,20 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
       }
       setSkipNote(null);
       const succeeded = outcome === "ok";
-      setRunError(succeeded ? null : typeof data.error === "string" && data.error ? data.error : `HTTP ${res.status}`);
+      setRunError(
+        succeeded
+          ? null
+          : typeof data.error === "string" && data.error
+            ? data.error
+            : res.ok && res.headers.get(CRON_DEGRADED_HEADER) !== null
+              ? t("settings.cron.degraded")
+              : `HTTP ${res.status}`,
+      );
       markRun(name, succeeded ? "ok" : "error", typeof data.durationMs === "number" ? data.durationMs : null, startedAt);
     } catch {
-      setSkipNote(null);
-      setRunError(t("settings.common.networkError"));
-      markRun(name, "error", null, startedAt);
+      // No answer at all (a dropped connection, the client timeout): the job
+      // may still be running, so this is not recorded as a failed run.
+      setSkipNote(t("settings.cron.noAnswer"));
     } finally {
       setRunning((prev) => {
         const next = new Set(prev);

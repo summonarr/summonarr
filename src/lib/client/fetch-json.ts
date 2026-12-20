@@ -16,7 +16,10 @@
 // - "timeout": `timeoutMs` passed with no complete answer (default 30s).
 // - "network": no answer came — the fetch threw, the body broke off, or a 5xx
 //   whose body is not JSON: a reverse proxy's own error page (nginx's 502/504,
-//   Cloudflare's 520–524) never reached a route of ours. Status 0, exactly
+//   Cloudflare's 520–524) never reached a route of ours. An EMPTY 5xx body is
+//   the same (Caddy's reverse_proxy answers a bare 502), except a bare 500:
+//   that is Next's answer for a route handler that threw, so the route did
+//   answer and it stays "http". Status 0, exactly
 //   guardrail 37a's "no answer" (job-poll.ts): never read as the route's
 //   failure.
 // - "http": a non-2xx a route (or something in front of it) answered. `error`
@@ -147,12 +150,12 @@ export function jsonInit(method: string, body: unknown): Omit<RequestInit, "sign
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
-type Parsed = { json: true; value: unknown } | { json: false };
+type Parsed = { json: true; value: unknown; empty: boolean } | { json: false };
 
 function parseBody(text: string): Parsed {
-  if (text.trim() === "") return { json: true, value: null };
+  if (text.trim() === "") return { json: true, value: null, empty: true };
   try {
-    return { json: true, value: JSON.parse(text) as unknown };
+    return { json: true, value: JSON.parse(text) as unknown, empty: false };
   } catch {
     return { json: false };
   }
@@ -219,6 +222,9 @@ export async function fetchJson(
     const body = parsed.json ? parsed.value : null;
     if (status < 200 || status > 299) {
       if (status >= 500 && !parsed.json) return failure("network", 0, `HTTP ${status} that is not JSON`);
+      // A bare 5xx is something in front of the app (a route answers JSON),
+      // except Next's own empty 500 for a handler that threw.
+      if (status > 500 && parsed.json && parsed.empty) return failure("network", 0, `HTTP ${status} with an empty body`);
       return failure("http", status, `HTTP ${status}`, body, apiErrorText(body, fallback));
     }
     if (!parsed.json) return failure("invalid", status, "the body is not JSON");

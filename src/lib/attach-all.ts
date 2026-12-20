@@ -11,6 +11,7 @@ import { getVisibleServerInstancesForUserId } from "./media-visibility";
 import type { TmdbMedia } from "./tmdb-types";
 import { localizeMedia } from "./tmdb-localize";
 import { getContentLocale } from "./i18n/server";
+import { show4kAny, show4kForItem, type Show4kByType } from "./four-k-visibility";
 
 // All five enrichment passes (plus the content-language overlay) run in parallel against the same input slice; results are merged by
 // composite key so no pass can accidentally overwrite a field written by another.
@@ -23,7 +24,10 @@ export async function attachAllAvailability<T extends TmdbMedia>(
   options?: {
     blockRatings?: boolean;
     skipRatings?: boolean;
-    show4k?: boolean;
+    // 4K state shown to this viewer: a boolean for a single-type list, or the
+    // per-type answer (getShow4kVisibilityByType) for a list holding movies
+    // and TV, applied by each item's own type.
+    show4k?: boolean | Show4kByType;
     includeHidden?: boolean;
     // Leave TMDB text in English: for a caller that shows only a slice of a
     // long list and localizes that slice itself (localizeMedia), rather than
@@ -71,7 +75,7 @@ export async function attachAllAvailability<T extends TmdbMedia>(
   const [withPlex, withJellyfin, withArr, withRequests, withRatings, localized] = await Promise.all([
     attachPlexAvailability(work, visible.plex),
     attachJellyfinAvailability(work, visible.jellyfin),
-    attachArrPending(work, { include4k: options?.show4k ?? false }),
+    attachArrPending(work, { include4k: show4kAny(options?.show4k) }),
     attachRequestedStatus(work, userId),
     options?.skipRatings
       ? Promise.resolve(work)
@@ -97,6 +101,7 @@ export async function attachAllAvailability<T extends TmdbMedia>(
     const k = mediaKey(item);
     const a = arr.get(k);
     const r = requests.get(k);
+    const fourK = show4kForItem(options?.show4k, item.mediaType);
     return {
       // The caller's item first, so its own fields survive whatever shape the
       // ratings pass returns; the ratings fields then win over it.
@@ -106,9 +111,10 @@ export async function attachAllAvailability<T extends TmdbMedia>(
       plexAvailable:     plex.get(k)?.plexAvailable         ?? false,
       jellyfinAvailable: jellyfin.get(k)?.jellyfinAvailable ?? false,
       arrPending:        a?.arrPending                      ?? false,
-      // Only surfaced when show4k is true; left undefined otherwise so the UI shows nothing.
-      arr4kPending:      a?.arr4kPending,
-      arr4kAvailable:    a?.arr4kAvailable,
+      // Only surfaced when show4k holds for this item's type; left undefined
+      // otherwise so the UI shows nothing.
+      arr4kPending:      fourK ? a?.arr4kPending : undefined,
+      arr4kAvailable:    fourK ? a?.arr4kAvailable : undefined,
       requested:         r?.requested                       ?? false,
       requestedByMe:     r?.requestedByMe                   ?? false,
       ...(blSet.size > 0 && blSet.has(blacklistKey(item.id, item.mediaType)) ? { blacklisted: true } : {}),

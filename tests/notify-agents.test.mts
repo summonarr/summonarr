@@ -478,11 +478,12 @@ test("a retry the pool drops at FIRE time (queue cap) is recorded as the final f
     finished += 1;
   };
   try {
-    // Occupy every worker and fill the run queue (knob-independent: stop at the
-    // first fire-time drop, which means the queue is exactly full).
+    // Fill the agent-retry lane's share of the run queue (knob-independent:
+    // stop at the first fire-time drop, which means that share is exactly full).
+    // Default-lane jobs no longer can: the agents' share is their own.
     let fillers = 0;
     while (!errors.some((e) => e.includes("at fire time"))) {
-      assert.ok(scheduleDelayed(1, blocker, { name: `blocker-${fillers++}` }), "pending cap hit before the queue filled");
+      assert.ok(scheduleDelayed(1, blocker, { name: `blocker-${fillers++}`, lane: "agent-retry" }), "pending cap hit before the queue filled");
       mock.timers.tick(1);
       await settle(2);
       assert.ok(fillers < 10_000, "the queue cap never engaged");

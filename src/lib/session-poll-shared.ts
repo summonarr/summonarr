@@ -6,9 +6,11 @@
 import { prisma } from "@/lib/prisma";
 import type { ActiveSession } from "@/generated/prisma";
 import { mapLimit } from "@/lib/concurrency";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import {
   applyFinalTick,
+  preBootLastSeenAt,
   recordCompletedSession,
   resolveMediaServerUser,
   SESSION_ABSENCE_GRACE_MS,
@@ -18,8 +20,11 @@ import {
 /** One server's tick: sessions it started, updated and ended. */
 export type SyncResult = { started: number; updated: number; ended: number };
 
-/** What one session's write did. "skipped" is counted nowhere. */
-export type SessionWriteOutcome = "started" | "updated" | "ended" | "skipped";
+/**
+ * What one session's write did. "skipped" is counted nowhere; "replaced" is an
+ * item change under one key: the previous item ended AND the next one started.
+ */
+export type SessionWriteOutcome = "started" | "updated" | "ended" | "replaced" | "skipped";
 
 // Both session helpers compose an episode's display title as
 // `${show} — ${episode}` (plex.ts / jellyfin.ts). Recover the episode half by
@@ -57,28 +62,66 @@ export function playheadMovedFrom(fromMs: number, toMs: number): boolean {
   return toMs !== fromMs && !isJitterBackstep(fromMs, toMs);
 }
 
+// The most sessions one server's tick processes. Each one costs a resolve (an
+// advisory-lock transaction when cold), a slot in the existing-row `id IN (...)`
+// read and a write, so the list a server returns is what bounds the tick: a
+// broken or hostile server answering with tens of thousands of entries would
+// otherwise tie up the pool every 5 s and push that read past Postgres's bind
+// limit. The Plex SSE path caps the same input at 256 (plex-events.ts). No real
+// server has this many concurrent streams.
+export const MAX_POLLED_SESSIONS = 256;
+
+/**
+ * The first MAX_POLLED_SESSIONS of a server's session list, and whether any were
+ * cut. A truncated snapshot is INCOMPLETE: the sessions past the cap were not
+ * looked at, so they must never read as absent — the caller skips its absence
+ * sweep (finalizeAbsentSessions' `complete`) on such a tick. Warned once per
+ * change (guardrail 7b) per source and instance.
+ */
+export function capPolledSessions<T>(
+  source: "plex" | "jellyfin",
+  instance: string,
+  sessions: readonly T[],
+): { sessions: readonly T[]; truncated: boolean } {
+  const key = `play-history:session-cap:${source}:${instance || "default"}`;
+  if (sessions.length <= MAX_POLLED_SESSIONS) {
+    forgetWarnOnChange(key);
+    return { sessions, truncated: false };
+  }
+  warnOnChange(
+    key,
+    "truncated",
+    `[play-history] ${source} server ${instance || "default"} reported more than ${MAX_POLLED_SESSIONS} sessions; processing the first ${MAX_POLLED_SESSIONS} and skipping the absence sweep while it does`,
+  );
+  return { sessions: sessions.slice(0, MAX_POLLED_SESSIONS), truncated: true };
+}
+
+// Session writes in flight at once: below the max:5 pool, which the Plex and
+// Jellyfin passes share with web requests (guardrail 31).
+export const SESSION_WRITE_CONCURRENCY = 4;
+
 // One session's failed write (a title too long for its column, a transient DB
 // error) must not reject the whole instance tick: every other session's result
 // would be lost and the absence sweep after the writes would never run, so ended
 // sessions stayed "playing". The failure is warned and the session skipped; the
-// next tick retries it. `write` is called synchronously in item order, so a write
-// whose synchronous prefix claims shared state (Jellyfin's single-use fallback row)
-// keeps that order.
+// next tick retries it. At most SESSION_WRITE_CONCURRENCY writes run at once.
+// `write` is still called in item order with nothing in between the claim and
+// the call: mapLimit's workers take indexes from one increasing cursor and call
+// `fn` synchronously right after taking one, so a write whose synchronous prefix
+// claims shared state (Jellyfin's single-use fallback row) keeps that order.
 export function writeEachSession<T, R>(
   items: readonly T[],
   idOf: (item: T) => string,
   write: (item: T) => Promise<R>,
 ): Promise<Array<R | "skipped">> {
-  return Promise.all(
-    items.map(async (item): Promise<R | "skipped"> => {
-      try {
-        return await write(item);
-      } catch (err) {
-        console.warn(`[play-history] session write failed for ${idOf(item)}:`, err);
-        return "skipped";
-      }
-    }),
-  );
+  return mapLimit(items, SESSION_WRITE_CONCURRENCY, async (item): Promise<R | "skipped"> => {
+    try {
+      return await write(item);
+    } catch (err) {
+      console.warn(`[play-history] session write failed for ${idOf(item)}:`, err);
+      return "skipped";
+    }
+  });
 }
 
 /** The tick's counts from its write outcomes, plus the sessions its sweep ended. */
@@ -90,6 +133,10 @@ export function tickResult(outcomes: ReadonlyArray<SessionWriteOutcome>, sweptEn
     if (o === "started") started++;
     else if (o === "updated") updated++;
     else if (o === "ended") ended++;
+    else if (o === "replaced") {
+      ended++;
+      started++;
+    }
   }
   return { started, updated, ended };
 }
@@ -141,27 +188,37 @@ export function selectStaleSessions(
  * unscoped read would let instance A's pass absence-finalize instance B's live
  * rows. No final tick and no stoppedAt: the session has been ABSENT for >= the
  * grace, so the interval since lastSeenAt is not playtime, and the stop happened
- * right after lastSeenAt, not now (cleanupStaleSessions' rule). skipSSE: the
+ * right after lastSeenAt, not now (cleanupStaleSessions' rule) — for a row not
+ * seen since the boot re-anchor, the pre-boot lastSeenAt (recordCompletedSession
+ * reads preBootLastSeenAt; the grace still runs off the re-anchor). skipSSE: the
  * route emits one batched activity:history-updated per run. Bounded (guardrail
  * 31): a media-server outage ages every active session into one sweep. A failed
  * finalize is warned and retried next tick. `afterFinalize` runs only once the
- * history row exists (guardrail 27). Returns how many were finalized.
+ * history row exists or the play was dropped as too short (guardrail 27).
+ * Returns how many plays were recorded — a too-short drop is not counted.
  */
 export async function finalizeAbsentSessions(opts: {
   source: "plex" | "jellyfin";
   instance: string;
   seen: ReadonlySet<string>;
   reanchored: boolean;
+  // false when the tick's snapshot was cut (capPolledSessions): sessions past the
+  // cap were not seen, so nothing may be judged absent this tick.
+  complete: boolean;
   nowMs: number;
   afterFinalize?: (session: ActiveSession) => void;
 }): Promise<number> {
+  if (!opts.complete) return 0;
   const rows = await prisma.activeSession.findMany({ where: { source: opts.source, serverInstance: opts.instance } });
   const stale = selectStaleSessions(rows, opts.seen, opts.reanchored, opts.nowMs);
   const finalized = await mapLimit(stale, STALE_FINALIZE_CONCURRENCY, (session) =>
     recordCompletedSession(session, { skipSSE: true })
-      .then(() => {
+      .then((recorded) => {
+        // The ledger/cleanup hook runs for every finalized row, recorded or
+        // dropped as too short; only a recorded play counts as an end (the
+        // count drives the route's activity:history-updated).
         opts.afterFinalize?.(session);
-        return true;
+        return recorded;
       })
       .catch((err) => {
         console.warn(`[play-history] Failed to finalize ${opts.source} session ${session.id}:`, err);
@@ -198,6 +255,11 @@ export async function resolveMediaServerUserCached(
   }
   resolveCache.set(key, { id, inputsKey, expiresAt: now + RESOLVE_TTL_MS });
   return id;
+}
+
+/** Forget every memoized identity → row id (a database restore replaced the rows). */
+export function clearMediaServerUserResolveCache(): void {
+  resolveCache.clear();
 }
 
 /** "MOVIE" / "TV" for a media-server item type, else null (a clip, a track). */
@@ -251,24 +313,64 @@ export function posterOf(
 }
 
 /**
+ * What a force finalize did: "recorded" — the play is in PlayHistory;
+ * "dropped" — the row is gone but the play was too short to record
+ * (recordCompletedSession's MIN_PLAY_DURATION_S), so no history row exists;
+ * "failed" — warned, nothing changed.
+ */
+export type ForceFinalizeResult = "recorded" | "dropped" | "failed";
+
+/**
  * Force-finalize a row whose playback has ended under its key (the next item
  * of an auto-play, a stalled ghost): its final tick is written as of `now`.
- * False — warned, nothing recorded — when the write fails, so the caller
- * skips the session and the next tick retries; the caller updates any
- * in-memory ledger only on true (guardrail 27).
+ * A row nothing has seen live since the boot re-anchor ended during the
+ * outage, not now: like the absence finalizes, it records its pre-boot
+ * lastSeenAt as the stop and gets no final tick (the gap is not playtime —
+ * guardrail 21). "failed" when the write fails, so the caller skips the
+ * session and the next tick retries; the caller updates any in-memory ledger
+ * only once the row is gone (guardrail 27), and counts an END (which fires
+ * activity:history-updated) only for "recorded".
  */
 export async function forceFinalizeSession(
   existing: ActiveSession,
   now: Date,
   label: string,
   sessionId: string,
-): Promise<boolean> {
+): Promise<ForceFinalizeResult> {
   try {
-    await recordCompletedSession(applyFinalTick(existing, now), { skipSSE: true, stoppedAt: now });
-    return true;
+    const preBoot = preBootLastSeenAt(existing);
+    const recorded = await recordCompletedSession(
+      preBoot ? existing : applyFinalTick(existing, now),
+      { skipSSE: true, stoppedAt: preBoot ?? now },
+    );
+    return recorded ? "recorded" : "dropped";
   } catch (err) {
     console.warn(`[play-history] ${label} failed for ${sessionId}:`, err);
-    return false;
+    return "failed";
+  }
+}
+
+/**
+ * The outcome of a session whose previous item was just force-finalized under
+ * the same key. A RECORDED previous item ENDED whatever happens to the next
+ * one's create, so the tick counts it (and the route fires
+ * activity:history-updated). A DROPPED one (too short for a history row) is
+ * not an end: the outcome is the create's alone. A create that throws is
+ * warned like writeEachSession's and still reports a recorded end.
+ */
+export async function afterItemChangeFinalize(
+  sessionId: string,
+  finalized: Exclude<ForceFinalizeResult, "failed">,
+  create: () => Promise<SessionWriteOutcome>,
+): Promise<SessionWriteOutcome> {
+  const ended = finalized === "recorded";
+  try {
+    const outcome = await create();
+    if (!ended) return outcome;
+    return outcome === "started" ? "replaced" : "ended";
+  } catch (err) {
+    console.warn(`[play-history] session write failed for ${sessionId}:`, err);
+    return ended ? "ended" : "skipped";
   }
 }
 

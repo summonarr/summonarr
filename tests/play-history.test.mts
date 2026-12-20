@@ -866,11 +866,12 @@ test("resolveMediaServerUser: emails are normalized once and used for BOTH the U
     userId: "user-7",
     serverMachineId: null,
   });
+  // The binding is never in the upsert's update: an existing row is bound by
+  // a conditional update that re-checks manualUserLink at write time.
   assert.deepEqual(msuUpserts[0].update, {
     username: "Bob",
     email: "bob@example.com",
     thumbUrl: "https://plex.tv/thumb.png",
-    userId: "user-7",
   });
 });
 
@@ -886,7 +887,6 @@ test("resolveMediaServerUser: a DISABLED account still gets linked — its watch
   userRow = { id: "user-8", mediaServer: null, deactivatedAt: new Date("2026-01-01T00:00:00.000Z") };
   await resolveMediaServerUser({ source: "plex", serverInstance: "", sourceUserId: "u-3", username: "carol", email: "carol@example.com" });
   assert.equal(msuUpserts[0].create.userId, "user-8");
-  assert.equal(msuUpserts[0].update.userId, "user-8");
 });
 
 // A MANAGE_USERS delegate chooses the email and password of an account it
@@ -931,7 +931,6 @@ test("resolveMediaServerUser: the provider SUBJECT id links a user with no email
   assert.deepEqual(userFindCalls[0].where, { jellyfinUserId: "jf-uuid-1" });
   assert.equal(userFindCalls.length, 1, "a subject hit must short-circuit the email fallback");
   assert.equal(msuUpserts[0].create.userId, "user-sub");
-  assert.equal(msuUpserts[0].update.userId, "user-sub");
 });
 
 test("resolveMediaServerUser: the subject id WINS over a conflicting email match", async () => {
@@ -1632,6 +1631,35 @@ test("cleanupStaleSessions: every stale row is finalized with at most STALE_FINA
     `at most ${STALE_FINALIZE_CONCURRENCY} finalizes may run at once, saw ${historyCreateMaxInFlight}`,
   );
   assert.equal(sseEvents.filter((e) => e.type === "activity:history-updated").length, 1, "one batched SSE, not one per session");
+});
+
+test("cleanupStaleSessions: a batch of plays too short to record fires no history refresh", async () => {
+  staleSessionRows = Array.from({ length: 3 }, (_, i) =>
+    makeSession({
+      id: `plex:short-${i}`, sessionKey: `short-${i}`, tmdbId: null, sourceItemId: null,
+      playtimeMs: 1_000n, progressMs: 0n, lastSeenAt: new Date(BASE_STARTED_AT.getTime() + 1_000),
+    }),
+  );
+  await cleanupStaleSessions(30);
+  assert.equal(historyCreates.length, 0, "nothing long enough to record");
+  assert.equal(activeSessionDeletes.length, 3, "every short row is still removed");
+  assert.equal(sseEvents.filter((e) => e.type === "activity:history-updated").length, 0, "no history row, no refetch");
+});
+
+test("recordCompletedSession: a play too short to record still pushes a sessions snapshot once its row is gone, and no history refresh", async () => {
+  setSettings({});
+  const short = makeSession({
+    playtimeMs: 1_000n,
+    progressMs: 0n,
+    lastSeenAt: new Date(BASE_STARTED_AT.getTime() + 1_000),
+  });
+  assert.equal(await recordCompletedSession(short), false);
+  assert.equal(historyCreates.length, 0);
+  assert.deepEqual(sseEvents.map((e) => e.type), ["activity:sessions"], "the card leaves the grid now, not at the next poll");
+
+  sseEvents.length = 0;
+  await recordCompletedSession(short, { skipSSE: true });
+  assert.equal(sseEvents.length, 0, "a batching caller still gets no per-session event");
 });
 
 // ═══ guardrail-7 silence ════════════════════════════════════════════════════

@@ -86,6 +86,9 @@ let tmdbTrendingResults: unknown[] = []; // /trending/ rows (ratings pre-warm pi
 let tmdbUpcomingMovieResults: unknown[] = []; // /movie/upcoming rows (upcoming degraded pin)
 let tmdbUpcomingMovieDown = false; // /movie/upcoming answers 500 (one-source TMDB outage)
 let mdblistBatchOk = true;     // MDBList batch POST (ratings per-item awaited-twin pin)
+// A scripted Plex/Jellyfin answer per URL (undefined = fall through to the
+// default empty answers below).
+let plexResponder: ((url: URL) => unknown) | null = null;
 // Guardrail 31a pin: a stale ratings row's refresh is ONE upstream call — a TMDB
 // external_ids lookup (OMDB not-found sentinel), an OMDB call by stored imdbId
 // (rated OMDB row) or an MDBList single-id GET (stale MDBList row). Each is held
@@ -138,6 +141,10 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
     // A stale MDBList row's single-id refresh.
     if (/^\/tmdb\/(movie|show)\/\d+\/$/.test(url.pathname)) return held({ title: "T", ratings: [{ source: "imdb", value: 7 }] });
     return json({});
+  }
+  if (plexResponder) {
+    const scripted = plexResponder(url);
+    if (scripted !== undefined) return json(scripted);
   }
   if (url.pathname.includes("/library/sections")) {
     return plexOk ? json({ MediaContainer: { Directory: [] } }) : json({ error: "PLEX DOWN" }, 500);
@@ -372,6 +379,7 @@ beforeEach(() => {
   tmdbCacheRows.clear();
   lockAcquire = () => true;
   settingReadFailsOn = null;
+  plexResponder = null;
 });
 
 // ── the shared cron gate (guardrail 6) ───────────────────────────────────────
@@ -666,6 +674,56 @@ test("tv-episodes rebuilds from the UNION of every configured Plex server", asyn
   assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"], "still exactly one whole-namespace replace");
 });
 
+// A registered named server with no connection settings (an admin mid-edit, a
+// blanked token) is skipped by the read, but its library rows are kept
+// (guardrail 35), and the namespace rewrite would wipe the episodes of the shows
+// only it holds. The same hold as the orchestrator's.
+async function withPlexLibraryFindFirst<T>(findFirst: () => Promise<unknown>, fn: () => Promise<T>): Promise<T> {
+  shadowPrismaModel(prisma, "plexLibraryItem", { ...cacheModel("plexLibraryItem"), findFirst });
+  try {
+    return await fn();
+  } finally {
+    shadowPrismaModel(prisma, "plexLibraryItem", cacheModel("plexLibraryItem"));
+  }
+}
+function configureDefaultPlexWithUnconfiguredNamed(): void {
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "plex-token");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+}
+
+test("tv-episodes holds the rewrite while an unconfigured registered named server still holds library rows", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const asked: unknown[] = [];
+  const res = await withPlexLibraryFindFirst(async (...args: unknown[]) => { asked.push(args[0]); return { tmdbId: 1 }; }, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), [], "the unread server's episodes must not be wiped");
+  const body = await res.json();
+  assert.ok((body.skipped as string[]).includes("plex"), "the hold must be reported as a skip");
+  assert.ok((body.errors as string[]).some((e) => e.startsWith("Plex:")), `the hold must be explained: ${JSON.stringify(body.errors)}`);
+  assert.equal(res.headers.get("x-cron-degraded") !== null, true, "a held source is a degraded run");
+  assert.deepEqual(
+    (asked[0] as { where: unknown }).where,
+    { serverInstance: { in: ["remote"] } },
+    "only the registered named server that was not read is checked",
+  );
+});
+
+test("tv-episodes rewrites when the unconfigured registered named server holds no library rows", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const res = await withPlexLibraryFindFirst(async () => null, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"]);
+});
+
+test("tv-episodes holds the rewrite when the library-row check fails", async () => {
+  configureDefaultPlexWithUnconfiguredNamed();
+  const res = await withPlexLibraryFindFirst(async () => { throw new Error("db down (unit test)"); }, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), [], "a failed check must never rewrite on a guess");
+  assert.ok(((await res.json()).skipped as string[]).includes("plex"));
+});
+
 test("tv-episodes leaves the cache UNTOUCHED when any configured server fails — never a partial union", async () => {
   // A partial union is worse than doing nothing: the rewrite would delete the
   // whole namespace and repopulate without the down server's episodes, so its
@@ -772,6 +830,113 @@ test("tv-episodes: one server's config or selection read failing is recorded for
   assert.ok((body.errors as string[]).some((e) => e.startsWith("Plex:") && e.includes("plexLibraries")), JSON.stringify(body.errors));
   assert.deepEqual(body.skipped, ["plex"], "a server that could not be read is never wiped by a partial union");
   assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["jellyfin"], "the healthy source still refreshes");
+});
+
+// A Plex server with one show section ("2"), answering `shows` and `episodes`
+// for it; any other server falls through to the default empty answers.
+function plexServerAnswers(origin: string, shows: unknown[], episodes: unknown[]): (url: URL) => unknown {
+  const page = (items: unknown[]) => ({ MediaContainer: { size: items.length, totalSize: items.length, Metadata: items } });
+  return (url) => {
+    if (url.origin !== origin) return undefined;
+    if (url.pathname === "/library/sections") return { MediaContainer: { Directory: [{ key: "2", title: "TV", type: "show" }] } };
+    if (url.pathname === "/library/sections/2/all") {
+      const type = url.searchParams.get("type");
+      if (type === "2") return page(shows);
+      if (type === "4") return page(episodes);
+    }
+    return undefined;
+  };
+}
+function chain(...responders: Array<(url: URL) => unknown>): (url: URL) => unknown {
+  return (url) => {
+    for (const r of responders) {
+      const out = r(url);
+      if (out !== undefined) return out;
+    }
+    return undefined;
+  };
+}
+async function withStoredTvRows<T>(model: "plexLibraryItem" | "jellyfinLibraryItem", slug: string, n: number, fn: () => Promise<T>): Promise<T> {
+  shadowPrismaModel(prisma, model, {
+    ...cacheModel(model),
+    count: async (args: { where?: { serverInstance?: string; mediaType?: string } } = {}) =>
+      args.where?.serverInstance === slug && args.where?.mediaType === "TV" ? n : 0,
+  });
+  try {
+    return await fn();
+  } finally {
+    shadowPrismaModel(prisma, model, cacheModel(model));
+  }
+}
+
+test("tv-episodes holds the Plex rewrite when one server answers with no shows while it stores TV rows — the other server's episodes must not wipe its shows", async () => {
+  // Server B mid-scan lists its show section empty with no error. Its [] in a
+  // union kept non-empty by server A would let the whole-namespace replace
+  // delete every show only B holds (the orchestrator's short-answer hold).
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "plex-token");
+  settings.set("plexRemoteServerUrl", "http://10.0.0.9:32400");
+  settings.set("plexRemoteAdminToken", "plex-token-remote");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  plexResponder = chain(
+    plexServerAnswers("http://10.0.0.5:32400",
+      [{ type: "show", ratingKey: "10", title: "A", Guid: [{ id: "tmdb://500" }] }],
+      [{ ratingKey: "100", grandparentRatingKey: "10", parentIndex: 1, index: 1 }]),
+    plexServerAnswers("http://10.0.0.9:32400", [], []),
+  );
+  const res = await withStoredTvRows("plexLibraryItem", "remote", 5, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), [], "the held server's shows must keep their episodes");
+  assert.deepEqual(createsOf("tVEpisodeCacheStaging"), [], "nothing is staged for a held source");
+  const body = await res.json();
+  assert.deepEqual(body.skipped, ["plex"]);
+  assert.ok((body.errors as string[]).some((e) => e.startsWith("Plex (Remote):") && e.includes("episode cache kept")), JSON.stringify(body.errors));
+  assert.equal(res.headers.get("X-Cron-Degraded"), "plex");
+});
+
+test("tv-episodes still rewrites when the empty server stores no TV rows", async () => {
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "plex-token");
+  settings.set("plexRemoteServerUrl", "http://10.0.0.9:32400");
+  settings.set("plexRemoteAdminToken", "plex-token-remote");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  plexResponder = chain(
+    plexServerAnswers("http://10.0.0.5:32400",
+      [{ type: "show", ratingKey: "10", title: "A", Guid: [{ id: "tmdb://500" }] }],
+      [{ ratingKey: "100", grandparentRatingKey: "10", parentIndex: 1, index: 1 }]),
+    plexServerAnswers("http://10.0.0.9:32400", [], []),
+  );
+  // Only the default server stores TV rows: the empty one has nothing to lose.
+  const res = await withStoredTvRows("plexLibraryItem", "", 5, () => call(tvEpisodes));
+  const body = await res.json();
+  assert.deepEqual(body.skipped, [], JSON.stringify(body.errors));
+  assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"]);
+});
+
+test("tv-episodes holds the Jellyfin rewrite when a server answers with no episodes while it stores TV rows", async () => {
+  settings.set("jellyfinUrl", "http://10.0.0.6:8096");
+  settings.set("jellyfinApiKey", "jf-key");
+  const res = await withStoredTvRows("jellyfinLibraryItem", "", 3, () => call(tvEpisodes));
+  assert.equal(res.status, 200);
+  assert.deepEqual(deletesOf("tVEpisodeCache"), []);
+  const body = await res.json();
+  assert.deepEqual(body.skipped, ["jellyfin"]);
+  assert.ok((body.errors as string[]).some((e) => e.startsWith("Jellyfin:")), JSON.stringify(body.errors));
+});
+
+test("tv-episodes gives a title the conflated-ratingKey dedupe dropped no episode rows (guardrail 37b)", async () => {
+  // One Plex item answers to two tmdb ids: the dedupe keeps the lower (500)
+  // and drops 501, which then has no library row — so no episodes either.
+  settings.set("plexServerUrl", "http://10.0.0.5:32400");
+  settings.set("plexAdminToken", "plex-token");
+  plexResponder = plexServerAnswers("http://10.0.0.5:32400",
+    [{ type: "show", ratingKey: "10", title: "Conflated", Guid: [{ id: "tmdb://500" }, { id: "tmdb://501" }] }],
+    [{ ratingKey: "100", grandparentRatingKey: "10", parentIndex: 1, index: 1 }]);
+  const res = await call(tvEpisodes);
+  const body = await res.json();
+  assert.deepEqual(body.skipped, [], JSON.stringify(body.errors));
+  const staged = createsOf("tVEpisodeCacheStaging").flatMap((c) => c.data.map((r) => r.tmdbId));
+  assert.deepEqual(staged, [500], "the dropped dedupe loser must get no TVEpisodeCache rows");
 });
 
 test("tv-episodes reports per-source counts", async () => {

@@ -345,7 +345,7 @@ export const adminLibraryPaths: OpenApiPaths = {
             "Dry run: { dryRun: true, targetCount, targetsFingerprint, reclaimableBytes, blacklist, items, skipped, hint }. Execute: { dryRun: false, " +
             "deletedCount, partialCount, failedCount, results, skipped } — each results[] item is { tmdbId, mediaType, title, status: " +
             "deleted | partial | failed, deleted: [target label], failed: [{ target, service, instance, error, kind }], blacklisted, " +
-            "uncertain?, bookkeepingError? }. `uncertain: true` when at least one target's delete had an unknown outcome (a timeout, " +
+            "uncertain?, changedSinceConfirmation?, reason?, bookkeepingError? }. `uncertain: true` when at least one target's delete had an unknown outcome (a timeout, " +
             "a network failure, a 502/504) — the arr may have taken it, so that title's cleanup stamps are kept and re-asserted " +
             "(except on an instance that definitely refused), even on a `failed` result; a failed re-assert there is reported as " +
             "that result's `bookkeepingError`.",
@@ -393,7 +393,9 @@ export const adminLibraryPaths: OpenApiPaths = {
               } } },
               blacklisted: { type: "boolean" },
               uncertain: { type: "boolean", enum: [true], description: "Present only when a target's delete had an unknown outcome (timeout, network, 502/504)" },
-              bookkeepingError: { type: "string", description: "Present only when the files went but a request stamp, vote clear or blacklist write failed — or, on a `status: \"failed\"` result with `uncertain: true`, when re-asserting the title's cleanup stamps failed — or, on a `status: \"failed\"` result with nothing deleted, when the pre-delete cleanup stamp could not be written (that title was not deleted) or the un-stamp after every delete was refused failed. Several failures are joined with \"; \"" },
+              changedSinceConfirmation: { type: "boolean", enum: [true], description: "Present only on a `status: \"failed\"` result the run left alone because the title changed after the confirmation — an admin protected it, or a session started playing it. Nothing was stamped or deleted for it" },
+              reason: { type: "string", description: "The translated sentence to show, on a `status: \"failed\"` result for which nothing was stamped or deleted: with `changedSinceConfirmation`; when the pre-delete safety re-check could not be read (with `bookkeepingError`); or when the pre-delete cleanup stamp could not be written (with `bookkeepingError`)" },
+              bookkeepingError: { type: "string", description: "Present only when the files went but a request stamp, vote clear or blacklist write failed — or, on a `status: \"failed\"` result with `uncertain: true`, when re-asserting the title's cleanup stamps failed — or, on a `status: \"failed\"` result with nothing deleted, when the pre-delete safety re-check could not be read or the pre-delete cleanup stamp could not be written (that title was not deleted; both also carry `reason`, and this field holds the underlying error), or the un-stamp after every delete was refused failed. Several failures are joined with \"; \"" },
             } } },
           } } } },
         },
@@ -648,7 +650,7 @@ export const adminLibraryPaths: OpenApiPaths = {
       },
       responses: {
         "201": {
-          description: "{ id } — the first run reads each side's whole history",
+          description: "{ id } — the first run reads each side's whole history (only from the last removal, for two identities paired before)",
           content: { "application/json": { schema: { type: "object", required: ["id"], properties: { id: { type: "string" } } } } },
         },
         "400": { description: "Not an active Plex account and an active Jellyfin user, an id over 64 characters, an unknown direction, or a non-boolean syncProgress" },
@@ -685,11 +687,16 @@ export const adminLibraryPaths: OpenApiPaths = {
     delete: {
       tags: ["Admin – Watch sync"],
       summary: "Remove a pair and its ledgers (ADMIN) — nothing on either server is unmarked",
+      description:
+        "The removal time is remembered for the pair's two identities: a pair re-created for them (and a rescan or full sync " +
+        "of it) reads each side only from that removal on, never the whole history, so the marks the removed pair made are " +
+        "never echoed back.",
       parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
       responses: {
         "200": { description: "{ ok: true }", content: { "application/json": { schema: OK_TRUE } } },
         "403": { description: "Not ADMIN" },
         "404": { description: "Pair not found, or the page is disabled" },
+        "409": { description: "A watch sync run is in progress — { ok: false, error, retryAfter }; nothing was removed (Retry-After: 30)" },
       },
     },
   },

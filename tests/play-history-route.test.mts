@@ -432,6 +432,12 @@ const fakePrisma = {
     if (typeof arg === "function") {
       const tx = {
         $executeRawUnsafe: async (sql: string) => { rec("$", "executeRawUnsafe", sql); return 0; },
+        // registeredSlugsForUpdateInTx: a NEW identity on a named server reads
+        // the registry row under lock (created inactive when the server is gone).
+        $queryRaw: async (sql: { values?: unknown[] }) => {
+          const value = settings.get(String(sql.values?.[0]));
+          return value !== undefined ? [{ value }] : [];
+        },
         user: { findUnique: async () => null },
         mediaServerUser: {
           findUnique: async () => null,
@@ -776,7 +782,16 @@ test("GUARDRAIL 21: Bearer authorizes and the boot re-anchor runs (where-less up
   assert.equal(res.status, 200, "Bearer CRON_SECRET must authorize the poller");
   await settle();
 
-  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession");
+  // The re-anchor first reads every row's pre-boot lastSeenAt (where-less,
+  // select-only) so an absence finalize can record the real stop time; that
+  // read feeds no grace check. Everything else must come after the write.
+  const isPreBootRead = (c: DbCall) =>
+    c.model === "activeSession" && c.op === "findMany"
+    && !(c.args as { where?: unknown } | undefined)?.where
+    && Boolean((c.args as { select?: { lastSeenAt?: boolean } } | undefined)?.select?.lastSeenAt);
+  const preBootIdx = dbCalls.findIndex(isPreBootRead);
+  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession" && !isPreBootRead(c));
+  assert.ok(preBootIdx !== -1 && preBootIdx < firstActiveIdx, "the pre-boot lastSeenAt read happens before the re-anchor write");
   assert.notEqual(firstActiveIdx, -1, "a full run must touch ActiveSession");
   const first = dbCalls[firstActiveIdx];
   assert.equal(
@@ -1170,6 +1185,32 @@ test("a continuing playing session accrues a playtimeMs increment and takes the 
 });
 
 // ═══ Jellyfin source coverage (the poller drives both) ══════════════════════
+
+test("an absent session too short to record is removed and ledgered but NOT counted as ended, and fires no history refresh", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    const short = { playtimeMs: 1_000n, progressMs: 2_000n, lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000) };
+    seed(makeRow("abs-short", short));
+    seed(makeRow("jf-abs-short", { ...short, id: "jellyfin:jf-abs-short", source: "jellyfin", sessionKey: "jf-abs-short" }));
+    plexSnapshot = [];
+    jfSnapshot = [];
+
+    const body = await bodyOf(await POST(phReq({ headers: { ...AS_CRON, "x-forwarded-for": "10.77.0.32" } })));
+    await settle();
+    assert.equal(historyRows().length, 0, "nothing long enough to record");
+    assert.deepEqual(body.plex, { started: 0, updated: 0, ended: 0 });
+    assert.deepEqual(body.jellyfin, { started: 0, updated: 0, ended: 0 });
+    assert.equal(activeStore.has("plex:abs-short"), false, "the short row is still removed");
+    assert.equal(activeStore.has("jellyfin:jf-abs-short"), false);
+    assert.equal(isPlexSessionRecentlyFinalized("plex:abs-short"), true, "and still ledgered against re-create");
+    assert.ok(!events.includes("activity:history-updated"), `no refresh for a history row that doesn't exist: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
+});
 
 test("the jellyfin path also finalizes a session absent past the grace, keyed on its own source", async () => {
   const jfLastSeen = agoReal(SESSION_ABSENCE_GRACE_MS + 8_000);
@@ -1813,6 +1854,73 @@ test("a failed jellyfin itemId-change finalize is skipped, not counted as starte
   assert.ok(warns.some((w) => w.includes("[play-history] itemId-change finalize failed for jellyfin:jf-chg")));
 });
 
+test("an item change under one key counts the previous item as ENDED (and the new one started), so history-updated fires", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    seed(makeRow("rk-next-ok", {
+      sourceItemId: "rk-prev", progressMs: 100_000n, progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    seed(makeRow("jf-next-ok", {
+      id: "jellyfin:jf-next-ok", source: "jellyfin", sessionKey: "jf-next-ok", sourceItemId: "jf-item-prev",
+      progressMs: 100_000n, progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    plexSnapshot = [plexSnap("rk-next-ok", { viewOffset: 5_000, ratingKey: "rk-following" })];
+    jfSnapshot = [jfSnap("jf-next-ok", { itemId: "jf-item-following", positionTicks: 50_000_000 })];
+
+    const res = await POST(phReq({ headers: AS_CRON_WRITES }));
+    const body = await bodyOf(res);
+    await settle();
+    assert.deepEqual(body.plex, { started: 1, updated: 0, ended: 1 });
+    assert.deepEqual(body.jellyfin, { started: 1, updated: 0, ended: 1 });
+    assert.equal(historyRows().length, 2, "both previous items were recorded");
+    assert.ok(events.includes("activity:history-updated"), `the history table is told to refresh: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
+});
+
+test("a previous item too short to record is NOT an end: an item change or a stall of it counts nothing ended and fires no history-updated", async () => {
+  const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+  const events: string[] = [];
+  const onEvent = (e: { type: string }) => { events.push(e.type); };
+  sseEmitter.on("event", onEvent);
+  try {
+    // A few seconds of play: recordCompletedSession drops it below MIN_PLAY_DURATION_S.
+    const short = { playtimeMs: 1_000n, progressMs: 5_000n };
+    seed(makeRow("rk-short", {
+      ...short, sourceItemId: "rk-short-prev", progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    seed(makeRow("jf-short", {
+      ...short, id: "jellyfin:jf-short", source: "jellyfin", sessionKey: "jf-short", sourceItemId: "jf-short-prev",
+      progressUpdatedAt: agoReal(10_000), lastSeenAt: agoReal(10_000),
+    }));
+    const stallAge = PLEX_STALL_THRESHOLD_MS + 1_000;
+    seed(makeRow("stall-short", {
+      ...short, state: "playing", progressUpdatedAt: agoReal(stallAge), lastSeenAt: agoReal(5_000),
+    }));
+    plexSnapshot = [
+      plexSnap("rk-short", { viewOffset: 2_000, ratingKey: "rk-short-next" }),
+      plexSnap("stall-short", { viewOffset: 5_000 }),
+    ];
+    jfSnapshot = [jfSnap("jf-short", { itemId: "jf-short-next", positionTicks: 50_000_000 })];
+
+    const res = await POST(phReq({ headers: { ...AS_CRON_WRITES, "x-forwarded-for": "10.77.0.31" } }));
+    const body = await bodyOf(res);
+    await settle();
+    assert.equal(historyRows().length, 0, "nothing was long enough to record");
+    assert.deepEqual(body.plex, { started: 1, updated: 0, ended: 0 }, "the next item started; neither the short item nor the short ghost ended");
+    assert.deepEqual(body.jellyfin, { started: 1, updated: 0, ended: 0 });
+    assert.equal(activeStore.has("plex:stall-short"), false, "the short ghost's row is still removed");
+    assert.equal(isPlexSessionRecentlyFinalized("plex:stall-short"), true, "and still ledgered against re-create");
+    assert.ok(!events.includes("activity:history-updated"), `no refresh for a history row that doesn't exist: ${JSON.stringify(events)}`);
+  } finally {
+    sseEmitter.off("event", onEvent);
+  }
+});
+
 // ═══ Post-sync housekeeping failures degrade, never 500 ═════════════════════
 
 // ═══ Write outcomes: a write another tick won is counted nowhere ═══════════
@@ -2064,6 +2172,66 @@ test("back-to-back ticks with the same outcome write the run ledger once, not on
   await settle();
   assert.equal(settingUpserts.filter((u) => u.key === "cron:lastRun:play-history-sync").length, 1);
 });
+
+// ═══ A server reporting more sessions than the poller processes (guardrail 31) ═
+
+// cleanupStaleSessions(30) reads Date.now, which earlier tests' settings-cache
+// busts have pushed ahead; these two run on the real clock so only the absence
+// sweep can finalize anything (the settings cache stays as it was).
+async function onRealClock(fn: () => Promise<void>): Promise<void> {
+  const saved = clockOffsetMs;
+  clockOffsetMs = 0;
+  try { await fn(); } finally { clockOffsetMs = saved; }
+}
+
+test("a plex list past MAX_POLLED_SESSIONS is cut: only the cap is resolved and written, and NO absent session is finalized on that tick", () => onRealClock(async () => {
+  const { MAX_POLLED_SESSIONS } = await import("../src/lib/session-poll-shared.ts");
+  const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+  resetLogDedup();
+  // Absent past the grace — and maybe only cut off the list, so it must stay.
+  seed(makeRow("cap-absent", { lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000) }));
+  plexSnapshot = Array.from({ length: MAX_POLLED_SESSIONS + 50 }, (_, i) => plexSnap(`cap-${i}`, { viewOffset: 1_000 }));
+
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).plex, { started: MAX_POLLED_SESSIONS, updated: 0, ended: 0 });
+  await settle();
+
+  const idReads = dbCalls
+    .filter((c) => c.model === "activeSession" && c.op === "findMany")
+    .map((c) => (c.args as { where?: { id?: { in?: unknown[] } } }).where?.id?.in)
+    .filter((ids): ids is unknown[] => Array.isArray(ids));
+  assert.ok(idReads.length >= 1 && idReads.every((ids) => ids.length <= MAX_POLLED_SESSIONS), "the existing-row read never names more than the cap");
+  assert.equal(activeCreatesFor(`plex:cap-${MAX_POLLED_SESSIONS}`).length, 0, "a session past the cap is not written");
+  assert.equal(historyRows().length, 0, "a truncated tick finalizes nothing");
+  assert.ok(activeStore.has("plex:cap-absent"), "the absent row waits for a complete snapshot");
+  assert.equal(warns.filter((w) => w.includes(`more than ${MAX_POLLED_SESSIONS} sessions`)).length, 1);
+
+  // The next complete snapshot sweeps it as usual.
+  plexSnapshot = [];
+  await POST(phReq({ headers: AS_CRON }));
+  await settle();
+  assert.equal(activeStore.has("plex:cap-absent"), false, "a complete snapshot finalizes the absent row");
+  resetLogDedup();
+}));
+
+test("a jellyfin list past MAX_POLLED_SESSIONS is cut the same way: no absence sweep on that tick", () => onRealClock(async () => {
+  const { MAX_POLLED_SESSIONS } = await import("../src/lib/session-poll-shared.ts");
+  const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+  resetLogDedup();
+  seed(makeRow("jf-cap-absent", {
+    id: "jellyfin:jf-cap-absent", source: "jellyfin", sessionKey: "jf-cap-absent",
+    lastSeenAt: agoReal(SESSION_ABSENCE_GRACE_MS + 5_000),
+  }));
+  jfSnapshot = Array.from({ length: MAX_POLLED_SESSIONS + 10 }, (_, i) => jfSnap(`jf-cap-${i}`, { positionTicks: 300_000_000 }));
+
+  const res = await POST(phReq({ headers: AS_CRON }));
+  assert.deepEqual((await bodyOf(res)).jellyfin, { started: MAX_POLLED_SESSIONS, updated: 0, ended: 0 });
+  await settle();
+  assert.equal(activeCreatesFor(`jellyfin:jf-cap-${MAX_POLLED_SESSIONS}`).length, 0, "a session past the cap is not written");
+  assert.ok(activeStore.has("jellyfin:jf-cap-absent"), "the absent row waits for a complete snapshot");
+  assert.equal(historyRows().length, 0);
+  resetLogDedup();
+}));
 
 test("the route never console.errors across every path exercised in this file (guardrail 7)", () => {
   assert.deepEqual(errors, []);

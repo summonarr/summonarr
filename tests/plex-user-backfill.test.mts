@@ -616,6 +616,36 @@ test("PIN: a partial account fetch that leaves someone unbound withholds the run
   );
 });
 
+test("a 200 friends answer that is not a user list (an HTML page) is a FAILED hop: the run marker is withheld", async () => {
+  // Read as "no friends", it would stamp the never-retry marker over a list
+  // nobody saw, stranding every friend in it.
+  candidateRows = [{ id: "u-friend", email: "friend@example.com" }];
+  configurePlex();
+  const owner = plexResponder({ owner: { id: 100, email: "owner@example.com" } });
+  respond = (url) =>
+    url.pathname === "/api/users"
+      ? new Response("<html><body>Service temporarily unavailable</body></html>", { status: 200, headers: { "content-type": "text/html" } })
+      : owner(url);
+
+  await runPlexUserBackfillIfNeeded();
+
+  assert.equal(settingUpserts.length, 0, "no marker — the next boot must retry");
+});
+
+test("a friends list cut short of its container's size is a FAILED hop too", async () => {
+  candidateRows = [{ id: "u-friend", email: "friend@example.com" }];
+  configurePlex();
+  const owner = plexResponder({ owner: { id: 100, email: "owner@example.com" } });
+  respond = (url) =>
+    url.pathname === "/api/users"
+      ? xmlResponse(`<?xml version="1.0"?><MediaContainer size="2"><User id="7" title="a" email="a@example.com"></User>`)
+      : owner(url);
+
+  await runPlexUserBackfillIfNeeded();
+
+  assert.equal(settingUpserts.length, 0, "no marker — the next boot must retry");
+});
+
 test("never throws: a failing candidate query degrades to a [plex-backfill] error log", async () => {
   const boom = new Error("connection refused");
   shadowPrismaModel(prisma, "user", {

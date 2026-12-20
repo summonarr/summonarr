@@ -30,8 +30,9 @@
 //   4. THE EXPORT IS A DOWNLOAD, NOT A PAGE: attachment disposition, nosniff, and
 //      no-store, so a browser can't be talked into rendering or caching a full
 //      database dump.
-//   5. Guardrail 26 on both: the audit write is post-commit/post-stream and must
-//      never turn a successful export into a 500.
+//   5. Guardrail 26: the export is a bulk viewer-PII export, so its paper-trail
+//      row is written BEFORE any row is read and a failed write refuses it (500,
+//      slot freed); the import's audit write is post-commit and never 500s it.
 //
 // stats is a read-only aggregate; its pins are the admin gate, force-dynamic (a
 // cached dashboard would show stale counts), and BigInt-safe serialization —
@@ -619,18 +620,23 @@ test("export audits the pull — an untracked database export would be invisible
   assert.equal(data.target, "backup:full-db");
 });
 
-test("a failing audit write does not turn a successful export into a 500", async () => {
+test("a failing paper-trail write refuses the export with 500 before any row is read, and frees the slot", async () => {
   shadowPrismaModel(prisma, "auditLog", {
     create: async () => { rec("auditLog.create"); throw new Error("audit down"); },
     update: async () => { rec("auditLog.update"); throw new Error("audit down"); },
   });
   const t = await mintSession();
   const res = await getExport(t);
-  assert.equal(res.status, 200, "the stream was already built; a failed audit must not 500 it");
-  await res.body?.cancel();
+  assert.equal(res.status, 500, "an export with no paper-trail row must not run");
+  assert.equal(typeof (await res.json()).error, "string");
   await settled();
+  assert.equal(opsOf("$transaction").length, 0, "no snapshot was opened");
+  assert.equal(opsOf("$queryRawUnsafe").length, 0, "no row was read");
   assert.equal(opsOf("auditLog.update").length, 0, "no row was written, so none is finalized");
   shadowPrismaModel(prisma, "auditLog", auditLogStub);
+  const next = await getExport(t);
+  assert.equal(next.status, 200, "the refused export released the one-at-a-time slot");
+  await next.body?.cancel();
 });
 
 // Waits for the export's producer to unwind after a cancel or a drain.
@@ -820,4 +826,107 @@ test("stats: the request and issue breakdowns are one grouped read each, never a
   } finally {
     groupByFixture.clear();
   }
+});
+
+// ── the restore as a background job ─────────────────────────────────────────
+
+const pollRestore = (token: string | null, jobId: string, uploadId: string | null) =>
+  inScope(() =>
+    dbImport.GET(
+      new NextRequest(`http://localhost:3000/api/admin/backup/db-import-chunk?job=${jobId}`, {
+        method: "GET",
+        headers: {
+          ...(token ? { cookie: `${COOKIE}=${token}` } : {}),
+          ...(uploadId ? { "x-upload-id": uploadId } : {}),
+        },
+      }),
+      undefined,
+    ),
+  );
+
+test("a final chunk sent with X-Restore-Async answers 202 { job } and the poll returns the synchronous answer", async () => {
+  const t = await mintSession();
+  const body = new Uint8Array(64);
+  body.set(new TextEncoder().encode("RBKBKP01"), 0);
+  body[8] = 9;
+  const headers = chunkHeaders({ "x-chunk-total": "1", "x-file-size": String(body.byteLength), "x-restore-async": "true" });
+  const uploadId = headers["x-upload-id"];
+  const started = await postChunk(t, headers, body);
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+  assert.match(job, /^[0-9a-f]{32}$/);
+
+  // Only the uploader's own upload id reads the job.
+  assert.equal((await pollRestore(t, job, "11111111-1111-4111-8111-999999999999")).status, 404);
+  assert.equal((await pollRestore(t, job, null)).status, 400);
+  assert.equal((await pollRestore(null, job, uploadId)).status, 401);
+
+  let answer: Response | null = null;
+  for (let i = 0; i < 200 && !answer; i++) {
+    const res = await pollRestore(t, job, uploadId);
+    if (res.status !== 202) answer = res;
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(answer, "the job never finished");
+  assert.equal(answer.status, 400);
+  const json = (await answer.json()) as { complete?: boolean; error?: string };
+  assert.equal(json.complete, true);
+  assert.equal(typeof json.error, "string");
+  // Audited once, as the synchronous route audits it.
+  const created = opsOf("auditLog.create");
+  assert.equal(created.length, 1);
+  assert.equal(JSON.parse((created[0].args as { data: { details: string } }).data.details).mode, "admin-chunked");
+  // The job released the upload slot when it ended: a new upload can open.
+  const nextHeaders = chunkHeaders();
+  assert.equal((await postChunk(t, nextHeaders)).status, 200);
+  await cancelUpload(t, nextHeaders["x-upload-id"]);
+});
+
+// GET /api/backup/restore-job: the same admin job, read by capability. A
+// committed restore deletes every session, so this poll needs none — the job id
+// and the uploader's own upload id are what it checks.
+const restoreJob = await import("../src/app/api/backup/restore-job/route.ts");
+const pollByCapability = (jobId: string, uploadId: string | null) =>
+  inScope(() =>
+    restoreJob.GET(
+      new NextRequest(`http://localhost:3000/api/backup/restore-job?job=${jobId}`, {
+        method: "GET",
+        headers: uploadId ? { "x-upload-id": uploadId } : {},
+      }),
+    ),
+  );
+
+test("the capability poll reads the admin restore's answer with no session, bound to the job's own upload id", async () => {
+  const t = await mintSession();
+  const body = new Uint8Array(64);
+  body.set(new TextEncoder().encode("RBKBKP01"), 0);
+  body[8] = 9;
+  const headers = chunkHeaders({ "x-chunk-total": "1", "x-file-size": String(body.byteLength), "x-restore-async": "true" });
+  const uploadId = headers["x-upload-id"];
+  const started = await postChunk(t, headers, body);
+  assert.equal(started.status, 202);
+  const { job } = (await started.json()) as { job: string };
+
+  // Another upload's id, or none, never reads it; an unknown job is 404 too.
+  assert.equal((await pollByCapability(job, "11111111-1111-4111-8111-999999999999")).status, 404);
+  assert.equal((await pollByCapability(job, null)).status, 400);
+  assert.equal((await pollByCapability("ffffffffffffffffffffffffffffffff", uploadId)).status, 404);
+
+  let answer: Response | null = null;
+  for (let i = 0; i < 200 && !answer; i++) {
+    const res = await pollByCapability(job, uploadId);
+    if (res.status !== 202) answer = res;
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(answer, "the job never finished");
+  // The very answer the session-gated poll gives — readable with no cookie.
+  const sessionAnswer = await pollRestore(t, job, uploadId);
+  assert.equal(answer.status, sessionAnswer.status);
+  assert.deepEqual(await answer.json(), await sessionAnswer.json());
+  // A setup job id space is separate: the admin job is not readable as setup's.
+  const { GET: setupGet } = await import("../src/app/api/setup/import-chunk/route.ts");
+  const asSetup = await inScope(() =>
+    setupGet(new NextRequest(`http://localhost:3000/api/setup/import-chunk?job=${job}`, { headers: { "x-upload-id": uploadId } })),
+  );
+  assert.equal(asSetup.status, 404);
 });

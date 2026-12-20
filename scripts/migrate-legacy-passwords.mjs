@@ -1,17 +1,14 @@
 #!/usr/bin/env node
-// One-shot migration: account for any remaining bcrypt (`$2`-prefixed) rows in
-// User.passwordHash before the bcryptjs dependency is removed.
+// One-shot cleanup: account for any remaining bcrypt (`$2`-prefixed) rows in
+// User.passwordHash.
 //
-// The credentials provider auto-rehashes legacy hashes to scrypt on successful
-// login, so this only matters for accounts that have not signed in since the
-// scrypt cutover landed in commit 62f0a62.
+// bcrypt support has been removed: src/lib/password-hash.ts verifies only the
+// scrypt formats and refuses a `$2` hash like a wrong password, so these
+// accounts can NOT sign in and will never be rehashed. They must be reset.
 //
 // Default mode reports the count and lists affected users. `--nullify` clears
 // the column for those users. Recovery is scripts/reset-password.mjs, run by an
-// operator with DB access — NOT a self-service password-reset
-// flow on next login. Once this script reports zero rows (or you have run
-// --nullify), the bcrypt verify branch in src/lib/password-hash.ts and the
-// bcryptjs npm dep are safe to delete.
+// operator with DB access — there is no self-service password-reset flow.
 //
 // Standalone — uses only `pg`. Mirrors the pattern in
 // scripts/migrate-webhook-secrets.mjs.
@@ -113,7 +110,7 @@ async function main() {
     );
 
     if (rows.length === 0) {
-      console.log("No legacy bcrypt passwordHash rows found — safe to drop bcryptjs.");
+      console.log("No legacy bcrypt passwordHash rows found.");
       return;
     }
 
@@ -124,14 +121,12 @@ async function main() {
 
     if (!opts.nullify) {
       console.log("");
-      console.log("Options:");
-      console.log("  1. Have each listed user sign in once — the credentials provider");
-      console.log("     will auto-rehash their password to scrypt.");
-      console.log("  2. Re-run with --nullify to clear passwordHash for these rows;");
-      console.log("     affected users CANNOT sign in until an operator runs");
-      console.log("     scripts/reset-password.mjs for each of them — there is no in-app reset.");
-      console.log("");
-      console.log("Do NOT remove the bcryptjs dependency while this list is non-empty.");
+      console.log("These accounts CANNOT sign in: bcrypt hashes are no longer verified,");
+      console.log("so signing in will not rehash them. For each listed user, either:");
+      console.log("  1. Run scripts/reset-password.mjs to set a new password, or");
+      console.log("  2. Re-run with --nullify to clear passwordHash for these rows, then");
+      console.log("     run scripts/reset-password.mjs for any account that still needs");
+      console.log("     a local password — there is no in-app reset.");
       process.exitCode = 1;
       return;
     }

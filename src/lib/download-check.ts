@@ -36,6 +36,7 @@ export interface DownloadCheckTarget {
   mediaType: "MOVIE" | "TV";
   /** The request's `arrInstance` slug — the Radarr/Sonarr instance it was pushed to (guardrail 32). */
   arrInstance: ArrVariant;
+  /** The owner when the check was queued. Informational: runDownloadCheck re-reads the row's current owner. */
   requestedBy: string;
   title: string;
 }
@@ -89,13 +90,18 @@ async function releaseStatus(tmdbId: number, mediaType: "MOVIE" | "TV", arrInsta
 }
 
 export async function runDownloadCheck(target: DownloadCheckTarget, opts: DownloadCheckOptions = {}): Promise<void> {
-  const { requestId, tmdbId, mediaType, arrInstance, requestedBy, title } = target;
+  const { requestId, tmdbId, mediaType, arrInstance, title } = target;
 
+  // The owner is re-read with the status, never taken from the target: the
+  // target was captured at approval, and a Discord merge inside the ~90 s
+  // window moves a shadow account's request to the web account and deletes
+  // the shadow row, so the captured id would be DM'd into nothing.
   const current = await prisma.mediaRequest.findUnique({
     where: { id: requestId },
-    select: { status: true },
+    select: { status: true, requestedBy: true },
   });
   if (current?.status !== "APPROVED") return;
+  const requestedBy = current.requestedBy;
 
   const downloading = mediaType === "MOVIE"
     ? await isMovieDownloadingInRadarr(tmdbId, arrInstance)
@@ -135,8 +141,11 @@ export async function runDownloadCheck(target: DownloadCheckTarget, opts: Downlo
   // `status: "APPROVED"` re-asserts the gate read above: a webhook or the sync's
   // AVAILABLE flip can land during the queue/release polls (the download just
   // imported), and a "hasn't started downloading" DM about it would be false.
+  // `requestedBy` re-asserts the owner read above: a request that changed hands
+  // meanwhile (a Discord merge) keeps its backstop for the sweep, which reads
+  // the new owner, instead of spending it on a DM to the old one.
   const cleared = await prisma.mediaRequest.updateMany({
-    where: { id: requestId, status: "APPROVED", pendingNotifyAt: { not: null } },
+    where: { id: requestId, status: "APPROVED", requestedBy, pendingNotifyAt: { not: null } },
     data: { pendingNotifyAt: null },
   });
   if (cleared.count === 0) return;

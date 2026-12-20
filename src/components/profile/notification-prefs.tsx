@@ -216,6 +216,10 @@ function JellyfinEmailField({
   // address on "Resend"), so the confirmed retry sends the same one.
   const [stepUpAddress, setStepUpAddress] = useState<string | null>(null);
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  // Removing the verified address needs the same step-up: it silences the
+  // security emails a hijacker would otherwise trigger. True while that prompt
+  // is open.
+  const [stepUpClear, setStepUpClear] = useState(false);
 
   // Email a one-time verification link to the entered address. The server only
   // saves the address once that link is clicked, so nobody can point
@@ -238,6 +242,7 @@ function JellyfinEmailField({
       const data: unknown = await res.json().catch(() => null);
       const need = stepUpNeedOf(res.status, data);
       if (need) {
+        setStepUpClear(false);
         setStepUpAddress(trimmed);
         setStepUpError(need === "retry" ? t("profile.sessions.error.incorrectPassword") : null);
         setEmailSavingState("idle");
@@ -270,21 +275,45 @@ function JellyfinEmailField({
     }
   }
 
-  async function clearNotificationEmail() {
+  async function clearNotificationEmail(confirmPassword?: string) {
     setEmailError(null);
     setEmailSavingState("saving");
     try {
-      const res = await timedFetch(withBasePath("/api/profile/notifications"), jsonInit("PATCH", { notificationEmail: null }));
+      const res = await timedFetch(
+        withBasePath("/api/profile/notifications"),
+        jsonInit("PATCH", withStepUpPassword({ notificationEmail: null }, confirmPassword)),
+      );
       if (!res.ok) {
-        setEmailError(rateLimitMessage(res, t) ?? (await readApiError(res, t("profile.notifications.error.removeEmail"))));
+        const data: unknown = await res.clone().json().catch(() => null);
+        const need = stepUpNeedOf(res.status, data);
+        if (need) {
+          setStepUpAddress(null);
+          setStepUpClear(true);
+          setStepUpError(need === "retry" ? t("profile.sessions.error.incorrectPassword") : null);
+          setEmailSavingState("idle");
+          return;
+        }
+        // Not a password refusal (a 429, a server error): close the prompt.
+        // Only the server asking for the step-up again keeps it open.
+        setStepUpClear(false);
+        setStepUpError(null);
+        setEmailError(
+          textField(data, "message") ??
+            rateLimitMessage(res, t) ??
+            (await readApiError(res, t("profile.notifications.error.removeEmail"))),
+        );
         setEmailSavingState("error");
         return;
       }
+      setStepUpClear(false);
+      setStepUpError(null);
       setEmailInput("");
       setEmailSavingState("idle");
       // The verified address is a server-rendered prop.
       router.refresh();
     } catch {
+      setStepUpClear(false);
+      setStepUpError(null);
       setEmailError(t("profile.notifications.error.network"));
       setEmailSavingState("error");
     }
@@ -306,7 +335,7 @@ function JellyfinEmailField({
             type="button"
             variant="link"
             size="xs"
-            onClick={clearNotificationEmail}
+            onClick={() => void clearNotificationEmail()}
             disabled={emailSavingState === "saving"}
             className="px-0 text-zinc-500 hover:text-zinc-300"
           >
@@ -331,12 +360,12 @@ function JellyfinEmailField({
           </Button>
         </div>
       )}
-      {stepUpAddress !== null ? (
+      {stepUpAddress !== null || stepUpClear ? (
         <StepUpPasswordForm
           busy={emailSavingState === "saving"}
           error={stepUpError}
-          onSubmit={(password) => void sendVerification(stepUpAddress, password)}
-          onCancel={() => { setStepUpAddress(null); setStepUpError(null); }}
+          onSubmit={(password) => void (stepUpClear ? clearNotificationEmail(password) : sendVerification(stepUpAddress ?? undefined, password))}
+          onCancel={() => { setStepUpAddress(null); setStepUpClear(false); setStepUpError(null); }}
         />
       ) : (
         <div className="flex gap-2">

@@ -47,6 +47,15 @@ const NOT_APPLICABLE: Record<"movie" | "tv", readonly BrowseFilterKey[]> = {
   tv: ["certification"],
 };
 
+// An external rating threshold the browse window can apply: the sources
+// browse-query.ts's applyExternalRatingFilter knows (IMDb, Rotten Tomatoes
+// critics, RT audience) and a plain number. Anything else is "not set" — a junk
+// value would still widen the window and block on cold ratings lookups.
+const RATING_FILTER_RE = /^(imdb|rt|rta):\d{1,3}(\.\d+)?$/;
+export function isRatingFilter(value: string): boolean {
+  return RATING_FILTER_RE.test(value);
+}
+
 export function parseBrowseFilters(
   get: (key: string) => string | null | undefined,
   mediaType?: "movie" | "tv",
@@ -56,6 +65,12 @@ export function parseBrowseFilters(
   // The rule the TMDB query applies: a count it would ignore is "not set" here
   // too, so the select and the chip never show a filter that isn't applied.
   if (out.minVoteCount && !/^\d{1,9}$/.test(out.minVoteCount)) out.minVoteCount = undefined;
+  if (out.ratingFilter && !isRatingFilter(out.ratingFilter)) out.ratingFilter = undefined;
+  // One rating threshold at a time, as a pick in the select makes them
+  // (ratingDelta): with both in a link the select and the chip show the
+  // ratingFilter, so a TMDB minimum beside it would cut the results with
+  // nothing on screen to say why.
+  if (out.ratingFilter) out.minRating = undefined;
   if (mediaType) for (const key of NOT_APPLICABLE[mediaType]) out[key] = undefined;
   return out;
 }

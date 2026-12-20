@@ -1,5 +1,39 @@
 # Changelog
 
+### v0.41.7
+
+v0.41.6 was tagged but never published: its arm64 image still carried a vulnerable busybox, so the release stopped at the security scan. Everything listed under v0.41.6 below ships in this release.
+
+This release also carries ten rounds of review fixes (about 360 defects). The user-visible ones are summarized below.
+
+**Changed**
+
+- Backup restore, "Sync now", and the MDBList and OMDb cache warms run as background jobs with a polled status, so a reverse proxy's timeout no longer reports a failure for work that succeeded. Once a restore has signed everyone out, its summary can still be read.
+- Changing the SMTP host or the APNs relay host now needs the password or key entered again, like the Radarr/Sonarr/Jellyfin address changes in v0.41.6. A new Plex server address must be one of the token owner's servers.
+- Clearing your notification email needs a recent sign-in, and a notice is mailed to the old address.
+- A 4K permanent decline blocks only the 4K request, and a permanent decline otherwise blocks the title on every instance for that user.
+- Delegates can grant only permissions and instances they hold themselves. User-management changes respect maintenance mode.
+- Removing a media server is refused (409) while a watch sync is running. Watch sync now runs in the main cron loop.
+- Changing the deletion-vote threshold re-arms the alert for every title.
+- Accounts that aren't pinned to one server see both the Plex and the Jellyfin availability badges.
+- Signing in again in the same browser ends that browser's previous session.
+
+**Fixed**
+
+- The runtime image requires busybox 1.37.0-r33 or later (also busybox-binsh and ssl_client), fixing CVE-2026-38754 and CVE-2026-38753 on both amd64 and arm64.
+- Library sync no longer wipes rows when a server answers short or can't be read. This covers mixed or untyped Jellyfin libraries, a library selection that names keys the server no longer lists, an unreadable instance registry, and a recent-only Plex resync that moved only some copies. A held sync can be cleared by a Resync, and an all-stale library selection can be saved again.
+- Requests: an approval declined while it was being sent to Radarr/Sonarr is no longer announced as approved. A request whose title vanished is never re-sent without an approval. Slow Radarr/Sonarr writes report "no answer yet" instead of a failure.
+- Sign-in and sessions: revoking one session or all other sessions also works after a role change. A Plex unshare ends every session. A failed role-change rotation answers 503 instead of signing the user out. Two-factor accepts dashed codes and doesn't count a replayed code as a strike. A password change during a two-factor sign-in is caught.
+- Jellyfin servers: a slug reused for a different Jellyfin server inherits no sign-in bindings. Moving an address to the same server no longer locks users out.
+- Admin buttons that used to show success after a failure now report it: Discord Sync Roles, Download Queue, Match check, Initial DB Fill, the cache warms and Users sync. Unusable Radarr/Sonarr and Trakt answers fail the read instead of reading as empty.
+- Watch sync: a refused Plex read no longer stalls the pair for good, and a re-created pair starts at its removal time.
+- Watch grades, the never-watched report and play statistics follow each server's real coverage, so adding or moving a server no longer resets grades.
+- For You: a failed ratings lookup is retried instead of stored as "no rating". Co-watch (opt-in) counts each person once and drops titles hidden from the viewer.
+- Notifications: queued notices survive slow channels. SMTP rejections are settled instead of retried forever. Admin emails never appear on shared Discord cards or as requester names.
+- TRaSH: CF-Group scores are applied, custom formats outside a profile's set keep their scores, and sync errors no longer show raw database text.
+- The settings page no longer sends credentials embedded in URLs to the browser. The admin SSRF policy also blocks Alibaba, Oracle and NAT64 metadata addresses.
+- Many smaller fixes in counts and labels (issue reporters, device totals, request tabs, Wrapped order), translations, filter dropdowns and the calendar.
+
 ### v0.41.6
 
 **Fixed**

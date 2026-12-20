@@ -83,8 +83,28 @@ export async function hasJellyfinItemByTmdbId(
   apiKey: string,
   tmdbId: number,
   mediaType: "movie" | "tv",
+  libraryIds?: Set<string>,
+): Promise<boolean> {
+  // Only the server's selected libraries count, the rule the sync applies (no
+  // selection = every library): each one is asked for its own newest additions
+  // (ParentId, as the sync scopes its walk), so a title imported into a library
+  // the admin left out is never read as available.
+  if (!libraryIds?.size) return probeJellyfinRecent(baseUrl, apiKey, tmdbId, mediaType, null);
+  for (const parentId of libraryIds) {
+    if (await probeJellyfinRecent(baseUrl, apiKey, tmdbId, mediaType, ["ParentId", parentId])) return true;
+  }
+  return false;
+}
+
+async function probeJellyfinRecent(
+  baseUrl: string,
+  apiKey: string,
+  tmdbId: number,
+  mediaType: "movie" | "tv",
+  parent: ItemsParam,
 ): Promise<boolean> {
   const url = jellyfinItemsUrl(baseUrl, [
+    parent,
     ["IncludeItemTypes", mediaType === "movie" ? "Movie" : "Series"],
     ["Recursive", "true"],
     ["Fields", "ProviderIds"],

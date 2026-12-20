@@ -37,7 +37,11 @@ import { checkRateLimit } from "@/lib/rate-limit";
 //
 // A title that stops being a candidate between the two calls (someone requested
 // or started watching it, an admin protected it) drops out of both the targets
-// and the count, so the execute 409s rather than deleting it.
+// and the count, so the execute 409s rather than deleting it. A title that
+// changes AFTER the confirmation, while earlier titles of the run are still
+// deleting (protected, or someone starts playing it), is caught by the cheap
+// re-check right before its own delete (titleChangedSinceConfirmation): it is
+// reported failed with `changedSinceConfirmation` and nothing is touched.
 //
 // Execution is per target through arrFetch with deleteFiles=true and the
 // import-list exclusion flag, two titles at a time, one target at a time within
@@ -193,6 +197,9 @@ export const POST = withAdmin(async (req, _ctx, session) => {
     // The stored reason follows the instance language like every admin-typed
     // reason beside it in the Blacklist list.
     blacklistReason: t("apiAdmin.cleanup.blacklistReason"),
+    changedReason: t("apiAdmin.cleanup.changedSinceConfirmation"),
+    recheckFailedReason: t("apiAdmin.cleanup.recheckFailed"),
+    stampFailedReason: t("apiAdmin.cleanup.stampFailed"),
     actor: auditActor(req, session),
   };
   const results = await mapLimit(planned, TITLE_CONCURRENCY, (p) => executeCleanupTitle(p, ctx));

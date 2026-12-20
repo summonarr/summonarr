@@ -8,7 +8,7 @@ import { withAdvisoryLock, WATCH_SYNC_LOCK_ID } from "@/lib/advisory-lock";
 import { prisma } from "@/lib/prisma";
 import { readOptionalJsonCapped } from "@/lib/body-size";
 import { logAudit, auditContext } from "@/lib/audit";
-import { WATCH_SYNC_FEATURE_KEY, runWatchSync } from "@/lib/watch-sync-data";
+import { WATCH_SYNC_FEATURE_KEY, rescanReadPoint, runWatchSync } from "@/lib/watch-sync-data";
 import { answerOf, jobResponse, runningArrJob, startArrJob } from "@/lib/release-search-jobs";
 
 // "Run now" on the watch sync page (ADMIN). Always a BACKGROUND job (the 37a
@@ -64,9 +64,13 @@ export const POST = withAdmin(async (req, _ctx, session) => {
       if (!(full && pairId)) return NextResponse.json(await runWatchSync({ signal }));
       // Under the lock: no run is mid-pair, so nothing writes a newer read point
       // over the reset, and a refused click (409 below) leaves the pair as it was.
+      // For identities paired before, the reset goes back only to that pair's
+      // removal (rescanReadPoint): its ledgers went with it, and reading past
+      // the removal would echo its marks back (guardrail 19e).
+      const from = await rescanReadPoint(pairId);
       const updated = await prisma.watchSyncPair.updateMany({
         where: { id: pairId, enabled: true },
-        data: { syncProgress: true, historyReadTo: null, jellyfinReadTo: null },
+        data: { syncProgress: true, historyReadTo: from, jellyfinReadTo: from },
       });
       if (updated.count === 0) return NextResponse.json({ error: t("apiAdmin.watchSync.pairNotFound") }, { status: 404 });
       void logAudit({

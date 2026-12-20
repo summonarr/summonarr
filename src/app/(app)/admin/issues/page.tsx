@@ -1,5 +1,7 @@
 import { authActive } from "@/lib/auth";
+import { enforceMaintenance } from "@/lib/require-app-session";
 import { hasPermission, Permission } from "@/lib/permissions";
+import { hasRole } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
 import { posterUrl } from "@/lib/tmdb";
 import { redirect } from "next/navigation";
@@ -235,11 +237,16 @@ export default async function AdminIssuesPage({
   await requireFeature("feature.page.issues");
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_ISSUES)) redirect("/");
+  // A MANAGE_ISSUES delegate is no admin: the maintenance wall applies here too.
+  await enforceMaintenance(session);
   const currentUserId = session.user.id;
-  // Fix file's read-and-delete of the files on disk is ADMIN-only (its route
-  // is withAdmin, a role check — mirrored here); MANAGE_ISSUES alone keeps the
-  // search and the release list. Read from the DB-checked authActive() session above.
-  const isAdmin = hasPermission(session.user.permissions, Permission.ADMIN);
+  // Fix file's read-and-delete of the files on disk, and the Open-in-Radarr/
+  // Sonarr links, are ADMIN-only: their routes are withAdmin, which checks the
+  // exact role label (hasRole), never the ADMIN bit — so this is the same rule,
+  // or a bit-only holder would be shown controls its every call is refused.
+  // MANAGE_ISSUES alone keeps the search and the release list. Read from the
+  // DB-checked authActive() session above.
+  const isAdmin = hasRole(session.user.role, "ADMIN");
   const t = await getTranslator();
 
   const { filter: rawFilter, selected: selectedRaw } = await searchParams;
@@ -552,7 +559,7 @@ export default async function AdminIssuesPage({
                           {" · "}
                           <span style={{ color: "var(--ds-fg-muted)" }}>
                             {count > 1
-                              ? `${reporterNames.slice(0, 2).join(", ")}${count > 2 ? t("adminQueue.issues.more", { count: count - 2 }) : ""}`
+                              ? `${reporterNames.slice(0, 2).join(", ")}${reporterNames.length > 2 ? t("adminQueue.issues.more", { count: reporterNames.length - 2 }) : ""}`
                               : t("adminQueue.issues.by", { name: nameOrEmail(issue.user) })}
                           </span>
                           {" · "}

@@ -158,6 +158,23 @@ test("a 5xx that is not JSON is network with status 0: a proxy's error page is n
   }
 });
 
+test("an EMPTY 5xx above 500 is network with status 0 (a proxy's bare 502); Next's empty 500 for a thrown route stays http", async () => {
+  for (const status of [502, 503, 504, 522]) {
+    for (const body of [null, "  \n"]) {
+      const r = failure(await withStubs(async () => new Response(body, { status }), () => fetchJson("/api/x", { fallbackError: "Offline" })));
+      assert.equal(r.kind, "network", `HTTP ${status}`);
+      assert.equal(r.status, 0);
+      assert.equal(r.error, "Offline");
+    }
+  }
+  const crashed = failure(await withStubs(async () => new Response(null, { status: 500 }), () => fetchJson("/api/x", { fallbackError: "Failed" })));
+  assert.equal(crashed.kind, "http", "the route answered: it threw");
+  assert.equal(crashed.status, 500);
+  const empty4xx = failure(await withStubs(async () => new Response(null, { status: 404 }), () => fetchJson("/api/x", { fallbackError: "Failed" })));
+  assert.equal(empty4xx.kind, "http");
+  assert.equal(empty4xx.status, 404);
+});
+
 test("a fetch that throws, or a body that breaks off, is network — never a throw", async () => {
   const thrown = failure(await withStubs(async () => { throw new TypeError("Failed to fetch"); }, () =>
     fetchJson("/api/x", { fallbackError: "Offline" })));

@@ -341,7 +341,9 @@ export async function readSseFrames(
 
 // The bootstrap absence sweep's finalize: absent past the grace, so no final
 // tick and stoppedAt = lastSeenAt (see the poller's absence sweep) — the gap
-// since lastSeenAt is not playtime. Each ledger mark goes AFTER its
+// since lastSeenAt is not playtime (a row not seen since the boot re-anchor
+// records its pre-boot lastSeenAt — recordCompletedSession's preBootLastSeenAt
+// — so an outage isn't counted as pause). Each ledger mark goes AFTER its
 // PlayHistory write commits (guardrail 27): a failed record must not
 // ledger-lock the sessionKey for an hour with no history row — it stays
 // un-finalized so the next poll re-creates the row and retries.
@@ -354,16 +356,18 @@ export async function finalizeBootstrapAbsentSessions(stale: Array<Parameters<ty
   if (stale.length === 0) return;
   const finalized = await mapLimit(stale, STALE_FINALIZE_CONCURRENCY, async (session) => {
     try {
-      await recordCompletedSession(session, { skipSSE: true });
+      const recorded = await recordCompletedSession(session, { skipSSE: true });
       markPlexSessionFinalized(session.id, nowMs);
-      return true;
+      // A play too short to record wrote no history: not an end worth a
+      // history refetch, but its row is gone, so the snapshot below still goes.
+      return recorded ? "recorded" : "dropped";
     } catch (err) {
       console.warn(`[plex-events] bootstrap finalize failed for ${session.id}:`, err);
-      return false;
+      return "failed";
     }
   });
-  if (!finalized.some(Boolean)) return;
-  emitSSE({ type: "activity:history-updated" });
+  if (!finalized.some((r) => r !== "failed")) return;
+  if (finalized.includes("recorded")) emitSSE({ type: "activity:history-updated" });
   // The plays are recorded by now; a failed snapshot read must not reject the
   // bootstrap. The next poll pushes a fresh snapshot anyway.
   await emitActiveSessionsSnapshot().catch((err: unknown) => {
@@ -635,6 +639,15 @@ class PlexEventStreamManager {
     return mediaInstanceLabel("plex", this.instance);
   }
 
+  // warnOnChange keys (guardrail 7b) for the two warnings a reconnect loop repeats.
+  private connectionWarnKey(): string {
+    return `plex-events:connection:${this.instance}`;
+  }
+
+  private bootstrapWarnKey(): string {
+    return `plex-events:bootstrap:${this.instance}`;
+  }
+
   async reconcile(): Promise<void> {
     if (this.disposed) return;
     if (this.reconciling) {
@@ -746,10 +759,13 @@ class PlexEventStreamManager {
         await this.connectAndConsume();
       } catch (err) {
         if (!owns()) break;
-        // Silent first failure; warn on persistent outages so an admin sees something.
+        // Silent first failure; warn on persistent outages so an admin sees
+        // something — once per distinct error, not once per retry for as long
+        // as the same outage lasts (guardrail 7b). A connection that STAYS up
+        // (STABLE_CONNECTION_MS) forgets it, so the next outage warns again.
         if (this.backoffMs >= MAX_BACKOFF_MS) {
           const msg = err instanceof Error ? err.message : String(err);
-          console.warn(`[plex-events] ${this.label()} connection failing repeatedly: ${msg}`);
+          warnOnChange(this.connectionWarnKey(), msg, `[plex-events] ${this.label()} connection failing repeatedly: ${msg}`);
         }
       }
       if (!owns()) break;
@@ -800,7 +816,9 @@ class PlexEventStreamManager {
       const body = await this.openEventStream(url, token, localAbort.signal);
       // Stream established. Backoff is NOT reset here (nor on the first byte —
       // a flapping proxy still delivers one); the finally below resets it only
-      // if this connection survives STABLE_CONNECTION_MS.
+      // if this connection survives STABLE_CONNECTION_MS — and so is the
+      // "failing repeatedly" warning's dedup key: a proxy that accepts and then
+      // drops the stream would otherwise re-arm it every cycle (guardrail 7b).
       connectedAt = Date.now();
       await readSseFrames(body, (frame) => this.handleFrame(frame), () => this.running);
     } finally {
@@ -813,8 +831,11 @@ class PlexEventStreamManager {
       // Earn the backoff reset via uptime, however this connection ended
       // (stream end, error, periodic recycle). A connection that never
       // established (connectedAt === 0) or died young keeps escalating.
+      // The same uptime is what ends an outage: only then does the next one
+      // warn again.
       if (connectedAt > 0 && Date.now() - connectedAt >= STABLE_CONNECTION_MS) {
         this.backoffMs = INITIAL_BACKOFF_MS;
+        forgetWarnOnChange(this.connectionWarnKey());
       }
       // Clear `this.abortController` only if it still points at our local one.
       // A concurrent reconcile may have swapped it for a fresh connection's
@@ -877,10 +898,13 @@ class PlexEventStreamManager {
     } catch (err) {
       // Don't block the SSE connect on a transient Plex or DB hiccup — the 5s
       // poller will reconcile within one tick.
+      // Every reconnect retries this, so an unchanged failure warns once
+      // (guardrail 7b); a success below forgets it.
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[plex-events] ${this.label()} bootstrap reconcile failed: ${msg}`);
+      warnOnChange(this.bootstrapWarnKey(), msg, `[plex-events] ${this.label()} bootstrap reconcile failed: ${msg}`);
       return;
     }
+    forgetWarnOnChange(this.bootstrapWarnKey());
 
     // A successful getPlexSessions() against the local server is authoritative
     // proof Summonarr can reach Plex — mark it reachable. This is the connect-
@@ -1225,7 +1249,17 @@ class PlexEventStreamManager {
       // PlayHistory row is already written; force-clean the ActiveSession so
       // the now-playing UI clears on the next sessions snapshot. The ledger
       // entry above prevents a re-create race with the concurrent poller.
-      await prisma.activeSession.deleteMany({ where: { id } }).catch(() => {});
+      const forced = await prisma.activeSession.deleteMany({ where: { id } })
+        .then((r) => (r?.count ?? 0) > 0)
+        .catch(() => false);
+      // recordCompletedSession's own snapshot (or, for a short play, the one
+      // after its CAS delete) ran before this force-clean; when the force-clean
+      // is what removed the row, push the snapshot again so the card clears now.
+      if (forced) {
+        await emitActiveSessionsSnapshot().catch((snapErr: unknown) => {
+          console.warn("[plex-events] sessions snapshot after a stop failed:", snapErr instanceof Error ? snapErr.message : snapErr);
+        });
+      }
     } catch (err) {
       console.warn(`[plex-events] finalize stop failed for ${id}:`, err);
     }

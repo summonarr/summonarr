@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { withAdmin } from "@/lib/api-auth";
 import { WARM_LIBRARY_LOCK_ID } from "@/lib/advisory-lock";
 import { prewarmLibraryCache } from "@/lib/tmdb-prewarm";
+import { tmdbAuth } from "@/lib/tmdb-auth";
 import { logAudit, auditContext } from "@/lib/audit";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { readJsonCappedOr } from "@/lib/body-size";
@@ -48,7 +49,10 @@ export const POST = withAdmin(async (req, _ctx, session) => {
         ...auditContext(req, session),
       });
 
-      return NextResponse.json(result);
+      // With no TMDB credentials the walk does nothing and every count is 0,
+      // which reads exactly like a fully warm cache: say so, so a caller can
+      // tell "nothing to do" from "could not do anything".
+      return NextResponse.json(tmdbAuth() ? result : { ...result, tmdbUnconfigured: true });
     },
   });
   if (wantsBackgroundRun(body)) return startLibraryJob(session.user.id, "library-warm", run);

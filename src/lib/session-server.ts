@@ -32,19 +32,21 @@ export async function readSummonarrSession(): Promise<SessionClaims | null> {
 // It does not send back a refreshed cookie — these callers only need the authz
 // decision. That is also why rotation is disabled: rotating would kill the token
 // the browser still holds with no way to hand it the replacement, logging the
-// user out on their next request. Returns null (deny the session path) if the
-// DB check throws, so a DB hiccup falls through to the caller's CRON_SECRET
-// path rather than failing open.
+// user out on their next request.
+//
+// null means "no session" (no cookie, or one the check refused). A check that
+// could not be MADE (the DB read threw) is not that: the error propagates, so a
+// page render shows its error boundary instead of redirecting a signed-in user
+// to /login — the same rule as the proxy, whose failed verify answers 503 and
+// never a /login redirect. The page callers (authActive(), the admin layout)
+// render only for a session, so a throw denies nothing a null would have
+// allowed. Its callers keep their redirects OUTSIDE any try/catch (guardrail 29).
 export async function readActiveSummonarrSession(): Promise<SessionClaims | null> {
   const cookieStore = await cookies();
   const token = cookieStore.get(getSessionCookieName())?.value;
   if (!token) return null;
-  try {
-    const result = await verifyAndRefreshSession(token, { transport: "cookie", allowRotation: false });
-    return result?.claims ?? null;
-  } catch {
-    return null;
-  }
+  const result = await verifyAndRefreshSession(token, { transport: "cookie", allowRotation: false });
+  return result?.claims ?? null;
 }
 
 // Request-aware counterpart of readActiveSummonarrSession() that resolves a

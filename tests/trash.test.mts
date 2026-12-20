@@ -15,7 +15,7 @@
 //     (normalizeSpecFields), naming merge (full GET → merged PUT; Radarr vs the
 //     nested Sonarr episodes shapes), quality-size last-writer-wins merge, and
 //     the full quality-profile body build (schema carry, allowed-items mapping,
-//     group cutoff id, score_set→default→0 scores, remote trash_id metadata
+//     group cutoff id, trash_score_set→default→0 scores, remote trash_id metadata
 //     mapping, dependency-CF auto-apply);
 //   - identity/recovery: remoteId-from-application beats name-match beats POST,
 //     PUT-404 → POST recreate (`recreated` flag), prefetch failure fails the
@@ -279,19 +279,23 @@ let appCreateConflictOnce = false;
 // When set, trashApplication.upsert throws for this spec id (a DB blip while
 // recording one apply).
 let appUpsertThrowsFor: string | null = null;
+// When set, trashApplication.findMany throws it (the store failing mid-run).
+let appFindManyThrows: Error | null = null;
 
 type AppWhereUnique = { trashSpecId_arrInstance: { trashSpecId: string; arrInstance: string } };
 shadowPrismaModel(prisma, "trashApplication", {
   findMany: async (
     args: {
-      where?: { enabled?: boolean; arrInstance?: string; trashSpecId?: { in: string[] }; trashSpec?: Record<string, unknown> };
+      where?: { enabled?: boolean; arrInstance?: string; appliedAt?: { not: null }; trashSpecId?: { in: string[] }; trashSpec?: Record<string, unknown> };
       include?: { trashSpec?: boolean };
     } = {},
   ) => {
+    if (appFindManyThrows) throw appFindManyThrows;
     const w = args.where ?? {};
     return appRows
       .filter((a) => w.enabled === undefined || a.enabled === w.enabled)
       .filter((a) => w.arrInstance === undefined || a.arrInstance === w.arrInstance)
+      .filter((a) => w.appliedAt === undefined || a.appliedAt !== null)
       .filter((a) => w.trashSpecId === undefined || w.trashSpecId.in.includes(a.trashSpecId))
       .filter((a) => {
         if (w.trashSpec === undefined) return true;
@@ -539,6 +543,7 @@ beforeEach(() => {
   warns.length = 0;
   errors.length = 0;
   failSpecFindManyForService = null;
+  appFindManyThrows = null;
   specSeq = 0;
   appSeq = 0;
   appCreateConflictOnce = false;
@@ -1413,7 +1418,7 @@ test("applyQualityProfiles builds the full body: schema carry, allowed items, gr
       minFormatScore: 0,
       minUpgradeFormatScore: 5000,
       language: "any",
-      score_set: "sqp-1-1080p",
+      trash_score_set: "sqp-1-1080p", // upstream's key (sqp-1-1080p.json)
       items: [
         { name: "Bluray-1080p", allowed: true },
         { name: "WEB 1080p", allowed: true, items: ["WEBDL-1080p", "WEBRip-1080p"] },
@@ -1796,6 +1801,212 @@ test("mapping remote CFs to scores is linear in what the arr sends (guardrail 5i
   assert.ok(steps < 20 * N, `expected O(N) map steps, saw ${steps} for ${N} CFs`);
 });
 
+test("an applied CF-Group's custom formats score in every profile its quality_profiles.include names", async () => {
+  configureRadarr();
+  const brDisk = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-brdisk", name: "BR-DISK",
+    payload: { trash_id: "cf-brdisk", name: "BR-DISK", trash_scores: { default: -10000, "sqp-1": -20000 } },
+  });
+  seedApp(brDisk.id, "", { remoteId: 31, appliedAt: new Date() });
+  const lq = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-lq", name: "LQ",
+    payload: { trash_id: "cf-lq", name: "LQ", trash_scores: { default: -10000 } },
+  });
+  seedApp(lq.id, "", { remoteId: 32, appliedAt: new Date() });
+  const other = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-other", name: "Other",
+    payload: { trash_id: "cf-other", name: "Other", trash_scores: { default: 77 } },
+  });
+  seedApp(other.id, "", { remoteId: 33, appliedAt: new Date() });
+  // A member the admin paused: its group never pushed it, so the profile
+  // leaves its score alone.
+  const threeD = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-3d", name: "3D",
+    payload: { trash_id: "cf-3d", name: "3D", trash_scores: { default: -10000 } },
+  });
+  seedApp(threeD.id, "", { enabled: false, remoteId: 34, appliedAt: new Date() });
+  const unwanted = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-unwanted", name: "Unwanted",
+    payload: {
+      trash_id: "grp-unwanted", name: "Unwanted",
+      custom_formats: [{ name: "BR-DISK", trash_id: "cf-brdisk", required: true }, { name: "LQ", trash_id: "cf-lq", required: false }, { name: "3D", trash_id: "cf-3d" }],
+      quality_profiles: { include: { "SQP-1": "qp-1" } },
+    },
+  });
+  seedApp(unwanted.id, "", { appliedAt: new Date() });
+  // A group that includes another profile, and one this profile is in but
+  // whose application is disabled: neither scores here.
+  const elsewhere = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-else", name: "Else",
+    payload: { trash_id: "grp-else", name: "Else", custom_formats: [{ trash_id: "cf-other" }], quality_profiles: { include: { X: "qp-x" } } },
+  });
+  seedApp(elsewhere.id, "", { appliedAt: new Date() });
+  const paused = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-paused", name: "Paused",
+    payload: { trash_id: "grp-paused", name: "Paused", custom_formats: [{ trash_id: "cf-other" }], quality_profiles: { include: { "SQP-1": "qp-1" } } },
+  });
+  seedApp(paused.id, "", { enabled: false, appliedAt: new Date() });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "SQP-1",
+    payload: { trash_id: "qp-1", name: "SQP-1", trash_score_set: "sqp-1", items: [], formatItems: {} },
+  });
+  respond = router(profileRoutes({
+    schemaItems: [],
+    cfs: [{ id: 31, name: "BR-DISK" }, { id: 32, name: "LQ" }, { id: 33, name: "Other" }, { id: 34, name: "3D" }],
+  }));
+
+  const results = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(results[0].ok, true);
+  assert.deepEqual(postedProfile().formatItems, [
+    { format: 31, name: "BR-DISK", score: -20000 }, // the profile's score set
+    { format: 32, name: "LQ", score: -10000 },      // its default
+    { format: 33, name: "Other", score: 0 },        // no applied group of this profile lists it
+    { format: 34, name: "3D", score: 0 },           // paused member: not managed here
+  ]);
+});
+
+test("a cascaded custom format that fails, or a trash_id missing from the catalog, is a warning on the written profile", async () => {
+  configureRadarr();
+  const bad = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-bad", name: "BadCF",
+    payload: { trash_id: "cf-bad", name: "BadCF", trash_scores: { default: -10000 } },
+  });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "P",
+    payload: { trash_id: "qp-1", name: "P", items: [], formatItems: { BadCF: "cf-bad", Ghost: "cf-ghost" } },
+  });
+  respond = router({
+    ...profileRoutes({ schemaItems: [] }),
+    [`POST ${RADARR}/api/v3/customformat`]: () => new Response(JSON.stringify([{ propertyName: "Name", errorMessage: "broken" }]), { status: 400 }),
+  });
+
+  const results = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(results[0].ok, true);
+  assert.equal(results[0].remoteId, 70);
+  const w = results[0].warnings ?? [];
+  assert.equal(w.length, 2, JSON.stringify(w));
+  assert.ok(w[0].includes("BadCF") && w[0].includes("broken"), w[0]);
+  assert.ok(w[1].includes("cf-ghost"), w[1]);
+  assert.equal(findApp(bad.id, "")!.errorCount, 1);
+});
+
+test("a profile keeps the arr's own score for every custom format its TRaSH set doesn't manage", async () => {
+  configureRadarr();
+  const dv = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dv", name: "DV",
+    payload: { trash_id: "cf-dv", name: "DV", trash_scores: { default: 1500 } },
+  });
+  seedApp(dv.id, "", { remoteId: 21, appliedAt: new Date() });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "P",
+    payload: { trash_id: "qp-1", name: "P", items: [], formatItems: { DV: "cf-dv" } },
+  });
+  seedApp(qp.id, "", { remoteId: 12, appliedAt: new Date() });
+  respond = router({
+    ...profileRoutes({
+      schemaItems: [],
+      cfs: [
+        { id: 21, name: "DV" },
+        { id: 22, name: "Mine" },
+        { id: 23, name: "Tagged", specifications: [{ fields: [{ name: "trash_id", value: "cf-unref" }] }] },
+        { id: 24, name: "Brand new" },
+      ],
+    }),
+    [`GET ${RADARR}/api/v3/qualityprofile`]: () => json([{
+      id: 12, name: "P",
+      formatItems: [
+        { format: 21, name: "DV", score: 5 },
+        { format: 22, name: "Mine", score: 50 },
+        { format: 23, name: "Tagged", score: -3 },
+        { format: "junk", score: 9 },
+      ],
+    }]),
+    [`PUT ${RADARR}/api/v3/qualityprofile/12`]: () => json({ id: 12 }),
+  });
+
+  const results = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(results[0].ok, true);
+  const put = fetchCalls.find((c) => callKey(c) === `PUT ${RADARR}/api/v3/qualityprofile/12`)!;
+  assert.deepEqual((JSON.parse(put.body!) as { formatItems: unknown }).formatItems, [
+    { format: 21, name: "DV", score: 1500 },     // managed: TRaSH's score
+    { format: 22, name: "Mine", score: 50 },     // the admin's own score kept
+    { format: 23, name: "Tagged", score: -3 },   // trash_id-tagged but not in this profile: kept
+    { format: 24, name: "Brand new", score: 0 }, // not on the profile yet
+  ]);
+});
+
+test("a custom format Summonarr manages that the profile's TRaSH set no longer scores is reset to 0, never left at its old score", async () => {
+  configureRadarr();
+  const dv = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dv", name: "DV",
+    payload: { trash_id: "cf-dv", name: "DV", trash_scores: { default: 1500 } },
+  });
+  seedApp(dv.id, "", { remoteId: 21, appliedAt: new Date() });
+  // Dropped from the profile upstream (or from a group no longer applied), but
+  // still applied on the instance: its old TRaSH score must not stay.
+  const dropped = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dropped", name: "Dropped",
+    payload: { trash_id: "cf-dropped", name: "Dropped", trash_scores: { default: -10000 } },
+  });
+  seedApp(dropped.id, "", { remoteId: 25, appliedAt: new Date() });
+  // A member of a group the admin PAUSED for this profile: kept as it is.
+  const held = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-held", name: "Held",
+    payload: { trash_id: "cf-held", name: "Held", trash_scores: { default: -500 } },
+  });
+  seedApp(held.id, "", { remoteId: 26, appliedAt: new Date() });
+  const pausedGroup = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-held", name: "Held group",
+    payload: { trash_id: "grp-held", name: "Held group", custom_formats: [{ trash_id: "cf-held" }], quality_profiles: { include: { P: "qp-1" } } },
+  });
+  seedApp(pausedGroup.id, "", { enabled: false, appliedAt: new Date() });
+  // A custom format whose own application the admin paused: kept as it is.
+  const paused = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-paused", name: "Paused",
+    payload: { trash_id: "cf-paused", name: "Paused", trash_scores: { default: -700 } },
+  });
+  seedApp(paused.id, "", { enabled: false, remoteId: 27, appliedAt: new Date() });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "P",
+    payload: { trash_id: "qp-1", name: "P", items: [], formatItems: { DV: "cf-dv" } },
+  });
+  seedApp(qp.id, "", { remoteId: 12, appliedAt: new Date() });
+  respond = router({
+    ...profileRoutes({
+      schemaItems: [],
+      cfs: [
+        { id: 21, name: "DV" },
+        { id: 22, name: "Mine" },
+        { id: 25, name: "Dropped" },
+        { id: 26, name: "Held" },
+        { id: 27, name: "Paused" },
+      ],
+    }),
+    [`GET ${RADARR}/api/v3/qualityprofile`]: () => json([{
+      id: 12, name: "P",
+      formatItems: [
+        { format: 21, name: "DV", score: 1500 },
+        { format: 22, name: "Mine", score: 40 },
+        { format: 25, name: "Dropped", score: -10000 },
+        { format: 26, name: "Held", score: -500 },
+        { format: 27, name: "Paused", score: -700 },
+      ],
+    }]),
+    [`PUT ${RADARR}/api/v3/qualityprofile/12`]: () => json({ id: 12 }),
+  });
+
+  const results = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(results[0].ok, true);
+  const put = fetchCalls.find((c) => callKey(c) === `PUT ${RADARR}/api/v3/qualityprofile/12`)!;
+  assert.deepEqual((JSON.parse(put.body!) as { formatItems: unknown }).formatItems, [
+    { format: 21, name: "DV", score: 1500 },
+    { format: 22, name: "Mine", score: 40 },        // the admin's own CF: kept
+    { format: 25, name: "Dropped", score: 0 },      // no longer scored by TRaSH: reset
+    { format: 26, name: "Held", score: -500 },      // paused group's member: kept
+    { format: 27, name: "Paused", score: -700 },    // paused custom format: kept
+  ]);
+});
+
 // ── applyCustomFormatGroups ─────────────────────────────────────────────────
 
 test("a group cascades its member CFs through one apply batch and records only the group result", async () => {
@@ -1923,9 +2134,35 @@ test("a group never pushes a member whose application is paused on that instance
   assert.equal(after.appliedAt, stampedAt, "a paused member is not stamped as applied");
 });
 
+test("a group on an instance that is not configured records nothing, even when it has no member to push (guardrail 32)", async () => {
+  configureRadarr();
+  configureRadarrAnime(); // leftover settings of a slug the registry no longer lists
+  const paused = seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-p", name: "P", payload: { trash_id: "cf-p", name: "P" } });
+  seedApp(paused.id, "anime", { enabled: false, remoteId: 4 });
+  const allPaused = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-all-paused", name: "AP",
+    payload: { trash_id: "grp-all-paused", name: "AP", custom_formats: [{ name: "P", trash_id: "cf-p", required: true }] },
+  });
+  const noMembers = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-none", name: "N",
+    payload: { trash_id: "grp-none", name: "N", custom_formats: [{ name: "X", trash_id: "cf-not-in-catalog", required: true }] },
+  });
+
+  await assert.rejects(() => applyCustomFormatGroups("RADARR", [allPaused.id, noMembers.id], "anime"), /RADARR \(anime\) is not configured/);
+  const results = await applySpecs([allPaused.id, noMembers.id], "anime");
+  assert.deepEqual(results.map((r) => [r.ok, r.error]), [
+    [false, "RADARR (anime) is not configured"],
+    [false, "RADARR (anime) is not configured"],
+  ]);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(findApp(allPaused.id, "anime"), undefined, "no row for a group on an instance that is not there");
+  assert.equal(findApp(noMembers.id, "anime"), undefined);
+});
+
 test("a group whose members are entirely absent from the catalog fails with the refresh hint and no arr traffic", async () => {
-  // Deliberately NO radarr configuration: the missing-members path never
-  // resolves an arr config, so it must work (and fail cleanly) regardless.
+  // The instance is configured: on one that isn't, the group records nothing
+  // at all (the not-configured test below).
+  configureRadarr();
   const group = seedSpec({
     service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-ghost", name: "Ghost",
     payload: {
@@ -2011,6 +2248,42 @@ test("applySpecs runs kinds in dependency order and dedups member CFs already ca
     results.map((r) => r.trashId),
     ["grp-1", "cf-member", "cf-solo", "default", "qs-1"],
   );
+});
+
+test("applySpecs applies a requested CF directly when its group skips it as paused on this instance", async () => {
+  // The group never pushes a member paused here, so treating the CF as
+  // "cascaded" left it with no result and no push while the answer said ok.
+  // Requested by name, it is applied exactly as it is when requested alone.
+  configureRadarr();
+  const paused = seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-p", name: "P", payload: { trash_id: "cf-p", name: "P" } });
+  seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-m", name: "M", payload: { trash_id: "cf-m", name: "M" } });
+  seedApp(paused.id, "", { enabled: false, remoteId: 7 });
+  const group = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-p", name: "G",
+    payload: {
+      trash_id: "grp-p", name: "G",
+      custom_formats: [
+        { name: "M", trash_id: "cf-m", required: true },
+        { name: "P", trash_id: "cf-p", required: false },
+      ],
+    },
+  });
+  let nextId = 300;
+  respond = router({
+    [`GET ${RADARR}/api/v3/customformat`]: () => json([]),
+    [`POST ${RADARR}/api/v3/customformat`]: () => json({ id: ++nextId }),
+    [`PUT ${RADARR}/api/v3/customformat/7`]: () => json({ id: 7 }),
+  });
+
+  const results = await applySpecs([group.id, paused.id]);
+  assert.deepEqual(
+    results.map((r) => [r.trashId, r.ok]),
+    [["grp-p", true], ["cf-m", true], ["cf-p", true]],
+  );
+  const written = fetchCalls
+    .filter((c) => c.method !== "GET")
+    .map((c) => (JSON.parse(c.body!) as { name: string }).name);
+  assert.deepEqual(written, ["M", "P"], "the group pushed M; P was pushed on its own");
 });
 
 test("applySpecs contains a service that isn't configured: its specs fail without a row, and every other kind still applies", async () => {
@@ -2381,9 +2654,13 @@ test("a per-service refresh throw is contained: the other service still refreshe
   const result = await runTrashSync();
   assert.deepEqual(result.refreshed.map((r) => r.service), ["SONARR"]);
   assert.ok(
-    result.errors.some((e) => /^RADARR refresh: trashSpec store exploded for RADARR/.test(e)),
+    result.errors.some((e) => /^RADARR refresh: could not read or save the catalog \(see the server log\)$/.test(e)),
     `expected a namespaced RADARR refresh error, got: ${JSON.stringify(result.errors)}`,
   );
+  // The store's own text (which can name the database host or a query) goes
+  // to the log only — never into errors[], the audit row or the Run-now answer.
+  assert.equal(result.errors.some((e) => e.includes("store exploded")), false);
+  assert.ok(errors.some((e) => e.includes("trashSpec store exploded for RADARR")), "the full failure is logged");
   // Stamping here would hold the failed service off for the cadence window.
   assert.equal(settings.has("trashLastRefreshAt"), false);
 
@@ -2392,6 +2669,21 @@ test("a per-service refresh throw is contained: the other service still refreshe
   const retry = await runTrashSync();
   assert.deepEqual(retry.refreshed.map((r) => r.service), ["RADARR", "SONARR"]);
   assert.ok(settings.has("trashLastRefreshAt"));
+});
+
+test("an instance's thrown apply puts no store text in errors[]: it is logged, and a missing schema keeps its hint", async () => {
+  settings.set("trashGuidesEnabled", "true");
+  settings.set("trashLastRefreshAt", new Date().toISOString()); // apply only
+  configureRadarr();
+  appFindManyThrows = prismaError("P1001", "Invalid `prisma.trashApplication.findMany()` invocation: Can't reach database server at `postgres:5432`");
+  const result = await runTrashSync();
+  assert.ok(result.errors.includes("RADARR apply: the apply stopped (see the server log)"), JSON.stringify(result.errors));
+  assert.equal(result.errors.some((e) => e.includes("postgres:5432") || e.includes("findMany")), false);
+  assert.ok(errors.some((e) => e.includes("postgres:5432")), "the full failure is logged");
+
+  appFindManyThrows = prismaError("P2021", "The table `public.TrashApplication` does not exist in the current database.");
+  const schema = await runTrashSync();
+  assert.ok(schema.errors.some((e) => /^RADARR apply: .*prisma db push/.test(e)), JSON.stringify(schema.errors));
 });
 
 test("a shared-tree fetch failure fails BOTH services' refresh with namespaced errors and skips the last-refresh stamp", async () => {

@@ -303,20 +303,29 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
         busyLabel={t("settings.form.common.syncing")}
         help={t("settings.form.discord.syncRolesHelp")}
         blocked={dirty}
-        succeeded={(data) => data.error === undefined}
+        // The route answers 200 even when Discord refused role calls (the bot
+        // lacks Manage Roles, or sits below the roles it manages): a run with
+        // any failed call is not a success, and its line stays.
+        succeeded={(data) => data.error === undefined && (data.failed ?? 0) === 0}
         okMessage={(data) => t("settings.form.discord.syncedUsers", { count: data.synced ?? 0 })}
+        failMessage={(data) => ((data.failed ?? 0) > 0
+          ? t("settings.form.discord.syncRolesFailed", { count: data.failed ?? 0, synced: data.synced ?? 0 })
+          : undefined)}
       />
     </div>
   );
 }
 
 // The answer of either action route (register-commands: { ok, message };
-// sync-roles: { synced, revoked, … }; both: { error } on a refusal), read
+// sync-roles: { synced, revoked, failed, skipped }; both: { error } on a refusal), read
 // field by field: a field of the wrong type is left out.
 interface DiscordActionAnswer {
   ok?: boolean;
   message?: string;
   synced?: number;
+  revoked?: number;
+  failed?: number;
+  skipped?: number;
   error?: string;
 }
 
@@ -326,13 +335,16 @@ function readActionAnswer(data: unknown): DiscordActionAnswer {
     ...(typeof d.ok === "boolean" ? { ok: d.ok } : {}),
     ...(typeof d.message === "string" ? { message: d.message } : {}),
     ...(typeof d.synced === "number" ? { synced: d.synced } : {}),
+    ...(typeof d.revoked === "number" ? { revoked: d.revoked } : {}),
+    ...(typeof d.failed === "number" ? { failed: d.failed } : {}),
+    ...(typeof d.skipped === "number" ? { skipped: d.skipped } : {}),
     ...(typeof d.error === "string" ? { error: d.error } : {}),
   };
 }
 
 // Register Commands / Sync Roles: a POST with no body to a route that reads the
 // saved settings, with its own result line.
-function DiscordActionButton({ endpoint, label, busyLabel, help, blocked, succeeded, okMessage }: {
+function DiscordActionButton({ endpoint, label, busyLabel, help, blocked, succeeded, okMessage, failMessage }: {
   endpoint: string;
   label: string;
   busyLabel: string;
@@ -341,6 +353,8 @@ function DiscordActionButton({ endpoint, label, busyLabel, help, blocked, succee
   blocked: boolean;
   succeeded: (data: DiscordActionAnswer) => boolean;
   okMessage: (data: DiscordActionAnswer) => string;
+  // A 2xx the action did not fully carry out: its own line, when it has one.
+  failMessage?: (data: DiscordActionAnswer) => string | undefined;
 }) {
   const t = useT();
   const [status, setStatus] = useState<"idle" | "loading" | "ok" | "error">("idle");
@@ -367,7 +381,9 @@ function DiscordActionButton({ endpoint, label, busyLabel, help, blocked, succee
       setStatus("error");
       setMessage(
         data.error ??
-          (res.ok ? t("settings.form.common.failed") : t("settings.form.common.requestFailedHttp", { status: res.status })),
+          (res.ok
+            ? failMessage?.(data) ?? t("settings.form.common.failed")
+            : t("settings.form.common.requestFailedHttp", { status: res.status })),
       );
     } catch {
       setStatus("error");

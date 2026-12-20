@@ -206,7 +206,9 @@ async function getHeatmapCellDetailUncached(q: HeatmapCellQuery, timeZone: strin
          COUNT(*) FILTER (WHERE "mediaType"::text = 'TV')::bigint AS mt_tv,
          COUNT(*) FILTER (WHERE "mediaType" IS NULL)::bigint AS mt_other,
          COUNT(*) FILTER (WHERE "location" = 'lan')::bigint AS net_lan,
-         COUNT(*) FILTER (WHERE "location" = 'wan')::bigint AS net_wan,
+         /* Plex reports a relayed stream as location wan with relayed=true: it
+            counts as relay only, so the three network buckets never overlap. */
+         COUNT(*) FILTER (WHERE "location" = 'wan' AND "relayed" IS NOT TRUE)::bigint AS net_wan,
          COUNT(*) FILTER (WHERE "location" = 'relay' OR "relayed" = true)::bigint AS net_relay,
          (AVG(${normBitrate} / 1000.0) FILTER (WHERE "bitrate" > 0))::float8 AS avg_mbps,
          (COALESCE(SUM((${normBitrate})::float8 * "playDuration"::float8) FILTER (WHERE "bitrate" > 0), 0) / 8.0 / 1000.0 / 1000.0)::float8 AS total_gb

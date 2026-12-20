@@ -11,7 +11,8 @@ import type { SummonarrSession } from "@/lib/api-auth";
 //
 // `mediaType` scopes the check to a single backend so a page that lists only one
 // type (e.g. /movies, /tv) doesn't surface 4K state for the other backend when
-// only its 4K instance is configured. Omit it for mixed lists (the combined OR).
+// only its 4K instance is configured. A list holding both types takes
+// getShow4kVisibilityByType instead, applied per item.
 //
 // One settings query (presence checks + the server-wide flag), held for a few
 // seconds, so callers can pass the result straight into attachAllAvailability
@@ -71,20 +72,51 @@ async function fourKConfig(): Promise<FourKConfig> {
   return inflight;
 }
 
+/** 4K visibility per backend: movies (Radarr 4K) and TV (Sonarr 4K) apart. */
+export interface Show4kByType {
+  movie: boolean;
+  tv: boolean;
+}
+
+const NO_4K: Show4kByType = { movie: false, tv: false };
+
+// Both backends' answers at once, for a list that holds movies AND TV. The OR
+// of the two (getShow4kVisibility without a media type) is wrong for such a
+// list: a viewer who may request 4K TV only would see 4K state on every movie
+// card. Pass this to attachAllAvailability's `show4k`, which applies it per item.
+export async function getShow4kVisibilityByType(session: SummonarrSession | null): Promise<Show4kByType> {
+  if (!session) return NO_4K;
+
+  const { radarr4k, sonarr4k, serverAll4k } = await fourKConfig();
+  if (!radarr4k && !sonarr4k) return NO_4K;
+
+  const perms = session.user.permissions;
+  return {
+    movie: radarr4k && canRequest(perms, "MOVIE", true, serverAll4k),
+    tv: sonarr4k && canRequest(perms, "TV", true, serverAll4k),
+  };
+}
+
 export async function getShow4kVisibility(
   session: SummonarrSession | null,
   mediaType?: "movie" | "tv",
 ): Promise<boolean> {
-  if (!session) return false;
+  const { movie, tv } = await getShow4kVisibilityByType(session);
+  if (mediaType === "movie") return movie;
+  if (mediaType === "tv") return tv;
+  return movie || tv;
+}
 
-  const { radarr4k, sonarr4k, serverAll4k } = await fourKConfig();
-  if (!radarr4k && !sonarr4k) return false;
+// One item's answer from attachAllAvailability's `show4k` option: a boolean
+// applies to every item (a single-type list), a per-type answer by the item's
+// own media type.
+export function show4kForItem(show4k: boolean | Show4kByType | undefined, mediaType: string): boolean {
+  if (typeof show4k !== "object") return show4k ?? false;
+  return mediaType === "tv" ? show4k.tv : mediaType === "movie" ? show4k.movie : false;
+}
 
-  const perms = session.user.permissions;
-  const movieShow = radarr4k && canRequest(perms, "MOVIE", true, serverAll4k);
-  const tvShow = sonarr4k && canRequest(perms, "TV", true, serverAll4k);
-
-  if (mediaType === "movie") return movieShow;
-  if (mediaType === "tv") return tvShow;
-  return movieShow || tvShow;
+/** Whether ANY item could show 4K state — the arr pass reads the 4K rows only then. */
+export function show4kAny(show4k: boolean | Show4kByType | undefined): boolean {
+  if (typeof show4k !== "object") return show4k ?? false;
+  return show4k.movie || show4k.tv;
 }

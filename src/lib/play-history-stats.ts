@@ -403,13 +403,18 @@ function titleStatements(s: StatsScope) {
       episodeTitle: string | null;
       count: bigint;
     }[]>(
-      `SELECT "tmdbId", "title",
+      // One episode is one row whichever server played it: Plex and Jellyfin
+      // spell the show and episode titles differently, so the titles are not
+      // part of the identity (TITLE_GROUP_BY_SQL's rule: the tmdbId, else the
+      // lower-cased show title).
+      `SELECT "tmdbId", MAX("title") AS title,
               "seasonNumber" AS season, "episodeNumber" AS episode,
-              "episodeTitle", COUNT(*)::bigint AS count
+              MAX("episodeTitle") AS "episodeTitle", COUNT(*)::bigint AS count
        FROM "PlayHistory"
        WHERE ${wwhere} AND "mediaType"::text = 'TV'
          AND "seasonNumber" IS NOT NULL AND "episodeNumber" IS NOT NULL
-       GROUP BY "tmdbId", "title", "seasonNumber", "episodeNumber", "episodeTitle"
+       GROUP BY "tmdbId", "seasonNumber", "episodeNumber",
+                CASE WHEN "tmdbId" IS NULL THEN LOWER("title") ELSE NULL END
        ORDER BY count DESC LIMIT 10`,
       ...params,
     ),

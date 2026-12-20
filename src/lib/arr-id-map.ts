@@ -5,12 +5,14 @@
 import { prisma } from "./prisma";
 import { safeFetchTrusted } from "./safe-fetch";
 import { mapLimit } from "./concurrency";
+import { IN_LIST_CHUNK, inListChunks } from "./in-list-chunks";
 import { sanitizeForLog } from "./sanitize";
 import { getCache, getCacheMany, setCache } from "./tmdb-cache";
 import { tmdbAuth, type TmdbAuth } from "./tmdb-auth";
 import { posInt } from "./arr-parse";
 import { processSingleton } from "./process-singleton";
 import { check, v } from "./validate";
+import { upstreamFailed, upstreamMissing, upstreamOk, type UpstreamResult } from "./upstream-result";
 import { arrFetch, strictRecordList, unusableAnswer, type ArrCfg, type ArrRecord } from "./arr-client";
 
 // Resolved mappings are stable for a year; unresolved ones re-try daily in case TMDB eventually adds the show
@@ -40,37 +42,49 @@ const LOOKUP_FAILED = "failed" as const;
 
 const tvdbToTmdbKey = (tvdbId: number) => `tvdb-to-tmdb:${tvdbId}`;
 
-// The cached half: every id with a stored row lands in `into` (or is known to
-// have no mapping); the ids with no usable row come back.
-async function readCachedTvdbMappings(tvdbIds: readonly number[], into: Map<number, number>): Promise<number[]> {
+// The cached half: every id with a stored mapping lands in `into`. A stored
+// "no such show" (tmdbId null) is not final for the requests half — a request
+// that stored both ids outranks it — so those ids come back in `cachedNull`
+// (and are never sent to TMDB again until the row expires); the ids with no
+// usable row come back in `uncached`.
+async function readCachedTvdbMappings(
+  tvdbIds: readonly number[],
+  into: Map<number, number>,
+): Promise<{ uncached: number[]; cachedNull: number[] }> {
   // One batched cache read for the whole id set, instead of one read per id
   // (hundreds of round-trips per sync on libraries where Sonarr gives no tmdbId).
   const cachedRows = await getCacheMany<unknown>(tvdbIds.map(tvdbToTmdbKey));
   const uncached: number[] = [];
+  const cachedNull: number[] = [];
   for (const tvdbId of tvdbIds) {
     const cached = cachedRows.get(tvdbToTmdbKey(tvdbId));
     const row = cached === undefined ? null : check(TvdbToTmdbCache, cached);
     if (row?.ok) {
       if (row.value.tmdbId !== null) into.set(tvdbId, row.value.tmdbId);
+      else cachedNull.push(tvdbId);
     } else {
       uncached.push(tvdbId);
     }
   }
-  return uncached;
+  return { uncached, cachedNull };
 }
 
 // The requests half: a request that stored both ids names the mapping. Each hit
-// is cached; the ids still unknown come back.
-async function resolveFromRequests(uncached: readonly number[], into: Map<number, number>): Promise<number[]> {
-  const reqRows = await prisma.mediaRequest.findMany({
-    where: { mediaType: "TV", tvdbId: { in: [...uncached] } },
-    select: { tvdbId: true, tmdbId: true },
-  });
+// is cached (replacing a stored "no such show"); the ids still unknown come back.
+async function resolveFromRequests(ids: readonly number[], into: Map<number, number>): Promise<number[]> {
   const fromReq = new Map<number, number>();
-  for (const r of reqRows) if (r.tvdbId != null) fromReq.set(r.tvdbId, r.tmdbId);
+  // A library's worth of tvdb ids is read in chunks, one awaited statement
+  // each, never one `in` list past the bind-parameter limit (guardrail 23c).
+  for (const chunk of inListChunks(ids, IN_LIST_CHUNK)) {
+    const reqRows = await prisma.mediaRequest.findMany({
+      where: { mediaType: "TV", tvdbId: { in: chunk } },
+      select: { tvdbId: true, tmdbId: true },
+    });
+    for (const r of reqRows) if (r.tvdbId != null) fromReq.set(r.tvdbId, r.tmdbId);
+  }
   const stillUnknown: number[] = [];
   const fromReqHits: Array<[tvdbId: number, tmdbId: number]> = [];
-  for (const tvdbId of uncached) {
+  for (const tvdbId of ids) {
     const tmdbId = fromReq.get(tvdbId);
     if (tmdbId !== undefined) {
       into.set(tvdbId, tmdbId);
@@ -143,9 +157,12 @@ export async function resolveTvdbToTmdb(
 ): Promise<{ map: Map<number, number>; hadErrors: boolean }> {
   const map = new Map<number, number>();
   if (tvdbIds.length === 0) return { map, hadErrors: false };
-  const uncached = await readCachedTvdbMappings(tvdbIds, map);
-  if (uncached.length === 0) return { map, hadErrors: false };
-  const stillUnknown = await resolveFromRequests(uncached, map);
+  const { uncached, cachedNull } = await readCachedTvdbMappings(tvdbIds, map);
+  if (uncached.length === 0 && cachedNull.length === 0) return { map, hadErrors: false };
+  // A cached "no such show" is final for TMDB (it re-tries when the row
+  // expires), but never outranks a request that stored both ids.
+  const unresolved = new Set(await resolveFromRequests([...uncached, ...cachedNull], map));
+  const stillUnknown = uncached.filter((id) => unresolved.has(id));
   if (stillUnknown.length === 0) return { map, hadErrors: false };
 
   const auth = tmdbAuth();
@@ -175,8 +192,8 @@ export async function resolveTvdbToTmdb(
 export async function resolveTvdbToTmdbCached(tvdbIds: number[]): Promise<Map<number, number>> {
   const map = new Map<number, number>();
   if (tvdbIds.length === 0) return map;
-  const uncached = await readCachedTvdbMappings(tvdbIds, map);
-  if (uncached.length > 0) await resolveFromRequests(uncached, map);
+  const { uncached, cachedNull } = await readCachedTvdbMappings(tvdbIds, map);
+  if (uncached.length > 0 || cachedNull.length > 0) await resolveFromRequests([...uncached, ...cachedNull], map);
   return map;
 }
 
@@ -206,14 +223,27 @@ export async function resolveSingleTvdbToTmdb(tvdbId: number): Promise<number | 
  * or a 404 for an id TMDB doesn't have) is cached; transient failures re-try.
  */
 export async function resolveTmdbToTvdb(tmdbId: number): Promise<number | null> {
-  if (!Number.isInteger(tmdbId) || tmdbId <= 0) return null;
+  const result = await resolveTmdbToTvdbChecked(tmdbId);
+  return result.kind === "ok" ? result.value : null;
+}
+
+/**
+ * resolveTmdbToTvdb keeping its two kinds of "nothing" apart (upstream-result.ts):
+ * "missing" only for a real answer — TMDB has no such show (404), its record
+ * carries no TVDB id, or no TMDB token is configured — and "failed" when TMDB
+ * could not answer (a network error, timeout, 429, 5xx or an unusable body),
+ * which says nothing about the show. Caches exactly what resolveTmdbToTvdb
+ * caches (a definitive answer only). Never throws.
+ */
+export async function resolveTmdbToTvdbChecked(tmdbId: number): Promise<UpstreamResult<number>> {
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) return upstreamMissing();
   const key = `tmdb-to-tvdb:${tmdbId}`;
   try {
     const cached = await getCache<unknown>(key);
     const row = cached === null ? null : check(TmdbToTvdbCache, cached);
-    if (row?.ok) return row.value.tvdbId;
+    if (row?.ok) return row.value.tvdbId === null ? upstreamMissing() : upstreamOk(row.value.tvdbId);
     const auth = tmdbAuth();
-    if (!auth) return null;
+    if (!auth) return upstreamMissing();
     const url = new URL(`https://api.themoviedb.org/3/tv/${tmdbId}/external_ids`);
     const res = await safeFetchTrusted(url.toString(), {
       allowedHosts: ["api.themoviedb.org"],
@@ -222,22 +252,22 @@ export async function resolveTmdbToTvdb(tmdbId: number): Promise<number | null> 
     });
     if (!res.ok && res.status !== 404) {
       console.warn("[arr] tmdb-to-tvdb TMDB lookup returned %s for tmdbId %s", sanitizeForLog(res.status), sanitizeForLog(tmdbId));
-      return null;
+      return upstreamFailed(new Error(`TMDB external_ids answered ${res.status}`));
     }
     let tvdbId: number | null = null;
     if (res.ok) {
       const answer = check(TmdbExternalIds, await res.json());
       if (!answer.ok) {
         console.warn("[arr] tmdb-to-tvdb TMDB lookup sent an unusable answer for tmdbId %s", sanitizeForLog(tmdbId));
-        return null;
+        return upstreamFailed(new Error("TMDB external_ids sent an unusable answer"));
       }
       tvdbId = posInt(answer.value.tvdb_id);
     }
     await rememberLookup(key, { tvdbId } satisfies TmdbToTvdbCache, tvdbId !== null ? TMDB_TO_TVDB_TTL_RESOLVED : TMDB_TO_TVDB_TTL_UNRESOLVED);
-    return tvdbId;
+    return tvdbId === null ? upstreamMissing() : upstreamOk(tvdbId);
   } catch (err) {
     console.warn("[arr] tmdb-to-tvdb lookup failed for tmdbId %s:", sanitizeForLog(tmdbId), sanitizeForLog(err instanceof Error ? err.message : err));
-    return null;
+    return upstreamFailed(err);
   }
 }
 

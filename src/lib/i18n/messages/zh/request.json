@@ -11,6 +11,8 @@
   "request.onBehalf.collapsed": "该用户已请求过或已可观看",
   "request.somethingWrong": "出错了",
   "request.networkError": "网络错误——请重试",
+  "request.noAnswer": "暂无响应——请求可能仍会完成。请先刷新页面确认，再重试。",
+  "request.watchlistNoAnswer": "暂无响应——可能仍会被添加。请先刷新页面确认，再重试。",
   "request.requestedToast": "已请求《{title}》",
   "request.requestMovie": "请求电影",
   "request.requestTv": "请求剧集",

@@ -39,3 +39,33 @@ test("LiveRefresh and the admin request list re-read once the stream is back", (
   assert.match(read("src/components/live-refresh.tsx"), /onReconnect: \(\) => requestPageRefresh\(\(\) => router\.refresh\(\)\),/);
   assert.match(read("src/components/admin/admin-request-list.tsx"), /onReconnect: scheduleRefresh,/);
 });
+
+test("the issue thread re-reads its messages once the stream is back, through the coalesced live reload", () => {
+  const src = read("src/components/issues/issue-thread.tsx");
+  assert.match(src, /\{ onReconnect: liveReload \},\n\s*\);/);
+});
+
+test("the request thread re-reads an open thread on reconnect, and a closed one follows the page's re-read count upward", () => {
+  const src = read("src/components/requests/request-thread.tsx");
+  assert.match(src, /onReconnect: \(\) => \{\s*if \(open\) void load\(undefined, \{ silent: true \}\);\s*\},/);
+  // The page re-reads on reconnect (LiveRefresh / the admin list); its new
+  // count reaches a closed thread only if the thread follows the prop.
+  assert.match(src, /if \(seenInitialCount !== initialCount\) \{\s*setSeenInitialCount\(initialCount\);\s*setCount\(\(c\) => Math\.max\(c, initialCount\)\);\s*\}/);
+  assert.match(read("src/components/live-refresh.tsx"), /onReconnect:/, "the /requests page's re-read on reconnect");
+});
+
+test("the activity page refreshes once the stream is back, through the same debounce as a history event", () => {
+  const src = read("src/components/admin/activity-live-refresher.tsx");
+  assert.match(src, /onReconnect: scheduleRefresh,/);
+  assert.match(src, /if \(event\.type !== "activity:history-updated"\) return;\s*scheduleRefresh\(\);/);
+});
+
+test("Now playing drops pushed reachability on reconnect and goes back to the server's read", () => {
+  const src = read("src/components/admin/activity-now-playing.tsx");
+  assert.match(src, /onReconnect: \(\) => setReachability\(plexReachability\),/);
+});
+
+test("the notification store re-reads the inbox once the stream is back", () => {
+  const src = read("src/components/notifications/notification-store.tsx");
+  assert.match(src, /onReconnect: \(\) => void reload\(\),/);
+});

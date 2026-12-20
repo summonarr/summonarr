@@ -225,6 +225,18 @@ async function main() {
       console.error(`No user found with email ${opts.email}.`);
       process.exit(2);
     }
+    // LOWER(email) is not unique: a legacy database can hold rows that differ
+    // only by case. All of them would take the new password (and the promotion),
+    // but only one would lose its sessions and footholds below. Refuse instead,
+    // before anything commits.
+    if (rows.length > 1) {
+      await client.query("ROLLBACK");
+      console.error(
+        `${rows.length} users match ${opts.email} case-insensitively (ids: ${rows.map((r) => r.id).join(", ")}). ` +
+          "Nothing was changed. Rename or remove the duplicates so the address names one account, then retry.",
+      );
+      process.exit(3);
+    }
     const u = rows[0];
     // ...and what the in-app change removes alongside the sessions: the device
     // rows, the calendar feed URL (a bearer credential), push registrations,

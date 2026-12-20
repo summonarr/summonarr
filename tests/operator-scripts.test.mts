@@ -273,3 +273,15 @@ test("f8: encrypt-existing-settings also targets per-instance media-server secre
     "targetKeys must union both shape gates",
   );
 });
+
+test("migrate-legacy-passwords never tells the operator a bcrypt account can sign in to fix itself", async () => {
+  // The app verifies only scrypt: a `$2` hash is refused like a wrong password
+  // and never rehashed, so the only recovery is an operator reset.
+  const { verifyPassword } = await import("../src/lib/password-hash.ts");
+  assert.equal(await verifyPassword("password", "$2b$10$abcdefghijklmnopqrstuuJ0bZ4m1rN1a1m6n0Gf7p3sRk9QxVq2"), false);
+  const src = source("scripts/migrate-legacy-passwords.mjs");
+  assert.doesNotMatch(src, /sign in once|auto-rehash/i, "no sign-in-to-migrate advice");
+  assert.doesNotMatch(src, /bcryptjs/, "no advice about a dependency that is gone");
+  assert.match(src, /CANNOT sign in/);
+  assert.match(src, /reset-password\.mjs/);
+});

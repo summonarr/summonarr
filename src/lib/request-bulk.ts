@@ -19,9 +19,11 @@ import {
 } from "@/lib/permissions";
 import { getMediaInstanceAccessLists, visibleInstancesFor } from "@/lib/media-visibility";
 import { mapLimit } from "@/lib/concurrency";
+import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclinedMany, restoreThread } from "@/lib/request-comment-carry";
-import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict } from "@/lib/request-policy";
+import { permanentDeclineBlocks } from "@/lib/request-availability";
+import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict, requesterLabel } from "@/lib/request-policy";
 import { downloadChecksFor, pushApprovals, type FollowUpRow } from "@/lib/request-transition";
 
 // The phases of POST /api/requests/bulk (the collection "Request all" button and
@@ -335,6 +337,11 @@ export async function classifyItems(
 // item's ROUTED instance and the target's visible servers.
 interface ItemState {
   existingByKey: Map<string, { id: string; status: string; permanentlyDeclined: boolean }>;
+  // The instances the target holds a permanent decline on, per title. Whether
+  // one refuses an item is the shared scope rule (permanentDeclineBlocks, as
+  // request-create.ts priorRequestGate): a 4K decline refuses only 4K, any
+  // other refuses the title on every instance.
+  declinedSlugsByKey: Map<string, string[]>;
   libraryAvailSet: Set<string>;
   arrAvailSet: Set<string>;
 }
@@ -350,10 +357,14 @@ async function loadItemState(
   const instPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType, arrInstance: slugOf(i) }));
   const movieItems = items.filter((i) => i.mediaType === "MOVIE");
   const tvItems = items.filter((i) => i.mediaType === "TV");
-  const [existingReqs, plexItems, jellyfinItems, radarrAvail, sonarrAvail] = await Promise.all([
+  const [existingReqs, bannedReqs, plexItems, jellyfinItems, radarrAvail, sonarrAvail] = await Promise.all([
     prisma.mediaRequest.findMany({
       where: { requestedBy: ctx.targetUserId, OR: instPairs },
       select: { id: true, tmdbId: true, mediaType: true, status: true, permanentlyDeclined: true },
+    }),
+    prisma.mediaRequest.findMany({
+      where: { requestedBy: ctx.targetUserId, permanentlyDeclined: true, OR: orPairs },
+      select: { tmdbId: true, mediaType: true, arrInstance: true },
     }),
     prisma.plexLibraryItem.findMany({
       where: { OR: orPairs, serverInstance: { in: visible.plex } },
@@ -382,7 +393,19 @@ async function loadItemState(
   const arrAvailSet = new Set<string>();
   for (const r of radarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "MOVIE"));
   for (const r of sonarrAvail) arrAvailSet.add(keyOf(r.tmdbId, "TV"));
-  return { existingByKey: new Map(existingReqs.map((r) => [keyOf(r.tmdbId, r.mediaType), r])), libraryAvailSet, arrAvailSet };
+  const declinedSlugsByKey = new Map<string, string[]>();
+  for (const r of bannedReqs) {
+    const k = keyOf(r.tmdbId, r.mediaType);
+    const slugs = declinedSlugsByKey.get(k);
+    if (slugs) slugs.push(r.arrInstance);
+    else declinedSlugsByKey.set(k, [r.arrInstance]);
+  }
+  return {
+    existingByKey: new Map(existingReqs.map((r) => [keyOf(r.tmdbId, r.mediaType), r])),
+    declinedSlugsByKey,
+    libraryAvailSet,
+    arrAvailSet,
+  };
 }
 
 // One item's verdict: create it, replace a stale ordinary decline, or skip it
@@ -410,11 +433,14 @@ function itemVerdict(
   const arrAvailSet = state.arrAvailSet;
   const arrCounts = arrAvailSet.has(k) && canAutoApproveInstance(targetPerms, inst, grants, it.mediaType) && filerMay(inst, it.mediaType, serverAll4k, true);
   if ((!inst.skipLibraryCheck && state.libraryAvailSet.has(k)) || arrCounts) return "already-available";
+  // The routed instance's own request first: a live one answers
+  // already-requested even when a decline elsewhere would refuse a new one.
   const ex = state.existingByKey.get(k);
-  if (!ex) return "create";
-  if (ex.permanentlyDeclined) return "skipped-declined";
-  if (ex.status === "DECLINED") return { replacing: ex.id };
-  return "already-requested";
+  if (ex?.permanentlyDeclined) return "skipped-declined";
+  if (ex && ex.status !== "DECLINED") return "already-requested";
+  const slug = routing.slugOf(it);
+  if ((state.declinedSlugsByKey.get(k) ?? []).some((declined) => permanentDeclineBlocks(declined, slug))) return "skipped-declined";
+  return ex ? { replacing: ex.id } : "create";
 }
 
 /**
@@ -645,13 +671,15 @@ export async function createRowsTx(
         await tx.mediaRequest.createMany({
           data: prepared.map((p) => {
             const k = keyOf(p.tmdbId, p.mediaType);
-            const mirror = greenlitKeys.has(k);
+            // Auto-approve is decided BEFORE the mirror, as in the single route
+            // (request-create.ts): an AUTO_APPROVE requester's row is a decision
+            // of its own (approvedAt, the 90s download-pending backstop, a push),
+            // never a mirror copy — a copy carries no approvedAt, so the sync
+            // would treat it as a mirror and could send it back to PENDING.
+            const isAutoApproved = p.autoApprove;
+            const mirror = !isAutoApproved && greenlitKeys.has(k);
             if (mirror) mirroredKeys.add(k);
-            const status = mirror || p.autoApprove ? "APPROVED" : "PENDING";
-            // Auto-approved (non-mirrored) rows arm the orchestrator's 90s
-            // download-pending backstop, matching the single POST route. Mirrored
-            // rows skip it — the original greenlit row drives notifications.
-            const isAutoApproved = !mirror && p.autoApprove;
+            const status = mirror || isAutoApproved ? "APPROVED" : "PENDING";
             return {
               tmdbId: p.tmdbId,
               mediaType: p.mediaType,
@@ -730,22 +758,29 @@ async function bulkQuotas(ctx: BulkContext, prepared: PreparedItem[]): Promise<Q
  * Clears delete-votes for the titles just requested — a request and a deletion
  * vote are contradictory, and the vote route already blocks the reverse
  * direction. On behalf, that includes the filer: they requested it too
- * (filedBy), so their vote must go with the target's. Detached; its own catch.
+ * (filedBy), so their vote must go with the target's. A title the delete takes
+ * back under the deletion threshold gets its threshold marker re-armed in the
+ * same transaction (rearmVoteAlertsBelowThreshold, the un-vote route's rule),
+ * so its next crossing alerts again. Detached; its own catch.
  */
 export function clearRequestedDeletionVotes(ctx: BulkContext, prepared: PreparedItem[]): void {
   const { session, isOnBehalf, targetUserId } = ctx;
   const pairs = prepared.map((p) => ({ tmdbId: p.tmdbId, mediaType: p.mediaType }));
+  if (pairs.length === 0) return;
   // .catch is required, not decorative: this is detached after the response is
   // sent, so an unhandled rejection (pool timeout under a concurrent sync) has no
   // request context to surface in and escapes as a process-level unhandledRejection.
-  void prisma.deletionVote
-    .deleteMany({
-      where: {
-        userId: { in: isOnBehalf ? [targetUserId, session.user.id] : [targetUserId] },
-        OR: pairs,
-      },
+  void prisma
+    .$transaction(async (tx) => {
+      const removed = await tx.deletionVote.deleteMany({
+        where: {
+          userId: { in: isOnBehalf ? [targetUserId, session.user.id] : [targetUserId] },
+          OR: pairs,
+        },
+      });
+      if (removed.count > 0) await rearmVoteAlertsBelowThreshold(tx, pairs);
     })
-    .catch((err) =>
+    .catch((err: unknown) =>
       console.error(
         `[requests/bulk] deletionVote cleanup failed: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`,
       ),
@@ -828,7 +863,7 @@ export async function pushAutoApproved(
       title: firstAwaiting.title,
       posterPath: firstAwaiting.posterPath ?? null,
       releaseYear: firstAwaiting.releaseYear ?? null,
-      requestedBy: target.name ?? target.email ?? targetUserId,
+      requestedBy: requesterLabel(target.name),
       note: null,
       excludeUserId: session.user.id,
     });

@@ -3,10 +3,11 @@
 // orchestrator and /api/sync/tv-episodes read the same way.
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { withAdvisoryLock } from "@/lib/advisory-lock";
+import { AdvisoryLockTimeoutError, withAdvisoryLock, type AdvisoryLockOptions } from "@/lib/advisory-lock";
 import { DEFAULT_MEDIA_INSTANCE, isValidMediaInstanceSlug, type MediaInstanceKey } from "@/lib/media-instances";
 import { warnOnChange, forgetWarnOnChange } from "@/lib/log-dedup";
 import { logAudit } from "@/lib/audit";
+import { CRON_DEGRADED_HEADER } from "@/lib/cron-run-outcome";
 import type { CronActor } from "@/lib/cron-auth";
 import type { Translator } from "@/lib/i18n/translate";
 
@@ -34,14 +35,22 @@ export function parseLibrarySelection(value: string | null | undefined): Set<str
  * scoped delete at the wrong server. Pure.
  */
 export function resyncTarget(rawBody: Record<string, unknown>): { recentOnly: boolean; instance: MediaInstanceKey } | null {
-  const instance: MediaInstanceKey = typeof rawBody.instance === "string" ? rawBody.instance : DEFAULT_MEDIA_INSTANCE;
+  // Only an ABSENT `instance` means the default; null, a number or an object is
+  // as malformed as a bad slug string.
+  if (rawBody.instance !== undefined && typeof rawBody.instance !== "string") return null;
+  const instance: MediaInstanceKey = rawBody.instance ?? DEFAULT_MEDIA_INSTANCE;
   if (instance !== DEFAULT_MEDIA_INSTANCE && !isValidMediaInstanceSlug(instance)) return null;
   return { recentOnly: rawBody.full !== true, instance };
 }
 
-/** The background-job key of one Resync (library-sync-jobs.ts): same server + mode ⇒ same job. */
+/**
+ * The background-job key of one Resync (library-sync-jobs.ts): same server + mode ⇒ same job.
+ * Keyed on the RESOLVED server, so an absent `instance` and "" (both the
+ * default) join one job; a malformed body (answered 400 by the job) keys apart.
+ */
 export function resyncJobKey(service: "plex" | "jellyfin", rawBody: Record<string, unknown>): string {
-  return `${service}\u0000${JSON.stringify([rawBody.instance ?? null, rawBody.full === true])}`;
+  const target = resyncTarget(rawBody);
+  return `${service}\u0000${JSON.stringify([target ? target.instance : null, rawBody.full === true])}`;
 }
 
 // A Resync that lost its lock stops at a phase boundary (guardrail 41). The
@@ -156,6 +165,28 @@ export function reidentifiedJellyfinRows<R extends { jellyfinItemId: string | nu
   });
 }
 
+/**
+ * A built answer whose held work was cut short by the lock's timeout: the same
+ * status and body plus `episodeCacheCutShort: true`, marked degraded
+ * (CRON_DEGRADED_HEADER) so the run ledger records it red.
+ */
+async function heldWorkCutShort(res: Response): Promise<Response> {
+  const headers = new Headers(res.headers);
+  headers.set(CRON_DEGRADED_HEADER, "episode-cache-cut-short");
+  const text = await res.text();
+  let body = text;
+  try {
+    const data: unknown = JSON.parse(text);
+    if (data && typeof data === "object" && !Array.isArray(data)) {
+      body = JSON.stringify({ ...data, episodeCacheCutShort: true });
+      headers.delete("content-length");
+    }
+  } catch {
+    // Not JSON: passed on unchanged, still marked degraded.
+  }
+  return new Response(body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** Registers background work the Resync's lock must outlive. */
 export type HoldLock = (work: Promise<unknown>) => void;
 
@@ -173,22 +204,28 @@ export type HoldLock = (work: Promise<unknown>) => void;
  * free": the admin button's background job, which starts the next server of the
  * same service (same lock) the moment the job reports done. Answered early, that
  * next request found the lock still held by this run's held work and was
- * skipped as "already running", so the second server was never resynced.
+ * skipped as "already running", so the second server was never resynced. The
+ * same holds on a work timeout: withAdvisoryLock throws at once but keeps the
+ * lock while the work winds down, so the outcome is passed on only once the
+ * lock is released — the timeout itself, or, when `work` had already answered
+ * and only held work ran over, that answer marked degraded.
  */
 export function runResyncHoldingLock(
   lockId: number,
   work: (signal: AbortSignal, hold: HoldLock) => Promise<Response>,
   onBusy: () => Response,
   answer: "early" | "onRelease" = "early",
+  lockOpts?: AdvisoryLockOptions,
 ): Promise<Response> {
-  const locked = (onAnswer?: (res: Response) => void, onError?: (err: unknown) => void) =>
+  const locked = (onAnswer?: (res: Response, late: boolean) => void, onError?: (err: unknown) => void) =>
     withAdvisoryLock(
       lockId,
       async (signal: AbortSignal) => {
         const held: Promise<unknown>[] = [];
         try {
           const res = await work(signal, (p) => { held.push(p.catch(() => {})); });
-          onAnswer?.(res);
+          // `late`: answered after the lock timed out, so the work was cut short too.
+          onAnswer?.(res, signal.aborted);
           return res;
         } catch (err) {
           onError?.(err);
@@ -198,8 +235,21 @@ export function runResyncHoldingLock(
         }
       },
       onBusy,
+      lockOpts,
     );
-  if (answer === "onRelease") return locked();
+  if (answer === "onRelease") {
+    let built: Response | undefined;
+    return locked((res, late) => { if (!late) built = res; }).catch(async (err: unknown) => {
+      if (!(err instanceof AdvisoryLockTimeoutError)) throw err;
+      await err.released;
+      // The answer was already built (library rows replaced, requests marked)
+      // and only the held episode-cache work outran the lock: that is the
+      // run's answer, degraded — never a failure the synchronous path would
+      // have answered as a success. The next sync retries the cache.
+      if (built) return heldWorkCutShort(built);
+      throw err;
+    });
+  }
   return new Promise<Response>((resolve, reject) => {
     locked(resolve, reject).then(resolve, reject);
   });

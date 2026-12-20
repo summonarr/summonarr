@@ -23,6 +23,7 @@ import { translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
 import { stripUrlUserinfo } from "@/lib/server-url";
 import { clearArrSnapshots } from "@/lib/arr-snapshot";
+import { invalidateArrLibraryIndexCache } from "@/lib/library-cleanup-arr";
 import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
 
 // Admin management surface for the full Radarr/Sonarr instance list (multi-
@@ -384,8 +385,10 @@ export const POST = withAdmin(async (req, _ctx, session) => {
   });
 
   // The registry changed (an instance added, removed or re-pointed): the admin
-  // arr pages' snapshots may name an instance that is gone (guardrail 5h).
+  // arr pages' snapshots may name an instance that is gone (guardrail 5h), and
+  // the cleanup's library listing was read from the old instance set.
   clearArrSnapshots();
+  invalidateArrLibraryIndexCache();
   // A 4K instance added or removed shows on the next page, not after the 10 s hold.
   invalidateShow4kVisibilityCache();
 

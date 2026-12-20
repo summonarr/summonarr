@@ -223,6 +223,18 @@ shadowPrismaModel(prisma, "auditLog", {
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
   Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: unknown) => Promise<unknown>)(prisma));
 shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async () => 1);
+// The credentials mint re-reads the stored password hash under the user row's
+// lock; answer it from the in-memory users. Every other raw read answers [].
+shadowPrismaClientMethod(prisma, "$queryRaw", async (q: unknown, ...values: unknown[]) => {
+  const strings = Array.isArray(q) ? (q as readonly string[]) : [];
+  if (strings.join("?").includes('SELECT "passwordHash" FROM "User"')) {
+    const u = users.find((r) => r.id === values[0]) as { passwordHash?: string | null } | undefined;
+    return u ? [{ passwordHash: u.passwordHash ?? null }] : [];
+  }
+  return [];
+});
+// The password change's foothold wipe takes the per-user push-registration lock.
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 1);
 
 const credentialsRoute = await import("../src/app/api/auth/sign-in/credentials/route.ts");
 const mfaRoute = await import("../src/app/api/auth/sign-in/mfa/route.ts");
@@ -417,13 +429,15 @@ test("2FA + legacy hash: the rehash lands BEFORE the challenge is minted, so the
   assert.equal(step2.status, 200, await step2.clone().text());
 });
 
-test("the rehash is a CAS on the verified hash: a password change landing in between is never overwritten", async () => {
+test("the rehash is a CAS on the verified hash: a password change landing in between is never overwritten, and the sign-in mints nothing", async () => {
   const u = await seedUser({ passwordHash: await legacyHash(PASSWORD) });
   const changedMeanwhile = await hashPassword("set-by-a-concurrent-change");
   beforeUserUpdateMany = (where, data) => {
     if (typeof data.passwordHash === "string" && where.id === u.id) row(u).passwordHash = changedMeanwhile;
   };
-  assert.equal((await signIn(u)).status, 200);
+  // The mint re-reads the stored hash under the row lock: the old password no longer
+  // matches it, so the sign-in is refused like any wrong password.
+  assert.equal((await signIn(u)).status, 401);
   assert.equal(row(u).passwordHash, changedMeanwhile);
 });
 

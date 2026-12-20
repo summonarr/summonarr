@@ -14,12 +14,14 @@ import {
   countUserPushRegistrationsInTx,
   evictOldestForCapInTx,
   isPushEndpointRemovedInTx,
+  liveRegisteringSessionInTx,
   lockUserPushRegistrationsInTx,
   tombstoneRemovedPushRowsInTx,
 } from "@/lib/push-registration";
 import { readPushSubscriptionCap } from "@/lib/push-cap";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { canonicalizePushEndpoint, checkWebPushEndpoint, parsePushLabel, type WebPushEndpointVerdict } from "@/lib/push-body";
+import { isValidSubscriptionKeys } from "@/lib/web-push";
 
 // The 400 for each way a Web Push endpoint fails the known-services check.
 const ENDPOINT_REFUSAL: Record<Exclude<WebPushEndpointVerdict, "ok">, string> = {
@@ -63,6 +65,9 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (endpoint.length > 2048 || p256dh.length > 256 || auth.length > 256) {
     return NextResponse.json({ error: t("apiUser.push.fieldsTooLong") }, { status: 400 });
   }
+  // Keys that can never encrypt a message (RFC 8291: a P-256 point and a
+  // 16-byte secret) would fail every send; refuse them once here.
+  if (!isValidSubscriptionKeys(p256dh, auth)) return badRequest(t, "apiUser.push.keysInvalid");
 
   // Allowlist known push services before DNS resolution to prevent SSRF via push endpoint registration
   const verdict = checkWebPushEndpoint(endpoint);
@@ -87,6 +92,10 @@ export const POST = withAuth(async (req, _ctx, session) => {
   let inserting = false;
   const outcome = await prisma.$transaction(async (tx) => {
     await lockUserPushRegistrationsInTx(tx, userId);
+    // The session again, under the lock: a sign-out everywhere or password
+    // change that committed since withAuth checked it has wiped this user's
+    // registrations, and this one must not land after the wipe (guardrail 6g).
+    if (!(await liveRegisteringSessionInTx(tx, userId, session.sessionId))) return "revoked" as const;
     const existing = await tx.pushSubscription.findUnique({ where: { endpoint: safeEndpoint } });
     if (existing && existing.userId !== userId) return "taken" as const;
     const alreadyOwns = existing !== null;
@@ -125,6 +134,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (outcome === "taken") {
     return NextResponse.json({ error: t("apiUser.push.endpointTaken") }, { status: 409 });
   }
+  if (outcome === "revoked") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   if (outcome === "gone") {
     // The client drops its browser subscription on this answer, so the bell
     // shows "off" instead of a device the server no longer delivers to.
@@ -160,14 +170,15 @@ export const DELETE = withAuth(async (req, _ctx, session) => {
   // by its own `endpoint`. Accept either — always scoped to the caller's userId,
   // so a user can only remove their own subscriptions.
   if (typeof body.id === "string" && body.id.length > 0) {
-    // A removal by id comes from the device list, not from the browser itself,
-    // which still holds its subscription: tombstone it so that browser's next
-    // page-load resync can't quietly re-register it.
+    // A removal by id comes from the device list, not from the device itself,
+    // which still holds its subscription or token: tombstone it so that
+    // browser's next page-load resync, or that iPhone's next launch, can't
+    // quietly re-register it.
     const userId = session.user.id;
     const id = body.id;
     await prisma.$transaction(async (tx) => {
       await lockUserPushRegistrationsInTx(tx, userId);
-      const rows = await tx.pushSubscription.findMany({ where: { id, userId }, select: { endpoint: true, platform: true } });
+      const rows = await tx.pushSubscription.findMany({ where: { id, userId }, select: { endpoint: true } });
       await tx.pushSubscription.deleteMany({ where: { id, userId } });
       await tombstoneRemovedPushRowsInTx(tx, userId, rows);
     });

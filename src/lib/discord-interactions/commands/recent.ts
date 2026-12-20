@@ -3,7 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { escMd } from "@/lib/discord-notify";
 import { isFeatureEnabled } from "@/lib/features";
 import { getRecentlyAdded } from "@/lib/recently-added";
-import { editOriginal, mediaTypeOption, optionValue, truncateText, withinDiscordReadBudget } from "../reply";
+import { editOriginal, mediaTypeOption, optionValue, replyTitles, truncateText, withinDiscordReadBudget } from "../reply";
 import { discordVisibleInstances } from "../search";
 import type { CommandContext } from "../types";
 
@@ -14,7 +14,7 @@ const RECENT_LIST_SIZE = 10;
 // outright: its restricted-server grants are still on the row (guardrail 33), so
 // reading through them would keep showing a banned user what lands there.
 export async function handleRecentCommand(ctx: CommandContext): Promise<void> {
-  const { t, appId, token, discordUserId, data } = ctx;
+  const { t, locale, appId, token, discordUserId, data } = ctx;
   const requireLinked = ctx.requireLinked && !ctx.isExemptByRole;
   if (!(await isFeatureEnabled("feature.page.recentlyAdded"))) {
     await editOriginal(appId, token, { content: t("notify.bot.recent.disabled") });
@@ -61,8 +61,10 @@ export async function handleRecentCommand(ctx: CommandContext): Promise<void> {
     await editOriginal(appId, token, { content: t("notify.bot.recent.none") });
     return;
   }
+  // The reply's language, from cached translations only (guardrail 40a).
+  const titleOf = await replyTitles(items.map((r) => ({ ...r, tmdbId: r.id })), locale);
   const lines = items.map(
-    (r) => `${r.mediaType === "movie" ? "🎬" : "📺"} **${escMd(truncateText(r.title, 80))}**${r.releaseYear ? ` (${r.releaseYear})` : ""}`,
+    (r) => `${r.mediaType === "movie" ? "🎬" : "📺"} **${escMd(truncateText(titleOf({ ...r, tmdbId: r.id }), 80))}**${r.releaseYear ? ` (${r.releaseYear})` : ""}`,
   );
   await editOriginal(appId, token, { content: `${t("notify.bot.recent.header")}\n${lines.join("\n")}` });
 }

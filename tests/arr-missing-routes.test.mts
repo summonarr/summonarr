@@ -457,6 +457,30 @@ test("search sonarr: SeasonSearch for a season with no file, EpisodeSearch for t
   assert.ok(!calls.some((c) => (c.body as { name?: string } | undefined)?.name === "SeriesSearch"));
 });
 
+test("search sonarr: rows naming another series are never planned — a Sonarr that ignored the seriesId filter searches one series, not the library", async () => {
+  sonarrEpisodes["31"] = [
+    { id: 2, seriesId: 31, seasonNumber: 1, episodeNumber: 2, airDateUtc: ago(39), monitored: true, hasFile: false },
+    { id: 50, seriesId: 99, seasonNumber: 1, episodeNumber: 1, airDateUtc: ago(39), monitored: true, hasFile: false },
+    { id: 51, seriesId: 99, seasonNumber: 1, episodeNumber: 2, airDateUtc: ago(38), monitored: true, hasFile: false },
+    { id: 60, seriesId: 98, seasonNumber: 3, episodeNumber: 1, airDateUtc: ago(38), monitored: true, hasFile: false },
+    { id: 61, seriesId: 98, seasonNumber: 3, episodeNumber: 2, airDateUtc: ago(38), monitored: true, hasFile: false },
+  ];
+  const res = await post(await mintSession(), { service: "sonarr", arrId: 31 });
+  assert.equal(res.status, 202);
+  assert.deepEqual(await res.json(), { commands: 1, seasons: [], episodes: 1 });
+  assert.deepEqual(commands(), [{ origin: SONARR, body: { name: "EpisodeSearch", episodeIds: [2] } }]);
+
+  // The same answer read for the row expansion lists only the series' own.
+  const listed = await get(episodesRoute.GET, await mintSession(), "/episodes?seriesId=31");
+  assert.deepEqual((await listed.json()).episodes.map((e: { seasonNumber: number; episodeNumber: number }) => [e.seasonNumber, e.episodeNumber]), [[1, 2]]);
+
+  // Nothing of this one is missing; only another series' rows are.
+  sonarrEpisodes["31"] = [{ id: 1, seriesId: 31, seasonNumber: 1, episodeNumber: 1, airDateUtc: ago(40), monitored: true, hasFile: true }, ...sonarrEpisodes["31"].slice(1)];
+  calls = [];
+  assert.equal((await post(await mintSession(), { service: "sonarr", arrId: 31 })).status, 409);
+  assert.deepEqual(commands(), []);
+});
+
 test("search sonarr: a series with nothing missing any more is 409 and queues nothing", async () => {
   sonarrEpisodes["31"] = [{ id: 1, seasonNumber: 1, episodeNumber: 1, airDateUtc: ago(4), monitored: true, hasFile: true }];
   const res = await post(await mintSession(), { service: "sonarr", instance: "", arrId: 31 });

@@ -133,7 +133,8 @@ export const MAX_COMMANDS = 30;
 export const MAX_ACTIVE_COMMANDS = 500;
 /**
  * The most of the arr's command list read. Fixed — never derived from `limit`,
- * which cancelCommand passes as Number.MAX_SAFE_INTEGER to see every active one.
+ * which a caller may raise to see every active one. (cancelCommand reads its
+ * one command by id instead: a queued one past this prefix is still queued.)
  */
 export const MAX_COMMANDS_READ = (MAX_ACTIVE_COMMANDS + MAX_COMMANDS) * PROJECTION_SCAN_FACTOR;
 
@@ -181,7 +182,7 @@ export function projectCommands(raw: unknown, limit = MAX_COMMANDS): ArrCommandR
   }
   const at = (c: ArrCommandRow) => c.started ?? c.queued ?? "";
   out.sort((a, b) => at(b).localeCompare(at(a)) || b.id - a.id);
-  // A caller asking for more (cancelCommand's lookup) gets every active one too.
+  // A caller asking for more gets every active one too.
   return [...out.filter(isActive).slice(0, Math.max(MAX_ACTIVE_COMMANDS, limit)), ...out.filter((c) => !isActive(c)).slice(0, limit)];
 }
 

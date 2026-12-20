@@ -108,7 +108,8 @@ export default async function TVDetailPage({
   // that type actually holding the show — the TVEpisodeCache gate described in
   // media-visibility.ts. Filtering here rather than in the query above keeps it
   // to zero extra round-trips, since the scoped library rows land in the same
-  // read.
+  // read. A switched-off Plex or Jellyfin integration reads as not available
+  // (loadDetailPageState), so its stale episode rows mark nothing.
   const episodeSources = visibleEpisodeSourcesFrom(state.plexAvailable, state.jellyfinAvailable, providerSources);
   const ownedBySeason: Record<number, number[]> = {};
   const seen = new Set<string>();

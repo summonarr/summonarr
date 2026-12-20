@@ -122,6 +122,11 @@ export async function getJellyfinTVEpisodes(
 // So the same-count reading is taken only for a small gap on a walk that
 // served something; a larger one rejects on every run, which leaves the
 // stored cache stale rather than cut.
+//
+// A delete and an add together keep the count while an episode still falls
+// between two pages, so the walk also checks its page boundaries
+// (walkJellyfinSequential's `onBoundaryDrift`): drift is read again, and drift
+// on the second read rejects.
 const EPISODE_SHORTFALL_TOLERANCE = 0.01;
 function withinShortfallTolerance(total: number, served: number): boolean {
   return served > 0 && total - served <= Math.ceil(total * EPISODE_SHORTFALL_TOLERANCE);
@@ -135,20 +140,25 @@ async function walkEpisodesWhole(
 ): Promise<void> {
   const read = async () => {
     let served = 0;
+    let drifted = false;
     const total = await walkJellyfinSequential(query, apiKey, (items) => {
       served += items.length;
       onPage(items);
-    }, undefined, signal);
-    return { served, total };
+    }, undefined, signal, { onBoundaryDrift: () => { drifted = true; } });
+    return { served, total, drifted };
   };
   const key = `jellyfin-episode-shortfall:${query}`;
   const first = await read();
-  if (first.total === null || first.served >= first.total) {
+  if (!first.drifted && (first.total === null || first.served >= first.total)) {
     forgetShortfall(key);
     return;
   }
-  if (isKnownShortfall(key, first.total, first.served)) return;
+  if (!first.drifted && isKnownShortfall(key, first.total as number, first.served)) return;
   const second = await read();
+  // Drift on the second read too: the listing is changing under the read, and
+  // a replace from either read could drop an episode. A failed fetch keeps
+  // the stored cache.
+  if (second.drifted) throw new Error("Jellyfin episode listing changed while it was read");
   if (second.total === null || second.served >= second.total) {
     forgetShortfall(key);
     return;
@@ -177,7 +187,13 @@ export async function getJellyfinEpisodesForShow(
   // DateCreated as in getJellyfinTVEpisodes: fix-match rebuilds the show's
   // TVEpisodeCache rows from here, and an undated episode makes its season
   // `unobservable` on the never-watched report (14d).
-  await walkJellyfinSequential(
+  // The same whole-listing walk as the library-wide path: fix-match REPLACES
+  // the show's cached episodes with this answer, so a listing that served
+  // fewer episodes than it counted (or drifted at a page boundary) is read
+  // again and then rejects — never written as the show's whole cache. The
+  // recent-only per-series refresh (/api/sync/jellyfin) catches the rejection
+  // and writes nothing that run.
+  await walkEpisodesWhole(
     episodesQuery(baseUrl, ["ParentId", seriesId], "ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated", "DateCreated,SortName"),
     apiKey,
     (raw) => {
@@ -193,7 +209,6 @@ export async function getJellyfinEpisodesForShow(
         }
       }
     },
-    undefined,
     signal,
   );
   return Array.from(episodes.values());

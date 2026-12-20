@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { checkBodySize } from "@/lib/body-size";
 import { checkRateLimit, getClientIpKey } from "@/lib/rate-limit";
 import {
   processBackupImport,
-  MAX_CIPHERTEXT_BYTES,
+  singleRestoreBody,
+  MAX_SINGLE_RESTORE_BODY_BYTES,
 } from "@/lib/backup-import";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { parseKeepSessionsHeader } from "@/lib/upload-chunk-headers";
@@ -33,15 +33,20 @@ export async function POST(req: NextRequest) {
   }
   const { password } = gate;
 
-  const sizeCheck = checkBodySize(req, MAX_CIPHERTEXT_BYTES);
-  if (sizeCheck) return sizeCheck;
-
-  if (!req.body) {
-    return NextResponse.json({ error: t("apiAuth.setup.emptyBody") }, { status: 400 });
+  // One request carries at most MAX_SINGLE_RESTORE_BODY_BYTES: past Next's
+  // proxy body limit the body arrives truncated, and fails as a bad password.
+  const read = await singleRestoreBody(req);
+  if ("refused" in read) {
+    return read.refused === "tooLarge"
+      ? NextResponse.json(
+        { error: t("apiAuth.setup.singleUploadTooLarge", { mb: MAX_SINGLE_RESTORE_BODY_BYTES / (1024 * 1024) }) },
+        { status: 413 },
+      )
+      : NextResponse.json({ error: t("apiAuth.setup.emptyBody") }, { status: 400 });
   }
 
   const keepSessions = parseKeepSessionsHeader(req.headers);
-  const result = await processBackupImport(req.body, password, "setup", { keepSessions });
+  const result = await processBackupImport(read.body, password, "setup", { keepSessions });
   if (result.ok) await auditSetupImport(req, result, "setup", keepSessions);
   return importResultResponse(result, t, { chunked: false });
 }

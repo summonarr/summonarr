@@ -1,11 +1,13 @@
 import { prisma } from "@/lib/prisma";
 import { escMd } from "@/lib/discord-notify";
 import type { Translator } from "@/lib/i18n/translate";
+import type { Locale } from "@/lib/i18n/locales";
 import {
   buildResultsPayload,
   editOriginal,
   mediaTypeOption,
   optionValue,
+  replyTitles,
   requireLinkedSiteAccount,
   savePending,
   truncateText,
@@ -20,7 +22,7 @@ import type { CommandContext, PendingWatchlistAdd, TmdbResult } from "../types";
 const WATCHLIST_LIST_SIZE = 10;
 
 // Also re-rendered by the `wlrm:` select after a removal.
-export async function watchlistListPayload(t: Translator, userId: string, discordUserId: string, notice: string | null) {
+export async function watchlistListPayload(t: Translator, locale: Locale, userId: string, discordUserId: string, notice: string | null) {
   const [items, total] = await Promise.all([
     prisma.watchlistItem.findMany({
       where: { userId },
@@ -33,8 +35,10 @@ export async function watchlistListPayload(t: Translator, userId: string, discor
   if (total === 0) {
     return { content: [notice, t("notify.bot.watchlist.empty")].filter(Boolean).join("\n"), embeds: [], components: [] };
   }
+  // Titles in the reply's language, from cached translations only (guardrail 40a).
+  const titleOf = await replyTitles(items, locale);
   const lines = items.map(
-    (i) => `${i.mediaType === "MOVIE" ? "🎬" : "📺"} **${escMd(truncateText(i.title, 80))}** — <t:${Math.floor(i.createdAt.getTime() / 1000)}:R>`,
+    (i) => `${i.mediaType === "MOVIE" ? "🎬" : "📺"} **${escMd(truncateText(titleOf(i), 80))}** — <t:${Math.floor(i.createdAt.getTime() / 1000)}:R>`,
   );
   const more = total > items.length ? t("notify.bot.watchlist.more", { count: total - items.length }) : null;
   return {
@@ -49,7 +53,7 @@ export async function watchlistListPayload(t: Translator, userId: string, discor
         min_values: 1,
         max_values: 1,
         options: items.map((i) => ({
-          label: truncateText(i.title, 100),
+          label: truncateText(titleOf(i), 100),
           value: `${i.mediaType}:${i.tmdbId}`,
           description: i.mediaType === "MOVIE" ? t("notify.bot.status.movie") : t("notify.bot.status.tv"),
         })),
@@ -65,7 +69,7 @@ function subCommandOf(options: unknown): { name?: unknown; options?: unknown } |
 }
 
 export async function handleWatchlistCommand(ctx: CommandContext): Promise<void> {
-  const { t, appId, token, interactionId, discordUserId, data } = ctx;
+  const { t, locale, appId, token, interactionId, discordUserId, data } = ctx;
   const sub = subCommandOf(data.options);
   const linked = await requireLinkedSiteAccount(t, discordUserId);
   if ("refusal" in linked) {
@@ -78,7 +82,7 @@ export async function handleWatchlistCommand(ctx: CommandContext): Promise<void>
   }
 
   if (sub?.name === "list") {
-    await editOriginal(appId, token, await watchlistListPayload(t, linked.user.id, discordUserId, null));
+    await editOriginal(appId, token, await watchlistListPayload(t, locale, linked.user.id, discordUserId, null));
     return;
   }
   if (sub?.name !== "add") {
@@ -110,6 +114,6 @@ export async function handleWatchlistCommand(ctx: CommandContext): Promise<void>
   await editOriginal(
     appId,
     token,
-    buildResultsPayload(t, query, results, interactionId, discordUserId, { prefix: "wladd", labelKey: "notify.bot.watchlist.select" }),
+    await buildResultsPayload(t, locale, query, results, interactionId, discordUserId, { prefix: "wladd", labelKey: "notify.bot.watchlist.select" }),
   );
 }

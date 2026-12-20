@@ -15,6 +15,7 @@ import { claimAvailableNotifications, clearDeletionVotesForTmdbs } from "./notif
 import { fanOutAvailableWinners } from "./request-notifications";
 import { canViewMediaInstance, effectivePermissions, parseMediaServerGrants, type MediaInstanceAccess } from "./permissions";
 import { arrRowKey, sonarrIncompleteKeys } from "./arr-availability";
+import { announceStatus } from "./request-transition";
 
 export type LibrarySource = "plex" | "jellyfin";
 
@@ -224,6 +225,9 @@ export async function claimAndAnnounce<R extends MarkRow>(
 ): Promise<{ claimed: R[]; deliverable: R[] }> {
   if (rows.length === 0) return { claimed: [], deliverable: [] };
   const { claimed, deliverable } = await claimAvailableNotifications(rows, { markAvailable: true });
+  // The claim set status AVAILABLE on exactly `claimed`: the live request
+  // lists follow it (the notifications are the fan-out's, below).
+  for (const r of claimed) announceStatus(r, "AVAILABLE");
   if (claimed.length > 0) {
     void clearDeletionVotesForTmdbs(claimed.map((w) => ({ tmdbId: w.tmdbId, mediaType: w.mediaType as "MOVIE" | "TV" })));
   }
@@ -245,18 +249,21 @@ export async function flipToAvailable(
   opts: { onlyNotified?: boolean } = {},
 ): Promise<number> {
   if (rows.length === 0) return 0;
-  const flipped = await prisma.mediaRequest.updateMany({
+  const flipped = await prisma.mediaRequest.updateManyAndReturn({
     where: {
       id: { in: rows.map((r) => r.id) },
       ...(opts.onlyNotified ? { notifiedAvailable: true } : {}),
       status: { in: ["PENDING", "APPROVED"] },
     },
     data: { status: "AVAILABLE", availableAt: new Date(), pendingNotifyAt: null },
+    select: { id: true, requestedBy: true },
   });
-  if (flipped.count > 0) {
+  // Exactly the rows that moved: the live request lists follow them.
+  for (const r of flipped) announceStatus(r, "AVAILABLE");
+  if (flipped.length > 0) {
     void clearDeletionVotesForTmdbs(rows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType as "MOVIE" | "TV" })));
   }
-  return flipped.count;
+  return flipped.length;
 }
 
 /**

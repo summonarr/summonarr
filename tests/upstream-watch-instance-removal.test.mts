@@ -18,11 +18,23 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { Client } from "pg";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.NEXTAUTH_SECRET = "upstream-watch-instance-removal-test-secret-0123456789";
 process.env.AUTH_URL = "http://localhost:3000";
 process.env.TRUST_PROXY = "true";
+process.env.DATABASE_URL = "postgres://u:p@127.0.0.1:5432/db"; // Client.prototype is stubbed; never dialed
+
+// A removal holds the watch-sync run's lock on its own pg connection: always free here.
+const pgProto = Client.prototype as unknown as {
+  connect: () => Promise<void>;
+  query: (text: string) => Promise<{ rows: unknown[] }>;
+  end: () => Promise<void>;
+};
+pgProto.connect = async () => {};
+pgProto.query = async (text) => ({ rows: text.includes("pg_try_advisory_lock") ? [{ acquired: true }] : [] });
+pgProto.end = async () => {};
 
 console.warn = () => {};
 console.error = () => {};
@@ -86,6 +98,11 @@ function makeClient(txId: number | null) {
   return {
     // The registry save lock (readMediaInstanceRegistryForSave); nothing to model.
     $executeRaw: async () => 0,
+    // lockJellyfinUrlInTx: `SELECT "value" … WHERE "key" = $1 FOR UPDATE`.
+    $queryRaw: async (query: { values?: unknown[] }) => {
+      const value = settings.get(String(query.values?.[0]));
+      return value === undefined ? [] : [{ value }];
+    },
     setting: {
       findMany: async (args?: { where?: { key?: { in?: string[] } } }) => {
         const only = args?.where?.key?.in;

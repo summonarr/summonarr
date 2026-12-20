@@ -182,3 +182,23 @@ test("the kind filter in effect falls back to all once the picked kind has no fl
   assert.match(chip, /color: pressed \?/);
   assert.doesNotMatch(chip, /\bkind === value/, "the raw pick never decides a chip's state");
 });
+
+// The empty-list verdict: green "clean" only when every source was read AND
+// every flag found was stored. Fixing every stored flag of a truncated report
+// leaves `truncated` mismatches nobody has listed.
+const { matchEmptyVerdict } = await import("../src/lib/client/match-check-fixes.ts");
+
+test("empty verdict: clean only with every source read and nothing truncated", () => {
+  assert.equal(matchEmptyVerdict(0, 0, 0), "clean");
+  assert.equal(matchEmptyVerdict(0, 1, 0), "cleanPartial");
+  assert.equal(matchEmptyVerdict(0, 0, 40), "cleanTruncated");
+  assert.equal(matchEmptyVerdict(0, 1, 40), "cleanPartial");
+  assert.equal(matchEmptyVerdict(3, 0, 40), "noneOfType");
+});
+
+test("the component picks its empty line through matchEmptyVerdict, with success colour only for clean", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(join(here, "../src/components/admin/library-match-check.tsx"), "utf8");
+  assert.match(src, /matchEmptyVerdict\(view\.flags\.length, unread\.length, report\.truncated\)/);
+  assert.match(src, /verdict === "clean" \? "var\(--ds-success\)"/);
+});

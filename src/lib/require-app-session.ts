@@ -2,6 +2,54 @@ import "server-only";
 import { redirect } from "next/navigation";
 import { authActive } from "@/lib/auth";
 import type { SummonarrSession } from "@/lib/api-auth";
+import { prisma } from "@/lib/prisma";
+import { hasPermission, Permission } from "@/lib/permissions";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
+import { sanitizeForLog } from "@/lib/sanitize";
+
+// Where a non-admin is sent while maintenance mode is on. Outside the (app)
+// group, so the wall renders without the app's chrome and its own page never
+// loops back through this check.
+export const MAINTENANCE_PATH = "/maintenance";
+
+export interface PageMaintenanceState { enabled: boolean; message: string }
+
+const MAINTENANCE_READ_WARN_KEY = "app-session:maintenance";
+
+// The maintenance flag as a PAGE render reads it. Read per call (a toggle takes
+// effect on the next navigation) and fails OPEN, exactly like (app)/layout.tsx's
+// read: a DB hiccup must not put every page behind the maintenance wall. The
+// API's maintenanceGuard (maintenance.ts) is the one that fails closed, because
+// it guards writes.
+export async function readPageMaintenance(): Promise<PageMaintenanceState> {
+  try {
+    const rows = await prisma.setting.findMany({
+      where: { key: { in: ["maintenanceEnabled", "maintenanceMessage"] } },
+      select: { key: true, value: true },
+    });
+    forgetWarnOnChange(MAINTENANCE_READ_WARN_KEY);
+    const cfg = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    return { enabled: cfg.maintenanceEnabled === "true", message: cfg.maintenanceMessage ?? "" };
+  } catch (err) {
+    const detail = sanitizeForLog(err instanceof Error ? err.message : err);
+    warnOnChange(MAINTENANCE_READ_WARN_KEY, detail, `[app-session] maintenance read failed, rendering the page: ${detail}`);
+    return { enabled: false, message: "" };
+  }
+}
+
+// The maintenance wall for a page render. (app)/layout.tsx shows the wall on a
+// full load, but Next skips a layout on client navigation (layout.md: "Layouts
+// do not rerender on navigation"), so a non-admin with the app already open kept
+// browsing every page while maintenance was on. Each page therefore re-decides
+// it: admins bypass (as in the layout), everyone else is redirected to
+// MAINTENANCE_PATH. Pages that read the session with authActive() themselves and
+// that a non-admin can reach (/profile, the delegate admin pages) call this
+// directly. redirect() throws NEXT_REDIRECT — keep the call outside any
+// try/catch (guardrail 29).
+export async function enforceMaintenance(session: SummonarrSession): Promise<void> {
+  if (hasPermission(session.user.permissions, Permission.ADMIN)) return;
+  if ((await readPageMaintenance()).enabled) redirect(MAINTENANCE_PATH);
+}
 
 // DB-checked login gate for every (app) server-component PAGE.
 //
@@ -30,10 +78,16 @@ import type { SummonarrSession } from "@/lib/api-auth";
 // so the dbCheckedAt fast-path in verifyAndRefreshSession skips the DB round-trip
 // here. Returns the session for personalization reuse so callers need no second read.
 //
+// It also applies maintenance mode (enforceMaintenance above), for the same
+// reason: the layout's wall is skipped on client navigation.
+//
 // NOTE: the returned redirect() throws NEXT_REDIRECT — never wrap the call in a
-// try/catch that swallows it.
+// try/catch that swallows it. Only a MISSING session redirects: a session check
+// that failed (the DB read threw) propagates to the error boundary, so a
+// signed-in user on a DB hiccup is never sent to /login.
 export async function requireAppSession(): Promise<SummonarrSession> {
   const session = await authActive();
   if (!session) redirect("/login");
+  await enforceMaintenance(session);
   return session;
 }

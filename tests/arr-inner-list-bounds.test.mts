@@ -176,6 +176,37 @@ test("searchCutoff sends one capped EpisodeSearch and answers partial when the c
   assert.deepEqual(await missingData.searchCutoff("sonarr", "", 7), { commands: 1, seasons: [], episodes: 1 });
 });
 
+test("searchCutoff plans only the series' own episodes and files: another series' rows from an unfiltered answer are dropped", async () => {
+  answers.clear();
+  posted = [];
+  // Episode 3 is this series' but points at another series' below-cutoff file.
+  answers.set(`${SONARR}/api/v3/episode`, () => [
+    { ...upgradable(1, 10), seriesId: 7 },
+    { ...upgradable(2, 20), seriesId: 8 },
+    { ...upgradable(3, 20), seriesId: 7 },
+  ]);
+  answers.set(`${SONARR}/api/v3/episodefile`, () => [{ id: 10, seriesId: 7, qualityCutoffNotMet: true }, { id: 20, seriesId: 8, qualityCutoffNotMet: true }]);
+  answers.set(`${SONARR}/api/v3/command`, () => ({ id: 77 }));
+  assert.deepEqual(await missingData.searchCutoff("sonarr", "", 7), { commands: 1, seasons: [], episodes: 1 });
+  assert.deepEqual((posted[0] as { episodeIds: number[] }).episodeIds, [1]);
+});
+
+test("searchMissing answers partial when the episode list is longer than the prefix it read, like the Cutoff search", async () => {
+  answers.clear();
+  posted = [];
+  const aired = "2020-01-01T00:00:00Z";
+  const ep = (id: number, hasFile: boolean) => ({ id, seriesId: 7, seasonNumber: 1, episodeNumber: id, hasFile, monitored: true, airDateUtc: aired });
+  // Episode 1 is missing; the rest of the read prefix is junk (dropped), and the list runs past it.
+  answers.set(`${SONARR}/api/v3/episode`, () => [ep(1, false), ...Array.from({ length: M.MAX_EPISODE_ROWS_READ + 5 }, () => 0)]);
+  answers.set(`${SONARR}/api/v3/command`, () => ({ id: 78 }));
+  const result = await missingData.searchMissing("sonarr", "", 7, new Date("2026-01-01T00:00:00Z"));
+  assert.deepEqual(result, { commands: 1, seasons: [], episodes: 1, partial: true });
+
+  // The same series inside the prefix answers without the flag.
+  answers.set(`${SONARR}/api/v3/episode`, () => [ep(1, false), ep(2, true)]);
+  assert.deepEqual(await missingData.searchMissing("sonarr", "", 7, new Date("2026-01-01T00:00:00Z")), { commands: 1, seasons: [], episodes: 1 });
+});
+
 // ── Manual Import ────────────────────────────────────────────────────────────
 
 test("one manualimport row's rejections stop at MAX_MESSAGES and read a bounded prefix of blanks", () => {

@@ -65,7 +65,7 @@ export const DELETE = withAuth(async (req, _ctx, session) => {
 
   const record = await prisma.authSession.findUnique({
     where: { sessionId },
-    select: { userId: true, deviceLabel: true, sessionId: true },
+    select: { id: true, userId: true, deviceLabel: true, sessionId: true },
   });
 
   if (!record || record.userId !== session.user.id) {
@@ -97,7 +97,10 @@ export const DELETE = withAuth(async (req, _ctx, session) => {
   }
 
   try {
-    await revokeSessionById(sessionId);
+    // By the row's primary key, not the sessionId just read: a privilege
+    // rotation renames the sessionId, and a delete by the old one would match
+    // nothing and report a revoke that never happened.
+    await revokeSessionById({ rowId: record.id });
   } catch (err) {
     // revokeSessionById propagates its transaction failures rather than swallowing
     // them. If the revocation DB write didn't commit, the targeted session is still

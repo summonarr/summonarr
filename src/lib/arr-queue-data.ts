@@ -8,6 +8,7 @@
 // the route adds.
 import { ArrResponseError, arrErrorMessage, arrFetch, arrFetchNoContent, getArrCfg, type ArrCfg } from "./arr";
 import { ArrInstanceError, configuredArrCfg, enabledArrInstances, postArrCommand } from "./arr-admin";
+import { asRecord, unusableAnswer } from "./arr-client";
 import { settleArrInstances } from "./arr-instance-fanout";
 import type { ArrErrorKind } from "./arr-error-kind";
 import { pagedReadEnded, PROJECTION_SCAN_FACTOR } from "./arr-parse";
@@ -112,13 +113,19 @@ export async function readQueueListing(cfg: ArrCfg, service: QueueService, signa
       break;
     }
     pages = page;
-    const batch = Array.isArray(res?.records) ? res.records : [];
+    // A page that isn't a paging resource is unusable, never the end of the
+    // list: read as empty it would end the walk and call the queue empty and
+    // complete (the monitor would clear its attention state, and a removal
+    // would answer "already gone" for a download still queued).
+    const body = asRecord(res);
+    if (!body || !Array.isArray(body.records)) throw unusableAnswer(service === "radarr" ? "Radarr" : "Sonarr", "queue page");
+    const batch: unknown[] = body.records;
     // At most a page's worth per page (an honest arr never sends more), appended
     // one by one: a spread push of a hostile page past ~125k records throws
     // RangeError, and an uncapped page would let one answer outgrow the page cap.
     for (const r of batch.slice(0, PAGE_SIZE)) records.push(r);
-    total = typeof res?.totalRecords === "number" && Number.isFinite(res.totalRecords) ? res.totalRecords : null;
-    if (pagedReadEnded(page, PAGE_SIZE, batch.length, res?.totalRecords)) {
+    total = typeof body.totalRecords === "number" && Number.isFinite(body.totalRecords) ? body.totalRecords : null;
+    if (pagedReadEnded(page, PAGE_SIZE, batch.length, body.totalRecords)) {
       ended = true;
       break;
     }
@@ -659,13 +666,28 @@ export interface ImportTarget { id: number; title: string; year: number | null }
 export async function searchImportTargets(service: QueueService, instance: string, term: string): Promise<ImportTarget[]> {
   const cfg = await configuredCfg(service, instance);
   const path = service === "radarr" ? "/api/v3/movie/lookup" : "/api/v3/series/lookup";
-  const rows = await arrFetch<unknown>(cfg, `${path}?${new URLSearchParams({ term }).toString()}`);
+  return projectImportTargets(await arrFetch<unknown>(cfg, `${path}?${new URLSearchParams({ term }).toString()}`));
+}
+
+/** The most re-match targets one search answers. */
+export const MAX_IMPORT_TARGETS = 25;
+
+/**
+ * A lookup answer as re-match targets: library titles only (a positive id),
+ * each id once, at most MAX_IMPORT_TARGETS of them, reading at most
+ * PROJECTION_SCAN_FACTOR times that of the raw list — a lookup of junk or
+ * non-library titles never reaches the output cap (guardrail 5i).
+ */
+export function projectImportTargets(rows: unknown): ImportTarget[] {
   if (!Array.isArray(rows)) return [];
   const out: ImportTarget[] = [];
-  for (const r of rows as Array<{ id?: unknown; title?: unknown; year?: unknown } | null>) {
+  const seen = new Set<number>();
+  for (let i = 0, n = Math.min(rows.length, MAX_IMPORT_TARGETS * PROJECTION_SCAN_FACTOR); i < n && out.length < MAX_IMPORT_TARGETS; i++) {
+    const r = rows[i] as { id?: unknown; title?: unknown; year?: unknown } | null;
     if (typeof r?.id !== "number" || !Number.isSafeInteger(r.id) || r.id <= 0 || typeof r.title !== "string") continue;
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
     out.push({ id: r.id, title: r.title.slice(0, 300), year: typeof r.year === "number" && r.year > 0 ? r.year : null });
-    if (out.length >= 25) break;
   }
   return out;
 }

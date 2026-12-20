@@ -75,6 +75,11 @@ const ExecResultSchema = v.object({
     // A delete got no answer (a timeout, a 502/504), so the arr may have taken
     // it anyway — its stamps were kept (guardrail 14b).
     uncertain: v.optional(v.boolean()),
+    // Held back at execute time: the title started playing, or was protected,
+    // after the admin confirmed — nothing was deleted. `reason` is translated,
+    // and also comes alone when that re-check could not be read.
+    changedSinceConfirmation: v.optional(v.boolean()),
+    reason: v.optional(v.string()),
   })),
 });
 

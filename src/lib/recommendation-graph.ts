@@ -3,7 +3,7 @@ import { prisma } from "./prisma";
 import { Prisma, type MediaType } from "@/generated/prisma";
 import type { TmdbMedia } from "./tmdb-types";
 import { getCacheStaleMany, tmdbDetailsKey } from "./tmdb-cache";
-import { getSuggestionsResult, getTrending, getPopularMovies, getPopularTV } from "./tmdb";
+import { getSuggestionsResult, getTrendingChecked, getPopularMoviesChecked, getPopularTVChecked } from "./tmdb";
 import { upstreamFailed, type UpstreamResult } from "./upstream-result";
 import { check, v, type Infer } from "./validate";
 import { attachRatingsUnified } from "./omdb-availability";
@@ -22,6 +22,8 @@ import {
 import { describeTxFailure, seconds, txTrace } from "./tx-diagnostics";
 import { tmdbAuth } from "./tmdb-auth";
 import { FOR_YOU_COWATCH_FEATURE_KEY, isFeatureEnabled } from "./features";
+import { titleKeysWhere } from "./media-visibility";
+import { linkedIdentityBranches } from "./my-watch-history";
 
 // The SERVER-WIDE half of the "For You" engine.
 //
@@ -658,12 +660,21 @@ interface Carried {
 // zero is only ever stamped from an answer fetched alongside a non-empty one.
 // Once only: a carried source that fails or comes back inconclusive again is
 // counted and waits for the next run.
+//
+// The REQUIRED pass (`emptyIsAnswer`) writes every successful answer, empty
+// included, whatever its page holds. getSuggestionsResult answers "ok" only for
+// a complete fetch (a failure or a partial answer is "failed", never []), so a
+// required seed's zero is TMDB's answer — and the page rule could leave it
+// unstamped for good: a last-page leftover has no next page, the speculative
+// pass never sees a required key, and the user then sits under the coverage
+// floor every run. Failures are still never written.
 export function judgeSourcePage(
   page: GraphSource[],
   results: UpstreamResult<TmdbMedia[]>[],
   carriedCount: number,
+  opts: { emptyIsAnswer?: boolean } = {},
 ): { write: FetchedSource[]; carry: Carried[]; failed: number; skipped: number } {
-  const conclusive = results.some((r) => r.kind === "ok" && r.value.length > 0);
+  const conclusive = opts.emptyIsAnswer === true || results.some((r) => r.kind === "ok" && r.value.length > 0);
   const write: FetchedSource[] = [];
   const carry: Carried[] = [];
   let failed = 0;
@@ -706,6 +717,7 @@ async function refreshSuggestionEdges(
   limit: number,
   run: string,
   signal?: AbortSignal,
+  emptyIsAnswer = false,
 ): Promise<void> {
   const stale = await staleSourcesOldestFirst(sources);
   // += : this runs twice a cycle (required set, then the speculative tail).
@@ -726,6 +738,7 @@ async function refreshSuggestionEdges(
       page,
       results.map((r) => (r.status === "fulfilled" ? r.value : upstreamFailed(r.reason))),
       carried.length,
+      { emptyIsAnswer },
     );
     carried = judged.carry;
     stats.sourcesFailed += judged.failed;
@@ -765,9 +778,13 @@ async function refreshSuggestionEdges(
 // (the freshest signal; a title on both lists then reads as trending). The ONE
 // read both warmFallbackPool and the per-user buildFallbackCandidates use, so
 // the warm here is exactly what the compute then hits in the cache.
-export async function fetchFallbackPool(): Promise<TmdbMedia[]> {
-  const [trending, popMovies, popTV] = await Promise.all([getTrending(), getPopularMovies(), getPopularTV()]);
-  return [...trending, ...popMovies, ...popTV];
+//
+// `complete` is false when any of the three lists did not fully answer: a
+// partial pool is an outage, never a conclusive answer, so the caller keeps the
+// stored shelf rather than replacing it with what happened to come back.
+export async function fetchFallbackPool(): Promise<{ items: TmdbMedia[]; complete: boolean }> {
+  const lists = await Promise.all([getTrendingChecked(), getPopularMoviesChecked(), getPopularTVChecked()]);
+  return { items: lists.flatMap((l) => l.items), complete: lists.every((l) => l.complete) };
 }
 
 // Reads the trending/popular lists and registers them as graph nodes.
@@ -782,7 +799,7 @@ export async function fetchFallbackPool(): Promise<TmdbMedia[]> {
 // title keeps the verdict it has.
 async function warmFallbackPool(): Promise<void> {
   try {
-    const pool = uniqueTitleNodes((await fetchFallbackPool()).map((item) => ({
+    const pool = uniqueTitleNodes((await fetchFallbackPool()).items.map((item) => ({
       tmdbId: item.id,
       mediaType: toDbMediaType(item.mediaType),
       releaseDate: fitOrNull(item.releaseDate, EDGE_SHORT_MAX),
@@ -938,6 +955,23 @@ async function coWatchDisplay(targets: GraphSource[]): Promise<Map<string, CoWat
 // One aggregate, in the database: the per-person title sets never leave
 // Postgres, only the edges that clear every floor do.
 //
+// A PERSON is the account an identity belongs to by the read side's own
+// linkage rule (linkedIdentityBranches, guardrail 34): the FK; else, for a row
+// an admin has not pinned, the account whose provider subject
+// (User.plexUserId / jellyfinUserId, both unique) is the row's sourceUserId;
+// else the provider identity itself, `source:sourceUserId`, so one plex.tv
+// account seen on two Plex servers is still one person. A row an admin
+// unlinked by hand (pinned, no FK) is its own identity by that same key. The
+// one exception is a Plex owner's phantom "1" row (created while plex.tv could
+// not name the owner — session-poll-plex.ts): "1" is every server's LOCAL owner
+// id. It is the same person as that server's real owner row (the one row with
+// isServerAdmin, keyed by the plex.tv id), so it takes THAT row's person key —
+// counted on its own it let the owner fill two seats of every floor. Only when
+// no owner row is known does its key carry the server's slug, so two servers'
+// owners never read as one person.
+// Counting each MediaServerUser row as a person let one viewer fill several
+// seats of the distinct-viewer floors.
+//
 // The per-person cap (COWATCH_MAX_TITLES_PER_PERSON) can only UNDER-count
 // `together`, which keeps the "at least COWATCH_MIN_VIEWERS watched both" floor
 // safe. It would NOT keep the non-viewer floor safe — an under-counted pair could
@@ -964,8 +998,32 @@ async function queryCoWatchEdges(): Promise<CoWatchEdgeRow[]> {
             WHERE "plays" > 0
         ),
         person_titles AS (
-          SELECT COALESCE(m."userId", m."id") AS person, w."tmdbId", w."mediaType", MAX(w.at) AS at
+          SELECT COALESCE(
+                   m."userId",
+                   up."id",
+                   uj."id",
+                   CASE WHEN m."source" = 'plex' AND m."sourceUserId" = '1'
+                        THEN COALESCE(ow.person, m."source" || ':' || m."serverInstance" || ':' || m."sourceUserId")
+                        ELSE m."source" || ':' || m."sourceUserId"
+                   END
+                 ) AS person,
+                 w."tmdbId", w."mediaType", MAX(w.at) AS at
           FROM watched w JOIN "MediaServerUser" m ON m."id" = w."mediaServerUserId"
+          LEFT JOIN "User" up ON m."userId" IS NULL AND m."manualUserLink" = false
+                             AND m."source" = 'plex' AND up."plexUserId" = m."sourceUserId"
+          LEFT JOIN "User" uj ON m."userId" IS NULL AND m."manualUserLink" = false
+                             AND m."source" = 'jellyfin' AND uj."jellyfinUserId" = m."sourceUserId"
+          LEFT JOIN LATERAL (
+            SELECT COALESCE(o."userId", uo."id", o."source" || ':' || o."sourceUserId") AS person
+            FROM "MediaServerUser" o
+            LEFT JOIN "User" uo ON o."userId" IS NULL AND o."manualUserLink" = false
+                               AND uo."plexUserId" = o."sourceUserId"
+            WHERE m."source" = 'plex' AND m."sourceUserId" = '1'
+              AND o."source" = 'plex' AND o."serverInstance" = m."serverInstance"
+              AND o."isServerAdmin" = true AND o."sourceUserId" <> '1'
+            ORDER BY o."id"
+            LIMIT 1
+          ) ow ON true
           GROUP BY 1, 2, 3
         ),
         people AS MATERIALIZED (
@@ -1047,10 +1105,7 @@ function asMediaType(v: string): MediaType | null {
 async function refreshCoWatchEdges(stats: GraphRefreshResult, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;
   try {
-    if (!(await isFeatureEnabled(FOR_YOU_COWATCH_FEATURE_KEY))) {
-      await prisma.coWatchSuggestion.deleteMany({});
-      return;
-    }
+    if (await clearCoWatchEdgesIfOff()) return;
     const raw = await queryCoWatchEdges();
     if (signal?.aborted) return;
     const targets = new Map<string, GraphSource>();
@@ -1099,6 +1154,69 @@ async function refreshCoWatchEdges(stats: GraphRefreshResult, signal?: AbortSign
   } catch (err) {
     stats.coWatchFailed = true;
     console.warn("[recommendation-graph] co-watch build failed; the previous edges stay:", err instanceof Error ? err.message : err);
+  }
+}
+
+// With the switch OFF, delete every co-watch edge and answer true. Its own step
+// so a run that builds nothing else (no TMDB token) still honours the switch.
+//
+// Nothing shared outlives the switch (guardrail 40c):
+//   - A stored shelf can hold a pick a co-watch edge put there, and a stored row
+//     does not say so (a co-watch pick wears the viewer's own "Because you
+//     watched" line). So every stored pick of a title some edge points at is
+//     dropped BEFORE the edges go; the fan-out later in the run rebuilds each
+//     active viewer's shelf without them. A failure leaves the edges, so the
+//     next run finds them and drops the picks again.
+//   - The history of identities linked to no account was imported only for
+//     co-watching; off, the import stores only linked identities, so the rows
+//     (and read points) it left behind are deleted.
+async function clearCoWatchEdgesIfOff(): Promise<boolean> {
+  if (await isFeatureEnabled(FOR_YOU_COWATCH_FEATURE_KEY)) return false;
+  await dropStoredCoWatchPicks();
+  await prisma.coWatchSuggestion.deleteMany({});
+  await dropUnlinkedServerHistory();
+  return true;
+}
+
+async function dropStoredCoWatchPicks(): Promise<void> {
+  const targets = await prisma.coWatchSuggestion.groupBy({ by: ["tmdbId", "mediaType"] });
+  for (let i = 0; i < targets.length; i += TRIAGE_PAGE) {
+    await prisma.userRecommendation.deleteMany({ where: titleKeysWhere(targets.slice(i, i + TRIAGE_PAGE)) });
+  }
+}
+
+// The server history (ServerWatchedTitle + its read point) of every identity
+// For You's own linkage rule (linkedIdentityBranches, guardrail 34) does not tie
+// to an account: no FK, and no account's provider subject on a row an admin has
+// not pinned. The importer's identityScope, applied to what is already stored.
+async function dropUnlinkedServerHistory(): Promise<void> {
+  const titleOwners = await prisma.serverWatchedTitle.groupBy({ by: ["mediaServerUserId"] });
+  const cursorOwners = await prisma.serverWatchCursor.findMany({ select: { mediaServerUserId: true } });
+  const ids = [...new Set([...titleOwners, ...cursorOwners].map((r) => r.mediaServerUserId))];
+  if (ids.length === 0) return;
+
+  const accounts = await prisma.user.findMany({
+    where: { OR: [{ plexUserId: { not: null } }, { jellyfinUserId: { not: null } }] },
+    select: { id: true, plexUserId: true, jellyfinUserId: true },
+  });
+  const subjects = new Set<string>();
+  for (const a of accounts) {
+    for (const b of linkedIdentityBranches(a)) {
+      if ("source" in b) subjects.add(`${b.source}:${b.sourceUserId}`);
+    }
+  }
+
+  for (let i = 0; i < ids.length; i += TRIAGE_PAGE) {
+    const rows = await prisma.mediaServerUser.findMany({
+      where: { id: { in: ids.slice(i, i + TRIAGE_PAGE) } },
+      select: { id: true, userId: true, manualUserLink: true, source: true, sourceUserId: true },
+    });
+    const unlinked = rows
+      .filter((r) => r.userId === null && (r.manualUserLink || !subjects.has(`${r.source}:${r.sourceUserId}`)))
+      .map((r) => r.id);
+    if (unlinked.length === 0) continue;
+    await prisma.serverWatchedTitle.deleteMany({ where: { mediaServerUserId: { in: unlinked } } });
+    await prisma.serverWatchCursor.deleteMany({ where: { mediaServerUserId: { in: unlinked } } });
   }
 }
 
@@ -1165,8 +1283,13 @@ async function verdictWorklist(required: GraphSource[]): Promise<TitleNode[]> {
 // refreshes landing together, on top of whichever cron runs next. Inline, each
 // batch's refresh finishes before the next batch begins, and it stays inside
 // the advisory lock this run holds.
-function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
-  return attachRatingsUnified(
+//
+// `failed` holds the verdictKey of every title whose lookup got no answer in
+// this call (an MDBList page that failed, an OMDb lookup that failed
+// transiently): verdictRowsFor never stamps a null verdict for one of them.
+async function rateTitles(slice: TitleNode[]): Promise<{ rated: TmdbMedia[]; failed: Set<string> }> {
+  const failed = new Set<string>();
+  const rated = await attachRatingsUnified(
     slice.map((c) => ({
       id: c.tmdbId,
       mediaType: toTmdbMediaType(c.mediaType),
@@ -1188,8 +1311,15 @@ function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
       voteAverage: 0,
       voteCount: 0,
     })),
-    { blocking: true, deferToAfter: false, background: true },
+    { blocking: true, deferToAfter: false, background: true, onLookupFailed: (item) => { failed.add(verdictKey(item)); } },
   );
+  return { rated, failed };
+}
+
+// One title's key in a batch's `failed` set. A movie and a show can share a
+// TMDB id, so the media type is part of it.
+export function verdictKey(media: Pick<TmdbMedia, "id" | "mediaType">): string {
+  return `${media.mediaType}:${media.id}`;
 }
 
 // The verdict rows a rated batch earns. A NULL verdict ("nobody answered") can
@@ -1198,19 +1328,41 @@ function rateTitles(slice: TitleNode[]): Promise<TmdbMedia[]> {
 // verdicts, and the obscurity penalty would then demote every low-vote title it
 // touched. A real verdict is authoritative however the rest of the batch fared
 // — a provider answered for THIS title. Pure.
+//
+// The same holds per title: a title in `failed` (its own lookup got no answer —
+// an MDBList 5xx or error body, an OMDb lookup that failed transiently) is
+// treated as if nobody were answering, even when the providers as a whole
+// were. Its null is deferred, and a real verdict for it rests on fewer sources
+// than it has, so it is `partial` (see verdictStamp).
+export interface VerdictRow {
+  tmdbId: number;
+  mediaType: MediaType;
+  quality: number | null;
+  evidence: number;
+  partial: boolean;
+}
+
 export function verdictRowsFor(
   rated: TmdbMedia[],
   providersAnswering: boolean,
-): { rows: { tmdbId: number; mediaType: MediaType; quality: number | null; evidence: number }[]; deferred: number } {
-  const rows: { tmdbId: number; mediaType: MediaType; quality: number | null; evidence: number }[] = [];
+  failed: ReadonlySet<string> = new Set(),
+): { rows: VerdictRow[]; deferred: number } {
+  const rows: VerdictRow[] = [];
   let deferred = 0;
   for (const media of rated) {
     const verdict = qualityScoreOf(media);
-    if (verdict === null && !providersAnswering) {
+    const answered = providersAnswering && !failed.has(verdictKey(media));
+    if (verdict === null && !answered) {
       deferred++;
       continue;
     }
-    rows.push({ tmdbId: media.id, mediaType: toDbMediaType(media.mediaType), quality: verdict?.quality ?? null, evidence: verdict?.evidence ?? 0 });
+    rows.push({
+      tmdbId: media.id,
+      mediaType: toDbMediaType(media.mediaType),
+      quality: verdict?.quality ?? null,
+      evidence: verdict?.evidence ?? 0,
+      partial: !answered,
+    });
   }
   return { rows, deferred };
 }
@@ -1245,8 +1397,9 @@ async function refreshQualityVerdicts(required: GraphSource[], stats: GraphRefre
     // Read before the batch, compared after it (see providersAnswering below).
     const mdblistFailuresBefore = mdblistTransportFailureCount();
     let rated: TmdbMedia[];
+    let failed: Set<string>;
     try {
-      rated = await rateTitles(slice);
+      ({ rated, failed } = await rateTitles(slice));
     } catch (err) {
       stats.ratingsFailed += slice.length;
       console.warn("[recommendation-graph] ratings lookup failed for a batch; verdicts unchanged:", err);
@@ -1270,33 +1423,51 @@ async function refreshQualityVerdicts(required: GraphSource[], stats: GraphRefre
     // the plan setting keeps for pages: it stopped asking, so a null is not a verdict.
     //
     // And a key MDBList refused is MDBList not answering either.
+    //
+    // An answer that ARRIVED but failed (an MDBList 5xx after its retry, a 200
+    // error body, an OMDb lookup whose TMDB external_ids resolve was refused)
+    // trips none of the above. rateTitles reports those titles in `failed`,
+    // and verdictRowsFor treats each one as not answered.
     const mdblistFailedInBatch = mdblistTransportFailureCount() !== mdblistFailuresBefore;
     const providersAnswering = !isMdblistQuotaLocked(BACKGROUND_RATINGS) && !isOmdbQuotaLocked() && !mdblistFailedInBatch && !isMdblistKeyRejected();
 
-    const { rows, deferred } = verdictRowsFor(rated, providersAnswering);
+    const { rows, deferred } = verdictRowsFor(rated, providersAnswering, failed);
     stats.verdictsDeferred += deferred;
     if (rows.length === 0) continue;
+    await writeVerdictRows(rows, stats);
+  }
+}
 
-    // ONE statement per batch, in place of an awaited round trip per title.
-    // qualityRatedAt is stamped even when nothing answered — PROVIDED the
-    // providers were reachable (see above). "Asked, nobody answered" is the
-    // state the obscurity damp keys on, and leaving it null would both lose
-    // that verdict and re-ask every run forever. A failed write leaves the
-    // whole batch unrated, so it is re-asked next run.
-    const values = rows.map((r) =>
-      Prisma.sql`(${r.tmdbId}::int, ${r.mediaType}::"MediaType", ${r.quality}::float8, ${r.evidence}::float8)`,
-    );
-    try {
-      stats.titlesRated += await prisma.$executeRaw(Prisma.sql`
-        UPDATE "RecommendationTitle" AS r
-        SET "quality" = v."quality", "evidence" = v."evidence", "qualityRatedAt" = ${verdictStamp(providersAnswering)}
-        FROM (VALUES ${Prisma.join(values)}) AS v("tmdbId", "mediaType", "quality", "evidence")
-        WHERE r."tmdbId" = v."tmdbId" AND r."mediaType" = v."mediaType"
-      `);
-    } catch (err) {
-      stats.ratingsFailed += rows.length;
-      console.error(`[recommendation-graph] verdict write failed for a batch of ${rows.length}; they are re-asked next run:`, err);
-    }
+// ONE statement per stamp in a batch (a full and a partial one at most), in
+// place of an awaited round trip per title.
+async function writeVerdictRows(rows: VerdictRow[], stats: GraphRefreshResult): Promise<void> {
+  for (const partial of [false, true]) {
+    const group = rows.filter((r) => r.partial === partial);
+    if (group.length === 0) continue;
+    await writeVerdictGroup(group, verdictStamp(!partial), stats);
+  }
+}
+
+async function writeVerdictGroup(rows: VerdictRow[], stamp: Date, stats: GraphRefreshResult): Promise<void> {
+  // qualityRatedAt is stamped even when nothing answered — PROVIDED the
+  // providers were reachable and this title's own lookup did not fail (see
+  // refreshQualityVerdicts). "Asked, nobody answered" is the state the
+  // obscurity damp keys on, and leaving it null would both lose that verdict
+  // and re-ask every run forever. A failed write leaves the whole group
+  // unrated, so it is re-asked next run.
+  const values = rows.map((r) =>
+    Prisma.sql`(${r.tmdbId}::int, ${r.mediaType}::"MediaType", ${r.quality}::float8, ${r.evidence}::float8)`,
+  );
+  try {
+    stats.titlesRated += await prisma.$executeRaw(Prisma.sql`
+      UPDATE "RecommendationTitle" AS r
+      SET "quality" = v."quality", "evidence" = v."evidence", "qualityRatedAt" = ${stamp}
+      FROM (VALUES ${Prisma.join(values)}) AS v("tmdbId", "mediaType", "quality", "evidence")
+      WHERE r."tmdbId" = v."tmdbId" AND r."mediaType" = v."mediaType"
+    `);
+  } catch (err) {
+    stats.ratingsFailed += rows.length;
+    console.error(`[recommendation-graph] verdict write failed for a batch of ${rows.length}; they are re-asked next run:`, err);
   }
 }
 
@@ -1427,7 +1598,18 @@ async function countCovered(required: GraphSource[]): Promise<number> {
 export async function refreshRecommendationGraph(
   opts: { required?: GraphSource[]; signal?: AbortSignal } = {},
 ): Promise<GraphRefreshResult> {
-  if (!tmdbAuth()) return emptyGraphResult();
+  if (!tmdbAuth()) {
+    // Nothing is built without TMDB, but switching co-watch off must still
+    // delete the shared edges (guardrail 40c) — they are not TMDB data.
+    const stats = emptyGraphResult();
+    try {
+      await clearCoWatchEdgesIfOff();
+    } catch (err) {
+      stats.coWatchFailed = true;
+      console.warn("[recommendation-graph] could not clear the co-watch edges; they stay until a later run:", err instanceof Error ? err.message : err);
+    }
+    return stats;
+  }
 
   const stats: GraphRefreshResult = emptyGraphResult();
 
@@ -1442,7 +1624,7 @@ export async function refreshRecommendationGraph(
   stats.requiredSources = required.length;
 
   // 1. The guarantee: every seed the fan-out is about to read, uncapped.
-  if (required.length > 0) await refreshSuggestionEdges(required, stats, Infinity, "required seeds", opts.signal);
+  if (required.length > 0) await refreshSuggestionEdges(required, stats, Infinity, "required seeds", opts.signal, true);
   stats.requiredCovered = required.length > 0 ? await countCovered(required) : 0;
 
   // 1b. The server's private co-watching (guardrail 40c). Local data only, no

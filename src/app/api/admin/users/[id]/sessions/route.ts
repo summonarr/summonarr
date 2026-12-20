@@ -1,4 +1,5 @@
 import { ADMIN_SESSION_LIST_CAP } from "@/lib/api-body-limits";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { NextResponse } from "next/server";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission } from "@/lib/api-auth";
@@ -7,7 +8,7 @@ import { clearSessionFootholdsInTx } from "@/lib/session-footholds";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { Permission } from "@/lib/permissions";
-import { assertTargetNotAdminInTx, TargetBecameAdminError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
+import { assertTargetNotAdminInTx, lockTargetInTx, TargetBecameAdminError, TargetGoneError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
 import type { Translator } from "@/lib/i18n/translate";
 import { isIndefiniteDeadline } from "@/lib/session-lifetime";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -86,6 +87,10 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
   session
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-sessions-revoke:${session.user.id}`, REVOKES_PER_MIN, 60_000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));
@@ -102,28 +107,30 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
 
   // Strict `=== true`: a stray truthy value (e.g. the string "false") must not
   // sign the user out of every device.
-  let revoked: { all: true } | { sessionId: string; deviceLabel: string | null };
+  let revoked: { all: true } | { sessionId: string; rowId: string; deviceLabel: string | null };
   if (body.all === true) {
     revoked = { all: true };
   } else if (body.sessionId && typeof body.sessionId === "string") {
     const record = await prisma.authSession.findUnique({
       where: { sessionId: body.sessionId },
-      select: { userId: true, deviceLabel: true },
+      select: { id: true, userId: true, deviceLabel: true },
     });
     if (!record || record.userId !== id) {
       return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     }
-    revoked = { sessionId: body.sessionId, deviceLabel: record.deviceLabel };
+    revoked = { sessionId: body.sessionId, rowId: record.id, deviceLabel: record.deviceLabel };
   } else {
     return NextResponse.json({ error: t("apiAdmin.users.provideSessionId") }, { status: 400 });
   }
 
   try {
     if ("all" in revoked) await revokeEverySession(id, session.user.permissions);
-    else await revokeSessionById(revoked.sessionId, (tx) => assertTargetNotAdminInTx(tx, id, session.user.permissions));
+    // By the row's primary key: a privilege rotation renames the sessionId.
+    else await revokeSessionById({ rowId: revoked.rowId }, (tx) => assertTargetNotAdminInTx(tx, id, session.user.permissions));
   } catch (err) {
     if (err instanceof TargetBecameAdminError) return refusalResponse("admin", t);
     if (err instanceof TargetOutranksCallerError) return refusalResponse("outranks", t);
+    if (err instanceof TargetGoneError) return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     throw err;
   }
 
@@ -157,7 +164,9 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
 // that helper without wanting to drop push / pending Discord / the calendar URL.
 async function revokeEverySession(id: string, callerPerms: bigint): Promise<void> {
   await revokeAllUserSessions(id, async (tx) => {
-    await assertTargetNotAdminInTx(tx, id, callerPerms);
+    // A row deleted since the read above is a 404, not an update against
+    // nothing (P2025 → 500) — the MFA reset's rule.
+    if (!(await lockTargetInTx(tx, id, callerPerms))) throw new TargetGoneError();
     await clearSessionFootholdsInTx(tx, id);
     await tx.user.update({
       where: { id },

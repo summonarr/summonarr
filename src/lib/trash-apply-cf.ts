@@ -185,6 +185,12 @@ export async function applyCustomFormatGroupsWithMembers(
   opts: ApplyOptions = {},
 ): Promise<GroupApplyResults> {
   const arrInstance = toArrInstance(variant);
+  // The instance is resolved before anything is recorded: a group whose
+  // members are all paused or missing pushes nothing through
+  // applyCustomFormats, so without this an unconfigured or unlisted instance
+  // got TrashApplication rows (guardrail 32). resolveCfg throws, and applySpecs
+  // answers the group's specs as failed with nothing written.
+  await resolveCfg(service, variant);
   const groups = await prisma.trashSpec.findMany({
     where: { id: { in: specIds }, service, kind: "CUSTOM_FORMAT_GROUP" },
   });

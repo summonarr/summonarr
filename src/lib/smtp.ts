@@ -50,12 +50,22 @@ export interface SmtpMessage {
 
 export class SmtpError extends Error {
   readonly code?: number;
-  constructor(message: string, code?: number) {
+  /**
+   * Set on a refusal this client makes itself, by policy, that no retry can
+   * change: a bad envelope address, an unencodable address, a server that
+   * lacks the TLS or AUTH support the configuration demands. Unset for a
+   * connection-level failure (closed socket, timeout), which may pass later.
+   */
+  readonly permanent: boolean;
+  constructor(message: string, code?: number, opts?: { permanent?: boolean }) {
     super(message);
     this.name = "SmtpError";
     this.code = code;
+    this.permanent = opts?.permanent === true;
   }
 }
+
+const PERMANENT = { permanent: true } as const;
 
 const READ_TIMEOUT_MS = 30_000;
 // A write's callback waits until the bytes leave the local socket buffer. A peer
@@ -104,7 +114,7 @@ function extractAddrSpec(addr: string): string {
 // let extra SMTP parameters ride along inside the command, so they are refused.
 function envelopeAddress(addr: string): string {
   const spec = extractAddrSpec(addr);
-  if (!/^[^\s<>"]+$/.test(spec)) throw new SmtpError("Invalid envelope address");
+  if (!/^[^\s<>"]+$/.test(spec)) throw new SmtpError("Invalid envelope address", undefined, PERMANENT);
   return spec;
 }
 
@@ -218,7 +228,7 @@ function encodeAddressHeader(value: string): string {
   if (ASCII_PRINTABLE.test(value)) return value;
   const m = /^([^<]*)<([^<>]*)>\s*$/.exec(value);
   if (!m || !ASCII_PRINTABLE.test(m[2])) {
-    throw new SmtpError("A non-ASCII email address needs SMTPUTF8, which this client does not support");
+    throw new SmtpError("A non-ASCII email address needs SMTPUTF8, which this client does not support", undefined, PERMANENT);
   }
   const rawName = m[1].trim();
   const addr = `<${m[2].trim()}>`;
@@ -725,7 +735,7 @@ async function negotiateTls(
   if (config.secure) return { ehlo: greeted, encrypted: true };
   const supportsStartTls = hasCapability(greeted.capabilities, "STARTTLS");
   if (config.requireTLS && !supportsStartTls) {
-    throw new SmtpError("Server does not advertise STARTTLS but requireTLS is set");
+    throw new SmtpError("Server does not advertise STARTTLS but requireTLS is set", undefined, PERMANENT);
   }
   if (!supportsStartTls) return { ehlo: greeted, encrypted: false };
   await conn.send("STARTTLS\r\n");
@@ -749,13 +759,15 @@ async function authenticate(
   if (!channel.encrypted && !config.allowPlaintextAuth) {
     throw new SmtpError(
       "Refusing to send SMTP credentials over an unencrypted connection (server did not offer STARTTLS)",
+      undefined,
+      PERMANENT,
     );
   }
   const mechs = authMechanisms(channel.ehlo.capabilities);
   if (mechs.length === 0) {
     // Some servers advertise AUTH only after STARTTLS. We've already done that.
     // If still no AUTH, fail explicitly rather than send credentials in the clear.
-    throw new SmtpError("Server does not advertise any AUTH mechanism");
+    throw new SmtpError("Server does not advertise any AUTH mechanism", undefined, PERMANENT);
   }
   if (mechs.includes("PLAIN")) {
     await conn.send(`AUTH PLAIN ${buildAuthPlainToken(auth.user, auth.pass)}\r\n`);
@@ -768,7 +780,7 @@ async function authenticate(
     await conn.send(`${Buffer.from(auth.pass, "utf8").toString("base64")}\r\n`);
     expectCode(await conn.readReply(), 235);
   } else {
-    throw new SmtpError(`No supported AUTH mechanism (server offers: ${mechs.join(", ")})`);
+    throw new SmtpError(`No supported AUTH mechanism (server offers: ${mechs.join(", ")})`, undefined, PERMANENT);
   }
 }
 

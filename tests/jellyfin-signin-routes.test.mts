@@ -272,6 +272,38 @@ test("sign-in/jellyfin: an unregistered instance is refused (503) before any fet
   assert.equal(fetchCalls.length, 0, "an unconfigured instance must be rejected before contacting any server");
 });
 
+test("sign-in/jellyfin: the per-IP bucket is charged ONCE per attempt and refuses BEFORE the configured-server Setting read", async () => {
+  settings.set("jellyfinUrl", "http://10.20.0.9:8096");
+  respond = (url) => {
+    if (url.pathname.endsWith("/Users/AuthenticateByName")) return new Response(null, { status: 401 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+  // TRUST_PROXY is unset → one fixed UA is one caller.
+  const ua = uniqueUa();
+  const attempt = (instance: string | undefined, username: string) =>
+    jellyfinSignInPost(
+      new NextRequest("http://localhost:3000/api/auth/sign-in/jellyfin", {
+        method: "POST",
+        headers: { "content-type": "application/json", "user-agent": ua },
+        body: JSON.stringify({ username, password: "wrong", ...(instance ? { instance } : {}) }),
+      }),
+    );
+
+  // Five wrong passwords against the configured server (distinct usernames, so
+  // the per-username bucket stays out of it), five against an unconfigured one:
+  // ten attempts, exactly the per-IP budget — a double charge would refuse early.
+  for (let i = 0; i < 5; i++) assert.equal((await attempt(undefined, `user-${i}`)).status, 401);
+  for (let i = 0; i < 5; i++) assert.equal((await attempt("bogus", `other-${i}`)).status, 503);
+
+  const readsBefore = settingReads;
+  const fetchesBefore = fetchCalls.length;
+  const res = await attempt("bogus", "flood");
+  assert.equal(res.status, 401);
+  assert.deepEqual(await bodyOf(res), { error: "Invalid Jellyfin credentials" });
+  assert.equal(settingReads, readsBefore, "a rate-limited attempt must not touch the Setting table");
+  assert.equal(fetchCalls.length, fetchesBefore);
+});
+
 test("sign-in/jellyfin: an INVALID instance slug is rejected (400) before any fetch", async () => {
   // Not merely cosmetic: instanceKeySegment upper-cases the FIRST character
   // only, so "Remote" derives the very same jellyfinRemoteUrl/ApiKey config as

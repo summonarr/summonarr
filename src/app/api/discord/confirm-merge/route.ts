@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
-import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
+import { DiscordAlreadyLinkedError, DiscordCodeAlreadyUsedError, DiscordIdentityDisabledError, mergeDiscordIntoWebAccount } from "@/lib/discord-merge";
 import { assignDiscordRolesForUser } from "@/lib/discord-notify";
 import { isFeatureEnabled } from "@/lib/features";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { readJsonCapped } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -21,6 +22,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
+  // Linking writes the account (a merge, a code), so maintenance refuses it
+  // like the Discord /link command; before any rate limit or step-up, so a
+  // refusal spends nothing. Unlinking stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   if (!checkRateLimit(`discord-merge:${session.user.id}`, 5, 10 * 60 * 1000)) {
     await prisma.discordMergeCode.deleteMany({ where: { userId: session.user.id } });
     return NextResponse.json(
@@ -92,6 +98,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
       // The expected refusal, told only now that the caller has proven control
       // of the Discord account (initiate-merge deliberately doesn't check).
       return NextResponse.json({ error: t("apiUser.discord.merge.alreadyLinked") }, { status: 409 });
+    }
+    if (err instanceof DiscordIdentityDisabledError) {
+      // The Discord account's own (shadow) user was deactivated by an admin:
+      // linking it would lift that. The claim rolled back; nothing changed.
+      return NextResponse.json({ error: t("notify.bot.link.deactivated") }, { status: 403 });
     }
     // Anything else (a DB outage, a transaction timeout) is the server failing,
     // not a conflict the user can resolve: the claim rolled back with it, so the

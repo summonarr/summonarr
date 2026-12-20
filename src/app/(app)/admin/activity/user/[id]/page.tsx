@@ -127,6 +127,7 @@ export default async function UserActivityPage({
     platformBreakdown: stats.platformBreakdown,
     resolutionBreakdown: stats.resolutionBreakdown,
     deviceList: stats.deviceList,
+    deviceTotal: stats.deviceTotal,
     transcodeRatio: stats.transcodeRatio,
     topMedia: resolvedTopMedia.map((m) => ({
       title: m.title,

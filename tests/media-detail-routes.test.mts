@@ -186,7 +186,11 @@ async function mintSession(
   sessionRows.add(sessionId);
   const iat = Math.floor(Date.now() / 1000);
   const token = await signSessionJwt(
-    { id: userId, role, permissions, provider: opts.provider ?? "credentials", sessionId, expiresAt: iat + 86_400 },
+    {
+      id: userId, role, permissions, provider: opts.provider ?? "credentials", sessionId, expiresAt: iat + 86_400,
+      // A Plex/Jellyfin sign-in pins mediaServer in the token itself.
+      ...(opts.mediaServer !== undefined ? { mediaServer: opts.mediaServer } : {}),
+    },
     { expiresInSeconds: 7_200, iat },
   );
   return { userId, token };
@@ -507,9 +511,10 @@ test("person: availability is keyed on (tmdbId, mediaType) — a movie id can't 
 
 test("person: a provider-narrowed viewer's badge mask does not widen the underlying query", async () => {
   jellyfinLib = [{ tmdbId: 603, mediaType: "MOVIE", serverInstance: "" }];
-  const me = await mintSession({ provider: "plex" });
+  const me = await mintSession({ provider: "plex", mediaServer: "plex" });
   const body = await (await getPerson(me.token, "6384")).json();
-  // getBadgeVisibility hides the Jellyfin badge for a Plex-signin user…
+  // getBadgeVisibility hides the Jellyfin badge for a Plex-pinned user (an
+  // account with no assigned server sees both)…
   assert.equal(body.credits.find((c: { id: number }) => c.id === 603).jellyfinAvailable, false);
 });
 
@@ -678,6 +683,23 @@ test("season: episodes owned on a visible server are reported", async () => {
   assert.deepEqual(body.owned, [1]);
   assert.equal(body.source, "plex");
   assert.equal(body.episodes.length, 2, "TMDB metadata is returned regardless of ownership");
+});
+
+test("season: a switched-off integration's stale episode rows mark nothing owned (the badges' rule)", async () => {
+  const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
+  plexLib = [{ tmdbId: 1399, mediaType: "TV", serverInstance: "" }];
+  episodeRows = [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, source: "plex" }];
+  settings.set("feature.integration.plex", "false");
+  invalidateFeatureFlagCache();
+  try {
+    const me = await mintSession();
+    const body = await (await getSeason(me.token, "1399", "1")).json();
+    assert.deepEqual(body.owned, []);
+    assert.equal(body.source, null);
+  } finally {
+    settings.delete("feature.integration.plex");
+    invalidateFeatureFlagCache();
+  }
 });
 
 test("season: a RESTRICTED server's episodes are withheld from an ungranted viewer", async () => {

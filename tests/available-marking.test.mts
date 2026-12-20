@@ -40,7 +40,17 @@ shadowPrismaModel(prisma, "mediaRequest", {
     requestUpdateManys.push(args);
     return requestTable.updateMany(args);
   },
+  // flipToAvailable's write: the rows that moved, so exactly those are announced.
+  updateManyAndReturn: async (args: { where?: Row; data: Row; select?: Record<string, boolean> }) => {
+    requestUpdateManys.push(args);
+    const hit = await requestTable.findMany({ where: args.where });
+    await requestTable.updateMany(args);
+    return hit.map((r) => ({ id: r.id, requestedBy: r.requestedBy }));
+  },
 });
+const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+const sse: Array<{ type: string; requestId?: string; status?: string; userId?: string }> = [];
+sseEmitter.on("event", (e: { type: string; requestId?: string; status?: string; userId?: string }) => { sse.push(e); });
 const userRows: Row[] = [];
 const userFindManyIds: string[][] = [];
 shadowPrismaModel(prisma, "user", {
@@ -64,6 +74,7 @@ beforeEach(() => {
   requestRows.length = 0;
   requestFindManyWheres.length = 0;
   requestUpdateManys.length = 0;
+  sse.length = 0;
   userRows.length = 0;
   userFindManyIds.length = 0;
   claimCalls = 0;
@@ -102,6 +113,22 @@ test("flipToAvailable moves only PENDING/APPROVED rows forward, and onlyNotified
   assert.deepEqual(requestRows.map((r) => r.status), ["APPROVED", "DECLINED", "AVAILABLE"], "a declined row is never resurrected; an unclaimed one keeps its claim");
   assert.equal(await flipToAvailable([]), 0, "nothing to flip issues no write");
   assert.equal(requestUpdateManys.length, 1);
+});
+
+// A background flip used to change the status with no live event, so the admin
+// queue and browse pages kept showing the row as PENDING/APPROVED.
+test("flipToAvailable announces request:updated for exactly the rows that moved", async () => {
+  requestRows.push(
+    { id: "a", status: "APPROVED", notifiedAvailable: true, requestedBy: "u-a" },
+    { id: "b", status: "DECLINED", notifiedAvailable: true, requestedBy: "u-b" },
+    { id: "c", status: "PENDING", notifiedAvailable: false, requestedBy: "u-c" },
+  );
+  const rows = ["a", "b", "c"].map((id) => ({ id, tmdbId: 1, mediaType: "MOVIE" }));
+  assert.equal(await flipToAvailable(rows, { onlyNotified: true }), 1);
+  assert.deepEqual(
+    sse.filter((e) => e.type === "request:updated"),
+    [{ type: "request:updated", requestId: "a", status: "AVAILABLE", userId: "u-a" }],
+  );
 });
 
 // ── reads ───────────────────────────────────────────────────────────────────
@@ -202,6 +229,14 @@ test("resyncTarget: only `full: true` is a full replace, and a malformed slug is
   assert.equal(resyncTarget({ instance: "Not A Slug!" }), null);
   assert.equal(resyncJobKey("plex", { full: true, instance: "remote" }), resyncJobKey("plex", { instance: "remote", full: true, async: true }));
   assert.notEqual(resyncJobKey("plex", { full: true }), resyncJobKey("jellyfin", { full: true }));
+  // A non-string instance is malformed too: coerced to "" it would run a full
+  // replace of the DEFAULT server for a body that named some other one.
+  for (const instance of [null, 0, false, {}, ["remote"]]) {
+    assert.equal(resyncTarget({ full: true, instance }), null, `instance ${JSON.stringify(instance)}`);
+  }
+  // An absent instance and "" are the same default-server Resync: one job.
+  assert.equal(resyncJobKey("plex", { full: true }), resyncJobKey("plex", { full: true, instance: "" }));
+  assert.notEqual(resyncJobKey("plex", { full: true }), resyncJobKey("plex", { full: true, instance: null }));
 });
 
 test("ownsEpisodeCache: a Resync owns the shared episode cache only as the sole registered server", () => {

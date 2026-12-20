@@ -44,6 +44,7 @@ const {
   calendarBodyState,
   calendarDays,
   calendarRowCount,
+  calendarViewKeys,
   calendarViewQuery,
   failedInView,
   finaleOf,
@@ -499,4 +500,18 @@ test("the calendar body's state keeps its precedence: no empty-calendar claim wh
   assert.equal(calendarBodyState({ ...base, inWindow: 5, viewFailed: true }), "filteredEmpty", "the filters hide rows that WERE read");
   assert.equal(calendarBodyState({ ...base, viewFailed: true }), "none", "an instance in view couldn't be read: its schedule is unknown");
   assert.equal(calendarBodyState(base), "empty");
+});
+
+test("the calendar sets only its own URL keys: another param and the #fragment stay, defaults are removed", async () => {
+  const { withQuery } = await import("../src/lib/client/url-query.ts");
+  const instances = ["radarr:", "sonarr:anime"];
+  const here = { pathname: "/admin/calendar", search: "?foo=bar&week=2026-10-12&filter=missing", hash: "#section" };
+  const atDefaults = calendarViewKeys(parseCalendarView({}, instances));
+  assert.equal(withQuery(here, atDefaults), "/admin/calendar?foo=bar#section");
+  const v = parseCalendarView({ week: "2026-10-19", type: "sonarr", unmonitored: "1" }, instances);
+  assert.equal(withQuery(here, calendarViewKeys(v)), "/admin/calendar?foo=bar&week=2026-10-19&type=sonarr&unmonitored=1#section");
+  // The page writes the URL through withQuery and the key map, never a bare `?${qs}`.
+  const page = readFileSync(new URL("../src/components/admin/arr-calendar.tsx", import.meta.url), "utf8");
+  assert.match(page, /replaceState\(null, "", withQuery\(window\.location, own\)\)/);
+  assert.doesNotMatch(page, /replaceState\(null, "", qs/);
 });

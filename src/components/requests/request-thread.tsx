@@ -10,7 +10,6 @@ import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { COMMENT_MAX_CHARS } from "@/lib/request-comments";
 import { useSummonarrSession } from "@/components/auth/summonarr-session-provider";
 import { failedLoadState, isNearBottom, prependOlder, type ThreadLoadState } from "@/lib/client/thread-view";
-import { THREAD_READ_CAP } from "@/lib/api-body-limits";
 import { fetchJson, jsonInit, timedFetch } from "@/lib/client/fetch-json";
 import { threadCursorOf } from "@/lib/thread-cursor";
 import { TRUNCATED_HEADER } from "@/lib/truncation";
@@ -47,12 +46,22 @@ export function RequestThread({
   const [open, setOpen] = useState(defaultOpen);
   const [comments, setComments] = useState<CommentData[]>([]);
   const [count, setCount] = useState(initialCount);
+  // Both pages that mount a thread re-read their rows when the live stream
+  // comes back after a drop (LiveRefresh, the admin list's onReconnect), and a
+  // closed thread learns the comments it missed from that new count. It only
+  // ever raises the count: comments are never removed, and the viewer's own
+  // sends may be counted here before the page's read sees them.
+  const [seenInitialCount, setSeenInitialCount] = useState(initialCount);
+  if (seenInitialCount !== initialCount) {
+    setSeenInitialCount(initialCount);
+    setCount((c) => Math.max(c, initialCount));
+  }
   const [loadState, setLoadState] = useState<ThreadLoadState>("idle");
   const [body, setBody] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  // Whether comments older than the shown ones may exist. Set by the first read
-  // (a full page may have more behind it) and by each "load older" answer; a live
+  // Whether comments older than the shown ones exist. Set by the first read and
+  // by each "load older" answer, both from the route's X-Truncated header; a live
   // reload never changes it, since the merge keeps every comment already loaded.
   const [olderState, setOlderState] = useState<"unknown" | "more" | "none">("unknown");
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -77,23 +86,34 @@ export function RequestThread({
     async (signal?: AbortSignal, { silent = false }: { silent?: boolean } = {}) => {
       const seq = ++loadSeqRef.current;
       if (!silent) setLoadState("loading");
-      const res = await fetchJson(withBasePath(`/api/requests/${requestId}/comments`), { signal });
-      if (!res.ok && res.kind === "aborted") return;
-      if (seq !== loadSeqRef.current) return;
-      if (!res.ok) {
+      // A plain timed fetch, not fetchJson: whether older comments remain is the
+      // route's X-Truncated header, which fetchJson does not expose.
+      let data: unknown;
+      let truncated: boolean;
+      try {
+        const res = await timedFetch(withBasePath(`/api/requests/${requestId}/comments`), { signal });
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        data = await res.json();
+        truncated = res.headers.get(TRUNCATED_HEADER) === "true";
+      } catch {
+        if (signal?.aborted) return;
+        if (seq !== loadSeqRef.current) return;
         setLoadState((s) => failedLoadState(s, silent));
         return;
       }
+      if (seq !== loadSeqRef.current) return;
       const el = listRef.current;
       stickRef.current = silent && el ? isNearBottom(el) : true;
-      const list = readComments(res.data);
+      const list = readComments(data);
       for (const c of list) pendingRef.current.delete(c.id);
       const pending = new Set(pendingRef.current);
       setComments((prev) => mergeReload(list, prev, pending));
       // The list is capped by the route (its newest 500), so it never lowers
       // a count known to be higher; comments are never removed.
       setCount((c) => Math.max(c, list.length));
-      setOlderState((s) => (s === "unknown" ? (list.length >= THREAD_READ_CAP ? "more" : "none") : s));
+      // The route's own answer, never a guess from the list's length: a thread
+      // of exactly the cap has nothing older to load.
+      setOlderState((s) => (s === "unknown" ? (truncated ? "more" : "none") : s));
       setLoadState("ready");
     },
     [requestId],
@@ -152,6 +172,14 @@ export function RequestThread({
       },
       [requestId, open, load],
     ),
+    {
+      // The stream has no replay: a comment posted while it was down never
+      // announces itself. An open thread re-reads; a closed one takes the
+      // count from the page's own re-read (initialCount, above).
+      onReconnect: () => {
+        if (open) void load(undefined, { silent: true });
+      },
+    },
   );
 
   useEffect(() => {

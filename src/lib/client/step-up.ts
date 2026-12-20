@@ -4,6 +4,7 @@
 import { withBasePath } from "@/lib/base-path";
 import { timedFetch } from "@/lib/client/fetch-json";
 import { rateLimitMessage } from "@/lib/client/rate-limit";
+import { isTotpCodeShape, normalizeTotpCode } from "@/lib/mfa/totp-code";
 import { getPasskeyAssertion, isWebAuthnCancel, isWebAuthnSupported, type RequestOptionsJSON } from "@/lib/client/webauthn";
 
 // A route behind requireStepUp answers 401 with a machine-readable `error`:
@@ -53,10 +54,10 @@ export type SecondFactorProof =
 // prompt (nothing to say).
 export type SecondFactorOutcome = { proof: SecondFactorProof } | { error: string | null };
 
-/** A typed code as its proof: six digits (spaces aside) is an authenticator code, anything else a recovery code. */
+/** A typed code as its proof: six digits (spaces and dashes aside — the server's own rule) is an authenticator code, anything else a recovery code. */
 export function codeProof(code: string): SecondFactorProof {
-  const digits = code.replace(/\s/g, "");
-  return /^\d{6}$/.test(digits) ? { method: "totp", code: digits } : { method: "recovery", code };
+  const digits = normalizeTotpCode(code);
+  return isTotpCodeShape(digits) ? { method: "totp", code: digits } : { method: "recovery", code };
 }
 
 // The challenge route's options, checked before they reach the browser's

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { withPermission } from "@/lib/api-auth";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { tooManyRequests } from "@/lib/http";
@@ -6,7 +7,7 @@ import { invalidateUserSession } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { Permission } from "@/lib/permissions";
-import { purgeUserDataInTx, NotDeactivatedError, isPurgedRow, assertTargetNotAdminInTx, TargetBecameAdminError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
+import { purgeUserDataInTx, NotDeactivatedError, isPurgedRow, assertTargetNotAdminInTx, TargetBecameAdminError, TargetGoneError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { BATCH_TX_TIMEOUT } from "@/lib/batch-write";
 
@@ -32,6 +33,10 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (
   session,
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-purge:${session.user.id}`, 5, 60 * 1000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));
@@ -90,6 +95,11 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (
     }
     if (err instanceof TargetOutranksCallerError) {
       return NextResponse.json({ error: t("apiAdmin.users.cannotManageBeyondOwn") }, { status: 403 });
+    }
+    if (err instanceof TargetGoneError) {
+      // Hard-deleted between our read and the tx (a Discord merge removes a
+      // shadow account): there is nothing left to disable or purge.
+      return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     }
     if (err instanceof NotDeactivatedError) {
       // Re-activated between our read and the tx.

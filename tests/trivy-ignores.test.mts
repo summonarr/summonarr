@@ -1,0 +1,89 @@
+// The release workflow's Trivy gates read an ignore file generated from
+// .github/security-exceptions.json (guardrail 18a), so an approved, dated,
+// owned exception covers Trivy as well as `npm run security:gate`.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { buildTrivyIgnore, trivyIgnoreLines } from "../scripts/trivy-ignores.mts";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const NOW = new Date("2026-12-19T12:00:00Z");
+
+const entry = (id: string, expires: string) => ({
+  id,
+  package: "some-package",
+  owner: "@owner",
+  expires,
+  reason: "Not reachable at runtime.",
+});
+
+function withExceptions(body: unknown, fn: (cwd: string) => void): void {
+  const cwd = mkdtempSync(join(tmpdir(), "trivy-ignores-"));
+  try {
+    mkdirSync(join(cwd, ".github"));
+    writeFileSync(join(cwd, ".github/security-exceptions.json"), JSON.stringify(body));
+    fn(cwd);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
+test("a live exception is written, an expired one is left out", () => {
+  const ids = trivyIgnoreLines(
+    [
+      entry("GHSA-2222-3333-4444", "2026-12-31"),
+      entry("https://github.com/advisories/GHSA-cfgh-jmpq-rvwx", "2026-12-19"),
+      entry("GHSA-5555-6666-7777", "2026-12-18"),
+    ],
+    NOW,
+  ).filter((line) => !line.startsWith("#"));
+  assert.deepEqual(ids, ["GHSA-2222-3333-4444", "GHSA-cfgh-jmpq-rvwx"]);
+});
+
+test("the file is built from the exceptions file, and a malformed one fails", () => {
+  withExceptions({ exceptions: [entry("ghsa-2222-3333-4444", "2027-01-31"), entry("GHSA-5555-6666-7777", "2026-01-01")] }, (cwd) => {
+    const result = buildTrivyIgnore(cwd, NOW);
+    assert.ok("text" in result);
+    assert.match(result.text, /^GHSA-2222-3333-4444$/m);
+    assert.doesNotMatch(result.text, /5555/);
+  });
+  withExceptions({ exceptions: [{ id: "GHSA-2222-3333-4444" }] }, (cwd) => {
+    assert.ok("errors" in buildTrivyIgnore(cwd, NOW));
+  });
+  withExceptions({ exceptions: [] }, (cwd) => {
+    assert.deepEqual(buildTrivyIgnore(cwd, NOW), { text: "" });
+  });
+});
+
+test("every Trivy step in the publish workflow reads the generated ignore file", () => {
+  const wf = readFileSync(join(ROOT, ".github/workflows/docker-publish.yml"), "utf8");
+  const steps = wf.split(/\n\s+- name: /).filter((s) => /uses:\s+aquasecurity\/trivy-action@/.test(s));
+  assert.equal(steps.length, 3);
+  for (const step of steps) {
+    assert.match(step, /\n\s+trivyignores: \$\{\{ runner\.temp \}\}\/trivyignore(\n|$)/);
+  }
+  const jobs = wf.split(/\n  (?=[a-z-]+:\n)/);
+  for (const job of jobs.filter((j) => /aquasecurity\/trivy-action@/.test(j))) {
+    assert.match(job, /run: node scripts\/trivy-ignores\.mts "\$RUNNER_TEMP\/trivyignore"/);
+  }
+});
+
+test("every Trivy step in the weekly scan workflow reads the generated ignore file", () => {
+  const wf = readFileSync(join(ROOT, ".github/workflows/trivy.yml"), "utf8");
+  const steps = wf.split(/\n\s+- name: /).filter((s) => /uses:\s+aquasecurity\/trivy-action@/.test(s));
+  assert.equal(steps.length, 2);
+  for (const step of steps) {
+    assert.match(step, /\n\s+trivyignores: \$\{\{ runner\.temp \}\}\/trivyignore(\n|$)/);
+  }
+  const jobs = wf.split(/\n  (?=[a-z-]+:\n)/).filter((j) => /aquasecurity\/trivy-action@/.test(j));
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    const gen = job.indexOf('run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"');
+    assert.ok(gen > 0, "the job writes the ignore file");
+    assert.ok(gen < job.indexOf("aquasecurity/trivy-action@"), "before the scan runs");
+  }
+});

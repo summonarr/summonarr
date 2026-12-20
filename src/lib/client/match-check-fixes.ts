@@ -83,3 +83,19 @@ export function matchCheckView<F extends MatchFlagIdentity>(
 export function activeMatchKind<K extends string>(picked: K | "all", byKind: Readonly<Record<K, number>>): K | "all" {
   return picked !== "all" && byKind[picked] === 0 ? "all" : picked;
 }
+
+export type MatchEmptyVerdict = "clean" | "cleanPartial" | "cleanTruncated" | "noneOfType";
+
+/**
+ * What the section says when no row is listed under the current kind filter.
+ * The green "clean" verdict is the whole check's: only when every source was
+ * read AND every flag found was stored — a report that kept only the first
+ * MAX_STORED_FLAGS still knows of `truncated` mismatches nobody has listed, so
+ * fixing every stored one is not a clean library.
+ */
+export function matchEmptyVerdict(listedFlags: number, unreadSources: number, truncated: number): MatchEmptyVerdict {
+  if (listedFlags > 0) return "noneOfType";
+  if (unreadSources > 0) return "cleanPartial";
+  if (truncated > 0) return "cleanTruncated";
+  return "clean";
+}

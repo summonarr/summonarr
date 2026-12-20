@@ -10,7 +10,7 @@
 //     posted and the token route's own answer is returned, so the caller shows
 //     the real cause instead of the request route's "invalid request token".
 import { withBasePath } from "@/lib/base-path";
-import { timedFetch } from "@/lib/client/fetch-json";
+import { ARR_WRITE_TIMEOUT_MS, timedFetch } from "@/lib/client/fetch-json";
 import { readApiError } from "@/lib/client/api-error";
 import { parseRetryAfterSeconds, rateLimitMessage } from "@/lib/client/rate-limit";
 import type { Translator } from "@/lib/i18n/translate";
@@ -31,13 +31,35 @@ export async function fetchRequestToken(
   return new Response("{}", { status: 502, headers: { "Content-Type": "application/json" } });
 }
 
+// The POST can wait on Radarr/Sonarr: an auto-approved request is pushed to
+// its instance before the route answers, several calls one after another. A
+// plain write's 30 s gave up while that was still running, so it gets the arr
+// write budget.
+export const MEDIA_REQUEST_TIMEOUT_MS = ARR_WRITE_TIMEOUT_MS;
+
 function send(payload: Record<string, unknown>, token: string, signal?: AbortSignal): Promise<Response> {
-  return timedFetch(withBasePath("/api/requests"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ...payload, _token: token }),
-    signal,
-  });
+  return timedFetch(
+    withBasePath("/api/requests"),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...payload, _token: token }),
+      signal,
+    },
+    MEDIA_REQUEST_TIMEOUT_MS,
+  );
+}
+
+/**
+ * Whether a rejected write ran out of time rather than failing to connect:
+ * timedFetch gives up with an AbortError the caller did not ask for. The
+ * server may still be working on it (or have finished), so it is "no answer
+ * yet", never "network error, try again".
+ */
+export function isWriteTimeout(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  const name = typeof err === "object" && err !== null && "name" in err ? (err as { name: unknown }).name : null;
+  return name === "AbortError" || name === "TimeoutError";
 }
 
 // The body is the caller's own ({ tmdbId, mediaType, note?, is4k?, … }) plus
@@ -108,6 +130,6 @@ export async function submitMediaRequest(
     return available ? "alreadyAvailable" : "created";
   } catch (err) {
     if (signal?.aborted) throw err;
-    return { error: t("request.networkError") };
+    return { error: t(isWriteTimeout(err, signal) ? "request.noAnswer" : "request.networkError") };
   }
 }

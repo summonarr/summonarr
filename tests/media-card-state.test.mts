@@ -20,7 +20,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   return answer();
 }) as typeof fetch;
 
-const { cardView, readCardRequestAnswer, requestStateAfterRefresh, submitCardRequest } = await import("../src/components/media/media-card-state.ts");
+const { cardView, readCardRequestAnswer, requestStateAfterRefresh, submitCardRequest, CARD_REQUEST_TIMEOUT_MS } = await import("../src/components/media/media-card-state.ts");
+const { ARR_WRITE_TIMEOUT_MS } = await import("../src/lib/client/fetch-json.ts");
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -118,4 +119,14 @@ test("a fresh server render without the viewer's request clears the card's own R
   for (const state of ["idle", "confirm", "loading", "available", "error"] as const) {
     assert.equal(requestStateAfterRefresh(state, false), state);
   }
+});
+
+test("a 2xx that arrived through a redirect is not the route's answer", async () => {
+  // An auth proxy's sign-in page after its session lapsed: nothing was requested.
+  answer = () => Object.defineProperty(new Response("<html>Sign in</html>", { status: 200 }), "redirected", { value: true });
+  assert.deepEqual(await submitCardRequest({ id: 603, mediaType: "movie" }, "tok", new AbortController().signal), { kind: "no-answer" });
+});
+
+test("the card waits at least as long as the POST may (an auto-approval waits on Radarr/Sonarr)", () => {
+  assert.ok(CARD_REQUEST_TIMEOUT_MS >= ARR_WRITE_TIMEOUT_MS, String(CARD_REQUEST_TIMEOUT_MS));
 });

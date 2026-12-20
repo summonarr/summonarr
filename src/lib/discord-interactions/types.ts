@@ -1,5 +1,6 @@
 import type { IssueTypeValue } from "@/lib/issue-create";
 import type { Translator } from "@/lib/i18n/translate";
+import type { Locale } from "@/lib/i18n/locales";
 
 // ── Interaction payload ─────────────────────────────────────────────────────
 // Only the fields this endpoint actually reads. The body is signature-verified
@@ -101,6 +102,8 @@ export interface PendingIssue {
 export interface CommandContext {
   interaction: CommandInteraction;
   t: Translator;
+  /** The language `t` writes in — titles in the reply are localized to it (guardrail 40a). */
+  locale: Locale;
   appId: string;
   token: string;
   interactionId: string;
@@ -118,6 +121,8 @@ export interface ComponentContext {
   interaction: ComponentInteraction;
   /** The clicker's language (their own ephemeral replies). */
   t: Translator;
+  /** The language `t` writes in. */
+  locale: Locale;
   /** The instance default — the shared admin-channel embed edits. */
   channelT: Translator;
   appId: string;

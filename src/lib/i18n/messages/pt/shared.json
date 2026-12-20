@@ -65,6 +65,9 @@
   "shared.upload.nonJson": "O servidor enviou uma resposta inesperada. A solicitação provavelmente foi redirecionada, por exemplo para a página de login.",
   "shared.upload.noCompletion": "O envio terminou, mas o servidor nunca confirmou a restauração.",
   "shared.upload.empty": "O arquivo de backup está vazio.",
+  "shared.upload.signedOut": "A restauração terminou e desconectou todos, inclusive você. Entre novamente para ver os dados restaurados.",
+  "shared.upload.lostTrack": "O servidor parou de responder durante a restauração. Ela ainda pode terminar: aguarde alguns minutos, recarregue a página e verifique antes de tentar de novo.",
+  "shared.upload.importFailed": "A restauração falhou no servidor. Verifique os logs do servidor para mais detalhes.",
   "shared.upload.network": "O envio falhou. Verifique sua conexão e tente novamente.",
   "shared.upload.cancelled": "Envio cancelado."
 }

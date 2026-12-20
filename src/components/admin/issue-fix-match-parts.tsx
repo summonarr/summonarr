@@ -533,7 +533,7 @@ export function SelectedMatchHeader({ selected, arrName, arrConfirmed }: { selec
   );
 }
 
-export type AddWrongState = "idle" | "adding" | "done" | "conflict" | "error";
+export type AddWrongState = "idle" | "adding" | "done" | "conflict" | "available" | "error";
 
 // After a fix: offer the previously wrong title as a request of its own.
 export function AddWrongAsRequest({ title, tmdbId, state, onAdd }: { title: string; tmdbId: number; state: AddWrongState; onAdd: () => void }) {
@@ -567,6 +567,9 @@ export function AddWrongAsRequest({ title, tmdbId, state, onAdd }: { title: stri
       )}
       {state === "conflict" && (
         <p className="text-xs text-zinc-500">{t("adminQueue.fixMatch.alreadyRequested")}</p>
+      )}
+      {state === "available" && (
+        <p className="text-xs text-zinc-500">{t("adminQueue.fixMatch.alreadyInLibrary")}</p>
       )}
       {state === "error" && (
         <p className="text-xs text-red-400">{t("adminQueue.fixMatch.addFailed")}</p>

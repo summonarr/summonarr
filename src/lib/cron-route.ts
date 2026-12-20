@@ -93,11 +93,25 @@ export async function runCronRoute(config: CronRouteConfig, actor: CronActor): P
   ));
 }
 
+/**
+ * The `error` of a run whose lock signal aborted (a lost lock connection) before
+ * it returned. Signal-aware work stopped early; other work ran on unlocked.
+ */
+export const STOPPED_RUN_ERROR = "the run lost its lock before it finished and may have stopped early";
+
 async function runLocked(config: CronRouteConfig, actor: CronActor, signal: AbortSignal): Promise<Response> {
   const startedAt = Date.now();
   const elapsedMs = () => Date.now() - startedAt;
-  const report = await config.run({ signal, actor, elapsedMs });
-  if (report instanceof Response) return report;
+  const ran = await config.run({ signal, actor, elapsedMs });
+  if (ran instanceof Response) return ran;
+  // A lost lock connection aborts the signal but lets the work return normally
+  // (only the timeout throws), and a route that stops early on abort without
+  // counting it would answer ok — recording a cut-short run as a success. So
+  // an aborted run is degraded here unless the route already reported a
+  // problem (no double count for routes that count their own stop).
+  const report: CronRunReport = signal.aborted && (ran.problems ?? 0) === 0
+    ? { ...ran, problems: 1, error: STOPPED_RUN_ERROR }
+    : ran;
   if (config.cacheWarm && actor.trigger !== "cron") {
     await logAudit({
       userId: actor.userId,

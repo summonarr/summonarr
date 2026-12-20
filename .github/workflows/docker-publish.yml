@@ -103,6 +103,13 @@ jobs:
       - name: Dependency vulnerability gate
         run: npm run security:gate
 
+      # Trivy honours the SAME exceptions as the dependency gate: every live
+      # (unexpired) entry of .github/security-exceptions.json becomes one id
+      # in an ignore file, passed to each Trivy gate below. A malformed file
+      # fails here; an expired entry is left out (the gate above fails on it).
+      - name: Write Trivy ignore file from the security exceptions
+        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
+
       # Source-tree scan: lockfile CVEs Trivy sees that npm audit may not, plus
       # Dockerfile/compose misconfiguration and committed secrets. `exit-code: 1`
       # is the difference from trivy.yml, whose push/PR runs never fail
@@ -118,6 +125,7 @@ jobs:
           format: table
           exit-code: '1'
           skip-dirs: 'node_modules,.next,src/generated'
+          trivyignores: ${{ runner.temp }}/trivyignore
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -166,6 +174,7 @@ jobs:
           ignore-unfixed: true
           format: table
           exit-code: '1'
+          trivyignores: ${{ runner.temp }}/trivyignore
 
   # ── Per-platform build, each on its own NATIVE runner ────────────────────
   # Replaces a single emulated `platforms: linux/amd64,linux/arm64` build.
@@ -226,6 +235,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # Only for the Trivy ignore file below (no `npm ci`: the generator uses
+      # node builtins only). No cache, for the same reason as security-gate.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
+        with:
+          node-version: '26'
+
+      # The same live exceptions the security-gate job's Trivy gates honour.
+      - name: Write Trivy ignore file from the security exceptions
+        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -280,6 +300,7 @@ jobs:
           format: sarif
           output: trivy-publish-${{ matrix.arch }}.sarif
           exit-code: '1'
+          trivyignores: ${{ runner.temp }}/trivyignore
 
       # Distinct categories per arch, or one upload overwrites the other and
       # the Security tab shows a single platform's findings.

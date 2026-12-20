@@ -42,6 +42,7 @@ export {
   applyFinalTick,
   recordCompletedSession,
   reanchorActiveSessionsOnBoot,
+  preBootLastSeenAt,
   STALE_FINALIZE_CONCURRENCY,
   cleanupStaleSessions,
   purgeOldHistory,

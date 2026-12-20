@@ -900,6 +900,13 @@ export interface MdblistBatchOutcome {
   failedIds: number;
 }
 
+// The walk's own outcome also names the ids it failed for, so a caller can
+// tell WHICH titles got no answer: the For You verdict pass must not stamp a
+// verdict for one of them (guardrail 40).
+export interface MdblistBatchWalkOutcome extends MdblistBatchOutcome {
+  failed: Set<number>;
+}
+
 export async function fetchMdblistBatch(
   items: { id: number; releaseDate?: string | null }[],
   mediaType: "movie" | "tv",
@@ -912,13 +919,17 @@ export async function fetchMdblistBatchOutcome(
   items: { id: number; releaseDate?: string | null }[],
   mediaType: "movie" | "tv",
   opts: MdblistBatchOptions = {},
-): Promise<MdblistBatchOutcome> {
-  const outcome: MdblistBatchOutcome = { ratings: new Map(), failedIds: 0 };
+): Promise<MdblistBatchWalkOutcome> {
+  const outcome: MdblistBatchWalkOutcome = { ratings: new Map(), failedIds: 0, failed: new Set() };
+  const fail = (list: { id: number }[]): void => {
+    outcome.failedIds += list.length;
+    for (const item of list) outcome.failed.add(item.id);
+  };
   if (items.length === 0) return outcome;
 
   const read = await readApiKey();
   if (!read.ok) {
-    outcome.failedIds = items.length;
+    fail(items);
     return outcome;
   }
   const apiKey = read.key;
@@ -932,12 +943,12 @@ export async function fetchMdblistBatchOutcome(
   const breaker = opts.breaker ?? newMdblistBatchBreaker();
   // A refused key fails every page the same way: the walk (and a caller walking
   // page by page through its breaker) stops at once.
-  const refused = (): MdblistBatchOutcome => {
+  const refused = (): MdblistBatchWalkOutcome => {
     breaker.tripped = true;
     return outcome;
   };
   if (isKeyRejected(apiKey)) {
-    outcome.failedIds = items.length;
+    fail(items);
     return refused();
   }
 
@@ -952,7 +963,7 @@ export async function fetchMdblistBatchOutcome(
     // must stop later pages.
     if (isMdblistQuotaLocked(opts)) break;
     if (breaker.tripped) {
-      outcome.failedIds += items.length - offset;
+      fail(items.slice(offset));
       break;
     }
     const page = items.slice(offset, offset + MDBLIST_BATCH_SIZE);
@@ -960,11 +971,11 @@ export async function fetchMdblistBatchOutcome(
     if (result.kind === "paused") break;
     if (result.kind === "keyRejected") {
       noteKeyRejected(apiKey);
-      outcome.failedIds += items.length - offset;
+      fail(items.slice(offset));
       return refused();
     }
     if (result.kind === "failed") {
-      outcome.failedIds += page.length;
+      fail(page);
       if (++breaker.consecutiveFailures >= MDBLIST_BATCH_MAX_CONSECUTIVE_FAILURES) {
         breaker.tripped = true;
         console.warn(`[mdblist] batch ${mediaType}: ${breaker.consecutiveFailures} consecutive page failures — stopping the walk`);
@@ -972,7 +983,7 @@ export async function fetchMdblistBatchOutcome(
       continue;
     }
     breaker.consecutiveFailures = 0;
-    if (result.empty) outcome.failedIds += page.length;
+    if (result.empty) fail(page);
     for (const [id, ratings] of result.ratings) outcome.ratings.set(id, ratings);
   }
   return outcome;
@@ -1161,23 +1172,42 @@ export async function getMdblistTopLists(limit = 10, opts: MdblistCallOptions = 
   return (await fetchMdblistTopListsWithStatus(limit, opts)).lists;
 }
 
+// Why a list read was refused ON PURPOSE rather than failed: MDBList is paused
+// (a limit answer, the transport breaker, the day's budget, or — for a
+// background caller — the reserve kept for pages, guardrail 31b), the stored
+// key is not set, or MDBList refused the key. Each is already said once where
+// it is decided (guardrail 7b), so a cron reading the list treats it as a skip,
+// not a fresh error on every run. A real failure (an error answer, a throw, a
+// failed settings read) carries no skip.
+export type MdblistListSkip = "paused" | "notConfigured" | "keyRejected";
+
+// A verdict's skip, if it is a deliberate stop.
+function verdictSkip(v: MdblistVerdict): MdblistListSkip | undefined {
+  if (v.kind === "paused") return "paused";
+  if (v.kind === "keyRejected") return "keyRejected";
+  return undefined;
+}
+
 // The top-list index and whether it is a real answer. `ok` is false when the
 // call was refused (rejected key, pause), failed, or answered with an error
-// body; no key at all is ok (MDBList simply isn't configured).
+// body; no key at all is ok (MDBList simply isn't configured). `skip` names a
+// deliberate refusal (MdblistListSkip).
+type TopListsStatus = { lists: MdblistListMeta[]; ok: boolean; skip?: MdblistListSkip };
+
 async function fetchMdblistTopListsWithStatus(
   limit: number,
   opts: MdblistCallOptions,
-): Promise<{ lists: MdblistListMeta[]; ok: boolean }> {
+): Promise<TopListsStatus> {
   const key = "mdblist:top-lists";
-  return coalesce(listCoalesceKey(`${key}:${limit}`, opts), async (): Promise<{ lists: MdblistListMeta[]; ok: boolean }> => {
+  return coalesce(listCoalesceKey(`${key}:${limit}`, opts), async (): Promise<TopListsStatus> => {
   const cached = await getCache<MdblistListMeta[]>(key);
   if (cached?.length) return { lists: cached.slice(0, limit), ok: true };
 
   const read = await readApiKey();
   const apiKey = read.ok ? read.key : null;
   if (!apiKey) return { lists: [], ok: read.ok };
-  if (isKeyRejected(apiKey)) return { lists: [], ok: false };
-  if (await checkMdblistPause(opts)) return { lists: [], ok: false };
+  if (isKeyRejected(apiKey)) return { lists: [], ok: false, skip: "keyRejected" };
+  if (await checkMdblistPause(opts)) return { lists: [], ok: false, skip: "paused" };
 
   try {
     const url = new URL(`${MDBLIST_REST_BASE}lists/top`);
@@ -1187,7 +1217,7 @@ async function fetchMdblistTopListsWithStatus(
     const res = await mdblistRequest(url.toString());
     const statusVerdict = await classifyMdblistStatus(res, "on top lists");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
-    if (statusVerdict.kind !== "ok") return { lists: [], ok: false };
+    if (statusVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(statusVerdict) };
 
     const data = await res.json() as unknown;
     // MDBList signals quota/auth failures as HTTP 200 with an { error } object
@@ -1197,7 +1227,7 @@ async function fetchMdblistTopListsWithStatus(
     const bodyVerdict = classifyMdblistBody(res, data, "on top lists");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (bodyVerdict.kind === "failed") console.warn(`[mdblist] top lists API error: ${sanitizeForLog(bodyVerdict.message)}`);
-    if (bodyVerdict.kind !== "ok") return { lists: [], ok: false };
+    if (bodyVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(bodyVerdict) };
     if (!Array.isArray(data)) return { lists: [], ok: false };
     const lists = projectListMetas(data);
     if (lists.length > 0) await setCache(key, lists, TTL.DISCOVER);
@@ -1214,22 +1244,26 @@ async function fetchMdblistTopListsWithStatus(
 // caches a partial union for 12h — the exact failure mode trakt.ts's `complete`
 // flag exists to prevent. The per-list cache row is still only written on
 // success, so a failure never poisons this list's own cache either.
+type ListItemsStatus = { items: TmdbMedia[]; ok: boolean; skip?: MdblistListSkip };
+
 async function fetchMdblistListItemsWithStatus(
   listId: number,
   opts: MdblistCallOptions = {},
-): Promise<{ items: TmdbMedia[]; ok: boolean }> {
+): Promise<ListItemsStatus> {
   // ONE cache row per list, holding every item (movies and TV together).
   // Callers filter by type in memory, so one upstream fetch serves both, and
   // coalesce merges the movie + TV requests the /top page fires at once.
   const key = `mdblist:list:${listId}`;
-  return coalesce(listCoalesceKey(key, opts), async (): Promise<{ items: TmdbMedia[]; ok: boolean }> => {
+  return coalesce(listCoalesceKey(key, opts), async (): Promise<ListItemsStatus> => {
   const cached = await getCache<TmdbMedia[]>(key);
   if (cached?.length) return { items: cached, ok: true };
 
   const read = await readApiKey();
-  const apiKey = read.ok ? read.key : null;
-  if (!apiKey || isKeyRejected(apiKey)) return { items: [], ok: false };
-  if (await checkMdblistPause(opts)) return { items: [], ok: false };
+  if (!read.ok) return { items: [], ok: false };
+  const apiKey = read.key;
+  if (!apiKey) return { items: [], ok: false, skip: "notConfigured" };
+  if (isKeyRejected(apiKey)) return { items: [], ok: false, skip: "keyRejected" };
+  if (await checkMdblistPause(opts)) return { items: [], ok: false, skip: "paused" };
 
   try {
     const url = new URL(`${MDBLIST_REST_BASE}lists/${listId}/items`);
@@ -1238,13 +1272,13 @@ async function fetchMdblistListItemsWithStatus(
     const res = await mdblistRequest(url.toString());
     const statusVerdict = await classifyMdblistStatus(res, "on list items");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
-    if (statusVerdict.kind !== "ok") return { items: [], ok: false };
+    if (statusVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(statusVerdict) };
 
     const data: unknown = await res.json();
     const bodyVerdict = classifyMdblistBody(res, data, "on list items");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (bodyVerdict.kind === "failed") console.warn(`[mdblist] list items API error: ${sanitizeForLog(bodyVerdict.message)}`);
-    if (bodyVerdict.kind !== "ok") return { items: [], ok: false };
+    if (bodyVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(bodyVerdict) };
     if (!Array.isArray(data)) return { items: [], ok: false };
     const result = projectListItems(data);
 
@@ -1279,13 +1313,23 @@ export async function getMdblistTopRated(
  * The default top-rated union with whether it is complete: false when the
  * list index or any list failed (a pause, a 429, an error body, a throw).
  * Never throws; a cache hit is complete, and an unconfigured MDBList is an
- * empty, complete answer.
+ * empty, complete answer. An incomplete answer carries `skipped` when every
+ * part that did not answer was refused on purpose (MdblistListSkip) — a pause,
+ * the background reserve, a missing or refused key — and none when anything
+ * really failed.
  */
+export interface MdblistTopRatedList {
+  items: TmdbMedia[];
+  complete: boolean;
+  skipped?: MdblistListSkip;
+}
+
 export async function getMdblistTopRatedWithStatus(
   mediaType: "movie" | "tv",
-): Promise<{ items: TmdbMedia[]; complete: boolean }> {
+  opts: MdblistCallOptions = {},
+): Promise<MdblistTopRatedList> {
   try {
-    return await loadMdblistTopRated(mediaType, 5, {});
+    return await loadMdblistTopRated(mediaType, 5, opts);
   } catch (err) {
     console.error(`[mdblist] top-rated ${mediaType} failed:`, err instanceof Error ? err.message : err);
     return { items: [], complete: false };
@@ -1296,18 +1340,18 @@ function loadMdblistTopRated(
   mediaType: "movie" | "tv",
   maxLists: number,
   opts: MdblistCallOptions,
-): Promise<{ items: TmdbMedia[]; complete: boolean }> {
+): Promise<MdblistTopRatedList> {
   const key = `mdblist:top-rated:${mediaType}`;
   // coalesce: the /top page and /api/top-rated both call this per request, so
   // simultaneous cold-cache callers must share one list fan-out (guardrail 31
   // — same shape as the trakt/tmdb list helpers) — per caller class.
-  return coalesce(listCoalesceKey(key, opts), async (): Promise<{ items: TmdbMedia[]; complete: boolean }> => {
+  return coalesce(listCoalesceKey(key, opts), async (): Promise<MdblistTopRatedList> => {
   const cached = await getCache<TmdbMedia[]>(key);
   if (cached?.length) return { items: cached, complete: true };
 
   const index = await fetchMdblistTopListsWithStatus(maxLists, opts);
   const lists = index.lists;
-  if (lists.length === 0) return { items: [], complete: index.ok };
+  if (lists.length === 0) return index.ok ? { items: [], complete: true } : { items: [], complete: false, skipped: index.skip };
 
   const settled = await Promise.all(
     lists.map((l) => fetchMdblistListItemsWithStatus(l.id, opts)),
@@ -1333,6 +1377,10 @@ function loadMdblistTopRated(
   }
 
   if (result.length > 0 && allOk) await setCache(key, result, TTL.DISCOVER);
-  return { items: result, complete: allOk };
+  if (allOk) return { items: result, complete: true };
+  // A skip only when EVERY list that did not answer was refused on purpose.
+  const missed = settled.filter((st) => !st.ok);
+  const skipped = missed.every((st) => st.skip !== undefined) ? missed[0].skip : undefined;
+  return { items: result, complete: false, skipped };
   });
 }

@@ -255,3 +255,11 @@ test("leaderboard colours and keys follow the person or title, never the rank", 
   assert.match(sections, /\{mediaTypeLabel\(t, m\.mediaType\)\}/, "the type tag is translated, not the raw enum");
   assert.match(SESSION_CARD, /import \{ accentFor \} from "@\/components\/admin\/activity-accent";/, "one hash for both");
 });
+
+test("the per-user page translates the platform and resolution catch-all buckets through bucketLabel", () => {
+  const src = readFileSync(new URL("../src/components/admin/activity-user-detail.tsx", import.meta.url), "utf8");
+  assert.match(src, /platformBreakdown[^\n]*label: bucketLabel\(p\.platform, t\)/);
+  assert.match(src, /resolutionBreakdown[^\n]*label: bucketLabel\(r\.resolution, t\)/);
+  assert.doesNotMatch(src, /label: p\.platform\b/);
+  assert.doesNotMatch(src, /label: r\.resolution\b/);
+});

@@ -60,6 +60,21 @@ export function parseWatchTitleKey(key: string): WatchTitle | null {
 // to resolve (deleted, unmatched) so a dead item can't stall the import.
 export const UNRESOLVED_HOLD_MS = 48 * 60 * 60 * 1000;
 
+// How long one identity's Jellyfin FIRST read may be deferred because of
+// earlier plays of items the library can't name yet (earlierUnresolved). The
+// bound belongs to the identity, from the first deferral, not to the item: an
+// item in a library Summonarr doesn't sync never resolves, and each rewatch of
+// one would re-arm a per-item hold, so the first import would never commit.
+export const FIRST_READ_DEFER_MAX_MS = UNRESOLVED_HOLD_MS;
+
+// Whether a held first read is deferred again: it left earlier plays it could
+// not place, and it was first deferred less than FIRST_READ_DEFER_MAX_MS ago
+// (or never). Past the bound it commits and those plays are given up.
+export function defersFirstRead(earlierUnresolved: number, deferredSince: Date | null, now: Date): boolean {
+  if (earlierUnresolved <= 0) return false;
+  return deferredSince === null || now.getTime() - deferredSince.getTime() < FIRST_READ_DEFER_MAX_MS;
+}
+
 // What a fold may count: plays strictly after `readTo` (the stored read point)
 // and, when `readUntil` is set, at or before it. `holdUnresolvedSince` asks for
 // the oldest dated unresolved play at or after that time (see heldReadPoint).
@@ -73,6 +88,11 @@ export interface FoldResult {
   unresolved: number;
   // The oldest dated unresolved play at or after holdUnresolvedSince, if any.
   heldAt: Date | null;
+  // Jellyfin only: on a FIRST read held below them, the earlier plays
+  // (PlayCount − 1) of items the library can't name yet. No later read can
+  // count them — an incremental read adds one play per item — so a first read
+  // that leaves any behind is deferred, within a bound (defersFirstRead).
+  earlierUnresolved?: number;
 }
 
 function later(a: Date | null, b: Date | null): Date | null {
@@ -198,6 +218,9 @@ export interface JellyfinPlayedRecord {
 // play to the next, incremental read, which adds exactly one for the item. The
 // item's EARLIER plays (PlayCount − 1) are counted now, undated, or the lifetime
 // tally would shrink to that single play. Each play is still counted once.
+// When such an item can't be named yet those earlier plays have nowhere to go;
+// they are reported as `earlierUnresolved` so the caller keeps the read a FIRST
+// read until the item resolves (or the hold lapses).
 export function foldJellyfinPlayed(
   items: Iterable<JellyfinPlayedRecord>,
   readTo: Date | null,
@@ -206,6 +229,7 @@ export function foldJellyfinPlayed(
 ): FoldResult {
   const deltas = new Map<string, PlayDelta>();
   const acc = { unresolved: 0, heldAt: null as Date | null };
+  let earlierUnresolved = 0;
   for (const it of items) {
     const lifetime = Math.max(1, Math.floor(it.playCount));
     const inside = inWindow(it.lastPlayedAt, readTo, bounds.readUntil ?? null);
@@ -217,12 +241,13 @@ export function foldJellyfinPlayed(
     const want: MediaType = it.kind === "movie" ? "MOVIE" : "TV";
     if (!title || title.mediaType !== want) {
       if (inside) noteUnresolved(acc, it.lastPlayedAt, bounds.holdUnresolvedSince ?? null);
+      else earlierUnresolved += earlier;
       continue;
     }
     if (inside) addDelta(deltas, title, readTo === null ? lifetime : 1, it.lastPlayedAt);
     else addDelta(deltas, title, earlier, null);
   }
-  return { deltas, ...acc };
+  return { deltas, ...acc, earlierUnresolved };
 }
 
 // The newest dated play in a read — the identity's next read point. Never moves

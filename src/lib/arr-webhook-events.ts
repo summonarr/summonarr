@@ -14,7 +14,8 @@ import { getPlexConfig } from "./plex-config";
 import { getJellyfinConfig } from "./jellyfin-config";
 import { hasPlexItemByTmdbId } from "./plex";
 import { hasJellyfinItemByTmdbId } from "./jellyfin";
-import type { MediaServerService } from "./media-instances";
+import { jellyfinSettingKey, plexSettingKey, type MediaServerService } from "./media-instances";
+import { parseLibrarySelection } from "./library-resync";
 
 const SERVICE_NAME: Record<ArrService, "Radarr" | "Sonarr"> = { radarr: "Radarr", sonarr: "Sonarr" };
 
@@ -108,6 +109,7 @@ export function clearManualInteractionMarkers(keys: readonly string[]): void {
 }
 
 type AvailabilityCheck = (() => Promise<boolean>) | null;
+type RestrictedOnly = { plex: boolean; jellyfin: boolean };
 
 /**
  * "Is the title in a Plex / Jellyfin library yet?" for the post-import poll —
@@ -118,42 +120,68 @@ type AvailabilityCheck = (() => Promise<boolean>) | null;
  * counts only for users granted it (guardrail 35), so it is never probed here;
  * the sync's own sweep, which applies the grants, notifies from it. null for a
  * type with no such server.
+ *
+ * A null check does NOT mean the type has no server: `restrictedOnly` says the
+ * type has configured servers, every one of them restricted. That type is a
+ * server the poll cannot see, never "not configured" — reading it as absent
+ * would claim (once-only, guardrail 14) every requester at once without a probe.
  */
 export async function visibleAvailabilityChecks(
   tmdbId: number,
   kind: "movie" | "tv",
-): Promise<{ checkPlex: AvailabilityCheck; checkJellyfin: AvailabilityCheck }> {
+): Promise<{ checkPlex: AvailabilityCheck; checkJellyfin: AvailabilityCheck; restrictedOnly: RestrictedOnly }> {
   const [plex, jellyfin] = await Promise.all([
     probeTargets("plex", async (slug) => {
       const { url, token } = await getPlexConfig(slug);
-      return url && token ? { url, secret: token } : null;
+      return url && token ? { url, secret: token, libraries: await librarySelection(plexSettingKey(slug, "Libraries")) } : null;
     }),
     probeTargets("jellyfin", async (slug) => {
       const { url, apiKey } = await getJellyfinConfig(slug);
-      return url && apiKey ? { url, secret: apiKey } : null;
+      return url && apiKey ? { url, secret: apiKey, libraries: await librarySelection(jellyfinSettingKey(slug, "Libraries")) } : null;
     }),
   ]);
   return {
-    checkPlex: anyHolds(plex, (t) => hasPlexItemByTmdbId(t.url, t.secret, tmdbId, kind)),
-    checkJellyfin: anyHolds(jellyfin, (t) => hasJellyfinItemByTmdbId(t.url, t.secret, tmdbId, kind)),
+    checkPlex: anyHolds(plex.targets, (t) => hasPlexItemByTmdbId(t.url, t.secret, tmdbId, kind, undefined, t.libraries)),
+    checkJellyfin: anyHolds(jellyfin.targets, (t) => hasJellyfinItemByTmdbId(t.url, t.secret, tmdbId, kind, t.libraries)),
+    restrictedOnly: {
+      plex: plex.targets.length === 0 && plex.restrictedConfigured,
+      jellyfin: jellyfin.targets.length === 0 && jellyfin.restrictedConfigured,
+    },
   };
 }
 
-type ProbeTarget = { url: string; secret: string };
+// `libraries` is the server's saved library selection (undefined = every
+// library): the probe asks only the libraries the sync stores, so a title
+// imported into one the admin left out never reads as available.
+type ProbeTarget = { url: string; secret: string; libraries: Set<string> | undefined };
+
+// One server's saved selection, read with findUnique like the rest of the
+// poll's config (guardrail 35).
+async function librarySelection(key: string): Promise<Set<string> | undefined> {
+  const row = await prisma.setting.findUnique({ where: { key }, select: { value: true } });
+  return parseLibrarySelection(row?.value);
+}
 
 // The configured, unrestricted servers of one type, in registry order (the
-// default first). Single-key config reads, like every webhook read before.
+// default first), and whether a configured RESTRICTED one exists (never
+// probed). Single-key config reads, like every webhook read before.
 async function probeTargets(
   service: MediaServerService,
   load: (slug: string) => Promise<ProbeTarget | null>,
-): Promise<ProbeTarget[]> {
-  const out: ProbeTarget[] = [];
+): Promise<{ targets: ProbeTarget[]; restrictedConfigured: boolean }> {
+  const targets: ProbeTarget[] = [];
+  let restrictedConfigured = false;
   for (const instance of await getMediaInstances(service)) {
-    if (instance.restricted) continue;
+    // A restricted server's config is read only to know one is configured;
+    // its address is never asked anything.
+    if (instance.restricted) {
+      if (!restrictedConfigured && (await load(instance.slug))) restrictedConfigured = true;
+      continue;
+    }
     const target = await load(instance.slug);
-    if (target) out.push(target);
+    if (target) targets.push(target);
   }
-  return out;
+  return { targets, restrictedConfigured };
 }
 
 // True as soon as one server holds the title. A server that fails is skipped
@@ -206,8 +234,8 @@ export async function notifyAvailableAfterImport(opts: {
     else groups.set(tmdbId, [row]);
   }
   for (const [tmdbId, rows] of groups) {
-    const { checkPlex, checkJellyfin } = await visibleAvailabilityChecks(tmdbId, opts.kind);
-    await pollAndNotifyAvailable(rows, checkPlex, checkJellyfin, opts.logScope)
+    const { checkPlex, checkJellyfin, restrictedOnly } = await visibleAvailabilityChecks(tmdbId, opts.kind);
+    await pollAndNotifyAvailable(rows, checkPlex, checkJellyfin, opts.logScope, restrictedOnly)
       .catch((err) => { console.warn(`[${opts.logScope}] notification failed after marking AVAILABLE:`, err); });
   }
 }

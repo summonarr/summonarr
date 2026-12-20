@@ -1,7 +1,7 @@
 import "server-only";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
-import { getVisibleServerInstances } from "@/lib/media-visibility";
+import { getVisibleServerInstances, type EpisodeSource } from "@/lib/media-visibility";
 import { getShow4kVisibility } from "@/lib/four-k-visibility";
 import { getFeatureFlags, type FeatureFlags, type FeatureKey } from "@/lib/features";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
@@ -12,6 +12,7 @@ import { resolveMainButtonRequested, routableMedia } from "@/lib/main-request-bu
 import { arrInstancesForTitle } from "@/lib/arr-links-data";
 import { getAdminTitleNeverWatched, type TitleNeverWatched } from "@/lib/never-watched-report";
 import { generateRequestToken } from "@/lib/request-token";
+import { permanentDeclineBlocks } from "@/lib/request-availability";
 import { DEFAULT_ARR_INSTANCE, FOURK_ARR_INSTANCE } from "@/lib/arr-instances";
 import { loadWatchLinks } from "@/lib/watch-links-data";
 import type { WatchLink } from "@/lib/watch-links";
@@ -45,10 +46,11 @@ export interface DetailPageState {
   // The main Request button's own request (resolveMainButtonRequested).
   requested: boolean;
   requested4k: boolean;
-  // The viewer's request was PERMANENTLY declined on the instance that button
-  // posts to: the request route refuses every further attempt (403), so the
-  // button shows the "not available to request" status instead of a CTA.
-  // `named` lists the named-instance slugs.
+  // A PERMANENT decline of the viewer's refuses the instance that button
+  // posts to (permanentDeclineBlocks: a 4K decline refuses 4K only, any other
+  // refuses every instance): the request route answers 403, so the button shows
+  // the "not available to request" status instead of a CTA. `named` lists the
+  // refused named-instance targets.
   permanentlyDeclined: { main: boolean; fourK: boolean; named: string[] };
   // 4K state is shown only to a viewer who can request 4K (getShow4kVisibility).
   show4k: boolean;
@@ -108,23 +110,45 @@ type VisibleInstances = ReturnType<typeof getVisibleServerInstances>;
 // library rows below — the availability badges, the ratings bar's Jellyfin score, and the
 // in-library gates on the "report issue" / "vote to delete" actions — so scoping the
 // QUERIES (not their results) is what keeps a restricted server invisible end to end.
-function libraryReads(visible: VisibleInstances, tmdbId: number, mediaType: DetailMediaType) {
+//
+// A switched-off integration (`feature.integration.plex/jellyfin`) holds
+// nothing, the badges' rule: its rows stay in the table, stale, and must not
+// mark the title (or a TV page's episodes) owned.
+function libraryReads(visible: VisibleInstances, flags: Promise<FeatureFlags>, tmdbId: number, mediaType: DetailMediaType) {
   return {
-    plexItem: visible.then((v) =>
-      prisma.plexLibraryItem.findFirst({
-        where: { tmdbId, mediaType, serverInstance: { in: v.plex } },
-        select: { tmdbId: true },
-      }),
+    plexItem: Promise.all([visible, flags]).then(([v, f]) =>
+      flagOn(f, "feature.integration.plex")
+        ? prisma.plexLibraryItem.findFirst({
+            where: { tmdbId, mediaType, serverInstance: { in: v.plex } },
+            select: { tmdbId: true },
+          })
+        : null,
     ),
     // Only the rating: a library row also carries the on-disk path, which is
     // admin data (guardrail 37f) and nothing on this page shows.
-    jellyfinItem: visible.then((v) =>
-      prisma.jellyfinLibraryItem.findFirst({
-        where: { tmdbId, mediaType, serverInstance: { in: v.jellyfin } },
-        select: { communityRating: true },
-      }),
+    jellyfinItem: Promise.all([visible, flags]).then(([v, f]) =>
+      flagOn(f, "feature.integration.jellyfin")
+        ? prisma.jellyfinLibraryItem.findFirst({
+            where: { tmdbId, mediaType, serverInstance: { in: v.jellyfin } },
+            select: { communityRating: true },
+          })
+        : null,
     ),
   };
+}
+
+/**
+ * The episode sources a TV surface may report: the viewer's provider sources
+ * (providerEpisodeSources) minus a switched-off Plex or Jellyfin integration,
+ * whose TVEpisodeCache rows outlive the switch. Shared by the TV page, the
+ * season route and /api/tv-availability, so the three mark the same episodes.
+ */
+export async function integrationEpisodeSources(
+  sources: readonly EpisodeSource[],
+  flags?: FeatureFlags,
+): Promise<EpisodeSource[]> {
+  const f = flags ?? (await getFeatureFlags());
+  return sources.filter((source) => flagOn(f, `feature.integration.${source}`));
 }
 
 // The default and 4K queue rows in one read, and the 4K copy on disk.
@@ -162,9 +186,12 @@ function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, user
   const own = titleRequests.then((all) => all.filter((r) => r.requestedBy === userId));
   const requests = own.then((mine) => mine.filter((r) => r.status !== "DECLINED"));
   const userRequestsP = requests.then((rows) => rows.filter((r) => r.arrInstance !== FOURK_ARR_INSTANCE));
-  // Permanent declines, per instance. The main button's is decided like its
-  // `requested`: the default instance or the slug this title auto-routes to,
-  // which is the instance the request route would check (priorRequestGate).
+  // The instances the viewer holds a permanent decline on. Which buttons it
+  // refuses is the request route's own scope rule (permanentDeclineBlocks, as
+  // priorRequestGate): a 4K decline refuses only the 4K button, any other
+  // refuses every button. The main button posts to the default instance or the
+  // slug this title auto-routes to — never 4K — so a non-4K decline is what
+  // refuses it.
   const declinedSlugs = own.then((mine) => mine.filter((r) => r.permanentlyDeclined).map((r) => r.arrInstance));
   return {
     requests,
@@ -173,7 +200,6 @@ function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, user
       resolveMainButtonRequested(mediaType, userRequests.map((r) => r.arrInstance), routableMedia(media)),
     ),
     declinedSlugs,
-    declinedMain: declinedSlugs.then((slugs) => resolveMainButtonRequested(mediaType, slugs, routableMedia(media))),
   };
 }
 
@@ -214,6 +240,18 @@ function adminExtraReads(permissions: bigint, flags: Promise<FeatureFlags>, medi
   };
 }
 
+// The detail page's buttons a permanent decline refuses, by the shared scope
+// rule. The main button (default or an auto-routed named slug) and every
+// "Request on X" button are non-4K targets.
+function permanentDeclineButtons(declinedSlugs: string[], namedTargets: NamedInstanceTarget[]): DetailPageState["permanentlyDeclined"] {
+  const refuses = (target: string) => declinedSlugs.some((declined) => permanentDeclineBlocks(declined, target));
+  return {
+    main: refuses(DEFAULT_ARR_INSTANCE),
+    fourK: refuses(FOURK_ARR_INSTANCE),
+    named: namedTargets.map((target) => target.slug).filter(refuses),
+  };
+}
+
 export async function loadDetailPageState(
   session: SummonarrSession,
   media: DetailMedia,
@@ -242,7 +280,7 @@ export async function loadDetailPageState(
   const titleRequests = viewerTitleRequests(tmdbId, mediaType, userId);
 
   const reads = await allNamed({
-    ...libraryReads(visible, tmdbId, mediaType),
+    ...libraryReads(visible, flags, tmdbId, mediaType),
     ...arrQueueReads(isMovie, tmdbId),
     ...viewerRequestReads(media, mediaType, userId, titleRequests),
     ...viewerMarkReads(tmdbId, mediaType, userId, titleRequests),
@@ -278,11 +316,7 @@ export async function loadDetailPageState(
     requestedAny: reads.userRequests.length > 0,
     requested: reads.requested,
     requested4k: reads.requests.some((row) => row.arrInstance === FOURK_ARR_INSTANCE),
-    permanentlyDeclined: {
-      main: reads.declinedMain,
-      fourK: reads.declinedSlugs.includes(FOURK_ARR_INSTANCE),
-      named: reads.declinedSlugs.filter((slug) => slug !== DEFAULT_ARR_INSTANCE && slug !== FOURK_ARR_INSTANCE),
-    },
+    permanentlyDeclined: permanentDeclineButtons(reads.declinedSlugs, reads.namedTargets),
     show4k: reads.show4k,
     arr4kAvailable: reads.show4k && !!reads.available4k,
     arr4kPending: reads.show4k && wantedSlugs.has(FOURK_ARR_INSTANCE),

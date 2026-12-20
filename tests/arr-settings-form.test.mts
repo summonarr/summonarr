@@ -201,3 +201,14 @@ test("the options answer is shape-checked before it fills a select", async () =>
   assert.equal(readArrOptions({ rootFolders: [] }), null);
   assert.equal(readArrOptions(null), null);
 });
+
+// The root folder and quality profile aren't clearable: a blank one comes back
+// in `ignored` with ok:true, so sending it would show "Saved" over a no-op.
+test("Save Defaults never sends a blank root folder or quality profile", () => {
+  const section = src.slice(src.indexOf("function ArrDefaultsSection("), src.indexOf("const ImportAnswer"));
+  const handler = section.slice(section.indexOf("async function handleSaveOptions("), section.indexOf("return (\n"));
+  const guard = handler.indexOf("if (!rootFolder || !qualityProfileId) return;");
+  assert.ok(guard > 0, "a blank root folder or profile returns before the save");
+  assert.ok(guard < handler.indexOf("await save("), "the guard runs before the PATCH");
+  assert.match(section, /disabled=\{status === "saving" \|\| !rootFolder \|\| !qualityProfileId\}/, "Save stays disabled on a blank");
+});

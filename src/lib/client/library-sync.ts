@@ -26,8 +26,9 @@ export interface LibrarySyncServer {
 }
 
 export type LibrarySyncOutcome =
-  /** The resync finished; `count` items scanned. */
-  | { kind: "synced"; count: number }
+  /** The resync finished; `count` items scanned. `episodeCacheCutShort`: the library was
+   *  written but its episode-cache refresh ran past the lock and stopped (the next sync retries). */
+  | { kind: "synced"; count: number; episodeCacheCutShort?: boolean }
   /** 200 { skipped }: a resync of this service was already running. */
   | { kind: "running" }
   /** Nothing answered — it may still be running on the server. */
@@ -68,10 +69,11 @@ export function librarySyncOutcome(answer: JobAnswer): LibrarySyncOutcome {
   if (isNoAnswer(answer)) return { kind: "noAnswer" };
   const error = jobAnswerError(answer);
   if (answer.status >= 200 && answer.status < 300 && error === null) {
-    const data = answer.data as { skipped?: unknown; scanned?: { movies?: unknown; tv?: unknown } } | null;
+    const data = answer.data as { skipped?: unknown; scanned?: { movies?: unknown; tv?: unknown }; episodeCacheCutShort?: unknown } | null;
     if (data?.skipped === true) return { kind: "running" };
     const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-    return { kind: "synced", count: n(data?.scanned?.movies) + n(data?.scanned?.tv) };
+    const count = n(data?.scanned?.movies) + n(data?.scanned?.tv);
+    return data?.episodeCacheCutShort === true ? { kind: "synced", count, episodeCacheCutShort: true } : { kind: "synced", count };
   }
   return { kind: "failed", error, status: answer.status };
 }

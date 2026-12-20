@@ -11,6 +11,7 @@ import {
   summarizeEpisodeSources,
   visibleEpisodeSourcesFor,
 } from "@/lib/media-visibility";
+import { integrationEpisodeSources } from "@/lib/detail-page-data";
 import { localeForRequest, translatorForRequest } from "@/lib/i18n/server-locale";
 import { isTmdbIdInRange, parseTmdbIdParam } from "@/lib/tmdb-id";
 
@@ -66,7 +67,9 @@ export const GET = withAuth(async (
     return NextResponse.json({ error: t("apiUser.tv.seasonFetchFailed") }, { status: 502 });
   }
 
-  const providerSources = providerEpisodeSources(session.user.provider);
+  // A switched-off Plex or Jellyfin integration reports nothing: its episode
+  // rows outlive the switch (integrationEpisodeSources).
+  const providerSources = await integrationEpisodeSources(providerEpisodeSources(session.user.provider));
 
   // TVEpisodeCache has no serverInstance column, so `source` alone would report
   // a RESTRICTED server's per-episode holdings to an ungranted caller — as raw

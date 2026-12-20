@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { serializeSessionCookie } from "@/lib/session-cookie";
+import { parseSessionCookie, serializeSessionCookie } from "@/lib/session-cookie";
 import { NATIVE_CLIENT_HEADER, hasNativeClientHeader } from "@/lib/mobile-auth";
+import { rememberReplacedBrowserSession } from "@/lib/session-refresh";
 import type { SignInResult } from "@/lib/auth";
 import type { Translator } from "@/lib/i18n/translate";
 
@@ -53,9 +54,40 @@ export function buildSignInResponse(
       "Set-Cookie",
       serializeSessionCookie(result.token, { maxAgeSeconds: result.expiresInSeconds }),
     );
+    // Only RECORDS the session this cookie replaces; it ends once the new
+    // cookie comes back (session-refresh.ts). Synchronous and never throws.
+    endReplacedBrowserSession(req, result);
   }
   for (const cookie of opts?.extraSetCookies ?? []) {
     res.headers.append("Set-Cookie", cookie);
   }
   return res;
+}
+
+// Signing in again in the same browser ends the session that browser held: the
+// new cookie overwrites the old one, so the old session would otherwise stay
+// listed (and valid for any copy of its token) until its deadline. Called only
+// for a COOKIE sign-in, after the new session is minted.
+//
+// It does not revoke anything here. The sign-in response may never reach the
+// browser, and revoking now would leave it holding the old cookie for a session
+// that is gone. It records the old cookie against the new session's id, and
+// verifyAndRefreshSession ends the old session on the new session's first
+// successful cookie-transport request (session-refresh.ts
+// rememberReplacedBrowserSession). The old token must verify as a cookie-bound
+// session there (guardrail 6h) — a bearer/native session is never touched,
+// whatever the request carries. Synchronous and never throws.
+export function endReplacedBrowserSession(
+  req: { headers: Headers },
+  result: Pick<SignInResult, "sessionId" | "transport">,
+): void {
+  if (result.transport !== "cookie") return;
+  if (hasNativeClientHeader(req.headers.get(NATIVE_CLIENT_HEADER))) return;
+  try {
+    const oldToken = parseSessionCookie(req.headers.get("cookie"));
+    if (!oldToken) return;
+    rememberReplacedBrowserSession(result.sessionId, oldToken);
+  } catch (err) {
+    console.warn("[auth] recording the replaced browser session failed:", err instanceof Error ? err.message : err);
+  }
 }

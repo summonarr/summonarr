@@ -158,6 +158,9 @@ shadowPrismaModel(prisma, "user", {
   findMany: async () => [],
   count: async () => users.length,
 });
+// A test can land a concurrent write the moment a TOTP step is claimed — inside
+// the factor verifier, after the route's unlocked password check.
+let onTotpClaim: (() => void) | null = null;
 shadowPrismaModel(prisma, "userTotp", {
   findUnique: async ({ where }: { where: Where }) => totps.find((t) => matches(t, where)) ?? null,
   create: async ({ data }: { data: Row }) => {
@@ -166,6 +169,11 @@ shadowPrismaModel(prisma, "userTotp", {
     return row;
   },
   updateMany: async ({ where, data }: { where: Where; data: Row }) => {
+    if ("lastUsedStep" in data && onTotpClaim) {
+      const hook = onTotpClaim;
+      onTotpClaim = null;
+      hook();
+    }
     const hit = totps.filter((t) => matches(t, where));
     for (const t of hit) Object.assign(t, data, { updatedAt: new Date(Date.now() + ++seq) });
     return { count: hit.length };
@@ -228,7 +236,8 @@ shadowPrismaModel(prisma, "authSession", {
   findMany: async ({ where }: { where: Where }) => sessions.filter((s) => matches(s, where)),
   upsert: async ({ create }: { create: Row }) => {
     sessionWrites++;
-    sessions.push({ ...create });
+    // The stable primary key a rotation never renames (Prisma's cuid default).
+    sessions.push({ id: `row-${String(create.sessionId)}`, ...create });
     return create;
   },
   update: async () => ({}),
@@ -310,15 +319,30 @@ shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async (sql: string) => {
   onRaw?.(sql);
   return 1;
 });
-// A parameterised statement (one Prisma.sql value) is recorded with its values
-// written in, so both forms read alike.
-const renderSql = (q: { strings: readonly string[]; values: readonly unknown[] }) =>
+// A parameterised statement (one Prisma.sql value, or a tagged template's
+// strings and values — guardrail 23a) is recorded with its values written in,
+// so every form reads alike.
+type RawQuery = { strings: readonly string[]; values: readonly unknown[] };
+const renderSql = (q: RawQuery) =>
   q.strings.reduce((acc, part, i) => acc + part + (i < q.values.length ? String(q.values[i]) : ""), "");
-shadowPrismaClientMethod(prisma, "$executeRaw", async (q: { strings: readonly string[]; values: readonly unknown[] }) => {
-  const sql = renderSql(q);
+const asRawQuery = (q: RawQuery | readonly string[], values: unknown[]): RawQuery =>
+  Array.isArray(q) ? { strings: q as readonly string[], values } : (q as RawQuery);
+shadowPrismaClientMethod(prisma, "$executeRaw", async (q: RawQuery | readonly string[], ...values: unknown[]) => {
+  const sql = renderSql(asRawQuery(q, values));
   rawSql.push(sql);
   onRaw?.(sql);
   return 1;
+});
+
+// The credentials mint re-reads the stored password hash under the user row's
+// lock; answer it from the in-memory users.
+shadowPrismaClientMethod(prisma, "$queryRaw", async (q: RawQuery | readonly string[], ...values: unknown[]) => {
+  const raw = asRawQuery(q, values);
+  if (raw.strings.join("?").includes('SELECT "passwordHash" FROM "User"')) {
+    const u = users.find((row) => row.id === raw.values[0]);
+    return u ? [{ passwordHash: (u.passwordHash as string | null | undefined) ?? null }] : [];
+  }
+  throw new Error(`unexpected $queryRaw: ${renderSql(raw)}`);
 });
 
 const credentialsRoute = await import("../src/app/api/auth/sign-in/credentials/route.ts");
@@ -420,7 +444,7 @@ function mfa(body: Row, headers: Record<string, string> = {}) {
 
 async function sessionFor(user: Row): Promise<string> {
   const sessionId = `sess-${++seq}`;
-  sessions.push({ sessionId, userId: user.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: user.id, expiresAt: new Date(Date.now() + 86_400_000) });
   const iat = Math.floor(Date.now() / 1000);
   const jwt = await signSessionJwt(
     {
@@ -624,10 +648,78 @@ test("TOTP replay: the same code can't sign in twice, and a wrong code mints not
   assert.equal(first.status, 200);
   const replay = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code });
   assert.equal(replay.status, 401);
-  assert.deepEqual(await replay.json(), { error: "Invalid verification code." });
+  assert.deepEqual(await replay.json(), { error: "This code was just used. Wait for the next code from your authenticator app." });
   const wrong = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
   assert.equal(wrong.status, 401);
   assert.equal(sessionWrites, 1, "only the first redemption minted");
+});
+
+test("TOTP replay is refused but is not a guess: no persistent strike, and only the step last used qualifies", async () => {
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  assert.equal((await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code })).status, 200);
+  for (let i = 0; i < 3; i++) {
+    const replay = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: code.slice(0, 3) + "-" + code.slice(3) });
+    assert.equal(replay.status, 401);
+    assert.match(((await replay.json()) as { error: string }).error, /just used/);
+  }
+  assert.equal(u.mfaFailedAttempts, 0, "a replayed code counted toward the lockout");
+  // An OLDER step inside the drift window was never accepted: it is a wrong
+  // code, counted like any other.
+  const older = currentCode(key, -1);
+  if (older !== code) {
+    const res = await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code: older });
+    assert.equal(res.status, 401);
+    assert.deepEqual(await res.json(), { error: "Invalid verification code." });
+    assert.equal(u.mfaFailedAttempts, 1);
+  }
+  assert.equal(sessionWrites, 1);
+});
+
+test("TOTP replay at sign-in keeps neither the account hit nor a strike on the challenge; a wrong code costs both", async (t) => {
+  // Freeze the clock mid-step: a step boundary crossed during the loop would turn the replayed
+  // code into an older in-window step (a strike, not a replay) and make this test flaky.
+  t.mock.timers.enable({ apis: ["Date"], now: Math.floor(Date.now() / 30_000) * 30_000 + 15_000 });
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  assert.equal((await mfa({ mfaToken: (await challengeFor(u)).mfaToken, method: "totp", code })).status, 200);
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), true, "the right code gave its hit back");
+  // More replays on ONE challenge than it has failures to spend: none counts.
+  const ch = await challengeFor(u);
+  for (let i = 0; i < MAX_TOKEN_FAILURES + 1; i++) {
+    const replay = await mfa({ mfaToken: ch.mfaToken, method: "totp", code });
+    assert.equal(replay.status, 401);
+    assert.match(((await replay.json()) as { error: string }).error, /just used/);
+  }
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), true, "a replay kept the account hit");
+  // The challenge is still alive: a wrong code is judged, not answered "expired".
+  const wrong = await mfa({ mfaToken: ch.mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
+  assert.equal(wrong.status, 401);
+  assert.deepEqual(await wrong.json(), { error: "Invalid verification code." });
+  assert.equal(peekRateLimit(`mfa-user:${u.id}`, 1, 15 * 60 * 1000), false, "a wrong code keeps its account hit");
+  // ...and it does count against the challenge: MAX_TOKEN_FAILURES wrong answers burn it.
+  for (let i = 1; i < MAX_TOKEN_FAILURES; i++) {
+    await mfa({ mfaToken: ch.mfaToken, method: "totp", code: code === "000000" ? "111111" : "000000" });
+  }
+  const burnt = await mfa({ mfaToken: ch.mfaToken, method: "totp", code });
+  assert.equal((await burnt.json()).mfaExpired, true);
+  assert.equal(sessionWrites, 1);
+});
+
+test("TOTP replay at the enrollment step-up: refused with its own message, still asks for a factor, no strike", async () => {
+  const u = await seedUser();
+  const jwt = await sessionFor(u);
+  const key = seedTotp(u.id as string);
+  const code = currentCode(key);
+  totps[0].lastUsedStep = totpStep(Date.now());
+  const res = await call(recoveryRoute.POST as never, "/api/profile/mfa/recovery-codes", { body: { password: PASSWORD, secondFactor: { method: "totp", code } }, headers: bearer(jwt) });
+  assert.equal(res.status, 400);
+  const body = (await res.json()) as { error: string; secondFactorRequired: boolean };
+  assert.equal(body.secondFactorRequired, true);
+  assert.match(body.error, /just used/);
+  assert.equal(u.mfaFailedAttempts, 0);
 });
 
 test("a challenge token is single-use: after a success it is dead even with a fresh valid code", async () => {
@@ -663,6 +755,30 @@ test("a password change between the two steps kills the challenge", async () => 
   assert.equal(res.status, 401);
   assert.equal((await res.json()).mfaExpired, true);
   assert.equal(sessionWrites, 0);
+});
+
+test("a password change that lands while the second factor is verified refuses the mint under the row lock (guardrail 6i)", async () => {
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const ch = await challengeFor(u);
+  // The route's unlocked fingerprint check has passed; the change commits
+  // while the TOTP step is being claimed.
+  const changed = await hashPassword("a-brand-new-password");
+  let fired = false;
+  onTotpClaim = () => {
+    u.passwordHash = changed;
+    fired = true;
+  };
+  try {
+    const res = await mfa({ mfaToken: ch.mfaToken, method: "totp", code: currentCode(key) });
+    assert.ok(fired, "the change landed inside the factor verifier");
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).mfaExpired, true);
+    assert.equal(sessionWrites, 0, "no AuthSession row survives the change");
+    assert.equal(setCookies(res).filter((c) => c.startsWith(`${COOKIE}=`)).length, 0);
+  } finally {
+    onTotpClaim = null;
+  }
 });
 
 test("an account disabled between the two steps is refused at the mint chokepoint (guardrail 33)", async () => {
@@ -1631,11 +1747,42 @@ test("self-deletion of an account with 2FA needs the password AND a fresh second
   assert.ok(u.deactivatedAt instanceof Date, "disabled once both factors are proven");
 });
 
+test("a second-factor refusal offers a passkey only to a session the challenge route serves: an SSO session on a password + 2FA account is not sent to a 403", async () => {
+  const u = await seedUser();
+  seedTotp(u.id as string);
+  seedPasskey(u.id);
+  seedRecoveryCodes(u.id as string, ["AAAA-BBBB-CCCC-DDDD"]);
+  const sessionId = `sess-${++seq}`;
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: u.id, expiresAt: new Date(Date.now() + 86_400_000) });
+  const iat = Math.floor(Date.now() / 1000);
+  const ssoJwt = await signSessionJwt(
+    { id: u.id as string, role: "USER", permissions: "0", provider: "oidc", sessionId, expiresAt: iat + 86_400 },
+    { expiresInSeconds: 7_200, iat },
+  );
+
+  // The challenge route refuses this session (not signed in with the password).
+  const ch = await call(stepUpChallenge.POST as never, "/api/profile/mfa/challenge", { body: {}, headers: bearer(ssoJwt) });
+  assert.equal(ch.status, 403);
+
+  // …so the refusal lists only what the session can complete.
+  const sso = await deleteOwnAccount(ssoJwt, { password: PASSWORD });
+  assert.equal(sso.status, 400);
+  const ssoBody = await sso.json();
+  assert.equal(ssoBody.secondFactorRequired, true);
+  assert.deepEqual(ssoBody.methods, ["totp", "recovery"]);
+
+  // A password session on the same account is still offered the passkey.
+  const pw = await deleteOwnAccount(await sessionFor(u), { password: PASSWORD });
+  assert.equal(pw.status, 400);
+  assert.deepEqual((await pw.json()).methods, ["totp", "webauthn", "recovery"]);
+  assert.equal(u.deactivatedAt ?? null, null);
+});
+
 test("self-deletion from the native app keeps its shipped contract: password only, no second factor asked", async () => {
   const u = await seedUser();
   seedTotp(u.id as string);
   const sessionId = `sess-${++seq}`;
-  sessions.push({ sessionId, userId: u.id, expiresAt: new Date(NEVER_EXPIRES_AT_SEC * 1000), createdAt: new Date() });
+  sessions.push({ id: `row-${sessionId}`, sessionId, userId: u.id, expiresAt: new Date(NEVER_EXPIRES_AT_SEC * 1000), createdAt: new Date() });
   const nativeJwt = await signSessionJwt(
     {
       id: u.id as string, role: "USER", permissions: "0", provider: "credentials", sessionId,
@@ -1835,6 +1982,7 @@ for (const c of SIGN_OUT_CASES) {
     assert.equal(failing.changed(), false, "the change and the sign-out roll back together");
     assert.equal(sessions.filter((s) => s.userId === a.id).length, 2);
     assert.equal(marked(devA.otherSid), false, "no mark for a revoke that never committed");
+    assert.equal(shouldForceDbCheck(a.id as string, "renamed-session"), false, "nor a user mark");
     failCommitOfRevokeTx = false;
 
     // The same change committing: the other session is gone and marked, this
@@ -1848,6 +1996,9 @@ for (const c of SIGN_OUT_CASES) {
     assert.deepEqual(sessions.filter((s) => s.userId === b.id).map((s) => s.sessionId), [devB.keepSid]);
     assert.equal(marked(devB.otherSid), true, "the revoked session is forced onto the slow path");
     assert.equal(marked(devB.keepSid), false, "the device making the change is not");
+    // A revoked row a rotation renamed mid-transaction carries an id nobody
+    // marked: the user's every session is sent to the DB check instead.
+    assert.equal(shouldForceDbCheck(b.id as string, "renamed-session"), true, "the user is force-revalidated after the commit");
     await new Promise((r) => setImmediate(r));
     const row = audit.find((x) => x.action === "MFA_CHANGE" && x.userId === b.id);
     assert.equal(JSON.parse(row!.details as string).otherSessionsRevoked, 1);
@@ -1926,6 +2077,22 @@ test("L2: a target promoted to ADMIN while the reset is in flight is refused —
   assert.equal(res.status, 403);
   assert.ok(rawSql.includes("SELECT pg_advisory_xact_lock(42)"));
   assert.equal(totps.length, 1, "the admin's factor survives");
+});
+
+test("admin reset takes the per-user 2FA lock after lock 42, so an enrollment that commits meanwhile is reset too", async () => {
+  const admin = await seedUser({ role: "ADMIN" });
+  const target = await seedUser();
+  // An enrollment holding the 2FA lock commits its factor just as the reset
+  // gets the lock: the delete must run AFTER it, or the factor survives.
+  onFirstLock(target.id as string, () => { seedTotp(target.id as string); });
+  const res = await call(adminReset.DELETE as never, `/api/admin/users/${target.id}/mfa`, {
+    method: "DELETE", headers: bearer(await sessionFor(admin)), ctx: { params: Promise.resolve({ id: target.id }) },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(totps.filter((r) => r.userId === target.id).length, 0, "the factor that landed under the lock is reset");
+  const roles = rawSql.indexOf("SELECT pg_advisory_xact_lock(42)");
+  const mfa = rawSql.indexOf(MFA_LOCK_SQL(target.id as string));
+  assert.ok(roles >= 0 && mfa > roles, "lock 42 first, then 4610 — no 2FA transaction ever asks for 42, so no deadlock");
 });
 
 test("admin reset: a failed revoke rolls the factor delete back — they share one transaction", async () => {

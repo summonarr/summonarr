@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo, useDeferredValue, type ReactNode } from "react";
+import { useState, useEffect, useRef, useMemo, useDeferredValue, useTransition, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/styled-select";
@@ -32,6 +32,10 @@ import { arrServiceName } from "@/lib/arr-service-name";
 // A grab answers once the arr has fetched the .torrent/.nzb and handed it to
 // the download client — the server waits up to 120 s for that (arr-releases.ts).
 const GRAB_TIMEOUT_MS = 150_000;
+
+// The longest a status change or delete keeps the card's buttons locked while
+// it waits for the page's refresh to show the result (see `actedFrom`).
+const ACTED_LOCK_MAX_MS = 15_000;
 
 // A failed write's line: the route's own reason, or the network line when no
 // answer came at all.
@@ -194,7 +198,6 @@ export function IssueActions({
   issueId,
   currentStatus,
   mediaType,
-  tvdbId,
   scope,
   seasonNumber,
   episodeNumber,
@@ -221,8 +224,35 @@ export function IssueActions({
   // a Resolve passed the server's check against the new status and reopened it.
   // So the lock stays until the server says otherwise — and says so on the card
   // (the "Updating…" line below) instead of leaving the buttons dead unexplained.
+  //
+  // The lock must also END when the status did NOT move: a 2xx with no
+  // readable body that never applied, or another admin's change back, leaves
+  // `currentStatus` where it was. So it ends once this card's own refresh has
+  // landed (the transition below settles), and in any case after
+  // ACTED_LOCK_MAX_MS — the page's shared refresh may run someone else's
+  // callback instead of ours, or be deferred behind another dialog's hold.
   const [actedFrom, setActedFrom] = useState<string | null>(null);
+  const [refreshing, startRefresh] = useTransition();
+  const [refreshIssued, setRefreshIssued] = useState(false);
   if (actedFrom !== null && actedFrom !== currentStatus) setActedFrom(null);
+  if (actedFrom !== null && refreshIssued && !refreshing) {
+    setActedFrom(null);
+    setRefreshIssued(false);
+  }
+  useEffect(() => {
+    if (actedFrom === null) return;
+    const timer = setTimeout(() => setActedFrom(null), ACTED_LOCK_MAX_MS);
+    return () => clearTimeout(timer);
+  }, [actedFrom]);
+  function refreshAfterAction() {
+    setRefreshIssued(false);
+    // The change is announced over SSE too; the page's one shared refresh
+    // (refresh-hold.ts) makes the two a single reload.
+    requestPageRefresh(() => {
+      setRefreshIssued(true);
+      startRefresh(() => router.refresh());
+    });
+  }
   const busy = loading !== null || actedFrom !== null;
 
   // `instances` lists only the CONFIGURED Radarr/Sonarr servers, default first.
@@ -260,9 +290,7 @@ export function IssueActions({
     // instead of re-sending, and re-announcing, this one.
     setResolution("");
     setPanel(null);
-    // The change is announced over SSE too; the page's one shared refresh
-    // (refresh-hold.ts) makes the two a single reload.
-    requestPageRefresh(() => router.refresh());
+    refreshAfterAction();
   }
 
   async function deleteIssue() {
@@ -280,14 +308,16 @@ export function IssueActions({
       return;
     }
     setActedFrom(currentStatus);
-    requestPageRefresh(() => router.refresh());
+    refreshAfterAction();
   }
 
   // A whole-series TV issue has no release list: Sonarr's series-only query is
   // the indexers' RSS feed, other shows included (release-scope.ts). The
-  // window's search, or an admin's delete, covers it.
+  // window's search, or an admin's delete, covers it. A season or episode
+  // issue with no stored tvdbId still gets the list: the releases routes
+  // resolve the tvdbId themselves (a miss answers its own 422).
   const canPickRelease = mediaType === "MOVIE"
-    || (seriesReleaseScopeSearchable(scope, seasonNumber, episodeNumber) && (!!tvdbId || scope === "EPISODE"));
+    || seriesReleaseScopeSearchable(scope, seasonNumber, episodeNumber);
   const isResolved = currentStatus === "RESOLVED";
   const isInProgress = currentStatus === "IN_PROGRESS";
   const justify = align === "start" ? "justify-start" : "justify-end";

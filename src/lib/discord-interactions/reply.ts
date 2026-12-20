@@ -5,9 +5,10 @@ import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { check, type Infer, type Schema } from "@/lib/validate";
 import { processSingleton } from "@/lib/process-singleton";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { isLocale, type Locale } from "@/lib/i18n/locales";
+import { negotiateLocale, type Locale } from "@/lib/i18n/locales";
 import { instanceDefaultLocale, localeForUser, translatorFor } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
+import { cachedLocalizedTitles } from "@/lib/tmdb-localize";
 import type { TmdbResult } from "./types";
 
 export const TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w185";
@@ -21,10 +22,18 @@ export const DISCORD_HOSTS = ["discord.com"];
 // instance default. An edit of the shared admin-channel message (the approve /
 // decline embed every admin sees) uses the instance default instead, like every
 // other shared-channel post (discord-notify.ts).
+//
+// Discord's tag is read by negotiateLocale's rule (i18n/locales.ts), so a
+// Traditional Chinese client ("zh-TW") is NOT read as "zh" (Simplified): it
+// yields null and the stored locale / instance default applies. negotiateLocale
+// answers its fallback for an unmatched tag, so asking with two different
+// fallbacks tells a match from "none" without a second copy of the rule.
 export function discordClientLocale(interaction: { locale?: unknown }): Locale | null {
-  const raw = typeof interaction.locale === "string" ? interaction.locale : "";
-  const primary = raw.trim().toLowerCase().split("-")[0];
-  return isLocale(primary) ? primary : null;
+  const raw = typeof interaction.locale === "string" ? interaction.locale.trim() : "";
+  if (!raw) return null;
+  const a = negotiateLocale(raw, "en");
+  if (a !== "en") return a;
+  return negotiateLocale(raw, "es") === "en" ? "en" : null;
 }
 
 // Synchronous variant for paths that must not wait on the DB (the timeout and
@@ -33,15 +42,42 @@ export function interactionTranslatorSync(interaction: { locale?: unknown }): Tr
   return translatorFor(discordClientLocale(interaction) ?? instanceDefaultLocale());
 }
 
-export async function interactionTranslator(interaction: { locale?: unknown }, discordUserId: string): Promise<Translator> {
+// The invoker's reply language (see above). Handlers that print titles need the
+// LOCALE too, to localize them (guardrail 40a), so it is resolved once here.
+export async function interactionLocale(interaction: { locale?: unknown }, discordUserId: string): Promise<Locale> {
   const fromDiscord = discordClientLocale(interaction);
-  if (fromDiscord) return translatorFor(fromDiscord);
+  if (fromDiscord) return fromDiscord;
   // Only when Discord sent no supported language: one read for the linked
   // account's choice. A failed read falls back to the instance default.
   const linked = await prisma.user
     .findUnique({ where: { discordId: discordUserId }, select: { locale: true } })
     .catch(() => null);
-  return translatorFor(localeForUser(linked));
+  return localeForUser(linked);
+}
+
+// Titles for a reply list, in the reply's language, from CACHED translations
+// only (guardrail 40a): a slash-command reply races Discord's deadline, so it
+// never waits on TMDB — an uncached title keeps its stored English text.
+// Bounded by the caller's list size; English costs nothing.
+export async function replyTitles<R extends { title: string; tmdbId: number; mediaType: string }>(
+  rows: readonly R[],
+  locale: Locale,
+): Promise<(row: R) => string> {
+  const localized = await cachedLocalizedTitles(rows, locale);
+  return (row) => localized.get(`${row.mediaType.toLowerCase() === "movie" ? "movie" : "tv"}:${row.tmdbId}`) ?? row.title;
+}
+
+// A TMDB search result's title in the reply's language — the result cards and
+// the confirmation embed a pick leaves behind. Same rule as replyTitles: cached
+// translations only, never a TMDB call on the reply path. The stored pending
+// search keeps TMDB's English (guardrail 40a: stored data stays English).
+export async function resultTitles(
+  results: readonly TmdbResult[],
+  locale: Locale,
+): Promise<(result: TmdbResult) => string> {
+  const ref = (r: TmdbResult) => ({ title: r.title, tmdbId: r.id, mediaType: r.mediaType });
+  const titleOf = await replyTitles(results.map(ref), locale);
+  return (r) => titleOf(ref(r));
 }
 
 // The quota window label ("week", "7 days", …) comes from quota.ts in English;
@@ -157,18 +193,22 @@ export function handledEmbed(channelT: Translator, title: string): Record<string
 
 // `buttons` picks what a result button does: "pick" files a request (/request),
 // "wladd" adds to the watchlist, "issuepick" reports an issue. The custom_id is
-// `<prefix>:<interactionId>:<discordUserId>:<index>` for every kind.
-export function buildResultsPayload(
+// `<prefix>:<interactionId>:<discordUserId>:<index>` for every kind. Titles are
+// in `locale` (the language `t` writes in) from cached translations only; the
+// overview stays TMDB's English (no cached-only overview overlay exists).
+export async function buildResultsPayload(
   t: Translator,
+  locale: Locale,
   query: string,
   results: TmdbResult[],
   interactionId: string,
   discordUserId: string,
   buttons: { prefix: string; labelKey: string } = { prefix: "pick", labelKey: "notify.bot.results.select" },
 ) {
+  const titleOf = await resultTitles(results, locale);
   const embeds = results.map((r, i) => {
     const embed: Record<string, unknown> = {
-      title: `${i + 1}. ${r.title} (${r.releaseYear})`,
+      title: `${i + 1}. ${titleOf(r)} (${r.releaseYear})`,
       color: 0x5865f2,
     };
 
@@ -184,7 +224,9 @@ export function buildResultsPayload(
     const desc = [
       [typeLine, ratingLine].filter(Boolean).join("  ·  "),
       statusParts.join("  ·  "),
-      r.overview ? truncateText(r.overview, 200) : "",
+      // TMDB text in a description, which renders markdown: a masked link
+      // `[text](url)` or a mention in an overview must show as typed.
+      r.overview ? escMd(truncateText(r.overview, 200)) : "",
     ].filter(Boolean).join("\n");
 
     if (desc) embed.description = desc;

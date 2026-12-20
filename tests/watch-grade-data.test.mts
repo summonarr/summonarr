@@ -120,7 +120,7 @@ type DbUser = {
   passwordChangedAt: Date | null;
   deactivatedAt: Date | null;
 };
-type DbMsu = { id: string; source: string; sourceUserId: string; userId: string | null; manualUserLink: boolean };
+type DbMsu = { id: string; source: string; serverInstance: string; sourceUserId: string; userId: string | null; manualUserLink: boolean };
 type DbRequest = {
   id: string;
   requestedBy: string;
@@ -139,6 +139,7 @@ type DbRequest = {
 type DbPlay = {
   mediaServerUserId: string;
   source: string;
+  serverInstance: string;
   tmdbId: number;
   mediaType: "MOVIE" | "TV";
   seasonNumber: number | null;
@@ -191,7 +192,7 @@ function user(id: string, over: Partial<DbUser> = {}): DbUser {
   return u;
 }
 function msu(id: string, over: Partial<DbMsu> & { source: string; sourceUserId: string }): DbMsu {
-  const row: DbMsu = { id, userId: null, manualUserLink: false, ...over };
+  const row: DbMsu = { id, serverInstance: "", userId: null, manualUserLink: false, ...over };
   msus.push(row);
   return row;
 }
@@ -221,6 +222,7 @@ function play(msuId: string, r: { tmdbId: number; mediaType: "MOVIE" | "TV" }, s
   const row: DbPlay = {
     mediaServerUserId: msuId,
     source: msus.find((m) => m.id === msuId)?.source ?? "plex",
+    serverInstance: msus.find((m) => m.id === msuId)?.serverInstance ?? "",
     tmdbId: r.tmdbId,
     mediaType: r.mediaType,
     seasonNumber: null,
@@ -236,8 +238,9 @@ function play(msuId: string, r: { tmdbId: number; mediaType: "MOVIE" | "TV" }, s
   return row;
 }
 // History exists on a source (someone watched something) without touching the user under test.
-function historySince(source: string, startedDaysAgo: number): void {
-  const bystander = msu(`bystander-${source}-${startedDaysAgo}`, { source, sourceUserId: `by-${source}-${startedDaysAgo}` });
+function historySince(source: string, startedDaysAgo: number, serverInstance = ""): void {
+  const tag = `${source}-${serverInstance}-${startedDaysAgo}`;
+  const bystander = msu(`bystander-${tag}`, { source, serverInstance, sourceUserId: `by-${tag}` });
   play(bystander.id, { tmdbId: 1, mediaType: "MOVIE" }, startedDaysAgo);
 }
 
@@ -382,11 +385,42 @@ shadowPrismaModel(prisma, "mediaRequest", {
 });
 
 shadowPrismaModel(prisma, "playHistory", {
-  findFirst: async (args: { where: { source: string }; orderBy: { startedAt: string } }) => {
-    ops.push({ op: "playHistory.findFirst", args });
-    assert.deepEqual(args.orderBy, { startedAt: "asc" });
-    const rows = plays.filter((p) => p.source === args.where.source).sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime());
-    return rows[0] ? { startedAt: rows[0].startedAt } : null;
+  // Two grouped reads, as SQL GROUP BY: the earliest and latest play per
+  // (source, server instance), and which identities have any play at all.
+  groupBy: async (args: {
+    by: string[];
+    where: { source?: { in: string[] }; mediaServerUserId?: { in: string[] } };
+    _min?: { startedAt: true };
+    _max?: { startedAt: true };
+  }) => {
+    if (args.by.length === 1 && args.by[0] === "mediaServerUserId") {
+      ops.push({ op: "playHistory.groupBy.identities", args });
+      assert.equal(args._min, undefined);
+      const ids = args.where.mediaServerUserId!.in;
+      return [...new Set(plays.map((p) => p.mediaServerUserId).filter((id) => ids.includes(id)))].map((id) => ({
+        mediaServerUserId: id,
+      }));
+    }
+    ops.push({ op: "playHistory.groupBy", args });
+    assert.deepEqual(args.by, ["source", "serverInstance"]);
+    assert.deepEqual(args._min, { startedAt: true });
+    assert.deepEqual(args._max, { startedAt: true });
+    const groups = new Map<
+      string,
+      { source: string; serverInstance: string; _min: { startedAt: Date | null }; _max: { startedAt: Date | null } }
+    >();
+    for (const p of plays) {
+      if (!args.where.source!.in.includes(p.source)) continue;
+      const key = `${p.source}|${p.serverInstance}`;
+      const g = groups.get(key);
+      if (!g) {
+        groups.set(key, { source: p.source, serverInstance: p.serverInstance, _min: { startedAt: p.startedAt }, _max: { startedAt: p.startedAt } });
+      } else {
+        if (p.startedAt < g._min.startedAt!) g._min.startedAt = p.startedAt;
+        if (p.startedAt > g._max.startedAt!) g._max.startedAt = p.startedAt;
+      }
+    }
+    return [...groups.values()];
   },
 });
 
@@ -658,12 +692,180 @@ test("coverage starts at the LATEST history start among the user's tracked sourc
   assert.equal(g2.verdicts.find((v) => v.requestId === old.id)!.scoring, "scored");
 });
 
+test("coverage never reaches back past a tracking gap: a source or global switch turned back on moves the start (14d's clamp)", async () => {
+  // Plays recorded for over a year, but Plex tracking was switched back on
+  // 100 days ago — a request fulfilled during the gap may have been watched
+  // while nothing was recording.
+  setSettings({ ...TRACKING_ON, playHistoryPlexTrackedSince: daysAgo(100).toISOString() });
+  historySince("plex", 400);
+  user("u", { plexUserId: "p-u" });
+  const inGap = request("u", 200);
+  const after = request("u", 50);
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "untracked");
+  assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
+
+  // The master switch's stamp applies to every source.
+  setSettings({ ...TRACKING_ON, playHistoryTrackedSince: daysAgo(100).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "untracked");
+
+  // The other source's stamp doesn't hold Plex back; an unparseable stamp is ignored.
+  setSettings({ ...TRACKING_ON, playHistoryJellyfinTrackedSince: daysAgo(100).toISOString(), playHistoryPlexTrackedSince: "garbage" });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === inGap.id)!.scoring, "scored");
+});
+
 test("a tracked source with no history at all yet doesn't block coverage from the other", async () => {
   historySince("plex", 300);
   user("u", { plexUserId: "p-u", jellyfinUserId: "j-u" }); // Jellyfin: tracked, zero plays anywhere
   request("u", 100);
   const g = (await computeWatchGrades(["u"])).grades.get("u")!;
   assert.equal(g.verdicts[0].scoring, "scored");
+});
+
+test("coverage is per SERVER: a login only on a recently registered Plex server doesn't borrow another Plex server's year-old start", async () => {
+  historySince("plex", 400, ""); // the old server, someone else's plays
+  user("u", { plexUserId: "p-u" });
+  msu("m-new", { source: "plex", serverInstance: "second", sourceUserId: "p-u" });
+  const firstOnNew = { tmdbId: 1, mediaType: "MOVIE" as const };
+  play("m-new", firstOnNew, 60); // the new server's first recorded play
+  const beforeNewServer = [request("u", 200), request("u", 100), request("u", 70)];
+  const after = request("u", 40); // past the 30-day grace
+
+  const g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of beforeNewServer) {
+    assert.equal(g.verdicts.find((v) => v.requestId === r.id)!.scoring, "untracked", `${r.id} predates the user's server`);
+  }
+  assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
+  // One grouped read for every server, never a read per identity or source.
+  assert.equal(opsOf("playHistory.groupBy").length, 1);
+});
+
+test("coverage per server: a slug re-pointed at a different server starts at its coverage stamp, never the old server's first play (14d)", async () => {
+  // The slug "remote" held another server's plays for a year; it was re-pointed
+  // 50 days ago (the instance coverage stamp), and the new server's user has
+  // played there since.
+  historySince("jellyfin", 400, "remote");
+  user("u", { jellyfinUserId: "j-u" });
+  msu("m-new", { source: "jellyfin", serverInstance: "remote", sourceUserId: "j-u", userId: "u" });
+  play("m-new", { tmdbId: 7, mediaType: "MOVIE" }, 20);
+  const beforeRepoint = [request("u", 200), request("u", 100), request("u", 70)];
+  const after = request("u", 35);
+
+  // Without a stamp the slug's year-old first play is its start.
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of beforeRepoint) assert.equal(g.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored");
+
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:remote": daysAgo(50).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of beforeRepoint) {
+    assert.equal(g.verdicts.find((v) => v.requestId === r.id)!.scoring, "untracked", `${r.id} predates the re-point`);
+  }
+  assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
+
+  // Another slug's stamp holds nothing back.
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:other": daysAgo(50).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeRepoint[0].id)!.scoring, "scored");
+});
+
+test("coverage per server: a re-pointed slug with no play since its stamp has no start, like a new one", async () => {
+  // The "remote" Jellyfin slug was re-pointed 50 days ago and nothing has been recorded on it since.
+  historySince("jellyfin", 400, "remote");
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:remote": daysAgo(50).toISOString() });
+  user("u", { jellyfinUserId: "j-u" });
+  msu("m-new", { source: "jellyfin", serverInstance: "remote", sourceUserId: "j-u", userId: "u" });
+  const old = request("u", 200);
+  const sinceStamp = request("u", 40); // after the stamp, past the 30-day grace
+  const g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  // No server of the source holds a start: never the old server's year-old
+  // first play, never a window opened at the stamp.
+  assert.equal(g.verdicts.find((v) => v.requestId === old.id)!.scoring, "untracked");
+  assert.equal(g.verdicts.find((v) => v.requestId === sinceStamp.id)!.scoring, "untracked");
+  assert.equal(g.summary.graded, 0);
+});
+
+test("coverage per server: within a source, the EARLIEST of the servers the user plays on; the tracking clamp still applies", async () => {
+  historySince("plex", 400, "");
+  historySince("plex", 50, "second");
+  user("u", { plexUserId: "p-u" });
+  msu("m-old", { source: "plex", serverInstance: "", sourceUserId: "p-u" });
+  msu("m-new", { source: "plex", serverInstance: "second", sourceUserId: "p-u" });
+  play("m-old", { tmdbId: 2, mediaType: "MOVIE" }, 300);
+  play("m-new", { tmdbId: 3, mediaType: "MOVIE" }, 20);
+  const beforeNew = request("u", 100);
+  const afterNew = request("u", 40);
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeNew.id)!.scoring, "scored", "the old server was recording");
+  assert.equal(g.verdicts.find((v) => v.requestId === afterNew.id)!.scoring, "scored");
+
+  // A login the user never plays on doesn't stretch coverage back: plays only on
+  // the new server start at the new server, though a login on the old one exists.
+  user("newPlayer", { plexUserId: "p-n" });
+  msu("m-n-old", { source: "plex", serverInstance: "", sourceUserId: "p-n" });
+  msu("m-n-new", { source: "plex", serverInstance: "second", sourceUserId: "p-n" });
+  play("m-n-new", { tmdbId: 4, mediaType: "MOVIE" }, 20);
+  const newPlayerOld = request("newPlayer", 100);
+  g = (await computeWatchGrades(["newPlayer"])).grades.get("newPlayer")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === newPlayerOld.id)!.scoring, "untracked");
+
+  // With no play of their own anywhere, the user's linked servers decide — the
+  // earliest of them.
+  user("idle", { plexUserId: "p-i" });
+  msu("m-i-new", { source: "plex", serverInstance: "second", sourceUserId: "p-i" });
+  const idleOld = request("idle", 100);
+  g = (await computeWatchGrades(["idle"])).grades.get("idle")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === idleOld.id)!.scoring, "untracked", "only on the new server");
+  msu("m-i-old", { source: "plex", serverInstance: "", sourceUserId: "p-i" });
+  g = (await computeWatchGrades(["idle"])).grades.get("idle")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === idleOld.id)!.scoring, "scored", "also on the old server");
+
+  // A Plex switch-on 10 days ago clamps every Plex server's start.
+  setSettings({ ...TRACKING_ON, playHistoryPlexTrackedSince: daysAgo(10).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeNew.id)!.scoring, "untracked");
+});
+
+test("adding a second server doesn't wipe a user's graded history when they start playing there", async () => {
+  historySince("plex", 400, "");
+  user("u", { plexUserId: "p-u" });
+  msu("m-old", { source: "plex", serverInstance: "", sourceUserId: "p-u" });
+  play("m-old", { tmdbId: 2, mediaType: "MOVIE" }, 350);
+  const history = [request("u", 300), request("u", 200), request("u", 100)];
+  play("m-old", history[0], 290);
+  const graded = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of history) assert.equal(graded.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored");
+
+  // A second Plex server is registered; the user is linked there and plays on it.
+  msu("m-new", { source: "plex", serverInstance: "second", sourceUserId: "p-u" });
+  play("m-new", { tmdbId: 3, mediaType: "MOVIE" }, 10);
+  const after = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of history) {
+    assert.equal(after.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored", `${r.id} stays graded`);
+  }
+  assert.equal(after.summary.graded, graded.summary.graded);
+  assert.equal(after.summary.letter, graded.summary.letter);
+  // The played-identity read is one grouped query, alongside the one per-server read.
+  assert.equal(opsOf("playHistory.groupBy.identities").length, 2);
+  assert.equal(opsOf("playHistory.groupBy").length, 2);
+});
+
+test("coverage per server: an account known only by a subject (no row yet) falls back to the source's earliest start", async () => {
+  historySince("plex", 400, "");
+  historySince("plex", 50, "second");
+  user("u", { plexUserId: "p-u" }); // no MediaServerUser row anywhere
+  const old = request("u", 200);
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === old.id)!.scoring, "scored");
+
+  // The fallback is a real start, not "no bound": a source whose history begins
+  // after the request still holds it back.
+  historySince("jellyfin", 100, "");
+  user("jf", { jellyfinUserId: "j-u" });
+  const beforeJellyfin = request("jf", 200);
+  g = (await computeWatchGrades(["jf"])).grades.get("jf")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeJellyfin.id)!.scoring, "untracked");
 });
 
 test("TV: library episodes are deduplicated across sources with specials excluded", async () => {

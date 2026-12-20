@@ -6,7 +6,7 @@ import { checkRateLimit, reserveRateLimit, refundHit, ipBucketKey } from "@/lib/
 import { defaultPermissionsForRole } from "@/lib/permissions";
 import { sanitizeOptional } from "@/lib/sanitize";
 import { type MediaInstanceKey, DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey, mediaInstanceLabel } from "@/lib/media-instances";
-import { jellyfinFirstSeenInstance } from "@/lib/jellyfin-identity";
+import { jellyfinFirstSeenInstance, jellyfinIdentityFromRetiredServer } from "@/lib/jellyfin-identity";
 import {
   isAuthorizedDbUser,
   isPreSetupBootstrapBlocked,
@@ -76,6 +76,19 @@ async function boundJellyfinInstance(
   return reread?.jellyfinInstance ?? null;
 }
 
+// Guardrail 34e across a reused slug: the id's evidence or binding on
+// `instance` was made on a server that slug no longer points at
+// (jellyfinIdentityFromRetiredServer). Logged; the caller refuses.
+async function refusedAsRetiredServer(
+  jellyfinId: string,
+  instance: MediaInstanceKey,
+  bound: { createdAt?: Date | null; jellyfinInstance: string | null } | null,
+): Promise<boolean> {
+  if (!(await jellyfinIdentityFromRetiredServer(jellyfinId, instance, bound))) return false;
+  console.warn(`[auth] Refused jellyfin sign-in through ${mediaInstanceLabel("jellyfin", instance)}: this Jellyfin id was seen on the server that slug pointed at before it was removed or re-addressed, and the slug's current server is not that one (or its server Id is not known yet — a library sync records it).`);
+  return true;
+}
+
 async function provisionJellyfinUser(
   jellyfinId: string,
   rawName: string,
@@ -96,6 +109,10 @@ async function provisionJellyfinUser(
   //    and could mint a user carrying another server's id.
   const bySub = await prisma.user.findUnique({ where: { jellyfinUserId: jellyfinId } });
   if (bySub) {
+    // The slug may now name a DIFFERENT server than the one this binding (or
+    // the id's first-seen evidence) was made on — checked before a pre-34e row
+    // adopts the slug, so a refused sign-in binds nothing.
+    if (await refusedAsRetiredServer(jellyfinId, instance, bySub)) return new ProviderRefusal("instance_mismatch");
     if ((await boundJellyfinInstance(bySub, jellyfinId, instance)) !== instance) {
       console.warn(`[auth] Refused jellyfin sign-in through ${mediaInstanceLabel("jellyfin", instance)}: this Jellyfin id is bound to a different configured server.`);
       return new ProviderRefusal("instance_mismatch");
@@ -134,6 +151,7 @@ async function provisionJellyfinUser(
     console.warn(`[auth] Refused jellyfin sign-in through ${mediaInstanceLabel("jellyfin", instance)}: this Jellyfin id was first seen on a different server (registered now or since removed).`);
     return new ProviderRefusal("instance_mismatch");
   }
+  if (await refusedAsRetiredServer(jellyfinId, instance, null)) return new ProviderRefusal("instance_mismatch");
   return prisma.user.create({
     data: {
       email: syntheticEmail,
@@ -258,6 +276,29 @@ async function completeJellyfinSignIn(
 export type JellyfinSignInInput = { username?: string; password?: string; rememberMe?: string };
 export type JellyfinQuickConnectSignInInput = { secret?: string; rememberMe?: string };
 
+// Requests the sign-in route already charged to the per-IP bucket, so
+// authorizeWithJellyfin charges each attempt exactly once. Keyed on the Request
+// object itself: nothing a caller sends can mark another request admitted.
+const ipAdmittedRequests = new WeakSet<Request>();
+
+function chargeJellyfinIp(ctx: SignInRequestContext): boolean {
+  // Deliberately NOT scoped by instance — an attacker's per-IP attempt budget
+  // must not multiply with the number of configured Jellyfin servers.
+  if (checkRateLimit(`jellyfin-ip:${ipBucketKey(ctx.ip)}`, JELLYFIN_RATE_LIMIT, JELLYFIN_RATE_WINDOW_MS)) return true;
+  auditLoginFailure(ctx, JELLYFIN_PASSWORD_PATH.provider, "rate_limited");
+  return false;
+}
+
+// The password sign-in route's FIRST gate, before any DB read (its
+// configured-server check reads a Setting): an anonymous flood is refused from
+// memory, as /api/auth/register and QuickConnect refuse theirs. An admitted
+// request is not charged again by authorizeWithJellyfin.
+export function admitJellyfinSignInAttempt(req: Request): boolean {
+  if (!chargeJellyfinIp(signInRequestContext(req))) return false;
+  ipAdmittedRequests.add(req);
+  return true;
+}
+
 export async function authorizeWithJellyfin(
   credentials: JellyfinSignInInput,
   req: Request,
@@ -269,12 +310,7 @@ export async function authorizeWithJellyfin(
   const ctx = signInRequestContext(req);
   const path = JELLYFIN_PASSWORD_PATH;
 
-  // Deliberately NOT scoped by instance — an attacker's per-IP attempt budget
-  // must not multiply with the number of configured Jellyfin servers.
-  if (!checkRateLimit(`jellyfin-ip:${ipBucketKey(ctx.ip)}`, JELLYFIN_RATE_LIMIT, JELLYFIN_RATE_WINDOW_MS)) {
-    auditLoginFailure(ctx, path.provider, "rate_limited");
-    return null;
-  }
+  if (!ipAdmittedRequests.has(req) && !chargeJellyfinIp(ctx)) return null;
 
   // SECOND bucket, keyed on the credential rather than the caller — the bucket
   // above is NOT sufficient on its own. When TRUST_PROXY is not "true" (the

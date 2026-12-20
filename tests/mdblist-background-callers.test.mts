@@ -49,7 +49,7 @@ const CALLERS: Array<{ file: string; fns: string[] }> = [
   // The list cache warm: its top-rated list reads used to count as page traffic.
   {
     file: "src/app/api/cron/warm-list-cache/route.ts",
-    fns: ["getMdblistTopRated", "getMdblistTopLists", "getMdblistListItems", "isMdblistQuotaLocked", "mdblistPause", "checkMdblistPause"],
+    fns: ["getMdblistTopRated", "getMdblistTopRatedWithStatus", "getMdblistTopLists", "getMdblistListItems", "isMdblistQuotaLocked", "mdblistPause", "checkMdblistPause"],
   },
 ];
 

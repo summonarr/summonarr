@@ -427,10 +427,11 @@ async function handleRelayFailure(res: Response, relayUrl: string, subscription:
       `[push] APNs relay rejected auth (401${detail ? `: ${detail}` : ""}) — set/verify the apnsRelayKey setting`,
     );
   } else if (res.status === 429) {
-    // Deliberately dropped, not retried. The relay's budget is per device
-    // (scoped to this server's apnsRelayKey when one is set), so a batch hitting it would schedule one detached
-    // retry per job into the same exhausted budget, and nothing would track
-    // or bound those timers. A lost alert is recovered by opening the app.
+    // Not retried here: the relay's budget is per device (scoped to this
+    // server's apnsRelayKey when one is set), so an in-process retry per job
+    // would only hit the same exhausted budget. The send reads as "failed"
+    // (worth repeating), so a notification queued on the outbox stays owed and
+    // the drain repeats it once the row's lock lapses (guardrail 14f).
     const retryAfter = res.headers.get("retry-after");
     console.error(
       `[push] APNs relay rate-limited (429${detail ? `: ${detail}` : ""})${retryAfter ? ` — retry after ${retryAfter}s` : ""}`,
@@ -464,6 +465,19 @@ export type PushOutcome = "sent" | "rejected" | "failed";
 
 const transientStatus = (status: number): boolean => status === 429 || status >= 500;
 
+// A safeFetch error that may pass on a later try — the network, the request's
+// own deadline, or an address refusal. The endpoint was checked against the same
+// policy when it was subscribed, so a refusal now is almost always a failed
+// address lookup (safeFetch reports an empty lookup as "ssrf-blocked"), which
+// clears on its own; a genuinely refused endpoint costs only the outbox's
+// bounded attempts. Read by shape, not instanceof (guardrail 23b's reasoning: a
+// chunk copy of the class fails instanceof).
+function isTransportFailure(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { name?: unknown; reason?: unknown };
+  return e.name === "SafeFetchError" && (e.reason === "network" || e.reason === "timeout" || e.reason === "ssrf-blocked");
+}
+
 async function sendApns(subscription: PushRow, payload: PushPayload): Promise<boolean> {
   return (await sendApnsOutcome(subscription, payload)) === "sent";
 }
@@ -471,8 +485,17 @@ async function sendApns(subscription: PushRow, payload: PushPayload): Promise<bo
 async function sendApnsOutcome(subscription: PushRow, payload: PushPayload): Promise<PushOutcome> {
   if (!subscription.deviceToken) return "rejected";
   const apnsPayload = buildApnsPayload(subscription, payload);
+  // A token that won't decrypt (a rotated TOKEN_ENCRYPTION_KEY, a corrupt row)
+  // fails the same way on every attempt: the server's own state, not an answer
+  // worth repeating.
+  let token: string;
   try {
-    const token = decryptToken(subscription.deviceToken, "PushSubscription.deviceToken");
+    token = decryptToken(subscription.deviceToken, "PushSubscription.deviceToken");
+  } catch (err) {
+    console.error("[push] APNs device token could not be decrypted:", err instanceof Error ? err.name : typeof err);
+    return "rejected";
+  }
+  try {
     const relay = await getApnsRelayConfig();
     const res = await safeFetchAdminConfigured(relay.url, {
       method: "POST",
@@ -639,14 +662,22 @@ async function sendPushOutcome(
 
   // web (VAPID) — needs both the configured keys and the subscription's crypto material
   if (!keys || !subscription.p256dh || !subscription.auth) return "rejected";
+  // Key material that won't decrypt fails identically on every attempt: not
+  // worth repeating (the network failures below are).
+  let p256dh: string;
+  let auth: string;
+  try {
+    p256dh = decryptToken(subscription.p256dh, "PushSubscription.p256dh");
+    auth = decryptToken(subscription.auth, "PushSubscription.auth");
+  } catch (err) {
+    console.error("[push] Web push key material could not be decrypted:", err instanceof Error ? err.name : typeof err);
+    return "rejected";
+  }
   try {
     await sendPushNotification(
       {
         endpoint: subscription.endpoint,
-        keys: {
-          p256dh: decryptToken(subscription.p256dh, "PushSubscription.p256dh"),
-          auth: decryptToken(subscription.auth, "PushSubscription.auth"),
-        },
+        keys: { p256dh, auth },
       },
       JSON.stringify({ title: payload.title, body: payload.body, url: payload.url }),
       { contact: keys.contact, vapidPublicKey: keys.publicKey, vapidPrivateKey: keys.privateKey },
@@ -668,8 +699,13 @@ async function sendPushOutcome(
       const kind = err instanceof Error ? err.name : typeof err;
       console.error("[push] Send failed: status %s, %s", status ?? "none", kind);
     }
-    // No status is no answer at all (the network, a timeout): worth repeating.
-    return status === undefined || transientStatus(status) ? "failed" : "rejected";
+    // With a status, the push service answered: 429 and 5xx are worth
+    // repeating. Without one, only a transport failure (no answer, a timeout,
+    // an address lookup that came back empty) is; anything else failed HERE and
+    // fails the same way every time — a payload over the record limit, a
+    // redirect — so repeating it would only spend the outbox's attempts.
+    if (status !== undefined) return transientStatus(status) ? "failed" : "rejected";
+    return isTransportFailure(err) ? "failed" : "rejected";
   }
 }
 
@@ -892,13 +928,19 @@ export async function notifyAdminsIssueMessagePush(data: {
 // - "delivered": at least one device got it.
 // - "skipped-disabled": push notifications are switched off. Retrying won't help.
 // - "skipped-no-subs" / "skipped-no-keys": nothing could be sent (no devices,
+//   the admin is disabled or no longer holds MANAGE_ISSUES,
 //   or only web devices and no VAPID keys). Retrying won't help.
-// - "failed": a send was attempted and failed; the webhook retries later.
+// - "rejected": no device got it and every send was refused for good (a relay
+//   4xx, a revoked subscription, missing or undecryptable key material — see
+//   PushOutcome). Retrying won't help.
+// - "failed": no device got it and at least one send failed in a way worth
+//   repeating (no answer, 429, 5xx); the outbox drain retries later.
 export type AdminGrabPushOutcome =
   | "delivered"
   | "skipped-disabled"
   | "skipped-no-subs"
   | "skipped-no-keys"
+  | "rejected"
   | "failed";
 
 // " S01E02", " Season 1" or "" — the grabbed scope after the title.
@@ -926,14 +968,12 @@ export async function notifyAdminGrabCompletedPush(data: {
     const ctx = await pushContext();
     if (!ctx) return "skipped-disabled";
 
-    // deactivatedAt gate like getAdminSubscriptions/getIssueAdminSubscriptions
-    // (guardrail 33): the triggering issue-admin may have been removed between
-    // pressing Replace and the arr Download webhook firing — a disabled
-    // account's surviving subscriptions must not be pinged.
-    const subs = await prisma.pushSubscription.findMany({
-      where: { userId: data.userId, user: { deactivatedAt: null } },
-      include: WITH_LOCALE,
-    });
+    // The same recipient rule as getIssueAdminSubscriptions, read fresh: the
+    // admin who pressed Replace may have been disabled (guardrail 33) or lost
+    // MANAGE_ISSUES before the arr Download webhook fired, and an issue-admin
+    // notice must not reach them. Nothing a retry would change, so it answers
+    // "skipped-no-subs" and the queued row is settled, never retried.
+    const subs = await permissionHolderSubscriptions(Permission.MANAGE_ISSUES, { id: data.userId });
     if (!subs.length) return "skipped-no-subs";
     // Web devices need VAPID keys; iOS devices do not. With no keys and no iOS
     // device nothing can be sent, and reporting "failed" would make the webhook
@@ -947,13 +987,17 @@ export async function notifyAdminGrabCompletedPush(data: {
         title: resolve(data, locale),
         scope: grabScopeLabel(t, data.scope, data.seasonNumber, data.episodeNumber),
       }),
-      url: `/issues?selected=${data.issueId}`,
+      // The admin issue view, like the other admin issue pushes: the push
+      // goes to the MANAGE_ISSUES holder who pressed Replace, and the iOS app
+      // routes both /issues and /admin/issues to its Issues tab.
+      url: `/admin/issues?selected=${data.issueId}`,
       category: "grab_complete",
     }));
 
-    const results = await deliverToSubscriptions(ctx.keys, subs, payloadFor);
-    const anyDelivered = results.some((r) => r.status === "fulfilled" && r.value === true);
-    return anyDelivered ? "delivered" : "failed";
+    const results = await settleLimit(subs, PUSH_FANOUT_CONCURRENCY, (s) => sendPushOutcome(ctx.keys, s, payloadFor(s.user)));
+    const outcomes: PushOutcome[] = results.map((r) => (r.status === "fulfilled" ? r.value : "failed"));
+    if (outcomes.includes("sent")) return "delivered";
+    return outcomes.includes("failed") ? "failed" : "rejected";
   } catch (err) {
     console.error("[push] Failed to notify admin (grab completed):", err);
     return "failed";

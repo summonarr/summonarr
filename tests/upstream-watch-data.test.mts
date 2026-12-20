@@ -481,7 +481,9 @@ test("a named server still registered is refreshed exactly as before, status inc
 
 test("the instance removal writes the registry row FIRST in its transaction — the lock the refresh orders on (R2-nw#4)", () => {
   const src = readFileSync(new URL("../src/app/api/admin/media-instances/route.ts", import.meta.url), "utf8");
-  const body = src.slice(src.indexOf("await prisma.$transaction(async (tx) => {"));
+  const start = src.indexOf("prisma.$transaction(async (tx) => {");
+  assert.ok(start >= 0, "the save runs in one interactive transaction");
+  const body = src.slice(start);
   const firstWrite = body.match(/await tx\.[a-zA-Z]+\.[a-zA-Z]+\(\{\s*where: \{ key: ([a-zA-Z.]+) \}/);
   assert.ok(firstWrite, "the transaction's first statement is a keyed Setting write");
   assert.equal(firstWrite[1], "registryWrite.key");

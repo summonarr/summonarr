@@ -226,7 +226,7 @@ function arrBodyMessage(body: string): string | null {
 // ── TrashApplication bookkeeping ─────────────────────────────────────────────
 
 export type ApplyOutcome =
-  | { ok: true; remoteId?: number; recreated?: boolean }
+  | { ok: true; remoteId?: number; recreated?: boolean; warnings?: string[] }
   | { ok: false; error: string };
 
 export function toApplyResult(spec: SpecIdentity, outcome: ApplyOutcome): ApplyResult {
@@ -238,6 +238,7 @@ export function toApplyResult(spec: SpecIdentity, outcome: ApplyOutcome): ApplyR
     ok: outcome.ok,
     ...(outcome.ok && outcome.remoteId != null ? { remoteId: outcome.remoteId } : {}),
     ...(outcome.ok && outcome.recreated ? { recreated: true } : {}),
+    ...(outcome.ok && outcome.warnings && outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
     ...(!outcome.ok ? { error: outcome.error } : {}),
   };
 }

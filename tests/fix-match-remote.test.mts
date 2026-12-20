@@ -136,9 +136,32 @@ test("firstPlexMetadata and classifyPlexCopy tolerate a malformed answer", () =>
   assert.equal(firstPlexMetadata({ MediaContainer: { Metadata: "x" } }), null);
   assert.equal(firstPlexMetadata({ MediaContainer: "x" }), null);
   assert.deepEqual(firstPlexMetadata({ MediaContainer: { Metadata: [{ title: "T" }] } }), { title: "T" });
-  assert.equal(classifyPlexCopy({ Guid: { id: "tmdb://111" } }, 111, 222), "other", "a Guid that is not a list names nothing");
+  assert.equal(classifyPlexCopy({ Guid: { id: "tmdb://111" } }, 111, 222), "unclaimed", "a Guid that is not a list names nothing");
   assert.equal(classifyPlexCopy({ Guid: [{ id: "tmdb://111" }] }, 111, 222), "old");
   assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://222?lang=en" }, 111, 222), "correct");
+});
+
+test("classifyPlexCopy: a copy naming the old id AND another title's id is 'conflated', never 'old' (guardrails 37b/37c)", () => {
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://999" }] }, 111, 222), "conflated");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://999" }, { id: "tmdb://111" }] }, 111, 222), "conflated",
+    "order in the Guid list does not matter");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://999?lang=en", Guid: [{ id: "tmdb://111" }] }, 111, 222), "conflated",
+    "a legacy agent guid naming another title counts too");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://222" }, { id: "tmdb://999" }] }, 111, 222), "conflated");
+  // Only the old id (and maybe the destination, and non-TMDB ids): still remapped.
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "imdb://tt0111161" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://111" }, { id: "tmdb://222" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://111?lang=en", Guid: [{ id: "tmdb://111" }] }, 111, 222), "old");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://1110" }] }, 111, 222), "other", "a longer id is not the old one");
+});
+
+test("classifyPlexCopy: only a copy naming ANOTHER TMDB id is 'other'; a legacy-agent copy with no TMDB id is 'unclaimed'", () => {
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "tmdb://999" }] }, 111, 222), "other");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.themoviedb://999?lang=en" }, 111, 222), "other");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.imdb://tt0111161?lang=en" }, 111, 222), "unclaimed",
+    "a legacy IMDb-agent item says nothing about which TMDB title it is");
+  assert.equal(classifyPlexCopy({ guid: "com.plexapp.agents.thetvdb://81189?lang=en" }, 111, 222), "unclaimed");
+  assert.equal(classifyPlexCopy({ guid: "plex://movie/abc", Guid: [{ id: "imdb://tt0111161" }] }, 111, 222), "unclaimed");
 });
 
 test("the cached TMDB title is read field by field: a malformed row is blank, an IMDb id must look like one", () => {
@@ -193,4 +216,15 @@ test("two jobs overlap when they rewrite the same item: the same item, or a titl
   assert.equal(fixMatchScopesOverlap(title, { ...title, server: "jellyfin" }), false);
   assert.equal(fixMatchScopesOverlap(title, { ...title, tmdbId: 112 }), false);
   assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 0, itemKey: "7" }, { ...title, tmdbId: 0 }), false, "an unmatched item belongs to no title");
+});
+
+test("an item job also overlaps a title job on every title the item sits on NOW, whatever the stored flag says", () => {
+  const title = { server: "plex" as const, serverInstance: "", mediaType: "MOVIE" as const, tmdbId: 111 };
+  const staleItem = { ...title, tmdbId: 9323, itemKey: "7", currentTmdbIds: [111] };
+  assert.equal(fixMatchScopesOverlap(title, staleItem), true, "the flag says 9323, the library rows say 111");
+  assert.equal(fixMatchScopesOverlap(staleItem, title), true, "either order");
+  assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 0, itemKey: "7", currentTmdbIds: [111] }, title), true, "an item unmatched at check time, matched since");
+  assert.equal(fixMatchScopesOverlap({ ...staleItem, currentTmdbIds: [112] }, title), false, "neither the flag's title nor its current one");
+  assert.equal(fixMatchScopesOverlap({ ...staleItem, currentTmdbIds: [111] }, { ...title, itemKey: "8", currentTmdbIds: [111] }), false, "two items of one title still don't overlap");
+  assert.equal(fixMatchScopesOverlap({ ...title, tmdbId: 9323, currentTmdbIds: [111] }, title), false, "a title-mode job's scope is its own id only");
 });

@@ -38,7 +38,9 @@ import { sanitizeForLog } from "@/lib/sanitize";
 //                         PENDING, so nothing announces it as PENDING
 //   follow up  the 90s download check for every row that kept its armed backstop
 //          (all but rolled-back); "approved" told to the requester only while
-//          the approval stands, and never to an admin deciding their own request.
+//          the approval stands and the row is still APPROVED once the push
+//          settled (another admin may have declined it meanwhile), and never to
+//          an admin deciding their own request.
 //          The notifications are notifyRequestStatusChanges' (guardrail 14c).
 
 // Concurrent Radarr/Sonarr adds per decision (guardrail 31): a 100-row batch
@@ -431,10 +433,59 @@ export function followUpDecidedApprovals(
   opts: { actorId: string; checkName: string; logScope: string },
 ): void {
   scheduleDownloadChecks(downloadChecksFor(settled), { name: opts.checkName });
-  // An approval that did not stand owes no "approved": take its queued notice
-  // back (the claim queued it before the push — guardrail 14f).
-  void cancelOutbox(OUTBOX_APPROVED_KIND, settled.filter((s) => !approvalStands(s.outcome)).map((s) => s.row.id));
-  void notifyDecided("APPROVED", settled.filter((s) => approvalStands(s.outcome)).map((s) => s.row), opts.actorId, opts.logScope);
+  void announceDecidedApprovals(settled, opts);
+}
+
+// The statuses in which an approval still stands once its push settled, for the
+// LIVE path only: still APPROVED, or already AVAILABLE (the file was there, so a
+// webhook or the sync flipped it within the seconds the push took). The outbox
+// drain deliberately decides differently — approvalStillStands (outbox-drain.ts)
+// accepts AVAILABLE only when the flip came within OUTBOX_LOCK_MINUTES of the
+// notice being queued, because by the time a drain runs a rolled-back approval
+// can have been flipped AVAILABLE by the library sync too. Different questions
+// at different times: do not align the two.
+export const APPROVAL_STILL_TRUE: readonly RequestStatus[] = ["APPROVED", "AVAILABLE"];
+
+// The ids among `ids` whose approval still stands (APPROVAL_STILL_TRUE). Throws
+// on a failed read.
+async function stillApprovedIds(ids: readonly string[]): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const rows = await prisma.mediaRequest.findMany({
+    where: { id: { in: [...ids] }, status: { in: [...APPROVAL_STILL_TRUE] } },
+    select: { id: true },
+  });
+  return new Set(rows.map((r) => r.id));
+}
+
+// "approved" goes only to an approval that stands AND is still APPROVED (or
+// already AVAILABLE) once the push settled: the push takes seconds, and another admin may decline the
+// row meanwhile (APPROVED → DECLINED is allowed). The decline queued its own
+// notice; the "approved" one the claim queued is taken back (guardrail 14f), as
+// for an approval whose push did not stand. A failed re-read sends nothing and
+// leaves the standing rows' notices to the drain, which delivers a decision only
+// while the request is still in that status.
+async function announceDecidedApprovals(
+  settled: ReadonlyArray<SettledApproval<FollowUpRow & DecidedRow>>,
+  opts: { actorId: string; logScope: string },
+): Promise<void> {
+  const fell = settled.filter((s) => !approvalStands(s.outcome)).map((s) => s.row.id);
+  const standing = settled.filter((s) => approvalStands(s.outcome)).map((s) => s.row);
+  let current: Set<string>;
+  try {
+    current = await stillApprovedIds(standing.map((r) => r.id));
+  } catch (err) {
+    console.warn(`[${opts.logScope}] could not re-read approved requests after the push; the outbox drain will announce them: ${sanitizeForLog(err instanceof Error ? err.message : String(err))}`);
+    await cancelOutbox(OUTBOX_APPROVED_KIND, fell);
+    return;
+  }
+  const moved = standing.filter((r) => !current.has(r.id));
+  for (const r of moved) {
+    console.warn(`[${opts.logScope}] request ${r.id} changed status while its approval was pushed; the title may now be on Radarr/Sonarr without a standing approval`);
+  }
+  await Promise.all([
+    cancelOutbox(OUTBOX_APPROVED_KIND, [...fell, ...moved.map((r) => r.id)]),
+    notifyDecided("APPROVED", standing.filter((r) => current.has(r.id)), opts.actorId, opts.logScope),
+  ]);
 }
 
 // ── audit ────────────────────────────────────────────────────────────────────

@@ -294,6 +294,24 @@ function idParam(v: string | null): number | null {
   return v !== null && /^\d{1,12}$/.test(v) ? Number(v) : null;
 }
 
+// The arr id a kept title read answered (`{ title: { arrId } }`), or null when
+// the body is not that shape. Only reached for a title read by tmdbId on the
+// removed title's service and instance, so at most one parse per such view.
+function storedTitleArrId(key: string): number | null {
+  const e = store.entries.get(key);
+  if (!e) return null;
+  try {
+    const parsed: unknown = JSON.parse(e.body);
+    if (parsed === null || typeof parsed !== "object") return null;
+    const t: unknown = (parsed as { title?: unknown }).title;
+    if (t === null || typeof t !== "object") return null;
+    const arrId: unknown = (t as { arrId?: unknown }).arrId;
+    return typeof arrId === "number" && Number.isSafeInteger(arrId) ? arrId : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Drop every kept title-manager view of one title on one instance. Called once
  * the title manager's Remove has taken it off the instance: those reads answer
@@ -311,7 +329,10 @@ export function dropArrTitleSnapshots(title: { service: string; instance: string
     if (q.get("service") !== title.service || (q.get("instance") ?? "") !== title.instance) continue;
     const byId = idParam(q.get("id")) === title.arrId;
     const byTmdb = path === "/api/admin/arr/title" && title.tmdbId !== null && idParam(q.get("tmdbId")) === title.tmdbId;
-    if (!byId && !byTmdb) continue;
+    // A read by tmdbId whose resource carried no tmdb id (Sonarr v3 series):
+    // the kept answer itself names the arr id it resolved to.
+    const byBody = !byId && !byTmdb && path === "/api/admin/arr/title" && q.has("tmdbId") && storedTitleArrId(key) === title.arrId;
+    if (!byId && !byTmdb && !byBody) continue;
     drop(key);
     dropped++;
   }

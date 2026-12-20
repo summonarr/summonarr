@@ -13,6 +13,7 @@
 import { NextResponse } from "next/server";
 import type { Translator } from "@/lib/i18n/translate";
 import { jobResponse, startArrJob } from "@/lib/release-search-jobs";
+import { AdvisoryLockTimeoutError } from "@/lib/advisory-lock";
 import { getSyncableMediaInstances } from "@/lib/media-instance-registry";
 import type { LibrarySyncServer } from "@/lib/client/library-sync";
 
@@ -45,6 +46,23 @@ export function startLibraryJob(owner: string, key: string, run: () => Promise<R
     return { status: res.status, body: await res.json().catch(() => null) };
   });
   return NextResponse.json({ job: jobId }, { status: 202 });
+}
+
+/**
+ * A background job's locked run, settled on the lock's RELEASE. On a work
+ * timeout withAdvisoryLock rejects at once while the run still holds the lock
+ * and winds down (guardrail 41); answered then, the job read as a 500 failure
+ * while the run was still going. This waits for the release and answers
+ * `windDown()` instead. Any other failure is passed on unchanged.
+ */
+export async function windDownOnLockTimeout(run: Promise<Response>, windDown: () => Response): Promise<Response> {
+  try {
+    return await run;
+  } catch (err) {
+    if (!(err instanceof AdvisoryLockTimeoutError)) throw err;
+    await err.released;
+    return windDown();
+  }
 }
 
 /** The poll answer: 202 while the job runs, then the run's own answer; 404 once it is gone. */

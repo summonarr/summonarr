@@ -9,12 +9,19 @@ import { withBasePath } from "@/lib/base-path";
 import { formatRelativeTimeLocalized } from "@/lib/relative-time";
 import { runReplaceFileJob } from "@/lib/client/replace-file-job";
 import { isNoAnswer, jobAnswerError, jobRunCutShort } from "@/lib/client/library-sync";
-import { activeMatchKind, matchCheckView, matchFlagKey as flagKey, noMatchFixes, recordMatchFix, type MatchFixes } from "@/lib/client/match-check-fixes";
+import { activeMatchKind, matchCheckView, matchEmptyVerdict, matchFlagKey as flagKey, noMatchFixes, recordMatchFix, type MatchEmptyVerdict, type MatchFixes } from "@/lib/client/match-check-fixes";
 import { fixMatchErrorMessage, fixMatchWarningMessage, runFixMatch, type FixMatchProgressView, type FixMatchRequest } from "@/lib/client/fix-match";
 import type { FixAllEntry } from "@/lib/client/fix-all-sequence";
 import { folderYear, fixableFlag, type MatchCounts, type MatchFlag, type MatchFlagArr, type MatchFlagKind } from "@/lib/library-match";
 import type { LibraryMatchSource } from "@/lib/library-match-data";
 import { FixAllControl, useFixAllRun } from "./fix-all-run";
+
+const EMPTY_VERDICT_KEY = {
+  clean: "adminManage.library.match.clean",
+  cleanPartial: "adminManage.library.match.cleanPartial",
+  cleanTruncated: "adminManage.library.match.cleanTruncated",
+  noneOfType: "adminManage.library.match.noneOfType",
+} as const satisfies Record<MatchEmptyVerdict, string>;
 
 // Admin → Library's match check (src/lib/library-match.ts): every Plex and
 // Jellyfin item judged against the folder Radarr/Sonarr say it is in, painted
@@ -401,7 +408,7 @@ export function LibraryMatchCheck({ report, mediaType }: { report: ClientMatchRe
           )}
           {report && report.truncated > 0 && (
             <p className="text-amber-400" style={{ fontSize: 12, margin: "4px 0 0" }}>
-              {t("adminManage.library.match.truncated", { count: report.truncated.toLocaleString(locale) })}
+              {t("adminManage.library.match.truncated", { count: report.truncated, n: report.truncated.toLocaleString(locale) })}
             </p>
           )}
           {note && <p role="status" style={{ fontSize: 12, margin: "4px 0 0", color: "var(--ds-fg-muted)" }}>{note}</p>}
@@ -447,11 +454,17 @@ export function LibraryMatchCheck({ report, mediaType }: { report: ClientMatchRe
       )}
       {/* "Nothing flagged" is the whole report's verdict; an empty type tab
           over flags of the other type says only that. */}
-      {report && flags.length === 0 && (view.flags.length === 0 ? (
-        <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-success)" }}>{t("adminManage.library.match.clean")}</p>
-      ) : (
-        <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-fg-muted)" }}>{t("adminManage.library.match.noneOfType")}</p>
-      ))}
+      {/* A source that could not be read was never judged, so the green
+          verdict waits until every source answered (a failed read is never
+          shown as a clean result), and until every flag found was stored. */}
+      {report && flags.length === 0 && (() => {
+        const verdict = matchEmptyVerdict(view.flags.length, unread.length, report.truncated);
+        return (
+          <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: verdict === "clean" ? "var(--ds-success)" : "var(--ds-fg-muted)" }}>
+            {t(EMPTY_VERDICT_KEY[verdict])}
+          </p>
+        );
+      })()}
     </section>
   );
 }

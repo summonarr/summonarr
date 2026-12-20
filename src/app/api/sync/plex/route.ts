@@ -7,14 +7,15 @@ import { plexLibraryRow } from "@/lib/library-rows";
 import { resolvePlexLegacyGuidsDetailed, mergeResolvedLegacyItems, storedRowsLostToLegacyShortfall, legacyShortfallError } from "@/lib/plex-legacy-resolve";
 import { getPlexConfig } from "@/lib/plex-config";
 import { type MediaInstanceKey, DEFAULT_MEDIA_INSTANCE, plexSettingKey } from "@/lib/media-instances";
-import { getMediaInstances } from "@/lib/media-instance-registry";
+import { getMediaInstancesChecked } from "@/lib/media-instance-registry";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { getCronActor, type CronActor } from "@/lib/cron-auth";
 import { cronSkippedResponse, withCronRunRecording } from "@/lib/cron-history";
 import { BATCH_TX_TIMEOUT, batchCreateMany } from "@/lib/batch-write";
 import { mergeRecentEpisodesForSource, replaceEpisodeCacheForSource } from "@/lib/episode-cache";
 import { lockLibraryInTx, patchPlexShowFilePaths, replacePlexLibraryForInstances, type PlexLibraryRow } from "@/lib/library-staging";
 import { markResyncedLibrary } from "@/lib/available-marking";
-import { deduplicatePlexRowsByRatingKey } from "@/lib/plex-dedupe";
+import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "@/lib/plex-dedupe";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { PLEX_RESYNC_LOCK_ID } from "@/lib/advisory-lock";
 import { libraryJobResponse, startLibraryJob, wantsBackgroundRun } from "@/lib/library-sync-jobs";
@@ -84,6 +85,22 @@ type PlexFetch = {
   ratingKeyToTmdb: Map<string, number[]>;
 };
 
+// The episode-cache owner note, or — when the registry could not be read — why
+// the cache was left alone this run (guardrail 7b: once per change).
+function noteRegistryForEpisodeCache(readable: boolean, registeredServers: number): void {
+  const key = "sync/plex:episode-cache-registry";
+  if (readable) {
+    forgetWarnOnChange(key);
+    noteEpisodeCacheOwner("plex", registeredServers);
+    return;
+  }
+  warnOnChange(
+    key,
+    "unreadable",
+    "[sync/plex] the Plex server registry could not be read — leaving the shared TVEpisodeCache to the orchestrator.",
+  );
+}
+
 // Resyncs ONE Plex server — the default ("") unless the body names another via
 // `instance`. Every library read/delete is scoped to that server's
 // serverInstance, so resyncing one can never wipe or mask another's rows.
@@ -104,15 +121,21 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   }
   const { recentOnly, instance } = target;
 
-  // getMediaInstances, NOT getSyncableMediaInstances: the latter probes each
+  // getMediaInstancesChecked, NOT getSyncableMediaInstances: the latter probes each
   // instance with a setting.findMany, and this path is held to the same
   // findUnique-only read shape as the other per-instance config readers
   // (guardrail 35).
-  const [plexConfig, librariesRow, plexInstances] = await Promise.all([
+  const [plexConfig, librariesRow, plexInstancesRead] = await Promise.all([
     getPlexConfig(instance),
     prisma.setting.findUnique({ where: { key: plexSettingKey(instance, "Libraries") } }),
-    getMediaInstances("plex"),
+    getMediaInstancesChecked("plex"),
   ]);
+  const plexInstances = plexInstancesRead.instances;
+  // An unreadable registry lists only the default server. Counted as it is, this
+  // resync would read as the episode cache's sole owner and rewrite the shared
+  // namespace from this one server, wiping every named server's episodes; nor is
+  // it a complete picture for the orchestrator's success stamp.
+  const registryReadable = plexInstancesRead.readable;
 
   if (!plexConfig.url || !plexConfig.token) {
     return NextResponse.json({ error: t("apiAdmin.common.plexNotConfigured") }, { status: 400 });
@@ -133,7 +156,7 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
     token: plexConfig.token,
     selectedKeys: parseLibrarySelection(librariesRow?.value),
   };
-  const ownsCache = ownsEpisodeCache(plexInstances.length);
+  const ownsCache = registryReadable && ownsEpisodeCache(plexInstances.length);
 
   let fetched: PlexFetch;
   try {
@@ -153,7 +176,10 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   // never throw.
   if (signal.aborted) return resyncWindDownResponse(t);
 
-  noteEpisodeCacheOwner("plex", plexInstances.length);
+  noteRegistryForEpisodeCache(registryReadable, plexInstances.length);
+  // Deduped BEFORE the episode walk starts: the walk reads each show's tmdb ids
+  // from `showKeys`, which no longer names a title on a conflated key it lost.
+  const { finalMovieRows, finalTvRows, droppedMovieIds, droppedTvIds, showKeys } = await dedupedPlexRows(fetched, instance);
   // As the only Plex server this resync also maintains the shared episode
   // cache: a full resync rewrites it, a recentOnly one merges in the episodes of
   // the shows its window returned (insert-only, guardrail 13) — never a crawl
@@ -161,28 +187,30 @@ async function syncPlex(request: NextRequest, rawBody: Record<string, unknown>, 
   // and is HELD: the lock stays taken until it has written
   // (runResyncHoldingLock). It captures the show file paths on the way.
   const cacheWalk = ownsCache
-    ? walkPlexEpisodes(server, fetched.sections, async () => fetched.ratingKeyToTmdb, signal)
+    // recentOnly: `showKeys` is only the window's shows, so a small window reads
+    // each show directly instead of paging every show section.
+    ? walkPlexEpisodes(server, fetched.sections, async () => showKeys, signal, recentOnly)
     : null;
   if (cacheWalk) hold(cacheWalk.then(({ episodes }) => writePlexEpisodeCache(episodes, recentOnly, signal)));
 
-  const { finalMovieRows, finalTvRows, droppedMovieIds, droppedTvIds } = await dedupedPlexRows(fetched, instance);
   const writtenShows = recentOnly
     ? await insertRecentPlexRows(instance, finalMovieRows, finalTvRows)
     : await replaceInstanceRows(instance, finalMovieRows, finalTvRows);
 
   // The TV rows just written carry no file path (a show item has none); the
   // type=4 episode listing does. The cache crawl captures them when it runs;
-  // otherwise a walk of only the shows this run wrote reads them — never one
-  // request per show. Registered AFTER the awaited library write above — that
+  // otherwise a walk of only the shows this run wrote reads them: the section's
+  // type=4 listing, or — for a recent-only window of a few shows — each show's
+  // own allLeaves (getPlexTVEpisodes' `showsOnly`). Registered AFTER the awaited library write above — that
   // ordering is what guarantees the full replace can't delete the patched rows.
   const pathWalk = cacheWalk ?? (writtenShows.size > 0
-    ? walkPlexEpisodes(server, fetched.sections, async () => onlyShows(fetched.ratingKeyToTmdb, writtenShows), signal)
+    ? walkPlexEpisodes(server, fetched.sections, async () => onlyShows(showKeys, writtenShows), signal, recentOnly)
     : null);
   if (pathWalk) hold(pathWalk.then(({ episodes, filePaths }) => patchShowFilePaths(instance, episodes, onlyShows(filePaths, writtenShows), signal)));
 
   // Keeps the orchestrator's 24h-stale fallback from firing falsely when the
   // admin resyncs more recently than the orchestrator runs.
-  await stampResyncSuccess("plex", { instance, recentOnly, registeredServers: plexInstances.length });
+  if (registryReadable) await stampResyncSuccess("plex", { instance, recentOnly, registeredServers: plexInstances.length });
 
   if (signal.aborted) return resyncWindDownResponse(t);
 
@@ -258,7 +286,8 @@ async function fetchPlexLibrary(
 // its server-local ratingKeys into the default's namespace, where a later
 // fix-match would address the wrong server. The row shape is shared with the
 // orchestrator (library-rows.ts); the ratingKey dedupe too (guardrail 37b).
-async function dedupedPlexRows({ movieIds, tvIds }: PlexFetch, instance: MediaInstanceKey) {
+async function dedupedPlexRows(fetched: PlexFetch, instance: MediaInstanceKey) {
+  const { movieIds, tvIds } = fetched;
   const movieRows = Array.from(movieIds.entries()).map(([tmdbId, d]) => plexLibraryRow(tmdbId, d, "MOVIE", instance));
   const tvRows    = Array.from(tvIds.entries()).map(([tmdbId, d])    => plexLibraryRow(tmdbId, d, "TV", instance));
   const finalMovieRows = await deduplicatePlexRowsByRatingKey(movieRows, "MOVIE", instance, "sync/plex");
@@ -272,6 +301,9 @@ async function dedupedPlexRows({ movieIds, tvIds }: PlexFetch, instance: MediaIn
     finalTvRows,
     droppedMovieIds: dropped(movieRows, finalMovieRows),
     droppedTvIds: dropped(tvRows, finalTvRows),
+    // The show walk's map without the titles the dedupe took off a key, for
+    // the episode walk (the orchestrator's arm does the same).
+    showKeys: withoutLostShowKeys(fetched.ratingKeyToTmdb, lostCanonicalKeys(tvRows, finalTvRows)),
   };
 }
 
@@ -285,9 +317,13 @@ async function replaceInstanceRows(instance: MediaInstanceKey, movieRows: PlexLi
 }
 
 // recentOnly is INSERT-ONLY (guardrail 13): never a delete of this server's
-// library — an empty window would nuke it. The one delete is the stale
+// library — an empty window would nuke it. The one clear is the stale
 // plexRatingKey → tmdbId mapping for a ratingKey about to be re-inserted under
-// another title (an item Plex re-identified), scoped to EXACTLY those keys.
+// another title (an item Plex re-identified), scoped to EXACTLY those keys: a
+// stored row whose canonical key arrives under another title loses the moved
+// keys, and is deleted only when EVERY key it holds (guardrail 37c) moved — a
+// row that keeps a copy the batch does not name is still that title on this
+// server (the twin of reidentifiedJellyfinRows).
 // Returns the shows it inserted: the only rows whose file path this run fills,
 // so a stored row stays as the run found it.
 async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexLibraryRow[], tvRows: PlexLibraryRow[]): Promise<Set<string>> {
@@ -311,16 +347,70 @@ async function insertRecentPlexRows(instance: MediaInstanceKey, movieRows: PlexL
       // Scoped to the instance being written: the same small integer ratingKey
       // can legitimately exist on another server — only THIS server's mapping
       // is stale.
-      // One awaited statement per chunk (guardrail 23c): the window is bounded
-      // by time, not by count.
+      // One awaited statement at a time (guardrail 23c), every list in chunks:
+      // the window is bounded by time, not by count.
+      const holders: PlexKeyHolderRow[] = [];
       for (const keys of inListChunks(incomingRatingKeys)) {
-        await tx.plexLibraryItem.deleteMany({ where: { serverInstance: instance, plexRatingKey: { in: keys } } });
+        const found = await tx.plexLibraryItem.findMany({
+          where: { serverInstance: instance, plexRatingKey: { in: keys } },
+          select: { tmdbId: true, mediaType: true, plexRatingKey: true, plexRatingKeys: true },
+        });
+        for (const r of found) holders.push(r);
+      }
+      const { remove, narrow } = reidentifiedPlexRows(holders, new Set(incomingRatingKeys));
+      for (const rows of inListChunks(remove, STALE_ROW_CHUNK)) {
+        await tx.plexLibraryItem.deleteMany({
+          where: { serverInstance: instance, OR: rows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })) },
+        });
+      }
+      for (const n of narrow) {
+        await tx.plexLibraryItem.updateMany({
+          where: { serverInstance: instance, tmdbId: n.tmdbId, mediaType: n.mediaType },
+          // The canonical copy moved: the next copy takes its place, and its
+          // path is unknown until the next full sync (as fix-match's item move).
+          data: n.canonical === undefined
+            ? { plexRatingKeys: n.keys }
+            : { plexRatingKey: n.canonical, plexRatingKeys: n.keys, filePath: null },
+        });
       }
     }
     if (newMovieRows.length > 0) await batchCreateMany(tx.plexLibraryItem, newMovieRows);
     if (newTvRows.length    > 0) await batchCreateMany(tx.plexLibraryItem, newTvRows);
   }, { timeout: BATCH_TX_TIMEOUT });
   return showKeysOf(newTvRows);
+}
+
+// Two bind parameters per stale row.
+const STALE_ROW_CHUNK = 5_000;
+
+type PlexKeyHolderRow = { tmdbId: number; mediaType: "MOVIE" | "TV"; plexRatingKey: string | null; plexRatingKeys: string[] };
+
+// The stored rows an incoming batch re-identifies, split by what is left of
+// them. `remove`: every key the row holds (canonical plus `plexRatingKeys`,
+// guardrail 37c) now arrives under another title. `narrow`: the row keeps a
+// copy the batch does not name, so only the moved keys leave it, and a moved
+// canonical key falls back to the next remaining copy (`canonical` set).
+// Only keys arriving as another row's CANONICAL key count as moved, exactly as
+// before: a key that merely rides another title's array is a conflated item
+// (37c — never made exclusive on write). Pure.
+function reidentifiedPlexRows(holders: readonly PlexKeyHolderRow[], incoming: ReadonlySet<string>): {
+  remove: PlexKeyHolderRow[];
+  narrow: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; keys: string[]; canonical?: string }>;
+} {
+  const remove: PlexKeyHolderRow[] = [];
+  const narrow: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; keys: string[]; canonical?: string }> = [];
+  for (const h of holders) {
+    const keys = Array.from(new Set([...(h.plexRatingKey ? [h.plexRatingKey] : []), ...h.plexRatingKeys]));
+    const rest = keys.filter((k) => !incoming.has(k));
+    if (rest.length === keys.length) continue;
+    if (rest.length === 0) {
+      remove.push(h);
+      continue;
+    }
+    const canonicalMoved = h.plexRatingKey !== null && incoming.has(h.plexRatingKey);
+    narrow.push({ tmdbId: h.tmdbId, mediaType: h.mediaType, keys: rest, ...(canonicalMoved ? { canonical: rest[0] } : {}) });
+  }
+  return { remove, narrow };
 }
 
 // Which of `rows`' tmdbIds this server already stores for the type. The window
@@ -368,12 +458,15 @@ async function walkPlexEpisodes(
   sections: PlexSection[],
   showKeys: () => Promise<Map<string, number[]>>,
   signal: AbortSignal,
+  // The map names only the shows to read (not the whole library): a small one is
+  // read show by show (getPlexTVEpisodes' `showsOnly`).
+  showsOnly: boolean,
 ): Promise<PlexEpisodeWalk> {
   const filePaths = new Map<string, string>();
   try {
     const keys = await showKeys();
     if (signal.aborted) return { episodes: null, filePaths };
-    const episodes = await getPlexTVEpisodes(serverUrl, token, selectedKeys, sections, keys, filePaths, { signal });
+    const episodes = await getPlexTVEpisodes(serverUrl, token, selectedKeys, sections, keys, filePaths, { signal, showsOnly });
     return { episodes, filePaths };
   } catch (err) {
     if (!signal.aborted) console.error("[sync/plex] Episode walk failed:", err);

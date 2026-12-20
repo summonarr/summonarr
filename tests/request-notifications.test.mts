@@ -47,7 +47,7 @@
 // the pref selects) — recipients stay empty so no channel ever reaches its own
 // wire except the deliberately-scripted Resend POST. Dynamic imports keep the
 // stubs ahead of the module graph (trakt.test pattern).
-import { test, beforeEach } from "node:test";
+import { test, beforeEach, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 
@@ -121,9 +121,9 @@ const {
   notifyRequestStatusChange,
 } = await import("../src/lib/request-notifications.ts");
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
-const { drainOutbox } = await import("../src/lib/outbox-drain.ts");
-const { notifyRequestStatusChanges } = await import("../src/lib/request-notifications.ts");
-const { AVAILABLE_CHANNELS, OUTBOX_MAX_ATTEMPTS } = await import("../src/lib/outbox.ts");
+const { drainOutbox, ANNOUNCEMENT_DRAIN_CONCURRENCY } = await import("../src/lib/outbox-drain.ts");
+const { notifyRequestStatusChanges, deliverAvailableChannel, deliverDecisionChannel } = await import("../src/lib/request-notifications.ts");
+const { AVAILABLE_CHANNELS, OUTBOX_MAX_ATTEMPTS, OUTBOX_LOCK_HEARTBEAT_MS, OUTBOX_LOCK_MINUTES } = await import("../src/lib/outbox.ts");
 
 // ── prisma stubs ────────────────────────────────────────────────────────────
 // One Setting map serves the feature-flag read AND every channel's config read
@@ -234,10 +234,21 @@ const createManyCalls: Array<{ data: Array<Record<string, unknown>>; skipDuplica
 let createManyImpl: (args: { data: Array<Record<string, unknown>> }) => Promise<unknown> = async (args) => ({
   count: args.data.length,
 });
+// A test that measures how many inbox writes run at once slows each one down.
+let notifCreateDelayMs = 0;
+let notifInFlight = 0;
+let notifMaxInFlight = 0;
 shadowPrismaModel(prisma, "notification", {
   create: async (args: { data: Record<string, unknown> }) => {
-    notifCreates.push(args);
-    return args.data;
+    notifInFlight++;
+    notifMaxInFlight = Math.max(notifMaxInFlight, notifInFlight);
+    try {
+      if (notifCreateDelayMs > 0) await new Promise((r) => setTimeout(r, notifCreateDelayMs));
+      notifCreates.push(args);
+      return args.data;
+    } finally {
+      notifInFlight--;
+    }
   },
   createMany: async (args: { data: Array<Record<string, unknown>>; skipDuplicates?: boolean }) => {
     createManyCalls.push(args);
@@ -251,11 +262,31 @@ shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => [] });
 type OutboxDelete = { where: { dedupeKey?: { in: string[] }; id?: { in: string[] } } };
 const outboxDeletes: OutboxDelete[] = [];
 let outboxDeleteImpl: (args: OutboxDelete) => Promise<unknown> = async () => ({ count: 0 });
+// A channel still sending renews its rows' lock (holdOutboxLock): updateMany.
+type OutboxRenew = { where: { dedupeKey: { in: string[] } }; data: { lockedUntil: Date } };
+const outboxRenewals: OutboxRenew[] = [];
 shadowPrismaModel(prisma, "outbox", {
   deleteMany: async (args: OutboxDelete) => {
     outboxDeletes.push(args);
     return outboxDeleteImpl(args);
   },
+  updateMany: async (args: OutboxRenew) => {
+    outboxRenewals.push(args);
+    return { count: args.where.dedupeKey.in.length };
+  },
+});
+// The drain re-reads each owed request's status. null: every request exists
+// and is AVAILABLE (the state a "now available" claim leaves it in).
+let requestStatus: Record<string, string> | null = null;
+// approvedAt / availableAt per request id (absent ⇒ null).
+let requestDates: Record<string, { approvedAt?: Date; availableAt?: Date }> = {};
+shadowPrismaModel(prisma, "mediaRequest", {
+  findMany: async (args: { where: { id: { in: string[] } } }) =>
+    args.where.id.in.flatMap((id) => {
+      const status = requestStatus === null ? "AVAILABLE" : requestStatus[id];
+      const dates = requestDates[id] ?? {};
+      return status ? [{ id, status, approvedAt: dates.approvedAt ?? null, availableAt: dates.availableAt ?? null }] : [];
+    }),
 });
 const settledKeys = () => outboxDeletes.flatMap((d) => d.where.dedupeKey?.in ?? []).sort();
 const droppedIds = () => outboxDeletes.flatMap((d) => d.where.id?.in ?? []).sort();
@@ -343,6 +374,7 @@ beforeEach(() => {
   resendStatus = 200;
   outboxDeletes.length = 0;
   outboxDeleteImpl = async () => ({ count: 0 });
+  outboxRenewals.length = 0;
   invalidateFeatureFlagCache(); // the 10s flag cache must not leak across tests
   warns.length = 0;
   errors.length = 0;
@@ -373,6 +405,11 @@ beforeEach(() => {
   agentRows.length = 0;
   agentPosts.length = 0;
   invalidateAgentCache(); // notify-agents caches the agent list for 30s
+  requestStatus = null;
+  requestDates = {};
+  notifCreateDelayMs = 0;
+  notifInFlight = 0;
+  notifMaxInFlight = 0;
 });
 
 // ── notifyAvailablePerServer: per-server split ──────────────────────────────
@@ -590,6 +627,32 @@ test("no media server configured: notifies immediately — no polling, no timers
   await pollAndNotifyAvailable(pending, null, null, "nc");
   assert.equal(claims.length, 1);
   assert.deepEqual(claims[0].values, ["nc1", "nc2"]); // server-bound users included: nothing to check against
+  await waitFor(() => createManyCalls.length === 1, "inbox write");
+  await quiesce();
+});
+
+test("only RESTRICTED servers configured: nothing is claimed — the sync's grant-aware sweep notifies", async () => {
+  const pending = [reqRow("ro1", "plex"), reqRow("ro2", null)];
+  await pollAndNotifyAvailable(pending, null, null, "ro", { plex: false, jellyfin: true });
+  assert.equal(claims.length, 0, "the once-only claim is not burned off a library nobody looked at");
+  assert.equal(createManyCalls.length, 0);
+  await quiesce();
+});
+
+test("a restricted-only type is configured, not absent: its requester waits for the sync while the visible type's is told", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let checks = 0;
+  const checkPlex = async () => {
+    checks++;
+    return true;
+  };
+  const p = pollAndNotifyAvailable([reqRow("mx1", "plex"), reqRow("mx2", "jellyfin")], checkPlex, null, "mixed", { plex: false, jellyfin: true });
+  t.mock.timers.tick(30_000);
+  await drain();
+  await p;
+  assert.equal(checks, 1, "every probe found it — no more polling");
+  assert.equal(claims.length, 1);
+  assert.deepEqual(claims[0].values, ["mx1"], "the Jellyfin requester is left to the sync");
   await waitFor(() => createManyCalls.length === 1, "inbox write");
   await quiesce();
 });
@@ -1086,11 +1149,7 @@ test("outbox: an approve/decline fan-out settles every channel under its OWN kin
 });
 
 test("outbox drain: an 'approved' notice is sent only while the request is still APPROVED; a stale one is dropped", async () => {
-  const requestStatus: Record<string, string> = { still: "APPROVED", back: "PENDING" };
-  shadowPrismaModel(prisma, "mediaRequest", {
-    findMany: async (args: { where: { id: { in: string[] } } }) =>
-      args.where.id.in.flatMap((id) => (requestStatus[id] ? [{ id, status: requestStatus[id] }] : [])),
-  });
+  requestStatus = { still: "APPROVED", back: "PENDING" };
   claimImpl = async () => [
     owed("still", "inbox", { kind: "request.approved" }),
     owed("back", "inbox", { kind: "request.approved" }),
@@ -1109,13 +1168,11 @@ test("outbox drain: an 'approved' notice is sent only while the request is still
 });
 
 test("outbox drain: an 'approved' notice still goes out once the request has moved on to AVAILABLE; a declined one does not follow a reopen", async () => {
-  const requestStatus: Record<string, string> = { fast: "AVAILABLE", reopened: "PENDING" };
-  shadowPrismaModel(prisma, "mediaRequest", {
-    findMany: async (args: { where: { id: { in: string[] } } }) =>
-      args.where.id.in.flatMap((id) => (requestStatus[id] ? [{ id, status: requestStatus[id] }] : [])),
-  });
+  requestStatus = { fast: "AVAILABLE", reopened: "PENDING" };
+  const queuedAt = new Date("2026-12-01T10:00:00.000Z");
+  requestDates = { fast: { approvedAt: queuedAt, availableAt: new Date(queuedAt.getTime() + 20_000) } };
   claimImpl = async () => [
-    owed("fast", "inbox", { kind: "request.approved" }),
+    owed("fast", "inbox", { kind: "request.approved", createdAt: queuedAt }),
     owed("reopened", "inbox", { kind: "request.declined" }),
   ] as never;
 
@@ -1125,6 +1182,65 @@ test("outbox drain: an 'approved' notice still goes out once the request has mov
   assert.deepEqual(res, { delivered: 1, dropped: 1 });
   assert.deepEqual(droppedIds(), ["ob-reopened-inbox"]);
   assert.deepEqual(createManyCalls[0].data.map((d) => [d.userId, d.type]), [["user-fast", "REQUEST_APPROVED"]]);
+});
+
+test("outbox drain: an 'approved' notice whose request went AVAILABLE only after the claimer's window (a rolled-back approval the sync later marked) is dropped", async () => {
+  const queuedAt = new Date("2026-12-01T10:00:00.000Z");
+  requestStatus = { late: "AVAILABLE", undated: "AVAILABLE", noApproval: "AVAILABLE" };
+  requestDates = {
+    // Rolled back to PENDING (approvedAt kept), then marked by a library sync hours later.
+    late: { approvedAt: queuedAt, availableAt: new Date(queuedAt.getTime() + 3 * 3_600_000) },
+    undated: { approvedAt: queuedAt },
+    noApproval: { availableAt: new Date(queuedAt.getTime() + 1_000) },
+  };
+  claimImpl = async () => [
+    owed("late", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+    owed("undated", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+    owed("noApproval", "inbox", { kind: "request.approved", createdAt: queuedAt }),
+  ] as never;
+
+  const res = await drainOutbox("test");
+  await quiesce();
+
+  assert.deepEqual(res, { delivered: 0, dropped: 3 });
+  assert.deepEqual(droppedIds(), ["ob-late-inbox", "ob-noApproval-inbox", "ob-undated-inbox"]);
+  assert.equal(createManyCalls.length, 0);
+});
+
+test("outbox drain: redelivered comment announcements send a few at a time, and the pass returns only once their channels have", async () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `c${i}`);
+  shadowPrismaModel(prisma, "requestComment", { findMany: async () => ids.map((id) => ({ id })) });
+  notifCreateDelayMs = 15;
+  claimImpl = async () => ids.map((id) => ({
+    id: `ob-${id}`, kind: "request.comment", channel: "all", dedupeKey: `request.comment:${id}:all`, userId: "author-1",
+    payload: {
+      commentId: id,
+      request: { id: `r-${id}`, title: "T", mediaType: "MOVIE", tmdbId: 1, posterPath: null, requestedBy: "owner-1", arrInstance: "" },
+      authorId: "author-1", authorName: "A", authorDisplayName: null, text: "hi", authorIsManager: true,
+    },
+    attempts: 1, expired: false,
+  })) as never;
+
+  const res = await drainOutbox("test");
+
+  assert.equal(res.delivered, ids.length);
+  assert.equal(notifCreates.length, ids.length, "every announcement's inbox write finished before the pass returned");
+  assert.deepEqual(settledKeys(), ids.map((id) => `request.comment:${id}:all`).sort(), "and every row was settled");
+  assert.ok(notifMaxInFlight <= ANNOUNCEMENT_DRAIN_CONCURRENCY, `at most ${ANNOUNCEMENT_DRAIN_CONCURRENCY} at once, saw ${notifMaxInFlight}`);
+  await quiesce();
+});
+
+test("outbox drain: a 'now available' notice for a deleted request, or one no longer AVAILABLE, is dropped unsent", async () => {
+  requestStatus = { here: "AVAILABLE", demoted: "APPROVED" };
+  claimImpl = async () => [owed("here", "inbox"), owed("demoted", "inbox"), owed("deleted", "inbox")] as never;
+
+  const res = await drainOutbox("test");
+  await quiesce();
+
+  assert.deepEqual(res, { delivered: 1, dropped: 2 });
+  assert.deepEqual(droppedIds(), ["ob-deleted-inbox", "ob-demoted-inbox"]);
+  assert.deepEqual(createManyCalls[0].data.map((d) => d.userId), ["user-here"]);
+  assert.deepEqual(settledKeys(), ["request.available:here:inbox"]);
 });
 
 test("outbox drain: a row that fails its schema is deleted, not re-locked forever", async () => {
@@ -1180,6 +1296,20 @@ test("isTransientEmailFailure: no connection, a provider 5xx/429 and an SMTP 4xx
   assert.equal(isTransientEmailFailure(new Error("SMTP host not configured")), false);
   assert.equal(isTransientEmailFailure(new Error("Refusing SMTP host mail.example — address is not allowed")), false);
   assert.equal(isTransientEmailFailure(new Error("Invalid SMTP port: 0")), false);
+});
+
+test("isTransientEmailFailure reads the in-repo SMTP client's own error: its reply code and its policy refusals", async () => {
+  const { SmtpError } = await import("../src/lib/smtp.ts");
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 550: no such user", 550)), false);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 535: bad credentials", 535)), false);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP server returned 451: try later", 451)), true);
+  assert.equal(isTransientEmailFailure(new SmtpError("SMTP connection closed unexpectedly")), true);
+  assert.equal(
+    isTransientEmailFailure(new SmtpError("Server does not advertise STARTTLS but requireTLS is set", undefined, { permanent: true })),
+    false,
+  );
+  // A plain Error carrying a `code` is not the SMTP client's and is not read as a reply.
+  assert.equal(isTransientEmailFailure(Object.assign(new Error("x"), { code: 550 })), true);
 });
 
 const mailable = (id: string) => ({ id: `user-${id}`, email: `${id}@example.com`, notificationEmail: null, emailOnAvailable: true, locale: null });
@@ -1248,4 +1378,60 @@ test("approve/decline: a mail that failed stays owed under its own kind", async 
   await waitFor(() => settledKeys().length === AVAILABLE_CHANNELS.length - 1, "the delivered channels settled");
   await quiesce();
   assert.deepEqual(settledKeys(), AVAILABLE_CHANNELS.filter((c) => c !== "email").map((c) => `request.approved:d1:${c}`).sort());
+});
+
+// ── a slow channel keeps its rows owned until it returns ────────────────────
+//
+// A channel is settled only once its sender returns. Past OUTBOX_LOCK_MINUTES
+// the drain would take the rows mid-send and send them again, so the deliver
+// functions renew the lock every OUTBOX_LOCK_HEARTBEAT_MS while the sender runs
+// and stop the moment it returns.
+
+async function heldWhileSending(
+  t: TestContext,
+  start: () => Promise<void>,
+  key: string,
+): Promise<void> {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let release!: () => void;
+  createManyImpl = (args) => new Promise((r) => { release = () => r({ count: args.data.length }); });
+  const done = start();
+  await waitFor(() => createManyCalls.length === 1, "the inbox send started");
+
+  const before = Date.now();
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS);
+  await drain();
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS);
+  await drain();
+  assert.equal(outboxRenewals.length, 2, "renewed once per heartbeat while the sender is pending");
+  for (const r of outboxRenewals) {
+    assert.deepEqual(r.where.dedupeKey.in, [key]);
+    assert.ok(r.data.lockedUntil.getTime() >= before + OUTBOX_LOCK_MINUTES * 60_000 - 1_000, "pushed a whole lock period out");
+  }
+  assert.equal(outboxDeletes.length, 0, "nothing settled while the channel is still sending");
+
+  release();
+  await done;
+  assert.deepEqual(settledKeys(), [key]);
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS * 3);
+  await drain();
+  assert.equal(outboxRenewals.length, 2, "the heartbeat stops once the sender returns");
+}
+
+test("outbox: a 'now available' channel still sending keeps its rows locked, and stops renewing once it returns", async (t) => {
+  const winner = { ...reqRow("slow", null), requestedBy: "user-slow" } as never;
+  await heldWhileSending(t, () => deliverAvailableChannel("inbox", [winner], "test"), "request.available:slow:inbox");
+});
+
+test("outbox: an approve/decline channel still sending keeps its rows locked, and stops renewing once it returns", async (t) => {
+  await heldWhileSending(t, () => deliverDecisionChannel("APPROVED", "inbox", [decided("slow")], "test"), "request.approved:slow:inbox");
+});
+
+test("outbox: a channel that throws still stops renewing", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  createManyImpl = async () => { throw new Error("db down (unit test)"); };
+  await deliverDecisionChannel("APPROVED", "inbox", [decided("boom")], "test");
+  t.mock.timers.tick(OUTBOX_LOCK_HEARTBEAT_MS * 3);
+  await drain();
+  assert.equal(outboxRenewals.length, 0);
 });

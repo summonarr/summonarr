@@ -39,8 +39,13 @@ export interface StepUpUser {
   email: string;
 }
 
-// The one eligibility rule (both entry points below use it, so they can't
-// drift): a local-credentials session on an account that has a password.
+// The one eligibility rule (both entry points below use it, and so does the
+// passkey offer in a second-factor refusal, so they can't drift): a
+// local-credentials session on an account that has a password.
+function isEligibleSession(session: SummonarrSession, passwordHash: string | null): passwordHash is string {
+  return session.user.provider === "credentials" && !!passwordHash;
+}
+
 async function loadEligibleUser(
   session: SummonarrSession,
   t: Translator,
@@ -50,7 +55,7 @@ async function loadEligibleUser(
     select: { id: true, name: true, email: true, passwordHash: true },
   });
   if (!user) return NextResponse.json({ error: t("apiAuth.common.unauthorized") }, { status: 401 });
-  if (session.user.provider !== "credentials" || !user.passwordHash) {
+  if (!isEligibleSession(session, user.passwordHash)) {
     return NextResponse.json({ error: t("apiAuth.mfa.unavailable") }, { status: 403 });
   }
   return { id: user.id, name: user.name, email: user.email, passwordHash: user.passwordHash };
@@ -141,22 +146,44 @@ function parseStepUpFactor(raw: unknown): { input: SecondFactorInput; challengeT
   return null;
 }
 
-function stepUpMethods(state: MfaState): string[] {
+// `passkeyChallenge`: whether POST /api/profile/mfa/challenge would serve this
+// session. A passkey proof needs that route's single-use challenge, so offering
+// "webauthn" to a session it refuses (one not signed in with the password —
+// Plex, Jellyfin, OIDC — on an account that has one) sends the client to a 403.
+function stepUpMethods(state: MfaState, passkeyChallenge: boolean): string[] {
   const methods: string[] = [];
   if (state.totpEnabled) methods.push("totp");
-  if (state.passkeys.length > 0 && webAuthnConfigFromEnv()) methods.push("webauthn");
+  if (passkeyChallenge && state.passkeys.length > 0 && webAuthnConfigFromEnv()) methods.push("webauthn");
   if (state.recoveryRemaining > 0) methods.push("recovery");
   return methods;
 }
 
+// Whether the challenge route serves this session: its eligibility rule (the
+// account's password is read fresh, as the route does) and its sessionId check.
+async function passkeyChallengeServes(session: SummonarrSession, userId: string): Promise<boolean> {
+  if (session.user.provider !== "credentials" || !session.sessionId) return false;
+  const row = await prisma.user.findUnique({ where: { id: userId }, select: { passwordHash: true } });
+  return isEligibleSession(session, row?.passwordHash ?? null);
+}
+
 // The "a fresh second factor is required" answer. Also sent by an enrollment
 // route whose in-transaction re-read finds the account gained a factor after
-// its step-up judged it factor-less (totp/setup). `requiredMessage` replaces the
-// `error` text only — the rest of the shape is the same wire contract on every
-// route.
-export function secondFactorRequiredResponse(t: Translator, state: MfaState, requiredMessage?: string): NextResponse {
+// its step-up judged it factor-less (totp/setup) — those routes passed the
+// password step-up, so the challenge route serves them (`passkeyChallenge`
+// defaults on). `requiredMessage` replaces the `error` text only — the rest of
+// the shape is the same wire contract on every route.
+export function secondFactorRequiredResponse(
+  t: Translator,
+  state: MfaState,
+  requiredMessage?: string,
+  passkeyChallenge = true,
+): NextResponse {
   return NextResponse.json(
-    { error: requiredMessage ?? t("apiAuth.mfa.secondFactorRequired"), secondFactorRequired: true, methods: stepUpMethods(state) },
+    {
+      error: requiredMessage ?? t("apiAuth.mfa.secondFactorRequired"),
+      secondFactorRequired: true,
+      methods: stepUpMethods(state, passkeyChallenge),
+    },
     { status: 400 },
   );
 }
@@ -192,7 +219,11 @@ export async function mfaSecondFactorStepUp(
   if (!current.enabled) return { proved: false, state: current };
 
   const parsed = parseStepUpFactor(raw);
-  if (!parsed) return secondFactorRequiredResponse(t, current, opts.requiredMessage);
+  if (!parsed) {
+    // Only asked when a passkey could be offered at all (no extra read otherwise).
+    const passkeyChallenge = current.passkeys.length > 0 && (await passkeyChallengeServes(session, user.id));
+    return secondFactorRequiredResponse(t, current, opts.requiredMessage, passkeyChallenge);
+  }
 
   let passkey: { challenge: string; jti: string } | null = null;
   if (parsed.input.method === "webauthn") {
@@ -225,7 +256,8 @@ export async function mfaSecondFactorStepUp(
   }
   if (!verdict.ok) {
     if (verdict.locked) return NextResponse.json({ error: t("apiAuth.mfa.locked") }, { status: 429 });
-    return NextResponse.json({ error: t("apiAuth.mfa.invalidCode"), secondFactorRequired: true }, { status: 400 });
+    const message = verdict.replay ? t("apiAuth.mfa.codeAlreadyUsed") : t("apiAuth.mfa.invalidCode");
+    return NextResponse.json({ error: message, secondFactorRequired: true }, { status: 400 });
   }
   return { proved: true, state: current };
 }

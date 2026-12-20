@@ -8,6 +8,7 @@ process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.NEXTAUTH_SECRET = "library-resync-shared-secret-0123456";
 
 const { stampsOrchestratorSuccess, finishResync } = await import("../src/lib/library-resync.ts");
+const { CRON_DEGRADED_HEADER } = await import("../src/lib/cron-run-outcome.ts");
 
 test("only a full replace of the lone default server earns the orchestrator's success stamp", () => {
   const ok = { instance: "", recentOnly: false, registeredServers: 1 };
@@ -85,6 +86,87 @@ test("both Resync routes finish through the shared helpers, not their own copies
     const res = await answered;
     assert.deepEqual(calls, ["unlock", "answered"]);
     assert.deepEqual(await res.json(), { ok: true });
+  });
+
+  test("a background job whose held work outruns the lock reports the built answer, degraded, once the lock is released", async () => {
+    calls.length = 0;
+    let finish!: () => void;
+    const heldWork = new Promise<void>((r) => { finish = r; });
+    let answer: Response | undefined;
+    const settled = runResyncHoldingLock(
+      4243,
+      async (_signal, hold) => { hold(heldWork); return Response.json({ scanned: { movies: 3, tv: 1 } }); },
+      () => Response.json({ skipped: true }),
+      "onRelease",
+      { timeoutMs: 10, settleGraceMs: 5_000 },
+    ).then(
+      (res) => { answer = res; calls.push("answered"); },
+      (err: unknown) => { calls.push(`failed:${(err as Error).name}`); },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(calls, [], "the job reported while the lock was still held");
+    finish();
+    await settled;
+    assert.deepEqual(calls, ["unlock", "answered"]);
+    assert.equal(answer!.status, 200);
+    assert.equal(answer!.headers.get(CRON_DEGRADED_HEADER), "episode-cache-cut-short", "the run ledger must record it degraded");
+    assert.deepEqual(await answer!.json(), { scanned: { movies: 3, tv: 1 }, episodeCacheCutShort: true });
+  });
+
+  test("a background job that times out before its answer is built still fails, once the lock is released", async () => {
+    calls.length = 0;
+    let finish!: () => void;
+    const stuck = new Promise<void>((r) => { finish = r; });
+    const settled = runResyncHoldingLock(
+      4244,
+      async () => { await stuck; return Response.json({ ok: true }); },
+      () => Response.json({ skipped: true }),
+      "onRelease",
+      { timeoutMs: 10, settleGraceMs: 5_000 },
+    ).then(
+      () => { calls.push("answered"); },
+      (err: unknown) => { calls.push(`failed:${(err as Error).name}`); },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(calls, [], "the job reported its timeout while the lock was still held");
+    finish();
+    await settled;
+    assert.deepEqual(calls, ["unlock", "failed:AdvisoryLockTimeoutError"]);
+  });
+
+  test("the orchestrator's background job settles a lock timeout as a wind-down only once the lock is released", async () => {
+    const { windDownOnLockTimeout } = await import("../src/lib/library-sync-jobs.ts");
+    const { withAdvisoryLock } = await import("../src/lib/advisory-lock.ts");
+    calls.length = 0;
+    let finish!: () => void;
+    const stuck = new Promise<void>((r) => { finish = r; });
+    let answer: Response | undefined;
+    const settled = windDownOnLockTimeout(
+      withAdvisoryLock(4245, async () => { await stuck; return Response.json({ marked: 1 }); }, () => Response.json({ skipped: true }), { timeoutMs: 10, settleGraceMs: 5_000 }),
+      () => Response.json({ windDown: true, error: "stopped" }),
+    ).then((res) => { answer = res; calls.push("answered"); }, (err: unknown) => { calls.push(`failed:${(err as Error).name}`); });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(calls, [], "the job settled while the run still held the lock");
+    finish();
+    await settled;
+    assert.deepEqual(calls, ["unlock", "answered"]);
+    assert.deepEqual(await answer!.json(), { windDown: true, error: "stopped" });
+    // syncJobNote reads it as the run's wind-down, not "Sync failed (500)".
+    const { syncJobNote } = await import("../src/components/admin/sync-summary.ts");
+    const note = syncJobNote({ status: 200, data: { windDown: true, error: "stopped" } }, ((k: string) => k) as never);
+    assert.deepEqual([note.text, note.isError], ["stopped", true]);
+  });
+
+  test("windDownOnLockTimeout passes any other failure on unchanged", async () => {
+    const { windDownOnLockTimeout } = await import("../src/lib/library-sync-jobs.ts");
+    await assert.rejects(windDownOnLockTimeout(Promise.reject(new Error("boom")), () => Response.json({})), /boom/);
+  });
+
+  test("the orchestrator route's background job runs through windDownOnLockTimeout; the synchronous run does not", () => {
+    const src = readFileSync(new URL("../src/app/api/sync/route.ts", import.meta.url), "utf8");
+    assert.match(src, /startLibraryJob\(actor\.userId, "sync-full", runAsJob\)/);
+    assert.match(src, /const runAsJob = [^\n]*windDownOnLockTimeout\(locked\(\)/);
+    assert.match(src, /const run = \(\) => withCronRunRecording\("sync:full", locked\);/);
   });
 
   test("both Resync routes run their background job to the lock's release", () => {

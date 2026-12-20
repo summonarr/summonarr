@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission } from "@/lib/api-auth";
 import { Permission } from "@/lib/permissions";
@@ -54,6 +55,10 @@ export const GET = withPermission(Permission.MANAGE_USERS)(async (_req, _ctx, _s
 
 export const PATCH = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const parsed = await readJsonCapped<{ autoDisableNew?: boolean }>(req, 16384);
   if (parsed instanceof NextResponse) return parsed;
   const body = parsed;

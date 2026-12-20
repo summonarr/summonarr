@@ -1,8 +1,9 @@
 // What the admin "Sync now" and "Sync Discord Roles" buttons say about a run
 // (request-sync-buttons.tsx). Pure, no "use client", so the unit suite reads
 // it (tests/request-action-rules.test.mts).
-import { v, type Infer } from "@/lib/validate";
+import { check, v, type Infer } from "@/lib/validate";
 import type { Translator } from "@/lib/i18n/translate";
+import { isNoAnswer, jobAnswerError } from "@/lib/client/library-sync";
 
 /** POST /api/sync's answer, as far as the button reads it. Every field is optional: a skip carries none of the counts. */
 export const SyncRunAnswer = v.object({
@@ -57,4 +58,22 @@ export function syncRunNote(data: SyncRunAnswer, t: Translator): SyncNote {
     if (failed.has(key)) parts.push(t("adminQueue.sync.sourceFailed", { name }));
   }
   return { text: parts.length > 0 ? parts.join(" · ") : t("adminQueue.sync.noServers"), isError: failed.size > 0 };
+}
+
+/**
+ * The line for a background "Sync now" job's answer (POST /api/sync with
+ * `async: true`, polled with GET ?job=), and whether the page should refresh.
+ * No answer — the start or the polls got none, or a gateway stood in for the
+ * app — is never a failure: the run may still be going on the server (37a).
+ * A skip (another run holds the lock) reads as such, never as an error.
+ */
+export function syncJobNote(answer: { status: number; data: unknown }, t: Translator): SyncNote & { refresh: boolean } {
+  if (isNoAnswer(answer)) return { text: t("adminQueue.sync.noAnswer"), isError: false, refresh: false };
+  if (answer.status < 200 || answer.status >= 300) {
+    return { text: jobAnswerError(answer) ?? t("adminQueue.sync.failedStatus", { status: answer.status }), isError: true, refresh: false };
+  }
+  const read = check(SyncRunAnswer, answer.data);
+  if (!read.ok) return { text: t("adminQueue.sync.failed"), isError: true, refresh: false };
+  // Even a degraded run refreshes: the rows that did update are the whole reason for the click.
+  return { ...syncRunNote(read.value, t), refresh: !read.value.skipped };
 }

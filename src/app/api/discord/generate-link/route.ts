@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { withAuth } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
-import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
+import { peekRateLimit, refundHit, reserveRateLimit } from "@/lib/rate-limit";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { requireStepUp } from "@/lib/step-up-auth";
@@ -9,6 +9,7 @@ import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
 import { logAudit, auditContext } from "@/lib/audit";
 import { generateDiscordLinkToken } from "@/lib/discord-link-token";
 import { isFeatureEnabled } from "@/lib/features";
+import { maintenanceGuard } from "@/lib/maintenance";
 
 const DISCORD_SNOWFLAKE = /^\d{17,20}$/;
 
@@ -20,9 +21,15 @@ export const POST = withAuth(async (req, _ctx, session) => {
   if (!(await isFeatureEnabled("feature.integration.discord"))) {
     return NextResponse.json({ error: t("apiUser.discord.disabled") }, { status: 403 });
   }
-  // PEEKED here and spent only once the step-up has passed, below: the web
-  // client's first request never carries the password (and a 2FA account's
-  // second carries no code), so spending here cost two or three hits per code.
+  // Linking writes the account (a merge, a code), so maintenance refuses it
+  // like the Discord /link command; before any rate limit or step-up, so a
+  // refusal spends nothing. Unlinking stays open.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
+  // PEEKED here; the slot is taken only around the step-up below and kept only
+  // once it passes: the web client's first request never carries the password
+  // (and a 2FA account's second carries no code), so spending here cost two or
+  // three hits per code.
   const limitKey = `discord-link:${session.user.id}`;
   const limitWindowMs = 10 * 60 * 1000;
   if (!peekRateLimit(limitKey, 5, limitWindowMs)) {
@@ -46,32 +53,40 @@ export const POST = withAuth(async (req, _ctx, session) => {
     discordId = rawDiscordId;
   }
 
-  // Step-up (guardrail 6g): a redeemed link lets that Discord account request,
-  // report issues and — for a request manager — approve AS this user, and it
-  // survives a password change. So a hijacked session must not be able to mint
-  // a code for the hijacker's own Discord account. (The iOS app never calls this
-  // route; its Discord flow is initiate-merge.)
-  const denied = await requireStepUp({
-    req,
-    session,
-    confirmPassword: body.confirmPassword,
-    context: "discord-link",
-    messages: {
-      passwordRequired: t("apiAuth.stepUp.passwordRequired"),
-      recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
-    },
-    t,
-  });
-  if (denied) return denied;
-  // An account with an active second factor also presents a fresh one, after
-  // the password and before any code is minted (step-up-second-factor.ts).
-  const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: body.secondFactor, context: "discord-link" });
-  if (factorDenied) return factorDenied;
-
-  // Spend it, now that this request will mint a code. A concurrent request may
-  // have taken the last slot since the peek.
-  if (!checkRateLimit(limitKey, 5, limitWindowMs)) {
+  // The slot is TAKEN before the step-up and given back if the step-up refuses
+  // (or throws). Taking it only after the second factor let a concurrent
+  // request that lost the last slot spend its recovery code (or TOTP step) and
+  // then answer 429 with nothing minted.
+  const hitAt = reserveRateLimit(limitKey, 5, limitWindowMs);
+  if (hitAt === null) {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
+  }
+  let stepUpPassed = false;
+  try {
+    // Step-up (guardrail 6g): a redeemed link lets that Discord account request,
+    // report issues and — for a request manager — approve AS this user, and it
+    // survives a password change. So a hijacked session must not be able to mint
+    // a code for the hijacker's own Discord account. (The iOS app never calls this
+    // route; its Discord flow is initiate-merge.)
+    const denied = await requireStepUp({
+      req,
+      session,
+      confirmPassword: body.confirmPassword,
+      context: "discord-link",
+      messages: {
+        passwordRequired: t("apiAuth.stepUp.passwordRequired"),
+        recentSignInRequired: t("apiAuth.stepUp.recentSignIn"),
+      },
+      t,
+    });
+    if (denied) return denied;
+    // An account with an active second factor also presents a fresh one, after
+    // the password and before any code is minted (step-up-second-factor.ts).
+    const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: body.secondFactor, context: "discord-link" });
+    if (factorDenied) return factorDenied;
+    stepUpPassed = true;
+  } finally {
+    if (!stepUpPassed) refundHit(limitKey, hitAt);
   }
 
   // 16 random bytes = 128 bits (32 hex characters), far too many to guess.

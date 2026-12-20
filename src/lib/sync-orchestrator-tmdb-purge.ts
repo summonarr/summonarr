@@ -1,6 +1,6 @@
 // Sync orchestrator (sync-orchestrator.ts): the tail purge of expired TmdbCache rows.
 import { prisma } from "./prisma";
-import { SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE } from "./tmdb-cache";
+import { SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE, STALE_CALENDAR_KEY_SHAPES } from "./tmdb-cache";
 
 // The tail purge below reaps every expired TmdbCache row, but the two ratings namespaces
 // are a deliberate serve-stale surface: an expired row is still a hit. Give them a long
@@ -23,6 +23,17 @@ const STALE_RATINGS_KEY_PREFIXES = SERVE_STALE_RATINGS_WHERE;
 const STALE_DETAILS_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const STALE_DETAILS_KEY_SHAPES = SERVE_STALE_DETAILS_WHERE;
 
+// The personal iCal feed's date blobs (calendar-feed.ts) are read REGARDLESS of
+// expiry — a release date a little past its TTL is still the best answer the
+// feed has, and the upcoming cron's warm refreshes it. The warm is bounded per
+// run, so a title can sit expired for a while; purging it within one
+// SYNC_INTERVAL made it vanish from every subscriber's calendar until the warm
+// reached it. The grace matches the feed's own look-back. The key shapes live in
+// tmdb-cache.ts (STALE_CALENDAR_KEY_SHAPES / isStaleCalendarKey), shared with
+// getCache's lazy delete, which keeps the same rows.
+export const STALE_CALENDAR_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+export { STALE_CALENDAR_KEY_SHAPES };
+
 export async function purgeExpiredTmdbCache(): Promise<void> {
   try {
     // The ratings namespaces AND the :details blobs are read through
@@ -33,14 +44,15 @@ export async function purgeExpiredTmdbCache(): Promise<void> {
     // hour and turning a stale hit into a cold miss for the rest of the row's
     // life. Reap each namespace on its own grace instead. The ratings prefixes
     // must carry `:tmdb:`: bare `mdblist:`/`omdb:` also match the list caches,
-    // which should still expire immediately.
+    // which should still expire immediately. The calendar feed's date blobs get
+    // their own grace too (STALE_CALENDAR_KEY_SHAPES).
     await prisma.tmdbCache.deleteMany({
       // `NOT: { OR: [...] }`, not a bare `NOT: [...]`: the shapes are mutually
       // exclusive, so if a list-NOT compiled to NOT(a AND b) the exclusion would be
       // a silent no-op. The nested form is unambiguously "none of these shapes".
       where: {
         expiresAt: { lt: new Date() },
-        NOT: { OR: [...STALE_RATINGS_KEY_PREFIXES, ...STALE_DETAILS_KEY_SHAPES] },
+        NOT: { OR: [...STALE_RATINGS_KEY_PREFIXES, ...STALE_DETAILS_KEY_SHAPES, ...STALE_CALENDAR_KEY_SHAPES] },
       },
     });
     await prisma.tmdbCache.deleteMany({
@@ -53,6 +65,12 @@ export async function purgeExpiredTmdbCache(): Promise<void> {
       where: {
         expiresAt: { lt: new Date(Date.now() - STALE_DETAILS_GRACE_MS) },
         OR: STALE_DETAILS_KEY_SHAPES,
+      },
+    });
+    await prisma.tmdbCache.deleteMany({
+      where: {
+        expiresAt: { lt: new Date(Date.now() - STALE_CALENDAR_GRACE_MS) },
+        OR: STALE_CALENDAR_KEY_SHAPES,
       },
     });
   } catch (err) {

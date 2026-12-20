@@ -6,7 +6,7 @@ import { mapLimit } from "./concurrency";
 import { v, check } from "./validate";
 import { resolveTvdbToTmdb } from "./arr";
 import { prisma } from "./prisma";
-import { foldDuplicateRatingKeys, plexLibraryRatingKeys, getPlexTmdbIds, type PlexLegacyGuidRef, type PlexLibraryItemData, type PlexSection } from "./plex";
+import { foldDuplicateRatingKeys, plexLibraryRatingKeys, prefersPlexCopy, getPlexTmdbIds, type PlexLegacyGuidRef, type PlexLibraryItemData, type PlexSection } from "./plex";
 
 // Resolves the legacy-agent secondary channel (see PlexLegacyGuidRef in
 // plex.ts) to tmdb ids via TMDB /find — com.plexapp.agents.thetvdb:// shows
@@ -243,31 +243,48 @@ export function mergeResolvedLegacyItems(
   ratingKeyToTmdb?: Map<string, number[]>,
 ): void {
   // Two legacy items can resolve to ONE tmdb id (a split duplicate, two sections).
-  // The first one merged becomes the stored row, and `resolved` arrives in the
-  // order the legacy map was filled — by section walks that run concurrently
-  // (Promise.all in getPlexTmdbIds), so arrival order varies between runs and
-  // would flip which copy owns the row's ratingKey/filePath. Order by ratingKey
-  // (numeric-aware) so the same copy wins every time (guardrail 37b's rule).
+  // Which copy becomes the stored row is prefersPlexCopy's total order — the
+  // same rule the modern-agent walk applies (guardrail 37b): newest addedAt,
+  // then the greater ratingKey — never arrival order, which varies between runs
+  // (the legacy map is filled by section walks that run concurrently). Sorting
+  // first only makes the ratingKeyToTmdb fill and the folded key order stable.
   const ordered = [...resolved].sort((a, b) =>
     a.ratingKey.localeCompare(b.ratingKey, "en", { numeric: true }) || a.tmdbId - b.tmdbId,
   );
   const otherCopyKeys = new Map<number, string[]>();
+  const keysFor = (tmdbId: number): string[] => {
+    let keys = otherCopyKeys.get(tmdbId);
+    if (!keys) {
+      keys = [];
+      otherCopyKeys.set(tmdbId, keys);
+    }
+    return keys;
+  };
+  // The legacy-only titles' copies, grouped so the winner is chosen once.
+  const legacyCopies = new Map<number, PlexLibraryItemData[]>();
   for (const r of ordered) {
     if (items.has(r.tmdbId)) {
       // The modern-agent row keeps the title; the legacy copy's ratingKey stays
       // addressable so its plays still resolve (guardrail 37c). Folded once
       // below, not per copy (see foldDuplicateRatingKeys in plex.ts).
-      let keys = otherCopyKeys.get(r.tmdbId);
-      if (!keys) {
-        keys = [];
-        otherCopyKeys.set(r.tmdbId, keys);
-      }
-      for (const k of plexLibraryRatingKeys(r.data)) keys.push(k);
+      for (const k of plexLibraryRatingKeys(r.data)) keysFor(r.tmdbId).push(k);
     } else {
-      items.set(r.tmdbId, r.data);
+      const copies = legacyCopies.get(r.tmdbId);
+      if (copies) copies.push(r.data);
+      else legacyCopies.set(r.tmdbId, [r.data]);
     }
     if (ratingKeyToTmdb && !ratingKeyToTmdb.has(r.ratingKey)) {
       ratingKeyToTmdb.set(r.ratingKey, [r.tmdbId]);
+    }
+  }
+  for (const [tmdbId, copies] of legacyCopies) {
+    let winner = copies[0];
+    for (let i = 1; i < copies.length; i++) {
+      if (prefersPlexCopy(copies[i], winner)) winner = copies[i];
+    }
+    items.set(tmdbId, winner);
+    for (const copy of copies) {
+      if (copy !== winner) for (const k of plexLibraryRatingKeys(copy)) keysFor(tmdbId).push(k);
     }
   }
   for (const [tmdbId, keys] of otherCopyKeys) {
@@ -295,7 +312,7 @@ export async function buildPlexShowKeyMap(
   sections: PlexSection[],
   serverInstance: string,
   signal?: AbortSignal,
-): Promise<Map<string, number[]>> {
+): Promise<PlexShowWalk> {
   const ratingKeyToTmdb = new Map<string, number[]>();
   const tvLegacy = new Map<string, PlexLegacyGuidRef>();
   const tvIds = await getPlexTmdbIds(serverUrl, token, "TV", {
@@ -309,5 +326,15 @@ export async function buildPlexShowKeyMap(
   const lost = await storedRowsLostToLegacyShortfall(serverInstance, [{ refs: tvLegacy, resolution }]);
   if (lost > 0) throw legacyShortfallError(serverInstance, lost);
   mergeResolvedLegacyItems(resolution.items, tvIds, ratingKeyToTmdb);
-  return ratingKeyToTmdb;
+  return { tvIds, ratingKeyToTmdb };
+}
+
+/**
+ * buildPlexShowKeyMap's answer: the server's shows by tmdb id (what the library
+ * writers turn into TV rows — a caller runs the ratingKey dedupe over them,
+ * guardrail 37b) and the episode walk's ratingKey → tmdb ids map.
+ */
+export interface PlexShowWalk {
+  tvIds: Map<number, PlexLibraryItemData>;
+  ratingKeyToTmdb: Map<string, number[]>;
 }

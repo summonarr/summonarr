@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
-import { getPlexFriendEmails, getPlexMachineId, PLEX_IDENTITY_TIMEOUT_MS, type PlexServerMembers } from "@/lib/plex";
+import { getPlexFriendEmails, getPlexMachineId, getPlexUser, PLEX_IDENTITY_TIMEOUT_MS, type PlexServerMembers } from "@/lib/plex";
 import { normalizeEmail } from "@/lib/email-normalize";
 import { getMediaInstances, type MediaInstanceConfig } from "@/lib/media-instance-registry";
 import { getPlexConfig } from "@/lib/plex-config";
@@ -19,18 +20,23 @@ import { processSingleton } from "@/lib/process-singleton";
 // as ANY server still shares with the user (we don't know which server a session
 // was signed in against — an accepted trade-off of the union).
 //
-// Fail-open by design: if no instance is configured, the fetch fails, or it
-// returns an empty set, getCachedPlexAllowlist() returns null ("no opinion") and
+// Fail-open by design: if no instance is configured or a cold instance's fetch
+// fails, getCachedPlexAllowlist() returns null ("no opinion") and
 // the caller does NOT lock anyone out. A plex.tv outage must never log out the
 // whole user base. When a prior good set exists for an instance it is served
 // stale during an outage (continues enforcing the last-known membership)
 // instead of falling back to "no opinion". The one way an instance's set
 // shrinks to its admin alone: two refreshes in a row in which the server
 // identifies itself and plex.tv answers with nobody shared on it (the admin
-// unshared the last friend). One such answer is served stale.
+// unshared the last friend). One such answer is served stale. A COLD instance
+// given that same confirmed answer twice in a row, a backoff apart (a server
+// shared with nobody), caches its owner-only set rather than staying
+// indeterminate — otherwise one private server would poison the union below
+// forever. Its first such answer only leaves it indeterminate for one window.
 //
 // THE partial-failure rule: a configured instance that is INDETERMINATE — cold
-// (no prior good set) with its fetch failing or empty — poisons the WHOLE call
+// (no prior good set) with its fetch failing, or empty without the server
+// identifying itself or an owner to admit — poisons the WHOLE call
 // to null. Returning a partial union would let session-refresh mass-revoke
 // every user whose only membership is on the down server, the exact failure
 // this module exists to prevent. An instance with a STALE set is NOT
@@ -67,10 +73,11 @@ const CONFIRM_WINDOW_MS = 60 * 1000;
 // first) and emails (mutable — the legacy fallback key).
 type CacheEntry = { ids: Set<string>; emails: Set<string>; fetchedAt: number };
 
-// "ok" — a non-empty scoped set was cached. "unconfigured" — no url/token for
-// the slug; contributes nothing, never poisons. "indeterminate" — configured
-// but the fetch failed or came back empty; a COLD slug in this state poisons
-// the whole call.
+// "ok" — a scoped set was cached (on a cold slug, possibly the owner-only set
+// of a server shared with nobody, after its second confirmed-empty answer). "unconfigured" — no url/token for the slug;
+// contributes nothing, never poisons. "indeterminate" — configured but the
+// fetch failed or came back empty without confirmation; a COLD slug in this
+// state poisons the whole call.
 type AttemptOutcome = "ok" | "unconfigured" | "indeterminate";
 
 type SlugState = {
@@ -88,9 +95,10 @@ type SlugState = {
   // generation (with the old admin token) settles without touching the cache.
   generation: number;
   // Consecutive CONFIRMED-empty answers (the server identified, plex.tv
-  // answered, nobody shared) while a prior set is cached. One is served stale
-  // (a truncated list must not log everyone out); the second replaces the
-  // cache, so removing the last friend does take effect.
+  // answered, nobody shared). One is served stale, or on a cold slug leaves it
+  // indeterminate (a truncated list must not log everyone out); the second
+  // replaces or first sets the cache, so removing the last friend does take
+  // effect and a server shared with nobody does get its owner-only set.
   emptyStreak: number;
   // When the plex.tv read that produced `cache` STARTED (0: none, or read with
   // a replaced token). A set says nothing about a share made after this.
@@ -139,23 +147,45 @@ async function fetchSlugAllowlist(slug: MediaInstanceKey, hasPriorSet: boolean):
     if (adminEmailRow?.value) emails.add(normalizeEmail(adminEmailRow.value));
     return emails;
   };
+  // The owner is also admitted by their immutable plex.tv account id, read from
+  // the admin token itself: the stored AdminEmail goes stale the moment the
+  // owner changes their plex.tv address. Best-effort — null leaves the email.
+  const adminIds = async (): Promise<Set<string>> => {
+    const ids = new Set<string>();
+    const ownerId = await getPlexOwnerAccountId(adminToken);
+    if (ownerId) ids.add(ownerId);
+    return ids;
+  };
 
-  // getPlexFriendEmails throws on a non-2xx plex.tv response and returns empty
-  // sets when it can't resolve the server's machineId. An empty result would
-  // lock out EVERY user of this instance, so treat both-sets-empty as "couldn't
-  // determine". (The admin email is added only after this guard so an
-  // admin-only server isn't mistaken for a successful-but-empty fetch.)
+  // getPlexFriendEmails throws on a non-2xx plex.tv response, on a 200 that is
+  // not a user list, and when it can't resolve the server's machineId
+  // (startSlugRefresh's catch reads each as "indeterminate"). So an EMPTY
+  // answer is plex.tv's real, scoped answer: nobody is shared on this server.
+  // (The admin keys are added only after this check, so a server with no
+  // friends is never mistaken for one whose friends were read.)
   const members = await getPlexFriendEmails(adminToken, serverUrl);
   if (members.ids.size === 0 && members.emails.size === 0) {
-    // With a prior set cached, tell "nobody is shared any more" (the server
-    // identifies itself, so plex.tv's answer was scoped and empty) from "the
-    // server couldn't be identified". Only the former may ever replace the set.
-    if (!hasPriorSet || !(await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS))) {
+    // The server must identify itself again before an empty answer counts:
+    // "nobody is shared" from "the server couldn't be identified".
+    if (!(await getPlexMachineId(serverUrl, adminToken, PLEX_IDENTITY_TIMEOUT_MS))) {
       return { outcome: "indeterminate" };
     }
-    return { outcome: "indeterminate", confirmedEmpty: { ids: new Set(), emails: adminEmails(), fetchedAt: Date.now() } };
+    const ownerOnly: CacheEntry = { ids: await adminIds(), emails: adminEmails(), fetchedAt: Date.now() };
+    // Cold: an owner-only set that admits nobody is no answer at all.
+    if (!hasPriorSet && ownerOnly.ids.size === 0 && ownerOnly.emails.size === 0) {
+      return { outcome: "indeterminate" };
+    }
+    // Warm or cold, one such answer is only PENDING: the second in a row, a
+    // retry backoff later, replaces (or, cold, first sets) the cache
+    // (applyFetchResult). A truncated list must not log everyone out, and a
+    // restart must not turn one bad answer into a confirmed set that revokes.
+    // A cold owner-only server (shared with nobody) still gets its set on that
+    // second answer — left indeterminate for good, its poison would switch the
+    // un-share sign-out off for EVERY Plex server.
+    return { outcome: "indeterminate", confirmedEmpty: ownerOnly };
   }
   for (const email of adminEmails()) members.emails.add(email);
+  for (const id of await adminIds()) members.ids.add(id);
   return { outcome: "ok", entry: { ids: members.ids, emails: members.emails, fetchedAt: Date.now() } };
 }
 
@@ -164,7 +194,7 @@ function applyFetchResult(state: SlugState, res: FetchResult): AttemptOutcome {
   if (res.entry) {
     state.cache = res.entry;
     state.emptyStreak = 0;
-  } else if (res.confirmedEmpty && state.cache) {
+  } else if (res.confirmedEmpty) {
     state.emptyStreak += 1;
     if (state.emptyStreak >= 2) {
       state.cache = res.confirmedEmpty;
@@ -437,4 +467,64 @@ export function expirePlexMembershipCache(slug: MediaInstanceKey): void {
   // A fetch already in flight read the OLD token: its answer is discarded.
   state.generation += 1;
   state.emptyStreak = 0;
+}
+
+// ── The server owner's plex.tv account id ───────────────────────────────────
+//
+// An instance's admin token IS its owner's plex.tv account token, so plex.tv's
+// /api/v2/user for that token names the owner by their immutable account id —
+// the id sign-in pins to User.plexUserId. Both membership gates (sign-in in
+// auth-plex.ts and the session re-check here) admit the owner by it beside the
+// stored AdminEmail, which an owner's plex.tv email change makes stale.
+//
+// Cached per token (keyed by a SHA-256 of it — the token itself is never a key,
+// a log line or an error string), process-wide (27a): the id of a token's
+// account never changes, so a hit is good for OWNER_ID_TTL_MS. A failed read is
+// remembered for OWNER_ID_RETRY_MS, so plex.tv being down costs one request per
+// window, and concurrent callers share one read. Null when plex.tv can't say:
+// the callers then fall back to the email alone.
+const OWNER_ID_TTL_MS = 24 * 60 * 60 * 1000;
+const OWNER_ID_RETRY_MS = 5 * 60 * 1000;
+const OWNER_ID_MAX_ENTRIES = 64;
+
+type OwnerIdEntry = { id: string | null; at: number; inflight: Promise<string | null> | null };
+
+const ownerIds = processSingleton("plex-membership:ownerIds", () => new Map<string, OwnerIdEntry>());
+
+export async function getPlexOwnerAccountId(adminToken: string): Promise<string | null> {
+  const token = adminToken.trim();
+  if (!token) return null;
+  const key = createHash("sha256").update(token).digest("hex");
+  const now = Date.now();
+  const entry = ownerIds.get(key);
+  if (entry?.inflight) return entry.inflight;
+  if (entry && now - entry.at < (entry.id ? OWNER_ID_TTL_MS : OWNER_ID_RETRY_MS)) return entry.id;
+
+  const next: OwnerIdEntry = { id: entry?.id ?? null, at: now, inflight: null };
+  next.inflight = getPlexUser(token)
+    .then((user) => (/^\d{1,20}$/.test(user.id) && user.id !== "0" ? user.id : null))
+    .catch((err: unknown) => {
+      console.warn(
+        "[plex-membership] the server owner's plex.tv account could not be read:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return null;
+    })
+    .then((id) => {
+      // A failed read keeps the last good id: the account behind a token never
+      // changes, so a known id stays right through a plex.tv outage.
+      next.id = id ?? next.id;
+      next.at = Date.now();
+      if (id === null && next.id !== null) next.at = Date.now() - OWNER_ID_TTL_MS + OWNER_ID_RETRY_MS;
+      next.inflight = null;
+      return next.id;
+    });
+  ownerIds.delete(key);
+  ownerIds.set(key, next);
+  while (ownerIds.size > OWNER_ID_MAX_ENTRIES) {
+    const oldest = ownerIds.keys().next().value;
+    if (oldest === undefined) break;
+    ownerIds.delete(oldest);
+  }
+  return next.inflight;
 }

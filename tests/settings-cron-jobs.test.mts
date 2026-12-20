@@ -64,7 +64,11 @@ test("the rows follow CRON_JOBS, with the interval humanised and no rate where t
   assert.equal(upcoming.runsLastHour, null, "no history: the rate is unknown, not zero");
   assert.equal(upcoming.interval, "settings.cron.interval.daily", "the container's default");
   const watchSync = rows.find((r) => r.endpoint === "/api/cron/watch-sync")!;
-  assert.equal(watchSync.interval, "1h", "an unusable env value is shown as set");
+  assert.equal(
+    watchSync.interval,
+    'settings.cron.interval.minutes {"n":5}',
+    "an env value the entrypoint rejects shows the default it falls back to",
+  );
   assert.equal(watchSync.runsLastHourCapped, true, "a full history is a floor");
 });
 
@@ -74,4 +78,11 @@ test("formatInterval", () => {
   assert.equal(formatInterval(t, "300", "1"), 'settings.cron.interval.minutes {"n":5}');
   assert.equal(formatInterval(t, "45", "1"), 'settings.cron.interval.seconds {"n":45}');
   assert.equal(formatInterval(t, "0", "1"), "0");
+});
+
+test("formatInterval applies the entrypoint's _cron_int acceptance rule", () => {
+  assert.equal(formatInterval(t, "7200", "3600"), 'settings.cron.interval.hours {"n":2}');
+  for (const rejected of ["0900", "7200.0", "1e3", "1h", " 3600", "", "-60", "+60"]) {
+    assert.equal(formatInterval(t, rejected, "3600"), "settings.cron.interval.hourly", `"${rejected}" falls back`);
+  }
 });

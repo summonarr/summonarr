@@ -10,7 +10,8 @@ import { check, v } from "@/lib/validate";
 import { useToast } from "@/components/ui/toast";
 import { useT } from "@/components/i18n/i18n-provider";
 import { DetailActionButton } from "./detail-action-button";
-import { timedFetch } from "@/lib/client/fetch-json";
+import { ARR_WRITE_TIMEOUT_MS, timedFetch } from "@/lib/client/fetch-json";
+import { isWriteTimeout } from "@/lib/client/media-request";
 import { useAsyncAction } from "@/hooks/use-async-action";
 
 // "Add to Watchlist" toggle for movie/TV detail pages. Personal save-for-later,
@@ -78,31 +79,47 @@ export function WatchlistButton({
     setMsg("");
     type Outcome =
       | { kind: "failed"; message: string }
+      /** An add that ran out of time: it may have gone through (and filed its
+          auto-request), so the button keeps showing it as added. */
+      | { kind: "no-answer" }
       | { kind: "done"; added: unknown };
     const out = await action.run(
       "toggle",
       async (signal): Promise<Outcome> => {
         try {
+          // An add can file a watchlist auto-request, which pushes an
+          // auto-approval to Radarr/Sonarr before the route answers.
           const res = next
-            ? await timedFetch(withBasePath("/api/watchlist"), {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ tmdbId, mediaType }),
-                signal,
-              })
+            ? await timedFetch(
+                withBasePath("/api/watchlist"),
+                {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ tmdbId, mediaType }),
+                  signal,
+                },
+                ARR_WRITE_TIMEOUT_MS,
+              )
             : await timedFetch(withBasePath(`/api/watchlist?tmdbId=${tmdbId}&mediaType=${mediaType}`), { method: "DELETE", signal });
           // 409 on add means it's already there — the desired end state is still "on".
           if (!res.ok && res.status !== 409) {
             return { kind: "failed", message: rateLimitMessage(res, t) ?? (await readApiError(res, t("request.somethingWrong"))) };
           }
           return { kind: "done", added: next && res.status === 201 ? await res.json().catch(() => null) : undefined };
-        } catch {
+        } catch (err) {
+          if (next && isWriteTimeout(err, signal)) return { kind: "no-answer" };
           return { kind: "failed", message: t("request.networkError") };
         }
       },
       { ifBusy: "skip" },
     );
     if (!out) return;
+    if (out.kind === "no-answer") {
+      // No rollback: showing "not on watchlist" would invite a second add of
+      // something the server may already hold. Reloading shows the truth.
+      setMsg(t("request.watchlistNoAnswer"));
+      return;
+    }
     if (out.kind === "failed") {
       // Roll back to the pre-click state, NOT the prop: after an earlier
       // successful toggle the prop is stale until something refreshes it.

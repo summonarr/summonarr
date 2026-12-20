@@ -55,3 +55,12 @@ test("the permissions editor seeds every field and every FieldSave from the reme
   // Recorded against the row AS GIVEN, before the page is re-read.
   assert.match(hook, /savedByUser\.remember\(u\.id, editedFields\(u\), savedFields\(savers\(\)\)\);\s*router\.refresh\(\);/);
 });
+
+test("the notifications editor seeds from the remembered values and remembers every accepted save", () => {
+  const src = readFileSync(new URL("../src/components/admin/user-modals/notifications-modal.tsx", import.meta.url), "utf8");
+  assert.match(src, /const savedPrefsByUser = createSavedFields<Record<NotifKey, boolean>>\(\);/);
+  assert.match(src, /useState<Record<NotifKey, boolean>>\(\(\) => savedPrefsByUser\.seed\(u\.id, prefsOf\(u\)\)\)/);
+  const ok = src.slice(src.indexOf("if (res.ok) {"), src.indexOf("// Refused, or no answer"));
+  assert.match(ok, /serverPrefs\.current = \{ \.\.\.serverPrefs\.current, \[key\]: newVal \};/);
+  assert.match(ok, /savedPrefsByUser\.remember\(u\.id, prefsOf\(u\), serverPrefs\.current\);/);
+});

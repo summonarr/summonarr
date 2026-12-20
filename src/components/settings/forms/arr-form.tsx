@@ -5,11 +5,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { StyledSelect } from "@/components/ui/styled-select";
-import { CheckCircle, XCircle, Loader2, RefreshCw, Download } from "@/components/icons";
+import { AlertTriangle, CheckCircle, XCircle, Loader2, RefreshCw, Download } from "@/components/icons";
 import { SaveStatusMessage } from "./save-status";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { check, v } from "@/lib/validate";
 import { useSettingsSave, type LoadStatus } from "./shared";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
@@ -276,6 +277,11 @@ function ArrDefaultsSection({ service, keys, label, options, optionsStatus, onRe
 
   async function handleSaveOptions(e: React.FormEvent) {
     e.preventDefault();
+    // The root folder and quality profile can't be cleared (the route answers a
+    // blank one in `ignored` and keeps the stored value), so a blank is never
+    // sent: Save stays disabled while either is blank, and this keeps a blank
+    // out of the body even so, rather than reading "Saved" over a no-op.
+    if (!rootFolder || !qualityProfileId) return;
     await save({
       [keys.rootFolder]: rootFolder,
       [keys.qualityProfileId]: qualityProfileId,
@@ -388,16 +394,27 @@ function ArrDefaultsSection({ service, keys, label, options, optionsStatus, onRe
   );
 }
 
+// POST /api/sync/{radarr,sonarr}'s answer (arr-sync-route.ts). It is still a
+// 200 when a NAMED instance failed: `failedInstances` lists those, and their
+// cached rows were kept as they were (guardrail 36: a configured server that
+// failed is shown, never read as a clean import).
+const ImportAnswer = v.object({
+  wanted: v.optional(v.number()),
+  failedInstances: v.optional(v.array(v.string())),
+});
+
 function ArrImportSection({ service }: { service: "radarr" | "sonarr" }) {
   const t = useT();
   const label = service === "radarr" ? "Radarr" : "Sonarr";
   const [importStatus, setImportStatus] = useState<"idle" | "importing" | "ok" | "error">("idle");
   const [importCount, setImportCount] = useState<number | null>(null);
+  const [failedInstances, setFailedInstances] = useState<string[]>([]);
   const [importError, setImportError] = useState("");
 
   async function handleImport() {
     setImportStatus("importing");
     setImportError("");
+    setFailedInstances([]);
     // A full import of a large library outlasts any fixed wait.
     const res = await fetchJson(withBasePath(`/api/sync/${service}`), {
       init: { method: "POST" },
@@ -409,8 +426,10 @@ function ArrImportSection({ service }: { service: "radarr" | "sonarr" }) {
       setImportStatus("error");
       return;
     }
-    const wanted = res.data && typeof res.data === "object" ? (res.data as { wanted?: unknown }).wanted : undefined;
-    setImportCount(typeof wanted === "number" ? wanted : 0);
+    // A 2xx whose body doesn't read is still the route's success.
+    const read = check(ImportAnswer, res.data);
+    setImportCount(read.ok ? read.value.wanted ?? 0 : 0);
+    setFailedInstances(read.ok ? read.value.failedInstances ?? [] : []);
     setImportStatus("ok");
   }
 
@@ -435,8 +454,8 @@ function ArrImportSection({ service }: { service: "radarr" | "sonarr" }) {
             : <><Download className="w-4 h-4 mr-2" />{t("settings.form.arr.importFrom", { service: label })}</>}
         </Button>
         {importStatus === "ok" && (
-          <span role="status" aria-live="polite" className="flex items-center gap-1.5 text-sm text-green-400">
-            <CheckCircle className="w-4 h-4" />
+          <span role="status" aria-live="polite" className={`flex items-center gap-1.5 text-sm ${failedInstances.length > 0 ? "text-[var(--ds-warning)]" : "text-green-400"}`}>
+            {failedInstances.length > 0 ? <AlertTriangle className="w-4 h-4" /> : <CheckCircle className="w-4 h-4" />}
             {service === "radarr"
               ? t("settings.form.arr.pendingMovies", { count: importCount ?? 0 })
               : t("settings.form.arr.pendingShows", { count: importCount ?? 0 })}
@@ -448,6 +467,11 @@ function ArrImportSection({ service }: { service: "radarr" | "sonarr" }) {
           </span>
         )}
       </div>
+      {importStatus === "ok" && failedInstances.length > 0 && (
+        <p role="alert" className="text-xs text-[var(--ds-warning)]">
+          {t("settings.form.arr.importInstancesFailed", { service: label, list: failedInstances.join(", ") })}
+        </p>
+      )}
     </div>
   );
 }

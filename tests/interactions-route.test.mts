@@ -325,6 +325,18 @@ for (const m of [
     deleteMany: async (args: unknown) => { rec(`${m}.deleteMany`, args); return { count: 0 }; },
   });
 }
+// Cached TMDB title translations (`<movie|tv>:<id>:i18n:v2`), for the replies
+// that localize titles (guardrail 40a). Empty unless a test seeds one.
+const translationRows = new Map<string, string>();
+shadowPrismaModel(prisma, "tmdbCache", {
+  findMany: async (args: { where?: { key?: { in?: string[] } } }) =>
+    (args.where?.key?.in ?? []).filter((k) => translationRows.has(k)).map((k) => ({
+      key: k, data: translationRows.get(k)!, expiresAt: new Date(Date.now() + 3_600_000),
+    })),
+  findUnique: async () => null, findFirst: async () => null, count: async () => 0,
+  create: async () => ({}), createMany: async () => ({ count: 0 }), update: async () => ({}),
+  updateMany: async () => ({ count: 0 }), upsert: async () => ({}), deleteMany: async () => ({ count: 0 }),
+});
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (Array.isArray(arg)) return Promise.all(arg);
   inTx = true;
@@ -373,7 +385,14 @@ shadowPrismaModel(prisma, "mediaRequest", {
     }
     return { count };
   },
-  findMany: async (args: unknown) => { rec("mediaRequest.findMany", args); return []; },
+  findMany: async (args: { where?: { id?: { in?: string[] }; status?: string | { in?: string[] } } }) => {
+    rec("mediaRequest.findMany", args);
+    const w = args?.where;
+    // The post-push re-read of which approvals still stand.
+    // The post-push re-read asks for a status LIST (APPROVAL_STILL_TRUE).
+    const statusOk = (st: string) => (typeof w?.status === "string" ? st === w.status : (w?.status?.in ?? []).includes(st));
+    return w?.id?.in && w.status ? requestRows.filter((r) => w.id!.in!.includes(r.id) && statusOk(r.status)).map((r) => ({ id: r.id })) : [];
+  },
   findFirst: async (args: { where: { status?: string | { in?: string[] }; id?: unknown } }) => {
     rec("mediaRequest.findFirst", args.where);
     if (args.where.status === "PENDING" && args.where.id === undefined) {
@@ -560,6 +579,7 @@ beforeEach(async () => {
   hiddenRows = [];
   clearRecentlyAddedCache();
   welcomeGate = null;
+  translationRows.clear();
 });
 
 // ── 2: unconfigured bot refuses ──────────────────────────────────────────────
@@ -867,6 +887,22 @@ test("with no usable Discord locale, the linked account's stored language is use
   assert.equal(discordEdits[0].content, "Todavía no tienes solicitudes.");
 });
 
+test("a Traditional Chinese Discord client (zh-TW / zh-HK) is not answered in Simplified: the linked account's language applies", async () => {
+  appUsers = [{ id: "u-es", email: "es@example.com", discordId: "123456789012345678", locale: "es" }];
+  for (const locale of ["zh-TW", "zh-HK", "zh-Hant"]) {
+    discordEdits.length = 0;
+    await post({ ...command("status"), locale });
+    await waitFor(() => discordEdits.length > 0);
+    assert.equal(discordEdits[0].content, "Todavía no tienes solicitudes.", locale);
+  }
+  // A Simplified tag still reads as "zh".
+  discordEdits.length = 0;
+  await post({ ...command("status"), locale: "zh-CN" });
+  await waitFor(() => discordEdits.length > 0);
+  assert.notEqual(discordEdits[0].content, "Todavía no tienes solicitudes.");
+  assert.notEqual(discordEdits[0].content, "You have no requests yet.");
+});
+
 test("a disabled integration runs NO command work", async () => {
   settings.set("feature.integration.discord", "false");
   invalidateFeatureFlagCache();
@@ -1047,6 +1083,16 @@ test("a Discord id already linked to a REAL other account blocks the redemption"
   assert.equal(linkTokens.length, 1, "the token must survive a blocked redemption");
 });
 
+test("a @discord.local SHADOW account an admin DEACTIVATED is refused — the link would lift the deactivation", async () => {
+  seedLinkToken();
+  appUsers = [{ id: "shadow", email: "123456789012345678@discord.local", discordId: "123456789012345678", role: "USER", deactivatedAt: new Date() }];
+  await post(command("link", [{ name: "token", value: LINK_CODE }], "123456789012345678"));
+  await waitFor(() => discordEdits.length > 0);
+  assert.equal(discordEdits[0].content, "Could not link account: This account has been deactivated.");
+  assert.equal(opsOf("user.delete").length, 0, "the disabled shadow is never folded in");
+  assert.equal(opsOf("user.update").length, 0, "nothing is linked");
+});
+
 test("a @discord.local SHADOW account does NOT block the redemption", async () => {
   // Merging the shadow account is the whole point of linking.
   seedLinkToken();
@@ -1164,6 +1210,19 @@ test("/link with no token argument does not touch the token table", async () => 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(opsOf("discordLinkToken.findUnique").length, 0);
   assert.equal(linkTokens.length, 1);
+});
+
+test("/link is refused during maintenance: the token survives and nothing is linked", async () => {
+  settings.set("maintenanceEnabled", "true");
+  // A non-admin's code: the code is read (only its owner can vouch for an
+  // unlinked Discord id), but nothing about it is spent.
+  seedLinkToken({ user: { id: "u1", email: "u1@example.com", name: "One", role: "USER", permissions: 0n } });
+  await post(command("link", [{ name: "token", value: LINK_CODE }], "200000000000000010"));
+  await waitFor(() => discordEdits.length > 0, 400);
+  assert.equal(discordEdits.at(-1)?.content, "The site is currently under maintenance. Please try again later.");
+  assert.equal(opsOf("discordLinkToken.deleteMany").length, 0);
+  assert.equal(linkTokens.length, 1);
+  assert.equal(opsOf("user.update").length, 0);
 });
 
 // ── hygiene ──────────────────────────────────────────────────────────────────
@@ -1393,6 +1452,26 @@ test("admin_decline: the final embed edit passes content:\"\"", async () => {
   const edit = await finalEmbedEdit();
   assert.equal(requestRows[0].status, "DECLINED");
   assert.equal(edit.content, "");
+});
+
+test("admin_decline: an admin with no display name is never named by email on the shared card", async () => {
+  seedDecisionFixture("");
+  appUsers.find((u) => u.id === "admin-1")!.name = null;
+  await post(button("admin_decline:req-1"));
+  const edit = await finalEmbedEdit();
+  const card = JSON.stringify(edit);
+  assert.doesNotMatch(card, /admin@example\.com/);
+  assert.equal(edit.embeds?.[0]?.description, "Declined by **an admin**");
+});
+
+test("admin_approve: the decider's display name is markdown-escaped in the card description", async () => {
+  seedDecisionFixture("");
+  settings.set("radarrUrl", `http://${RADARR_HOST}:7878`);
+  settings.set("radarrApiKey", "radarr-key");
+  appUsers.find((u) => u.id === "admin-1")!.name = "a_b*c";
+  await post(button("admin_approve:req-1"));
+  const edit = await finalEmbedEdit();
+  assert.equal(edit.embeds?.[0]?.description, "Approved by **a\\_b\\*c**");
 });
 
 test("admin button on an already-handled request: the \"handled\" edit passes content:\"\" too", async () => {
@@ -1649,10 +1728,52 @@ test("/watchlist list: newest titles with a remove menu; picking one removes exa
   assert.doesNotMatch(String(lastEdit().content), /Game of Thrones\*\* —/);
 });
 
+test("/watchlist list and remove: titles are in the reply's language from cached translations", async () => {
+  linkMember();
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  watchlistRows = [
+    { userId: "u-member", tmdbId: 603, mediaType: "MOVIE", title: "The Matrix", createdAt: new Date() },
+    { userId: "u-member", tmdbId: 1399, mediaType: "TV", title: "Game of Thrones", createdAt: new Date() },
+  ];
+  await run(slash("watchlist", [sub("list")], MEMBER, { locale: "es-ES" }));
+  const edit = lastEdit();
+  assert.match(String(edit.content), /Matrix en español/);
+  assert.doesNotMatch(String(edit.content), /The Matrix/);
+  assert.match(String(edit.content), /Game of Thrones/, "an uncached title keeps its stored text");
+  const menu = (edit.components as Array<{ components: Array<{ options: Array<{ label: string }> }> }>)[0].components[0];
+  assert.deepEqual(menu.options.map((o) => o.label), ["Matrix en español", "Game of Thrones"]);
+
+  await run({ ...click(`wlrm:${MEMBER}`, MEMBER, ["MOVIE:603"]), locale: "es-ES" });
+  assert.match(String(lastEdit().content), /Matrix en español/);
+  assert.doesNotMatch(String(lastEdit().content), /The Matrix/);
+  assert.equal(fetchCalls.filter(isTmdbHost).length, 0, "cache only: no TMDB call from a reply");
+});
+
 test("/watchlist list: a forged menu value is refused before any delete", async () => {
   linkMember();
   await run(click(`wlrm:${MEMBER}`, MEMBER, ["MOVIE:603; DROP"]));
   assert.deepEqual(opsOf("watchlistItem.deleteMany"), []);
+});
+
+test("/watchlist buttons during maintenance: Add and Remove refuse a member and write nothing; the ADMIN bit lets the click through", async () => {
+  linkMember();
+  tmdbSearchResults = [MATRIX];
+  watchlistRows = [{ userId: "u-member", tmdbId: 1399, mediaType: "TV", title: "Game of Thrones", createdAt: new Date() }];
+  const cmd = slash("watchlist", [sub("add", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }])]);
+  await run(cmd);
+  settings.set("maintenanceEnabled", "true");
+
+  await run(click(`wladd:${cmd.id}:${MEMBER}:0`));
+  assert.match(String(lastEdit().content), /under maintenance/);
+  assert.deepEqual(opsOf("watchlistItem.create"), []);
+
+  await run(click(`wlrm:${MEMBER}`, MEMBER, ["TV:1399"]));
+  assert.match(String(lastEdit().content), /under maintenance/);
+  assert.deepEqual(opsOf("watchlistItem.deleteMany"), []);
+
+  appUsers[0].permissions = 1n; // the ADMIN bit, on a USER-role account
+  await run(click(`wlrm:${MEMBER}`, MEMBER, ["TV:1399"]));
+  assert.equal(opsOf("watchlistItem.deleteMany").length, 1, "the ADMIN bit bypasses maintenance");
 });
 
 test("/issue: only titles in the reporter's library are offered; the pick files ONE issue as the linked account and a second click cannot file another", async () => {
@@ -1737,6 +1858,20 @@ test("/recent: newest library titles, filtered by type, minus what the user hid 
   await run(slash("recent", [{ name: "type", value: "tv" }]));
   assert.doesNotMatch(String(lastEdit().content), /Fresh Movie/);
   assert.match(String(lastEdit().content), /Fresh Show/);
+});
+
+test("/recent: titles are in the reply's language from cached translations", async () => {
+  recentLibraryRows = [
+    { tmdbId: 1, mediaType: "MOVIE", addedAt: new Date("2026-10-07T00:00:00Z"), title: "Fresh Movie", year: "2026" },
+    { tmdbId: 2, mediaType: "TV", addedAt: new Date("2026-10-06T00:00:00Z"), title: "Fresh Show", year: "2025" },
+  ];
+  translationRows.set("tv:2:i18n:v2", JSON.stringify({ es: { title: "Serie nueva" } }));
+  await run(slash("recent", [], MEMBER, { locale: "es-ES" }));
+  const all = String(lastEdit().content);
+  assert.match(all, /Serie nueva/);
+  assert.doesNotMatch(all, /Fresh Show/);
+  assert.match(all, /Fresh Movie/);
+  assert.equal(fetchCalls.filter(isTmdbHost).length, 0, "cache only: no TMDB call from a reply");
 });
 
 test("/recent: refused for a DEACTIVATED account, and for an unlinked user while the bot requires a linked account", async () => {
@@ -2194,6 +2329,51 @@ test("/status reads 'in queue' from the request's OWN instance only", async () =
   }
 });
 
+test("/status and the search badges ignore a switched-OFF integration's stale wanted cache", async () => {
+  linkMember();
+  const origReq = (prisma as unknown as { mediaRequest: Record<string, unknown> }).mediaRequest;
+  const origRadarr = (prisma as unknown as { radarrWantedItem: Record<string, unknown> }).radarrWantedItem;
+  const origSonarr = (prisma as unknown as { sonarrWantedItem: Record<string, unknown> }).sonarrWantedItem;
+  let radarrReads = 0;
+  let sonarrReads = 0;
+  shadowPrismaModel(prisma, "mediaRequest", {
+    ...origReq,
+    findMany: async () => [{ title: "Dune", mediaType: "MOVIE", status: "APPROVED", tmdbId: 438631, arrInstance: "" }],
+  });
+  shadowPrismaModel(prisma, "radarrWantedItem", { ...origRadarr, findMany: async () => { radarrReads++; return [{ tmdbId: 438631, arrInstance: "" }]; } });
+  shadowPrismaModel(prisma, "sonarrWantedItem", { ...origSonarr, findMany: async () => { sonarrReads++; return [{ tmdbId: 1399, arrInstance: "" }]; } });
+  try {
+    settings.set("feature.integration.radarr", "false");
+    settings.set("feature.integration.sonarr", "false");
+    invalidateFeatureFlagCache();
+    await run(slash("status", []));
+    assert.match(String(lastEdit().content), /APPROVED — Pending/, "a stale row of a switched-off Radarr is not 'in queue'");
+
+    const { attachAvailability } = await import("../src/lib/discord-interactions/search.ts");
+    const visible = { plex: [], jellyfin: [] } as unknown as Parameters<typeof attachAvailability>[1];
+    const base = { title: "x", releaseYear: "2020", posterPath: null, overview: "", voteAverage: 0 };
+    const results = [{ ...base, id: 438631, mediaType: "movie" as const }, { ...base, id: 1399, mediaType: "tv" as const }];
+    const off = await attachAvailability(results, visible);
+    assert.deepEqual(off.map((r) => r.arrPending), [false, false]);
+    assert.equal(radarrReads + sonarrReads, 0, "a switched-off integration's tables are not read");
+
+    settings.delete("feature.integration.radarr");
+    settings.delete("feature.integration.sonarr");
+    invalidateFeatureFlagCache();
+    const on = await attachAvailability(results, visible);
+    assert.deepEqual(on.map((r) => r.arrPending), [true, true]);
+    await run(slash("status", []));
+    assert.match(String(lastEdit().content), /APPROVED — In Queue/);
+  } finally {
+    settings.delete("feature.integration.radarr");
+    settings.delete("feature.integration.sonarr");
+    invalidateFeatureFlagCache();
+    shadowPrismaModel(prisma, "mediaRequest", origReq);
+    shadowPrismaModel(prisma, "radarrWantedItem", origRadarr);
+    shadowPrismaModel(prisma, "sonarrWantedItem", origSonarr);
+  }
+});
+
 test("a command or click whose payload names no user is answered with the generic error and touches nothing", async () => {
   const cmd = { ...slash("request", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }]), member: { roles: [] } };
   await run(cmd);
@@ -2250,4 +2430,60 @@ test("pick: the result button spends the web request budget — a click past it 
   assert.match(String(lastEdit().content), /too quickly/i);
   assert.deepEqual(lastEdit().components, []);
   assert.equal(opsOf("mediaRequest.create").length, 1, "the second click filed nothing");
+});
+
+// ── result cards and confirmations in the reply's language (guardrail 40a) ───
+// The search result cards and the embed a pick leaves behind print the title in
+// the reply's language from CACHED translations only — like /status, /recent
+// and the watchlist list — while what is stored and filed stays English. The
+// TMDB overview renders as markdown in an embed description, so it is escaped.
+// Their own Discord user: the read budget (20 a minute) is spent by the tests above.
+const READER = "777777777777777771";
+
+test("result cards: titles in the reply's language from the cache, an uncached one in English, the overview escaped — and no TMDB translation call", async () => {
+  linkMember({ discordId: READER });
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  tmdbSearchResults = [
+    { ...MATRIX, overview: "Neo meets [Morpheus](https://evil.example) @everyone" },
+    { id: 604, title: "The Matrix Reloaded", release_date: "2003-05-15", poster_path: null, overview: "", vote_average: 7 },
+  ];
+  const cmd = slash("watchlist", [sub("add", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }])], READER, { locale: "es-ES" });
+  await run(cmd);
+  const embeds = lastEdit().embeds ?? [];
+  assert.equal(embeds[0].title, "1. Matrix en español (1999)");
+  assert.equal(embeds[1].title, "2. The Matrix Reloaded (2003)", "an uncached title keeps TMDB's English");
+  const desc = String(embeds[0].description);
+  assert.match(desc, /\\\[Morpheus\\\]\\\(https:\/\/evil\.example\\\) \\@everyone/, "a masked link or mention shows as typed");
+  assert.doesNotMatch(desc, /[^\\]\[Morpheus\]\(/);
+
+  // The confirmation the Add click leaves behind, also localized.
+  await run({ ...click(`wladd:${cmd.id}:${READER}:0`, READER), locale: "es-ES" }, () => opsOf("watchlistItem.create").length > 0);
+  await waitFor(() => String(lastEdit().embeds?.[0]?.title ?? "").length > 0, 400);
+  assert.equal(lastEdit().embeds?.[0]?.title, "Matrix en español (1999)");
+  assert.equal(fetchCalls.filter(isTmdbHost).filter((u) => /translations/.test(u.pathname)).length, 0, "cache only");
+});
+
+test("an issue pick's confirmation is in the reply's language", async () => {
+  linkMember({ discordId: READER });
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  tmdbSearchResults = [MATRIX];
+  libraryTmdbIds = new Set([603]);
+  const cmd = slash("issue", [{ name: "type", value: "movie" }, { name: "query", value: "matrix" }, { name: "problem", value: "BAD_VIDEO" }], READER, { locale: "es-ES" });
+  await run(cmd);
+  assert.equal(lastEdit().embeds?.[0]?.title, "1. Matrix en español (1999)");
+  await run({ ...click(`issuepick:${cmd.id}:${READER}:0`, READER), locale: "es-ES" }, () => opsOf("issue.create").length > 0);
+  await waitFor(() => String(lastEdit().embeds?.[0]?.title ?? "").length > 0, 400);
+  assert.equal(lastEdit().embeds?.[0]?.title, "Matrix en español (1999)");
+});
+
+test("a /request pick's confirmation is in the reply's language; the request is filed with the English title", async () => {
+  const sid = seedPick("ADMIN");
+  translationRows.set("movie:603:i18n:v2", JSON.stringify({ es: { title: "Matrix en español" } }));
+  await post({ ...button(`pick:${sid}:${PICKER}:0`, PICKER), locale: "es-ES" });
+  await waitFor(pickReplied, 400);
+  const edit = discordEdits.find((e) => Array.isArray(e.embeds) && e.embeds.length > 0);
+  assert.equal(edit?.embeds?.[0]?.title, "Matrix en español");
+  for (const c of opsOf("mediaRequest.create")) {
+    assert.equal((c.args as { data: { title: string } }).data.title, "The Matrix", "stored data stays English");
+  }
 });

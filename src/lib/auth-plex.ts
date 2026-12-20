@@ -8,6 +8,7 @@ import { normalizeEmail } from "@/lib/email-normalize";
 import { type MediaInstanceKey, plexSettingKey, mediaInstanceLabel } from "@/lib/media-instances";
 import { getMediaInstances } from "@/lib/media-instance-registry";
 import { getPlexConfig } from "@/lib/plex-config";
+import { getPlexOwnerAccountId } from "@/lib/plex-membership";
 import { isReservedEmailDomain } from "@/lib/reserved-email";
 import {
   hashAuditEmail,
@@ -297,6 +298,10 @@ async function findPlexMembership(
       allowed = await getPlexFriendEmails(inst.token, inst.url);
     } catch (err) {
       console.warn(`[plex auth] membership check failed for ${mediaInstanceLabel("plex", inst.slug)}:`, err instanceof Error ? err.message : String(err));
+      // The owner is not part of the fetched list: a failed friend-list read
+      // (plex.tv down, or the server's /identity unreadable) must not lock the
+      // server OWNER out. Everyone else on this instance still fails closed.
+      if (await isInstanceOwner(inst, identity)) return { matched: true, fetchFailed };
       fetchFailed = true;
       continue;
     }
@@ -312,8 +317,23 @@ async function findPlexMembership(
     // fallback: an email is user-changeable on plex.tv, and a mid-window
     // change used to bounce the member off sign-in entirely.
     if (allowed.ids.has(identity.sub) || allowed.emails.has(identity.email)) return { matched: true, fetchFailed };
+    // Not a member by the list or the stored admin email: the owner by account
+    // id. Asked only here, so a member's sign-in costs no extra plex.tv read.
+    if (await isInstanceOwner(inst, identity)) return { matched: true, fetchFailed };
   }
   return { matched: false, fetchFailed };
+}
+
+// The instance's server owner: the stored AdminEmail, or — because the owner
+// can change their plex.tv email and that Setting then goes stale — the
+// immutable plex.tv account id behind the instance's admin token (the owner's
+// own token), cached per token in plex-membership.ts. An unreadable owner id
+// leaves the email alone; it never admits anyone.
+async function isInstanceOwner(inst: PlexSignInInstance, identity: PlexIdentity): Promise<boolean> {
+  if (inst.adminEmail && normalizeEmail(inst.adminEmail) === identity.email) return true;
+  if (!identity.sub) return false;
+  const ownerId = await getPlexOwnerAccountId(inst.token);
+  return ownerId !== null && ownerId === identity.sub;
 }
 
 // Why a Plex sign-in was refused: the AUTH_LOGIN_FAILED reason plus any extra

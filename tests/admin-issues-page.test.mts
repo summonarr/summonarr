@@ -41,3 +41,18 @@ test("IssueActions and its claim are built in one place each", () => {
   assert.match(page, /issueActionsFor\(sel, \{ key: `actions-\$\{sel\.id\}`, align: "start", claim: claimFor\(sel\) \}\)/);
   assert.match(page, /issueActionsFor\(selectedIssue, \{\s*key: `actions-\$\{selectedIssue\.id\}`,\s*align: "start",\s*claim: claimFor\(selectedIssue\),\s*\}\)/);
 });
+
+test("the ADMIN-only file controls follow withAdmin's rule: the exact role label, not the ADMIN bit", () => {
+  assert.match(page, /const isAdmin = hasRole\(session\.user\.role, "ADMIN"\);/);
+  assert.doesNotMatch(page, /hasPermission\([^)]*Permission\.ADMIN\)/);
+  const files = readFileSync(new URL("../src/app/api/issues/[id]/files/route.ts", import.meta.url), "utf8");
+  assert.match(files, /export const GET = withAdmin\(/);
+  assert.match(files, /export const POST = withAdmin\(/);
+});
+
+test("a grouped card's \"+N more\" counts the reporter names it cut, not the reports", () => {
+  // One reporter can hold several reports in a group (each with its own note),
+  // and the "N reports" chip already shows the report count.
+  assert.match(page, /reporterNames\.slice\(0, 2\)\.join\(", "\)\}\$\{reporterNames\.length > 2 \? t\("adminQueue\.issues\.more", \{ count: reporterNames\.length - 2 \}\) : ""\}/);
+  assert.doesNotMatch(page, /count: count - 2/);
+});

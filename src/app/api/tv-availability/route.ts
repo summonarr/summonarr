@@ -8,6 +8,7 @@ import {
   summarizeEpisodeSources,
   visibleEpisodeSourcesFor,
 } from "@/lib/media-visibility";
+import { integrationEpisodeSources } from "@/lib/detail-page-data";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { isTmdbIdInRange, parseTmdbIdParam } from "@/lib/tmdb-id";
 
@@ -39,7 +40,9 @@ export const GET = withAuth(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiUser.common.tmdbIdOutOfRange") }, { status: 400 });
   }
 
-  const providerSources = providerEpisodeSources(session.user.provider);
+  // A switched-off Plex or Jellyfin integration reports nothing: its episode
+  // rows outlive the switch (integrationEpisodeSources).
+  const providerSources = await integrationEpisodeSources(providerEpisodeSources(session.user.provider));
 
   // TVEpisodeCache has no serverInstance column, so `source` alone would report
   // a RESTRICTED server's per-episode holdings to an ungranted caller — and this

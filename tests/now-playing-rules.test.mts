@@ -31,6 +31,19 @@ test("the terminate target parses the instance out of the session id, per source
   assert.equal(terminateTargetFor("emby:abc"), null, "a source that can't be stopped from here has no button");
 });
 
+test("the terminate target sends the row's current session key, not the one frozen in its id", () => {
+  // The Jellyfin poller rewrites sessionKey to the new PlaySessionId after an
+  // audio or quality change; the id still carries the first one.
+  assert.deepEqual(terminateTargetFor("jellyfin:remote:first", "second"), {
+    endpoint: "/api/admin/play-history/terminate-jellyfin-session",
+    sessionKey: "second",
+    serverInstance: "remote",
+  });
+  assert.equal(terminateTargetFor("jellyfin:first", "second")?.sessionKey, "second");
+  assert.equal(terminateTargetFor("jellyfin:first", undefined)?.sessionKey, "first", "a frame without the field falls back to the id");
+  assert.equal(terminateTargetFor("jellyfin:first", "")?.sessionKey, "first");
+});
+
 test("credits run to the end only when the title's length is known", () => {
   assert.deepEqual(creditsRange(100, 7999_500, 8000_000), { start: 100, end: null }, "within the last second: start+");
   assert.deepEqual(creditsRange(100, 500, 8000_000), { start: 100, end: 500 });

@@ -13,6 +13,7 @@ import {
 } from "@/lib/oidc";
 import { loadOidcAllowlist, oidcExchangeOptionsFor, oidcWebErrorCode, resolveOidcSignIn } from "@/lib/oidc-signin";
 import { serializeSessionCookie } from "@/lib/session-cookie";
+import { endReplacedBrowserSession } from "@/lib/sign-in-response";
 import { checkRateLimit, getClientIpKey } from "@/lib/rate-limit";
 import { safeInternalPath } from "@/lib/safe-url";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -135,6 +136,10 @@ async function completeWebSignIn(req: NextRequest, authUrl: string): Promise<Nex
     serializeSessionCookie(result.token, { maxAgeSeconds: result.expiresInSeconds }),
   );
   res.headers.append("Set-Cookie", clearOidcStateCookie());
+  // The browser's previous session ends once this new cookie comes back, as on
+  // every sign-in route (buildSignInResponse) — never before, so a redirect
+  // that never arrives leaves the browser signed in.
+  endReplacedBrowserSession(req, result);
   return res;
 }
 

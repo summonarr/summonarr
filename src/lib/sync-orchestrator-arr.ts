@@ -6,7 +6,8 @@ import { addMovieToRadarr, addSeriesToSonarr } from "./arr";
 import { refreshArrCache } from "./arr-cache-refresh";
 import { runDownloadCheck } from "./download-check";
 import { claimAndAnnounce, flipToAvailable } from "./available-marking";
-import { runConcurrent, vkey, type SyncFlags, type WindDown, type ApprovedRow, type AvailableRow } from "./sync-orchestrator-shared";
+import { announceStatus } from "./request-transition";
+import { greenlitTitleKeys, runConcurrent, titleKey, vkey, type SyncFlags, type WindDown, type ApprovedRow, type AvailableRow } from "./sync-orchestrator-shared";
 
 // Re-push backoff for APPROVED requests the *arr never accepted (e.g. unreleased title with
 // no Radarr/TheTVDB metadata yet). Without this the orchestrator would retry every sync tick
@@ -96,12 +97,15 @@ type ArrServiceRefresh = {
   wanted: number;
   succeeded: boolean;
   syncedSlugs: Set<string>;
+  // Synced instances whose wanted read was PARTIAL this run (guardrail 14a): a
+  // title the arr holds may have no cache row, so absence there proves nothing.
+  partialSlugs: Set<string>;
   failedSlugs: string[];
   configuredSlugs: ReadonlySet<string> | undefined;
 };
 // A service that was not refreshed this run (disabled, or the run wound down):
 // nothing synced, nothing configured to hold on.
-const arrNotRefreshed = (): ArrServiceRefresh => ({ wanted: 0, succeeded: false, syncedSlugs: new Set(), failedSlugs: [], configuredSlugs: new Set() });
+const arrNotRefreshed = (): ArrServiceRefresh => ({ wanted: 0, succeeded: false, syncedSlugs: new Set(), partialSlugs: new Set(), failedSlugs: [], configuredSlugs: new Set() });
 
 // Every configured instance of the service (default first, plus the legacy 4K
 // and any named ones), bounded (guardrail 31). The default is authoritative: if
@@ -134,7 +138,7 @@ async function refreshArrService(service: "radarr" | "sonarr"): Promise<ArrServi
     // didn't blow up" for run reporting, and this set is what the revert and
     // re-push key on, so an empty cache from an unconfigured instance is never
     // read as authoritative absence (the mass AVAILABLE→APPROVED demotion case).
-    return { ...known, wanted: refresh.wanted, succeeded: true, syncedSlugs: new Set(refresh.syncedSlugs) };
+    return { ...known, wanted: refresh.wanted, succeeded: true, syncedSlugs: new Set(refresh.syncedSlugs), partialSlugs: new Set(refresh.partialSlugs) };
   } catch (err) {
     console.error(`[sync] ${label} wanted sync failed:`, err);
     return { ...arrNotRefreshed(), configuredSlugs: undefined };
@@ -160,6 +164,7 @@ export async function refreshArrCaches(flags: SyncFlags, windDownBefore: WindDow
     sonarrWanted: sonarr.wanted,
     sonarrSyncSucceeded: sonarr.succeeded,
     sonarrSyncedSlugs: sonarr.syncedSlugs,
+    sonarrPartialSlugs: sonarr.partialSlugs,
     sonarrConfiguredSlugs: sonarr.configuredSlugs,
     sonarrFailedSlugs: sonarr.failedSlugs,
   };
@@ -253,7 +258,7 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   // ARR_REPUSH_BACKOFF_MS gates retries to ~daily (lastArrPushAt is stamped on every
   // attempt, success or fail) so a permanently-unresolvable request doesn't churn hourly.
   const repushCutoff = new Date(Date.now() - ARR_REPUSH_BACKOFF_MS);
-  const stillApproved: Array<{ id: string; tmdbId: number; mediaType: string; arrInstance: string; qualityProfileId: number | null; requestedBy: string; createdAt: Date }> = [];
+  const stillApproved: Array<{ id: string; tmdbId: number; mediaType: string; arrInstance: string; qualityProfileId: number | null; requestedBy: string; createdAt: Date; approvedAt: Date | null }> = [];
   for (const ids of inChunks(approved.map((r) => r.id))) {
     const rows = await prisma.mediaRequest.findMany({
       where: {
@@ -261,7 +266,7 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
         status: "APPROVED",
         OR: [{ lastArrPushAt: null }, { lastArrPushAt: { lte: repushCutoff } }],
       },
-      select: { id: true, tmdbId: true, mediaType: true, arrInstance: true, qualityProfileId: true, requestedBy: true, createdAt: true },
+      select: { id: true, tmdbId: true, mediaType: true, arrInstance: true, qualityProfileId: true, requestedBy: true, createdAt: true, approvedAt: true },
     });
     for (const r of rows) stillApproved.push(r);
   }
@@ -272,9 +277,21 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
   // whose fetch failed this run keeps its stale rows, and pushing against state we
   // couldn't read risks re-adding an item that's actually there — both wait for a run
   // that actually synced their instance.
-  const candidates = stillApproved.filter((r) => arrInstanceRefreshed(r, flags, arr));
-  const movieIds = [...new Set(candidates.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId))];
-  const tvIds    = [...new Set(candidates.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId))];
+  const refreshed = stillApproved.filter((r) => arrInstanceRefreshed(r, flags, arr));
+  // An APPROVED row with no approvedAt made no decision of its own: it is a
+  // mirror copy, created APPROVED because the title was already greenlit on its
+  // instance (request-create.ts, request-bulk.ts). Rows older than the column
+  // were stamped once (guardrail 34a), so every real approval carries one. A
+  // mirror is re-pushed only while its title is still greenlit
+  // (greenlitTitleKeys): once its source is gone, re-adding the title from it
+  // would undo a decline or a deletion no admin reversed.
+  const mirrors = refreshed.filter((r) => r.approvedAt === null);
+  const greenlit = await greenlitTitleKeys(mirrors);
+  const candidates = refreshed.filter((r) => r.approvedAt !== null || greenlit.has(titleKey(r)));
+  const orphanedMirrors = mirrors.filter((r) => !greenlit.has(titleKey(r)));
+  const probed = [...candidates, ...orphanedMirrors];
+  const movieIds = [...new Set(probed.filter((r) => r.mediaType === "MOVIE").map((r) => r.tmdbId))];
+  const tvIds    = [...new Set(probed.filter((r) => r.mediaType === "TV").map((r) => r.tmdbId))];
   const knownRadarrSet = new Set<string>();
   const knownSonarrSet = new Set<string>();
   await Promise.all([
@@ -283,9 +300,21 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
     arrKeysIn("sonarrAvailableItem", tvIds, knownSonarrSet),
     arrKeysIn("sonarrWantedItem", tvIds, knownSonarrSet),
   ]);
-  const toRepush = candidates.filter((r) =>
-    !(r.mediaType === "MOVIE" ? knownRadarrSet : knownSonarrSet).has(vkey(r.tmdbId, r.arrInstance)),
-  );
+  const unknownToArr = (r: { tmdbId: number; mediaType: string; arrInstance: string }) =>
+    !(r.mediaType === "MOVIE" ? knownRadarrSet : knownSonarrSet).has(vkey(r.tmdbId, r.arrInstance));
+  // "Doesn't hold" is read only off a COMPLETE wanted read: on a Sonarr
+  // instance whose read was partial this run, a series it holds may have no
+  // row (guardrail 14a). Absence there proves nothing, so neither a re-push
+  // (which would re-run the existing-series remediation daily and re-monitor
+  // seasons an admin unmonitored) nor a return to PENDING acts on it; both
+  // wait for a run that accounted for every series.
+  const absenceProven = (r: { mediaType: string; arrInstance: string }) =>
+    r.mediaType !== "TV" || !arr.sonarrPartialSlugs.has(r.arrInstance);
+  const toRepush = candidates.filter((r) => unknownToArr(r) && absenceProven(r));
+  // A mirror whose title is no longer greenlit AND that its instance doesn't
+  // hold would otherwise sit APPROVED forever: never re-pushed, never made
+  // available. It goes back to the review queue.
+  await returnOrphanedMirrorsToPending(orphanedMirrors.filter((r) => unknownToArr(r) && absenceProven(r)).map((r) => r.id));
   const { winners, siblingIds } = repushWinners(toRepush);
 
   let repushed = 0;
@@ -318,6 +347,26 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
       .catch((err) => console.error("[sync] re-push sibling backoff stamp failed:", err));
   }
   return repushed;
+}
+
+// Send orphaned mirror copies (see repushStranded) back to PENDING. A CAS on a
+// still-APPROVED row with no approvedAt of its own, so a row an admin decided
+// meanwhile (which stamps approvedAt) or a webhook moved on is left alone; the
+// live lists hear about exactly the rows that moved. A literal PENDING write
+// that leaves approvedAt alone (tests/request-approval). Logged, never thrown.
+async function returnOrphanedMirrorsToPending(ids: string[]): Promise<void> {
+  for (const chunk of inChunks(ids)) {
+    try {
+      const moved = await prisma.mediaRequest.updateManyAndReturn({
+        where: { id: { in: chunk }, status: "APPROVED", approvedAt: null },
+        data: { status: "PENDING", pendingNotifyAt: null },
+        select: { id: true, requestedBy: true },
+      });
+      for (const r of moved) announceStatus(r, "PENDING");
+    } catch (err) {
+      console.error("[sync] returning orphaned mirror requests to PENDING failed:", err);
+    }
+  }
 }
 
 // Two users can each hold an APPROVED request for the same (tmdbId, mediaType, variant)

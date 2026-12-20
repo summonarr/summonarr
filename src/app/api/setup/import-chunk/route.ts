@@ -12,6 +12,9 @@ import {
   clearSession,
   cancelSession,
   hasActiveUploadSession,
+  restoreJobResponse,
+  startRestoreJob,
+  wantsRestoreJob,
   type AppendError,
   type SessionStartError,
 } from "@/lib/import-session";
@@ -29,7 +32,9 @@ export const runtime = "nodejs";
 // over this cap and be refused, never fit under it and be appended corrupt.
 const MAX_CHUNK_BYTES = 20 * 1024 * 1024;
 
-// POST: append a chunk. On the final chunk, run the import.
+// POST: append a chunk. On the final chunk, run the import — in the
+// background when it carries `X-Restore-Async: true` (202 { job }, polled with
+// GET ?job=; see import-session.ts), else inside this request.
 //
 // Headers (shared with /api/admin/backup/db-import-chunk; parsed by
 // parseUploadChunkHeaders):
@@ -141,15 +146,35 @@ export async function POST(req: NextRequest) {
   // The first-run transfer opt-in (guardrail 6g), read from the final chunk's
   // request — the one that runs the import.
   const keepSessions = parseKeepSessionsHeader(req.headers);
-  let result;
-  try {
-    result = await processBackupImport(stream, password, "setup", { keepSessions });
-  } finally {
-    await clearSession(uploadId);
-  }
+  // The slot is released only when the restore ends, in this run's finally —
+  // a background job (X-Restore-Async, import-session.ts) holds it for the
+  // job's whole life.
+  const runImport = async (): Promise<NextResponse> => {
+    let result;
+    try {
+      result = await processBackupImport(stream, password, "setup", { keepSessions });
+    } finally {
+      await clearSession(uploadId);
+    }
+    if (result.ok) await auditSetupImport(req, result, "setup-chunked", keepSessions);
+    return importResultResponse(result, t, { chunked: true });
+  };
+  if (wantsRestoreJob(req.headers)) return startRestoreJob("setup", uploadId, runImport);
+  return runImport();
+}
 
-  if (result.ok) await auditSetupImport(req, result, "setup-chunked", keepSessions);
-  return importResultResponse(result, t, { chunked: true });
+// GET ?job= (X-Upload-Id): a background restore's answer — 202 while it runs,
+// then exactly what the synchronous final chunk answers. Not behind the
+// first-run gate: a finished restore closes setup, and the gate would then
+// refuse the very answer the uploader is waiting for. The job id (128 random
+// bits, handed only to the uploader) and its upload id are the capability,
+// and the read is a map lookup.
+export async function GET(req: NextRequest) {
+  const t = translatorForRequest(req);
+  return restoreJobResponse("setup", req, t, {
+    missingUploadId: "apiAuth.setup.missingUploadId",
+    gone: "apiAuth.setup.restoreJobGone",
+  });
 }
 
 // The answer to a chunk 0 that could not open the upload session.

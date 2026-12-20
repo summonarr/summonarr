@@ -44,16 +44,17 @@ const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
 const {
   TTL, getCache, getCacheMany, getCacheStale, getCacheStaleMany, setCache,
-  getCacheEntry, setCacheUntil, tmdbDetailsKey, isServeStaleKey,
-  SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE,
+  getCacheEntry, setCacheUntil, tmdbDetailsKey, isServeStaleKey, isStaleCalendarKey,
+  SERVE_STALE_DETAILS_WHERE, SERVE_STALE_RATINGS_WHERE, STALE_CALENDAR_KEY_SHAPES,
 } = await import("../src/lib/tmdb-cache.ts");
+const { triagePrewarmPage } = await import("../src/lib/tmdb-prewarm.ts");
 
 // ── in-memory tmdbCache delegate ────────────────────────────────────────────
 type CacheRow = { key: string; data: string; cachedAt: Date; expiresAt: Date };
 type DeleteWhere = { key?: string | { in: string[] }; expiresAt?: { lt: Date } };
 type UpsertArgs = {
   where: { key: string };
-  update: { data: string; cachedAt: Date; expiresAt: Date };
+  update: { data: string; cachedAt?: Date; expiresAt: Date };
   create: CacheRow;
 };
 
@@ -78,8 +79,10 @@ shadowPrismaModel(prisma, "tmdbCache", {
   },
   upsert: async (args: UpsertArgs): Promise<CacheRow> => {
     upsertCalls.push(args);
-    rows.set(args.where.key, args.create);
-    return args.create;
+    const prior = rows.get(args.where.key);
+    const row = prior ? { ...prior, ...args.update } : args.create;
+    rows.set(args.where.key, row);
+    return row;
   },
 });
 
@@ -177,14 +180,57 @@ test("getCache: an expired serve-stale row is a miss but is NOT deleted — its 
   assert.deepEqual(deleteManyCalls.map((c) => c.where.key), ["movie:1:credits", "movie:1:details:missing", "search:matrix", "mdblist:list:9"]);
 });
 
+const CALENDAR_KEYS = ["movie:603:release-info:v2", "tv:1399:calendar:v1", "tv:1399:season:8", "tv:1399:season:12"];
+const NOT_CALENDAR_KEYS = [
+  "tv:1399:season:8:es-ES", "tv:1399:season:8:pt-BR", "movie:603:release-info", "tv:1399:calendar:v0",
+  "tv:1399:credits", "movie:603:details:missing", "movie:1:season:3", "search:season:1",
+];
+
+test("getCache/getCacheEntry: an expired calendar-feed blob is a miss but is NOT deleted — the purge keeps it for the feed", async () => {
+  for (const key of CALENDAR_KEYS) {
+    seed(key, JSON.stringify({ date: "2026-01-01" }), -1_000);
+    assert.equal(await getCache(key), null, key);
+    assert.equal(await getCacheEntry(key), null, key);
+  }
+  assert.equal(deleteManyCalls.length, 0);
+  for (const key of CALENDAR_KEYS) assert.ok(rows.has(key), key);
+  // The season language overlay sharing the prefix still expires on read.
+  seed("tv:1399:season:8:es-ES", JSON.stringify(1), -1_000);
+  assert.equal(await getCache("tv:1399:season:8:es-ES"), null);
+  assert.deepEqual(deleteManyCalls.map((c) => c.where.key), ["tv:1399:season:8:es-ES"]);
+});
+
+// The subset of Prisma's string `where` the purge's calendar shapes use.
+type ShapeWhere = { key?: { startsWith?: string; endsWith?: string; contains?: string }; OR?: ShapeWhere[] };
+function shapeMatches(key: string, w: ShapeWhere): boolean {
+  const k = w.key;
+  if (k?.startsWith !== undefined && !key.startsWith(k.startsWith)) return false;
+  if (k?.endsWith !== undefined && !key.endsWith(k.endsWith)) return false;
+  if (k?.contains !== undefined && !key.includes(k.contains)) return false;
+  if (w.OR && !w.OR.some((o) => shapeMatches(key, o))) return false;
+  return true;
+}
+
+test("isStaleCalendarKey and the purge's calendar shapes describe exactly the same keys", () => {
+  const shapes = STALE_CALENDAR_KEY_SHAPES as readonly ShapeWhere[];
+  for (const key of [...CALENDAR_KEYS, ...NOT_CALENDAR_KEYS]) {
+    const byShape = shapes.some((w) => shapeMatches(key, w));
+    assert.equal(isStaleCalendarKey(key), byShape, key);
+    assert.equal(isServeStaleKey(key), byShape, key);
+  }
+  for (const key of CALENDAR_KEYS) assert.ok(isStaleCalendarKey(key), key);
+  for (const key of NOT_CALENDAR_KEYS) assert.ok(!isStaleCalendarKey(key), key);
+});
+
 test("getCacheMany: expired serve-stale rows are left out of the batch delete", async () => {
   seed("movie:5:details", JSON.stringify({ v: 1 }), -1_000);
   seed("omdb:tmdb:movie:5", JSON.stringify({ v: 2 }), -1_000);
   seed("tv:5:season:1", JSON.stringify({ v: 3 }), -1_000);
-  const out = await getCacheMany(["movie:5:details", "omdb:tmdb:movie:5", "tv:5:season:1"]);
+  seed("tv:5:credits", JSON.stringify({ v: 4 }), -1_000);
+  const out = await getCacheMany(["movie:5:details", "omdb:tmdb:movie:5", "tv:5:season:1", "tv:5:credits"]);
   assert.equal(out.size, 0);
   assert.equal(deleteManyCalls.length, 1);
-  assert.deepEqual((deleteManyCalls[0].where.key as { in: string[] }).in, ["tv:5:season:1"]);
+  assert.deepEqual((deleteManyCalls[0].where.key as { in: string[] }).in, ["tv:5:credits"]);
 });
 
 test("tmdbDetailsKey: one builder for both type spellings; the purge shapes and the lazy-delete predicate agree", () => {
@@ -217,6 +263,25 @@ test("getCacheEntry/setCacheUntil: a row's own expiry round-trips; an expired en
   assert.equal(entry?.expiresAt.getTime(), until.getTime());
   seed("gone", JSON.stringify(1), -1_000);
   assert.equal(await getCacheEntry("gone"), null);
+});
+
+test("setCacheUntil (an in-place upgrade) keeps the row's cachedAt, so the prewarm triage still reads its original TTL", async () => {
+  const key = tmdbDetailsKey("MOVIE", 7);
+  const cachedAt = new Date(Date.now() - 5 * DAY * 1000);
+  const expiresAt = new Date(Date.now() + 1 * DAY * 1000); // 7-day row, 1 day left
+  rows.set(key, { key, data: JSON.stringify({ v: 1 }), cachedAt, expiresAt });
+  await setCacheUntil(key, { v: 2 }, expiresAt);
+  const row = rows.get(key)!;
+  assert.equal(row.cachedAt.getTime(), cachedAt.getTime());
+  assert.equal(row.data, JSON.stringify({ v: 2 }));
+  // 1 day left of 6 ⇒ under a quarter of its life: stale, re-warmed now.
+  const triage = triagePrewarmPage([{ tmdbId: 7, mediaType: "MOVIE" }], [row]);
+  assert.equal(triage.stale.length, 1);
+  assert.equal(triage.fresh.length, 0);
+
+  // A fresh fetch (setCache) stamps cachedAt now.
+  await setCache(key, { v: 3 }, 7 * DAY);
+  assert.ok(rows.get(key)!.cachedAt.getTime() > cachedAt.getTime());
 });
 
 // ── getCacheMany ────────────────────────────────────────────────────────────
@@ -323,7 +388,7 @@ test("setCache: upsert keyed on `key`, identical serialised data on both branche
         branch.expiresAt.getTime() <= after + HOUR * 1000,
       "expiresAt must be now + ttlSeconds",
     );
-    assert.ok(branch.cachedAt.getTime() >= before && branch.cachedAt.getTime() <= after);
+    assert.ok(branch.cachedAt && branch.cachedAt.getTime() >= before && branch.cachedAt.getTime() <= after, "setCache stamps cachedAt now on both branches");
   }
 });
 

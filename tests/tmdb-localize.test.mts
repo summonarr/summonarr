@@ -196,6 +196,20 @@ test("a title in the viewer's own language uses the original title and drops the
   assert.deepEqual([de.title, de.originalTitle], ["Amelie", "Le Fabuleux"]);
 });
 
+test("zh never falls back to a Chinese original title (its script is unknown): English stays; a Simplified translation still wins", async () => {
+  seed("movie:4:i18n:v2", {});
+  const [zh] = await localizeMedia([movie(4, { title: "Infernal Affairs", originalTitle: "無間道", originalLanguage: "zh" })], "zh");
+  assert.deepEqual([zh.title, zh.originalTitle], ["Infernal Affairs", "無間道"]);
+  // Other locales keep the original-title fallback.
+  seed("movie:5:i18n:v2", {});
+  const [it] = await localizeMedia([movie(5, { title: "Life Is Beautiful", originalTitle: "La vita è bella", originalLanguage: "it" })], "it");
+  assert.equal(it.title, "La vita è bella");
+  // A cached zh translation still overlays.
+  seed("movie:6:i18n:v2", { zh: { title: "无间道" } });
+  const [tr] = await localizeMedia([movie(6, { title: "Infernal Affairs", originalTitle: "無間道", originalLanguage: "zh" })], "zh");
+  assert.equal(tr.title, "无间道");
+});
+
 test("a miss is fetched once (details + translations + posters), trimmed with region preference, and cached (even when empty)", async () => {
   respond = (url) => {
     if (url.pathname === "/3/movie/10") {
@@ -248,6 +262,24 @@ test("a failing translation fetch leaves the items in English and never throws",
   const out = await localizeMedia(items, "de");
   assert.equal(out[0].title, "Movie 20");
   assert.equal(out.length, 1);
+});
+
+test("an answer missing its translations is a failure: English is served and nothing is cached", async () => {
+  // A 200 whose appended (or own) translations section is absent is a degraded
+  // answer. Read as "nothing translated", it was cached as {} for 30 days.
+  respond = (url) => {
+    if (url.pathname === "/3/movie/12") return json({ images: { posters: [] } });
+    if (url.pathname === "/3/collection/71/translations") return json({ id: 71 });
+    if (url.pathname === "/3/person/81/translations") return json({ id: 81 });
+    throw new Error(`unexpected ${url.pathname}`);
+  };
+  const out = await localizeMedia([movie(12)], "fr");
+  assert.equal(out[0].title, "Movie 12");
+  assert.equal(await localizedCollectionName(71, "Thing Collection", "fr"), "Thing Collection");
+  assert.equal(await localizedBiography(81, "fr"), null);
+  // The late answers finish in the background; let them settle first.
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(cacheRows.size, 0, "a degraded answer is never cached as 'nothing translated'");
 });
 
 test("detail-row genres are renamed by id from the localized list, cached under its own key", async () => {
@@ -650,4 +682,44 @@ test("createInFlightLimiter reports how many callers are parked", async () => {
   first.resolve();
   await Promise.all([a, b, c]);
   assert.equal(limiter.waiting(), 0);
+});
+
+test("a collection name or biography in a failure backoff is not fetched again: the next views show English at once", async () => {
+  respond = () => json({ status_message: "busy" }, 503);
+  assert.equal(await localizedCollectionName(8800, "The Collection", "de"), "The Collection");
+  assert.equal(await localizedBiography(9800, "de"), null);
+  const afterFirst = fetched.length;
+  assert.ok(afterFirst > 0);
+  assert.equal(await localizedCollectionName(8800, "The Collection", "de"), "The Collection");
+  assert.equal(await localizedBiography(9800, "de"), null);
+  assert.equal(fetched.length, afterFirst, "no refetch inside the backoff");
+});
+
+test("a localized season goes through the overlay's rails: concurrent views share one fetch, and a failure backs off", async () => {
+  const englishSeason = [
+    { episodeNumber: 1, seasonNumber: 1, name: "Pilot", overview: "English one", airDate: null, stillPath: null, runtime: 40, voteAverage: 8 },
+  ];
+  seed("tv:41:season:1", englishSeason);
+  const gate = deferred<void>();
+  respond = async () => {
+    await gate.promise;
+    return json({ episodes: [{ episode_number: 1, name: "Pilotfolge", overview: "Deutsch eins" }] });
+  };
+  const views = [getTVSeasonEpisodesLocalized(41, 1, "de-DE"), getTVSeasonEpisodesLocalized(41, 1, "de-DE")];
+  for (let i = 0; i < 50 && fetched.length === 0; i++) await new Promise((r) => setImmediate(r));
+  gate.resolve();
+  const out = await Promise.all(views);
+  assert.equal(fetched.length, 1, "one fetch for both views");
+  assert.deepEqual(out.map((o) => o.episodes[0].name), ["Pilotfolge", "Pilotfolge"]);
+
+  seed("tv:42:season:1", englishSeason);
+  respond = () => json({ status_message: "busy" }, 503);
+  fetched.length = 0;
+  const failed = await getTVSeasonEpisodesLocalized(42, 1, "de-DE");
+  assert.equal(failed.episodes[0].name, "Pilot", "a failed translation never fails the season");
+  const afterFirst = fetched.length;
+  assert.ok(afterFirst > 0);
+  const again = await getTVSeasonEpisodesLocalized(42, 1, "de-DE");
+  assert.equal(again.episodes[0].name, "Pilot");
+  assert.equal(fetched.length, afterFirst, "no refetch inside the backoff");
 });

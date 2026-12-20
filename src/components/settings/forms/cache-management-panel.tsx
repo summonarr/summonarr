@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Loader2, RefreshCw, RefreshCcw, Trash2, Database } from "@/components/icons";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
+import { isNoAnswer, jobAnswerError } from "@/lib/client/library-sync";
+import { runReplaceFileJob } from "@/lib/client/replace-file-job";
 import { useDelayed } from "@/hooks/use-delayed";
 import { useFocusReturn } from "@/hooks/use-focus-return";
 import type { Translator } from "@/lib/i18n/translate";
@@ -29,6 +31,10 @@ interface CacheSourceDef {
   // Extra JSON body for the warm route. MDBList takes { force: true } to also
   // delete its saved "not found" markers first, so those titles are retried.
   warmBody?: Record<string, unknown>;
+  // The warm route takes `{ async: true }` and answers a job polled with
+  // GET ?job= (guardrail 37a). Every source's warm does: each walks the whole
+  // library, past a reverse proxy's hold.
+  background?: boolean;
 }
 
 const CACHE_SOURCES: CacheSourceDef[] = [
@@ -37,6 +43,7 @@ const CACHE_SOURCES: CacheSourceDef[] = [
     label: "TMDB",
     descriptionKey: "settings.form.cache.desc.tmdb",
     warmUrl: "/api/admin/library-warm",
+    background: true,
   },
   {
     id: "mdblist",
@@ -44,12 +51,14 @@ const CACHE_SOURCES: CacheSourceDef[] = [
     descriptionKey: "settings.form.cache.desc.mdblist",
     warmUrl: "/api/admin/mdblist-warm",
     warmBody: { force: true },
+    background: true,
   },
   {
     id: "omdb",
     label: "OMDB",
     descriptionKey: "settings.form.cache.desc.omdb",
     warmUrl: "/api/admin/omdb-warm",
+    background: true,
   },
 ];
 
@@ -84,6 +93,10 @@ function readCounts(data: unknown): ClearResult {
 // One step's outcome: its summary on success; on failure the route's own
 // reason ("" when it gave none) and whether any answer came at all.
 type StepOutcome = { ok: true; text: string } | { ok: false; reason: string; reached: boolean; status: number };
+// A warm's outcome may also be `pending`: no answer came (status 0, or a
+// proxy's own 502/503/504) — it may still be running on the server, so it is
+// not a failure.
+type WarmOutcome = StepOutcome | { ok: "pending" };
 
 function readStep(
   res: Awaited<ReturnType<typeof fetchJson>>,
@@ -98,6 +111,17 @@ function readStep(
   return { ok: false, reason: res.error, reached: res.kind === "http" || res.kind === "invalid", status: res.status };
 }
 
+// False once the component unmounted, so a background warm's poll loop stops
+// (the warm itself goes on). Set again on a remount (strict-mode double effect).
+function useAlive(): () => boolean {
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+  return useCallback(() => alive.current, []);
+}
+
 // The clear and the warm requests, shared by each row and "Clear & Refetch All".
 // Neither has a client-side time limit: a warm re-downloads data for the whole
 // library before it answers (guardrail 37a: a slow success is not a failure).
@@ -109,7 +133,38 @@ async function clearCache(t: Translator, source: CacheSourceId | "all"): Promise
   return readStep(res, (d) => summarizeClear(t, d));
 }
 
-async function warmSource(t: Translator, source: CacheSourceDef): Promise<StepOutcome> {
+// A background warm is polled every 3 s for up to 30 minutes, as the library
+// page's warm button does; running out is "no answer", never a failure.
+const WARM_POLL_MS = 3_000;
+const WARM_MAX_POLLS = 600;
+
+// null when the caller went away (`isAlive` turned false) mid-poll.
+async function warmSource(t: Translator, source: CacheSourceDef, isAlive: () => boolean): Promise<WarmOutcome | null> {
+  if (source.background) {
+    let answer: { status: number; data: unknown } | null;
+    try {
+      answer = await runReplaceFileJob(fetch, withBasePath(source.warmUrl), source.warmBody ?? {}, {
+        intervalMs: WARM_POLL_MS,
+        maxPolls: WARM_MAX_POLLS,
+        isAlive,
+      });
+    } catch {
+      // The start request itself got no answer: nothing was started.
+      return { ok: false, reason: "", reached: false, status: 0 };
+    }
+    if (answer === null) return null;
+    if (isNoAnswer(answer)) return { ok: "pending" };
+    const error = jobAnswerError(answer);
+    if (answer.status >= 200 && answer.status < 300 && error === null) {
+      // A 200 with `tmdbUnconfigured` warmed nothing: there is no TMDB token to fetch with.
+      const d = answer.data;
+      if (d && typeof d === "object" && (d as { tmdbUnconfigured?: unknown }).tmdbUnconfigured === true) {
+        return { ok: false, reason: t("adminManage.library.fill.tmdbUnconfigured"), reached: true, status: answer.status };
+      }
+      return { ok: true, text: summarizeWarm(t, readCounts(answer.data)) };
+    }
+    return { ok: false, reason: error ?? "", reached: true, status: answer.status };
+  }
   const res = await fetchJson(withBasePath(source.warmUrl), {
     init: jsonInit("POST", source.warmBody ?? {}),
     timeoutMs: LONG_RUN_TIMEOUT_MS,
@@ -139,7 +194,8 @@ function CacheSourceRow({ source, locked, onBusyChange }: {
     onBusyChange(source.id, next !== null);
   };
   const [confirmClear, setConfirmClear] = useState(false);
-  const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [msg, setMsg] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
+  const alive = useAlive();
   // A new action cancels the previous action's fade (which would otherwise
   // wipe the newer result early); unmount cancels it too.
   const fade = useDelayed();
@@ -151,10 +207,13 @@ function CacheSourceRow({ source, locked, onBusyChange }: {
     setBusy(kind);
     fade.cancel();
     setMsg(null);
-    const outcome = kind === "clear" ? await clearCache(t, source.id) : await warmSource(t, source);
+    const outcome = kind === "clear" ? await clearCache(t, source.id) : await warmSource(t, source, alive);
+    // Unmounted mid-poll: the warm goes on, nobody is left to tell.
+    if (outcome === null) return;
     // The button was disabled while it ran, so focus fell to <body>.
     focus.returnToIfLost(kind);
-    if (outcome.ok) setMsg({ kind: "ok", text: outcome.text });
+    if (outcome.ok === "pending") setMsg({ kind: "warn", text: t("settings.form.cache.noAnswer") });
+    else if (outcome.ok) setMsg({ kind: "ok", text: outcome.text });
     else if (!outcome.reached) setMsg({ kind: "err", text: t("settings.form.common.requestFailed") });
     else setMsg({ kind: "err", text: outcome.reason || t(kind === "clear" ? "settings.form.cache.clearFailed" : "settings.form.cache.refetchFailed") });
     setBusy(null);
@@ -209,7 +268,7 @@ function CacheSourceRow({ source, locked, onBusyChange }: {
       )}
 
       {msg && (
-        <span role={msg.kind === "err" ? "alert" : "status"} aria-live={msg.kind === "err" ? "assertive" : "polite"} className={`text-xs w-full sm:w-auto ${msg.kind === "err" ? "text-red-400" : "text-green-400"}`}>
+        <span role={msg.kind === "err" ? "alert" : "status"} aria-live={msg.kind === "err" ? "assertive" : "polite"} className={`text-xs w-full sm:w-auto ${msg.kind === "err" ? "text-red-400" : msg.kind === "warn" ? "text-[var(--ds-warning)]" : "text-green-400"}`}>
           {msg.text}
         </span>
       )}
@@ -224,7 +283,8 @@ export function CacheManagementPanel() {
   // Each line remembers whether its step succeeded so a failed source can be
   // coloured on its own; the panel-level status alone made a failed line look
   // identical to a successful one.
-  const [lines, setLines] = useState<{ text: string; ok: boolean }[]>([]);
+  const [lines, setLines] = useState<{ text: string; ok: boolean; warn?: boolean }[]>([]);
+  const alive = useAlive();
   const reset = useDelayed();
   const focus = useFocusReturn();
   // Rows with a clear or refetch in flight; run-all waits for them.
@@ -247,7 +307,7 @@ export function CacheManagementPanel() {
     setStatus("running");
     setConfirmAll(false);
     setLines([]);
-    const out: { text: string; ok: boolean }[] = [];
+    const out: { text: string; ok: boolean; warn?: boolean }[] = [];
     let anyError = false;
 
     // Clear every source with one request, then refetch each source in turn.
@@ -267,8 +327,10 @@ export function CacheManagementPanel() {
     setLines([...out]);
 
     for (const source of CACHE_SOURCES) {
-      const warmed = await warmSource(t, source);
-      if (warmed.ok) out.push({ text: `${source.label}: ${warmed.text}`, ok: true });
+      const warmed = await warmSource(t, source, alive);
+      if (warmed === null) return;
+      if (warmed.ok === "pending") out.push({ text: `${source.label}: ${t("settings.form.cache.noAnswerLower")}`, ok: true, warn: true });
+      else if (warmed.ok) out.push({ text: `${source.label}: ${warmed.text}`, ok: true });
       else {
         anyError = true;
         const why = warmed.reached ? warmed.reason || t("settings.form.cache.refetchFailedLower") : t("settings.form.cache.requestFailedLower");
@@ -324,7 +386,7 @@ export function CacheManagementPanel() {
         {lines.length > 0 && (
           <div role={status === "error" ? "alert" : "status"} aria-live={status === "error" ? "assertive" : "polite"} className="flex flex-col gap-0.5 text-xs">
             {lines.map((l, i) => (
-              <span key={i} className={l.ok ? "text-zinc-400" : "text-red-400"}>{l.text}</span>
+              <span key={i} className={!l.ok ? "text-red-400" : l.warn ? "text-[var(--ds-warning)]" : "text-zinc-400"}>{l.text}</span>
             ))}
           </div>
         )}

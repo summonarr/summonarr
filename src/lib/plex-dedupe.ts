@@ -3,7 +3,20 @@
 // keyed ([tmdbId, mediaType, serverInstance]), so those candidates would become
 // several rows all pointing at the same item — and every reader that maps
 // ratingKey → title (play-history, fix-match) would then have no single answer.
-// Exactly one candidate may survive per conflated CANONICAL ratingKey.
+// Exactly one candidate may keep a conflated CANONICAL ratingKey.
+//
+// A losing candidate that holds a CLEAN copy of its own — a key in its
+// `plexRatingKeys` that no other row in the batch answers to, e.g. its HD copy
+// S in another section, while `prefersPlexCopy` made the newer conflated 4K
+// item R its canonical key — keeps its row, re-pointed onto that clean key
+// (`filePath` cleared: it was R's file, as fix-match's item move does). Only a
+// candidate with NO clean copy is dropped. Dropping it whole took a title that
+// is plainly on the server off every availability badge. Which candidate keeps
+// the conflated key is decided among the candidates WITHOUT a clean copy first
+// (pin, else lowest tmdbId), so re-pointing never costs another title its row;
+// when every candidate has one, the 37b rule picks among all of them.
+//
+// The re-pointed row KEEPS the conflated key in `plexRatingKeys` (37c, below).
 //
 // `plexRatingKeys` (guardrail 37c) is deliberately NOT made exclusive here: a
 // conflated item's key also rides the array of every title it claims whose
@@ -32,7 +45,14 @@ import { prisma } from "@/lib/prisma";
 import type { MediaInstanceKey } from "@/lib/media-instances";
 import { warnOnChange } from "@/lib/log-dedup";
 
-export type PlexDedupeRow = { tmdbId: number; plexRatingKey: string | null };
+export type PlexDedupeRow = {
+  tmdbId: number;
+  plexRatingKey: string | null;
+  /** Every copy's key (37c) — where a losing candidate's clean copy is found. */
+  plexRatingKeys?: readonly string[] | null;
+  /** The canonical copy's file; cleared when the canonical key is re-pointed. */
+  filePath?: string | null;
+};
 
 /** Anything that names the ratingKeys it answers to — a stored row or a batch row. */
 type PlexKeyHolder = { tmdbId: number; plexRatingKey: string | null; plexRatingKeys?: readonly string[] | null };
@@ -43,10 +63,10 @@ export type PlexDedupeScope = "sync" | "sync/plex";
 
 /**
  * Lowest tmdbId wins. The tiebreak's only job is to be the SAME on every run:
- * the losing candidates get no library row at all (no availability badge, no
- * TVEpisodeCache entry), so an unstable rule silently swaps which title is
- * visible. Any total order over the candidates would do — this one needs no
- * extra columns, so PlexDedupeRow stays minimal and every caller's richer row
+ * a losing candidate with no clean copy of its own gets no library row at all
+ * (no availability badge, no TVEpisodeCache entry), so an unstable rule
+ * silently swaps which title is visible. Any total order over the candidates
+ * would do — this one needs no extra columns, and every caller's richer row
  * type flows through the generic unchanged.
  *
  * Deliberately NOT "first occurrence in the fetched array": the rows arrive
@@ -119,6 +139,62 @@ export function indexPlexRowsByKey<T extends PlexKeyHolder>(rows: readonly T[]):
   return owners;
 }
 
+function keysOf(r: PlexDedupeRow): Set<string> {
+  const keys = new Set<string>();
+  if (r.plexRatingKey) keys.add(r.plexRatingKey);
+  for (const k of r.plexRatingKeys ?? []) if (k) keys.add(k);
+  return keys;
+}
+
+/**
+ * The (key, tmdbId) pairs the dedupe took a title off. A RE-POINTED title
+ * loses only its conflated canonical key (it keeps its own clean copy and its
+ * other keys). A DROPPED title — no row in `kept` at all — loses EVERY key it
+ * held, canonical and `plexRatingKeys` alike: it has no library row, so no
+ * key may give it episode rows (its other keys are shared with a kept title or
+ * conflated, which is why it had no clean copy). Pure.
+ */
+export function lostCanonicalKeys(
+  rows: readonly PlexDedupeRow[],
+  kept: readonly PlexDedupeRow[],
+): Array<{ key: string; tmdbId: number }> {
+  const keptKey = new Map<number, string | null>();
+  for (const r of kept) keptKey.set(r.tmdbId, r.plexRatingKey);
+  const out: Array<{ key: string; tmdbId: number }> = [];
+  for (const r of rows) {
+    if (!keptKey.has(r.tmdbId)) {
+      for (const key of keysOf(r)) out.push({ key, tmdbId: r.tmdbId });
+      continue;
+    }
+    if (!r.plexRatingKey) continue;
+    if (keptKey.get(r.tmdbId) === r.plexRatingKey) continue;
+    out.push({ key: r.plexRatingKey, tmdbId: r.tmdbId });
+  }
+  return out;
+}
+
+/**
+ * A copy of a show walk's ratingKey → tmdb ids map without the titles the
+ * dedupe took off each key, so the type=4 episode walk writes no TVEpisodeCache
+ * rows for a title on a key it lost (a dropped title gets none at all, through
+ * any of its keys; a re-pointed one keeps its own clean copy's). Pure; the input is not changed.
+ */
+export function withoutLostShowKeys(
+  ratingKeyToTmdb: ReadonlyMap<string, readonly number[]>,
+  lost: ReadonlyArray<{ key: string; tmdbId: number }>,
+): Map<string, number[]> {
+  const out = new Map<string, number[]>();
+  for (const [k, ids] of ratingKeyToTmdb) out.set(k, [...ids]);
+  for (const { key, tmdbId } of lost) {
+    const ids = out.get(key);
+    if (!ids) continue;
+    const rest = ids.filter((id) => id !== tmdbId);
+    if (rest.length > 0) out.set(key, rest);
+    else out.delete(key);
+  }
+  return out;
+}
+
 export async function deduplicatePlexRowsByRatingKey<T extends PlexDedupeRow>(
   rows: T[],
   mediaType: "MOVIE" | "TV",
@@ -158,16 +234,39 @@ export async function deduplicatePlexRowsByRatingKey<T extends PlexDedupeRow>(
     if (prev === undefined || e.tmdbId < prev) pinned.set(e.plexRatingKey, e.tmdbId);
   }
 
-  const candidates = new Map<string, number[]>();
+  // How many batch rows answer to each key (canonical or array). A key held by
+  // exactly one row is that row's own clean copy.
+  const holders = new Map<string, number>();
+  for (const r of rows) {
+    for (const k of keysOf(r)) holders.set(k, (holders.get(k) ?? 0) + 1);
+  }
+  // A candidate's clean copy, chosen by a total order over the keys (shortest,
+  // then lowest — numeric ratingKeys sort as numbers) so it is the same on every
+  // run; the array's own order comes from a concurrent section walk.
+  const cleanKeyOf = (r: T): string | null => {
+    let best: string | null = null;
+    for (const k of keysOf(r)) {
+      if (k === r.plexRatingKey || conflated.has(k) || holders.get(k) !== 1) continue;
+      if (best === null || k.length < best.length || (k.length === best.length && k < best)) best = k;
+    }
+    return best;
+  };
+
+  const candidates = new Map<string, Array<{ tmdbId: number; clean: boolean }>>();
   for (const r of rows) {
     if (!r.plexRatingKey || !conflated.has(r.plexRatingKey)) continue;
-    const ids = candidates.get(r.plexRatingKey);
-    if (ids) ids.push(r.tmdbId);
-    else candidates.set(r.plexRatingKey, [r.tmdbId]);
+    const entry = { tmdbId: r.tmdbId, clean: cleanKeyOf(r) !== null };
+    const list = candidates.get(r.plexRatingKey);
+    if (list) list.push(entry);
+    else candidates.set(r.plexRatingKey, [entry]);
   }
 
   const winners = new Map<string, number>();
-  for (const [key, ids] of candidates) {
+  for (const [key, list] of candidates) {
+    // Candidates with no clean copy have no other way to keep a row, so the
+    // conflated key goes to one of them when there is any.
+    const stuck = list.filter((c) => !c.clean).map((c) => c.tmdbId);
+    const ids = stuck.length > 0 ? stuck : list.map((c) => c.tmdbId);
     const pin = pinned.get(key);
     // Honour the pin only when that title is actually in this batch. A pin
     // naming an absent tmdbId would drop EVERY candidate and leave the
@@ -182,13 +281,27 @@ export async function deduplicatePlexRowsByRatingKey<T extends PlexDedupeRow>(
   // the log while saying nothing new each time. One summary per run keeps the
   // signal (how many, which keys, which instance) without the repetition.
   const dropped: string[] = [];
-  const kept = rows.filter((r) => {
-    if (!r.plexRatingKey || !conflated.has(r.plexRatingKey)) return true;
+  const kept: T[] = [];
+  for (const r of rows) {
+    if (!r.plexRatingKey || !conflated.has(r.plexRatingKey)) {
+      kept.push(r);
+      continue;
+    }
     const winner = winners.get(r.plexRatingKey);
-    if (winner === r.tmdbId) return true;
+    if (winner === r.tmdbId) {
+      kept.push(r);
+      continue;
+    }
+    const clean = cleanKeyOf(r);
+    if (clean !== null) {
+      // The row stays, on its own copy. The conflated key stays in its
+      // `plexRatingKeys` (37c: never made exclusive on write).
+      kept.push({ ...r, plexRatingKey: clean, ...("filePath" in r ? { filePath: null } : {}) });
+      dropped.push(`${r.plexRatingKey}→${winner} (moved ${r.tmdbId} to ${clean})`);
+      continue;
+    }
     dropped.push(`${r.plexRatingKey}→${winner} (dropped ${r.tmdbId})`);
-    return false;
-  });
+  }
 
   if (dropped.length > 0) {
     // Repeat-suppressed: a conflated ratingKey is a standing property of the

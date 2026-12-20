@@ -6,17 +6,30 @@ import { Prisma } from "@/generated/prisma";
 import { warnOnChange, forgetWarnOnChange } from "@/lib/log-dedup";
 import { BATCH_TX_TIMEOUT, CREATE_MANY_BATCH, batchCreateMany, type LibraryTxClient } from "@/lib/batch-write";
 
-/** One episode row as the sync arms build it — the source column is added here. */
+/**
+ * One episode row as the sync arms build it — the source column is added here.
+ * The sync knows only WHICH episodes a server holds and when each arrived; the
+ * descriptive columns (EPISODE_METADATA_COLUMNS) are written only by the season
+ * view's TMDB warm (tv-season-warm.ts), so they are not part of a sync row and a
+ * rewrite carries them over from the stored row instead of wiping them.
+ */
 export interface EpisodeCacheRow {
   tmdbId: number;
   seasonNumber: number;
   episodeNumber: number;
-  episodeName?: string | null;
-  airDate?: string | null;
-  stillPath?: string | null;
-  runtime?: number | null;
-  overview?: string | null;
   addedAt?: Date | null;
+}
+
+/**
+ * The TVEpisodeCache columns the sync never writes: the season view's TMDB warm
+ * fills them. Every sync write keeps the stored values for an episode it
+ * re-writes, so a warmed season stays warm across syncs.
+ */
+export const EPISODE_METADATA_COLUMNS = ["episodeName", "airDate", "stillPath", "runtime", "overview"] as const;
+
+/** Only the columns a sync owns, whatever else the caller's objects carry. */
+function syncColumns(r: EpisodeCacheRow): Required<EpisodeCacheRow> {
+  return { tmdbId: r.tmdbId, seasonNumber: r.seasonNumber, episodeNumber: r.episodeNumber, addedAt: r.addedAt ?? null };
 }
 
 /**
@@ -44,43 +57,33 @@ const EPISODE_STAGING_SWEEP_MS = 60 * 60_000;
  * One episode row as text, field by field, for the unchanged-set check below.
  * MUST produce, character for character, what EPISODE_ROW_TEXT_SQL produces for
  * the same row once stored — tests/db/episode-cache-digest.test.mts proves the
- * two agree on a real Postgres. Text fields are length-prefixed in UTF-8 bytes
- * (Postgres `octet_length`) so no value can run into the next field, and `-`
- * stands for null (an empty string is `0:`). A disagreement here can only cost
- * the skip, never correctness: a mismatch means "rewrite", which is the old
- * behaviour.
+ * two agree on a real Postgres. Only the columns a sync writes: the metadata
+ * columns belong to the TMDB warm, and digesting them made every warmed set
+ * read as changed, so the skip never fired and each rewrite wiped the warm.
+ * `-` stands for null. A disagreement here can only cost the skip, never
+ * correctness: a mismatch means "rewrite", which is the old behaviour.
  */
 function episodeRowText(r: EpisodeCacheRow): string {
-  const text = (v: string | null | undefined) => (v == null ? "-" : `${Buffer.byteLength(v, "utf8")}:${v}`);
   const added = r.addedAt == null ? "-" : String(new Date(r.addedAt).getTime());
   return [
     String(r.tmdbId),
     String(r.seasonNumber),
     String(r.episodeNumber),
-    text(r.episodeName),
-    text(r.airDate),
-    text(r.stillPath),
-    r.runtime == null ? "-" : String(r.runtime),
-    text(r.overview),
     added,
   ].join("|");
 }
 
 /**
  * The SQL twin of episodeRowText, over a stored TVEpisodeCache row. Covers every
- * column the swap's INSERT ... SELECT writes except `source`, which the WHERE
- * fixes. A column added to the swap must be added here and to episodeRowText,
- * or a change in it alone would read as "unchanged" —
+ * column a sync row carries (EpisodeCacheRow) — never `source`, which the WHERE
+ * fixes, and never EPISODE_METADATA_COLUMNS, which the swap carries over from
+ * the stored rows. A column added to EpisodeCacheRow must be added here and to
+ * episodeRowText, or a change in it alone would read as "unchanged" —
  * tests/episode-cache-swap.test.mts fails when the lists drift.
  * `addedAt` is timestamp(3), so epoch × 1000 is the exact JS getTime().
  */
 const EPISODE_ROW_TEXT_SQL = Prisma.sql`
   "tmdbId"::text || '|' || "seasonNumber"::text || '|' || "episodeNumber"::text
-  || '|' || coalesce(octet_length("episodeName")::text || ':' || "episodeName", '-')
-  || '|' || coalesce(octet_length("airDate")::text || ':' || "airDate", '-')
-  || '|' || coalesce(octet_length("stillPath")::text || ':' || "stillPath", '-')
-  || '|' || coalesce("runtime"::text, '-')
-  || '|' || coalesce(octet_length("overview")::text || ':' || "overview", '-')
   || '|' || coalesce(round(extract(epoch from "addedAt") * 1000)::bigint::text, '-')
 `;
 
@@ -160,10 +163,22 @@ export async function lockEpisodeCacheInTx(tx: Pick<LibraryTxClient, "$executeRa
 }
 
 // The visible swap: one short transaction under the source's lock, deleting the
-// source's rows and copying this run's staged rows in, both server-side.
+// source's rows and copying this run's staged rows in, all server-side. Under
+// the lock, and before the delete, each staged episode takes the metadata its
+// stored row holds (the season view's TMDB warm wrote it; the sync has none), so
+// an episode that survives the rewrite keeps it. Staged rows start with every
+// metadata column null, so the UPDATE only ever copies stored values in.
 async function swapStagedEpisodes(source: "plex" | "jellyfin", runId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await lockEpisodeCacheInTx(tx, source);
+    await tx.$executeRaw`
+      UPDATE "TVEpisodeCacheStaging" AS s
+      SET "episodeName" = c."episodeName", "airDate" = c."airDate", "stillPath" = c."stillPath",
+          "runtime" = c."runtime", "overview" = c."overview"
+      FROM "TVEpisodeCache" AS c
+      WHERE s."runId" = ${runId} AND c."source" = s."source" AND c."tmdbId" = s."tmdbId"
+        AND c."seasonNumber" = s."seasonNumber" AND c."episodeNumber" = s."episodeNumber"
+    `;
     // Prisma, not raw SQL: the delete is server-side either way, and keeping it
     // as a model call leaves the whole-namespace replace visible to the suites
     // that pin "exactly one delete, scoped to this source".
@@ -210,9 +225,10 @@ async function swapStagedEpisodes(source: "plex" | "jellyfin", runId: string): P
  * per source on a large library, observed 2026-11) to land the same contents.
  * The check compares this call's rows with what the table holds now, computed
  * by Postgres, so it holds no matter who wrote the table last (fix-match, the
- * season page's TMDB refresh, the Jellyfin recent-only path, a restore): it
- * skips only when the swap would leave every row byte-identical. It runs before
- * the swap's lock, as the fetch that produced `rows` always did; a write that
+ * Jellyfin recent-only path, a restore): it skips only when the swap would leave
+ * every row byte-identical. The metadata the season page's TMDB warm writes is
+ * not compared and is carried over by the swap, so it never forces a rewrite.
+ * It runs before the swap's lock, as the fetch that produced `rows` always did; a write that
  * lands in between is ordered as if it came after this sync.
  */
 export async function replaceEpisodeCacheForSource(
@@ -234,7 +250,7 @@ export async function replaceEpisodeCacheForSource(
   try {
     await batchCreateMany(
       prisma.tVEpisodeCacheStaging,
-      toWrite.map((r) => ({ ...r, runId, source })),
+      toWrite.map((r) => ({ ...syncColumns(r), runId, source })),
     );
 
     await swapStagedEpisodes(source, runId);
@@ -294,6 +310,13 @@ export function recentEpisodeDeleteBatches(
   return batches;
 }
 
+/** The earlier of two arrival dates; an unknown (null) one never wins over a known one. */
+function earliestAdded(a: Date | null | undefined, b: Date | null | undefined): Date | null {
+  if (a == null) return b ?? null;
+  if (b == null) return a;
+  return b < a ? b : a;
+}
+
 /**
  * The recent-only episode write (guardrail 13): insert-only within the window,
  * so an empty list writes nothing. Otherwise the delete is scoped to the exact
@@ -303,9 +326,14 @@ export function recentEpisodeDeleteBatches(
  * episodes here, and a tmdbId-wide delete would wipe its seasons until the next
  * full rebuild. Removed episodes are the full path's job. One transaction, under
  * the source's episode-cache lock. The window can still be a whole library (a
- * metadata refresh re-saves every series), so the delete runs as several
- * statements, one after another (guardrail 23c), each well under Postgres's
- * bind-parameter limit.
+ * metadata refresh re-saves every series), so the read and the delete run as
+ * several statements, one after another (guardrail 23c), each well under
+ * Postgres's bind-parameter limit.
+ *
+ * A re-inserted episode keeps what its stored row knew: the EARLIEST addedAt of
+ * the two (a recent window sees only the newest copy, and the never-watched
+ * report dates a season by the first arrival — the full path's rule), and the
+ * metadata the season view's TMDB warm wrote (the sync has none).
  */
 export async function mergeRecentEpisodesForSource(
   source: "plex" | "jellyfin",
@@ -314,13 +342,50 @@ export async function mergeRecentEpisodesForSource(
   if (episodes.length === 0) return;
   // One row per episode with the earliest addedAt, like the replace path, so the
   // same episode gets the same addedAt whichever sync wrote it.
-  episodes = earliestAddedPerEpisode([...episodes]);
-  const deleteBatches = recentEpisodeDeleteBatches(episodes);
+  const fresh = earliestAddedPerEpisode([...episodes]).map(syncColumns);
+  const deleteBatches = recentEpisodeDeleteBatches(fresh);
   await prisma.$transaction(async (tx) => {
     await lockEpisodeCacheInTx(tx, source);
+    const storedByKey = new Map<string, StoredEpisodeCarry>();
+    for (const scopes of deleteBatches) {
+      const stored: StoredEpisodeCarry[] = await tx.tVEpisodeCache.findMany({
+        where: { source, OR: scopes },
+        select: {
+          tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true,
+          episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true,
+        },
+      });
+      for (const row of stored) storedByKey.set(`${row.tmdbId}:${row.seasonNumber}:${row.episodeNumber}`, row);
+    }
     for (const scopes of deleteBatches) {
       await tx.tVEpisodeCache.deleteMany({ where: { source, OR: scopes } });
     }
-    await batchCreateMany(tx.tVEpisodeCache, episodes.map((e) => ({ source, ...e })));
+    await batchCreateMany(tx.tVEpisodeCache, fresh.map((e) => {
+      const prior = storedByKey.get(`${e.tmdbId}:${e.seasonNumber}:${e.episodeNumber}`);
+      if (!prior) return { source, ...e };
+      return {
+        source,
+        ...e,
+        addedAt: earliestAdded(prior.addedAt, e.addedAt),
+        episodeName: prior.episodeName,
+        airDate: prior.airDate,
+        stillPath: prior.stillPath,
+        runtime: prior.runtime,
+        overview: prior.overview,
+      };
+    }));
   }, { timeout: BATCH_TX_TIMEOUT });
+}
+
+/** What a recent-only re-insert keeps from the stored row it replaces. */
+interface StoredEpisodeCarry {
+  tmdbId: number;
+  seasonNumber: number;
+  episodeNumber: number;
+  addedAt: Date | null;
+  episodeName: string | null;
+  airDate: string | null;
+  stillPath: string | null;
+  runtime: number | null;
+  overview: string | null;
 }

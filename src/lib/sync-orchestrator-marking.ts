@@ -2,24 +2,44 @@
 // writes — the de-registered sweep, coverage, per-requester visibility, the
 // AVAILABLE revert, library marking and the pending-notify fallback.
 import { prisma } from "./prisma";
-import { getMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
+import { getMediaInstancesChecked, type MediaInstanceConfig } from "./media-instance-registry";
 import { DEFAULT_MEDIA_INSTANCE } from "./media-instances";
 import { sonarrIncompleteKeys } from "./arr-availability";
 import { claimAvailableNotifications, clearDeletionVotesForTmdbs } from "./notify-available";
 import { fanOutAvailableWinners } from "./request-notifications";
+import { announceStatus } from "./request-transition";
 import { PENDING_REQUEST_SELECT, createRequesterCache, fallbackShouldNotify, inLibrary, markAvailableFromLibrary, readPendingRequests, requesterPermissions, withoutSonarrHeld, type LibrarySource, type PendingRequest } from "./available-marking";
-import { getArrInstances } from "./arr-instance-registry";
+import { getArrInstancesChecked } from "./arr-instance-registry";
 import { FOURK_ARR_INSTANCE } from "./arr-instances";
 import { parseMediaServerGrants } from "./permissions";
 import { visibleInstancesFor, type VisibleServerInstances } from "./media-visibility";
 import { warnOnChange, forgetWarnOnChange } from "./log-dedup";
-import { vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-shared";
+import { greenlitTitleKeys, titleKey, vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-shared";
 import { type ArrRefresh, arrInstanceRefreshed, type ArrPresence } from "./sync-orchestrator-arr";
-import { type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
+import { dropDeregisteredPresence, type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
 
-// Returns the REGISTERED media servers, read once after the library writes and
-// shared with the demote guard.
-export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstanceConfig[]; registeredJellyfin: MediaInstanceConfig[] }> {
+// The REGISTERED media servers, read once after the library writes and shared
+// with the demote guard. `*Readable` is false when that service's registry
+// Setting is present but unreadable: its named list is UNKNOWN, so nothing of
+// that service is swept and the demote guard treats its named rows as unseen.
+export interface RegisteredMediaServers {
+  registeredPlex: MediaInstanceConfig[];
+  registeredJellyfin: MediaInstanceConfig[];
+  plexRegistryReadable: boolean;
+  jellyfinRegistryReadable: boolean;
+  // The slugs whose presence was dropped from the run's library arms because
+  // their server is no longer registered (dropDeregisteredPresence), sorted.
+  removedPlex: string[];
+  removedJellyfin: string[];
+}
+
+// The sweep's skip is a standing condition until an admin re-saves the list,
+// re-derived on every run: logged once per change (guardrail 7b).
+const SWEEP_SKIP_KEY = "sync:deregistered-sweep-skip";
+
+export async function sweepDeregistered(
+  arms: { plex?: LibraryArm<unknown>; jellyfin?: LibraryArm<unknown> } = {},
+): Promise<RegisteredMediaServers> {
   // Sweep library rows belonging to servers that are no longer REGISTERED.
   //
   // Availability readers are an unscoped union across every row, and no sync
@@ -39,14 +59,41 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   //
   // Read ONCE here, after the library writes, and shared with the demote guard
   // below (which needs the same REGISTERED set, for the same reason).
-  const [registeredPlex, registeredJellyfin] = await Promise.all([
-    getMediaInstances("plex"),
-    getMediaInstances("jellyfin"),
+  //
+  // A registry Setting that is present but unreadable lists no named server,
+  // and sweeping from that list would delete every named server's rows on
+  // every run until an admin re-saves it. Unreadable is UNKNOWN, never empty:
+  // that service is not swept at all (a missing Setting is a real empty list
+  // and is swept as before).
+  const [plexReg, jellyfinReg] = await Promise.all([
+    getMediaInstancesChecked("plex"),
+    getMediaInstancesChecked("jellyfin"),
   ]);
+  const registeredPlex = plexReg.instances;
+  const registeredJellyfin = jellyfinReg.instances;
+  // The same removal for THIS run's library arms, before anything marks off
+  // them: an arm still holds the presence of a server removed during its walk,
+  // and the deleted rows alone don't stop marking from claiming (and
+  // announcing) titles no registered server holds. Only from a READABLE
+  // registry, for the same reason as the delete below.
+  const removedPlex = plexReg.readable && arms.plex
+    ? dropDeregisteredPresence(arms.plex, new Set(registeredPlex.map((i) => i.slug)))
+    : [];
+  const removedJellyfin = jellyfinReg.readable && arms.jellyfin
+    ? dropDeregisteredPresence(arms.jellyfin, new Set(registeredJellyfin.map((i) => i.slug)))
+    : [];
+  const skipped: string[] = [];
+  if (!plexReg.readable) skipped.push("plex");
+  if (!jellyfinReg.readable) skipped.push("jellyfin");
   try {
+    const none = { count: 0 };
     const [orphanedPlex, orphanedJellyfin] = await Promise.all([
-      prisma.plexLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredPlex.map((i) => i.slug) } } }),
-      prisma.jellyfinLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredJellyfin.map((i) => i.slug) } } }),
+      plexReg.readable
+        ? prisma.plexLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredPlex.map((i) => i.slug) } } })
+        : none,
+      jellyfinReg.readable
+        ? prisma.jellyfinLibraryItem.deleteMany({ where: { serverInstance: { notIn: registeredJellyfin.map((i) => i.slug) } } })
+        : none,
     ]);
     if (orphanedPlex.count > 0 || orphanedJellyfin.count > 0) {
       console.warn(
@@ -76,22 +123,27 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   // this list and the sweep would delete every 4K row — a badge hole for every
   // title until the key is re-entered and the following sync rebuilds the cache.
   // It can never be DE-REGISTERED, only unconfigured, so it is always spared.
+  //
+  // An unreadable registry is skipped exactly as for the media servers above.
   try {
-    const [registeredRadarr, registeredSonarr] = await Promise.all([
-      getArrInstances("radarr"),
-      getArrInstances("sonarr"),
+    const [radarrReg, sonarrReg] = await Promise.all([
+      getArrInstancesChecked("radarr"),
+      getArrInstancesChecked("sonarr"),
     ]);
+    if (!radarrReg.readable) skipped.push("radarr");
+    if (!sonarrReg.readable) skipped.push("sonarr");
     const spared = (registered: { slug: string }[]): string[] => {
       const slugs = registered.map((i) => i.slug);
       return slugs.includes(FOURK_ARR_INSTANCE) ? slugs : [...slugs, FOURK_ARR_INSTANCE];
     };
-    const radarrSlugs = spared(registeredRadarr);
-    const sonarrSlugs = spared(registeredSonarr);
+    const radarrSlugs = spared(radarrReg.instances);
+    const sonarrSlugs = spared(sonarrReg.instances);
+    const none = { count: 0 };
     const swept = await Promise.all([
-      prisma.radarrWantedItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }),
-      prisma.radarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }),
-      prisma.sonarrWantedItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }),
-      prisma.sonarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }),
+      radarrReg.readable ? prisma.radarrWantedItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }) : none,
+      radarrReg.readable ? prisma.radarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: radarrSlugs } } }) : none,
+      sonarrReg.readable ? prisma.sonarrWantedItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }) : none,
+      sonarrReg.readable ? prisma.sonarrAvailableItem.deleteMany({ where: { arrInstance: { notIn: sonarrSlugs } } }) : none,
     ]);
     const sweptTotal = swept.reduce((n, r) => n + r.count, 0);
     if (sweptTotal > 0) {
@@ -100,7 +152,24 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
   } catch (err) {
     console.error("[sync] De-registered *arr sweep failed:", err);
   }
-  return { registeredPlex, registeredJellyfin };
+  if (skipped.length > 0) {
+    warnOnChange(
+      SWEEP_SKIP_KEY,
+      skipped.join(","),
+      `[sync] not sweeping de-registered server rows for ${skipped.join(", ")}: the instance registry setting is unreadable, ` +
+      "so which named servers are registered is unknown. Save the instance list again in Settings to recover.",
+    );
+  } else {
+    forgetWarnOnChange(SWEEP_SKIP_KEY);
+  }
+  return {
+    registeredPlex,
+    registeredJellyfin,
+    plexRegistryReadable: plexReg.readable,
+    jellyfinRegistryReadable: jellyfinReg.readable,
+    removedPlex,
+    removedJellyfin,
+  };
 }
 
 // Whether this run can prove ABSENCE from each media-server type: configured and
@@ -109,7 +178,7 @@ export async function sweepDeregistered(): Promise<{ registeredPlex: MediaInstan
 export async function libraryCoverage(
   flags: SyncFlags,
   { plexInstances, jellyfinInstances }: LibraryTargets,
-  { registeredPlex, registeredJellyfin }: { registeredPlex: MediaInstanceConfig[]; registeredJellyfin: MediaInstanceConfig[] },
+  { registeredPlex, registeredJellyfin, plexRegistryReadable, jellyfinRegistryReadable }: RegisteredMediaServers,
 ): Promise<{ plexConfiguredEnabled: boolean; jellyfinConfiguredEnabled: boolean; plexUnionIncomplete: boolean; jellyfinUnionIncomplete: boolean }> {
   const { plexEnabled, jellyfinEnabled } = flags;
   // A configured+enabled source that failed to refresh has an empty map that is NOT
@@ -155,12 +224,28 @@ export async function libraryCoverage(
   const missingPlex = registeredPlex.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !syncablePlexSlugs.has(i.slug)).map((i) => i.slug);
   const syncableJellyfinSlugs = new Set(jellyfinInstances.map((i) => i.slug));
   const missingJellyfin = registeredJellyfin.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !syncableJellyfinSlugs.has(i.slug)).map((i) => i.slug);
+  // An UNREADABLE registry lists no named server, so this run synced none and
+  // the sweep kept their rows: any named row the run did not sync is unseen
+  // data, exactly like a registered-but-unconfigured server's. The probe asks
+  // for a row outside the synced slugs and the default, and the veto names the
+  // service ("*") rather than slugs it cannot know. It applies even when no
+  // server of the service synced: the probe never matches the default's rows,
+  // so the reason for the `plexInstances.length > 0` term does not hold, and a
+  // deployment using ONLY named servers has nothing syncable at all here.
+  const unseenPlex = plexRegistryReadable
+    ? { in: missingPlex }
+    : { notIn: [DEFAULT_MEDIA_INSTANCE, ...syncablePlexSlugs] };
+  const unseenJellyfin = jellyfinRegistryReadable
+    ? { in: missingJellyfin }
+    : { notIn: [DEFAULT_MEDIA_INSTANCE, ...syncableJellyfinSlugs] };
+  if (!plexRegistryReadable) missingPlex.push("*");
+  if (!jellyfinRegistryReadable) missingJellyfin.push("*");
   const plexUnionIncomplete =
-    plexInstances.length > 0 && missingPlex.length > 0 &&
-    !!(await prisma.plexLibraryItem.findFirst({ where: { serverInstance: { in: missingPlex } }, select: { tmdbId: true } }));
+    (plexInstances.length > 0 || (!plexRegistryReadable && plexEnabled)) && missingPlex.length > 0 &&
+    !!(await prisma.plexLibraryItem.findFirst({ where: { serverInstance: unseenPlex }, select: { tmdbId: true } }));
   const jellyfinUnionIncomplete =
-    jellyfinInstances.length > 0 && missingJellyfin.length > 0 &&
-    !!(await prisma.jellyfinLibraryItem.findFirst({ where: { serverInstance: { in: missingJellyfin } }, select: { tmdbId: true } }));
+    (jellyfinInstances.length > 0 || (!jellyfinRegistryReadable && jellyfinEnabled)) && missingJellyfin.length > 0 &&
+    !!(await prisma.jellyfinLibraryItem.findFirst({ where: { serverInstance: unseenJellyfin }, select: { tmdbId: true } }));
   // A registered-but-unconfigured server that still holds rows is a STANDING
   // state until the admin acts, re-derived identically on every run — hourly,
   // and once per SSE-triggered run during a Plex scan. Guardrail 7b: log the
@@ -268,7 +353,7 @@ export async function revertAvailable(
     arrPresence: ArrPresence;
     vis: RequesterVisibility;
   },
-): Promise<{ reverted: number; revertedIds: Set<string> }> {
+): Promise<{ reverted: number; revertedToPending: number; revertedIds: Set<string> }> {
   // Demote AVAILABLE requests that have dropped out of *both* the *arr caches and the
   // Plex/Jellyfin library caches. Consulting the library caches here — not just *arr — is
   // what stops a request present in Plex but absent from Radarr from being reverted to
@@ -277,7 +362,7 @@ export async function revertAvailable(
   // Runs after the library sync so the maps are populated; library presence is only trusted
   // when that source synced successfully (an empty map from a failed/disabled source falls
   // back to the *arr-only decision).
-  const none = { reverted: 0, revertedIds: new Set<string>() };
+  const none = { reverted: 0, revertedToPending: 0, revertedIds: new Set<string>() };
   const { plexConfiguredEnabled, jellyfinConfiguredEnabled, plexUnionIncomplete, jellyfinUnionIncomplete } = coverage;
   const { inRadarrSet, inSonarrSet } = arrPresence;
   // Don't demote while a configured library source is down — we can't prove absence
@@ -312,23 +397,60 @@ export async function revertAvailable(
   );
   if (toRevert.length === 0) return none;
 
-  const result = await prisma.mediaRequest.updateMany({
-    // CAS on status: only demote rows still AVAILABLE. toRevert is built from the
-    // run-start `available` snapshot, so a row that a concurrent path moved out of
-    // AVAILABLE must not be blind-written back to APPROVED.
-    // `cleanedUpAt: null`: an admin deleted a stamped row's title on purpose
-    // through Library cleanup, so its absence from every cache and library is
-    // the INTENDED state, not a lost file. Demoting it would make the next
-    // run's re-push send it straight back to Radarr/Sonarr and re-download what
-    // was just removed. It stays AVAILABLE. Kept in the WHERE (not a JS filter
-    // over the run-start snapshot) so a stamp landing mid-run still wins (guardrail 14b).
-    where: { id: { in: toRevert.map((r) => r.id) }, status: "AVAILABLE", cleanedUpAt: null },
-    // Clear pendingNotifyAt on demote: a stale overdue timestamp left from the
-    // original approve would otherwise fire a false "download pending" notify
-    // once the row is back to APPROVED.
+  // WHERE a demoted row goes depends on whether its title was ever APPROVED.
+  // The library passes flip PENDING rows to AVAILABLE too (a title that turned
+  // up in Plex/Jellyfin before anyone reviewed it), and an APPROVED row is
+  // re-pushed to Radarr/Sonarr by the next run (repushStranded). Demoting a
+  // never-approved row to APPROVED would therefore download a title no admin
+  // ever approved. Such a row goes back to PENDING — the review queue.
+  //
+  // "Approved" is per TITLE on the instance (the watch grade's rule, guardrail
+  // 34a): the row's own approvedAt, or any un-cleaned-up request for the same
+  // (tmdbId, mediaType, arrInstance) carrying one and still standing (APPROVED
+  // or AVAILABLE) — `greenlitTitleKeys`, the re-push's own rule, so a title the
+  // re-push would never send is never parked in APPROVED. A mirror copy made beside a
+  // greenlit peer has no approvedAt of its own (request-create.ts), but the
+  // peer's approval covers it — that peer is demoted to APPROVED and re-pushed
+  // anyway, so sending the copy to review would only ask an admin to re-decide
+  // a title already approved. Rows from before the column existed were stamped
+  // once at boot (backfillRequestApprovals), so they read as approved.
+  const approvedTitles = await greenlitTitleKeys(toRevert);
+  const isApproved = (r: AvailableRow) => approvedTitles.has(titleKey(r));
+  const toApproved = toRevert.filter(isApproved).map((r) => r.id);
+  const toPending = toRevert.filter((r) => !isApproved(r)).map((r) => r.id);
+
+  // CAS on status: only demote rows still AVAILABLE. toRevert is built from the
+  // run-start `available` snapshot, so a row that a concurrent path moved out of
+  // AVAILABLE must not be blind-written back.
+  // `cleanedUpAt: null`: an admin deleted a stamped row's title on purpose
+  // through Library cleanup, so its absence from every cache and library is
+  // the INTENDED state, not a lost file. Demoting it would make the next
+  // run's re-push send it straight back to Radarr/Sonarr and re-download what
+  // was just removed. It stays AVAILABLE. Kept in the WHERE (not a JS filter
+  // over the run-start snapshot) so a stamp landing mid-run still wins (guardrail 14b).
+  // Clear pendingNotifyAt on demote: a stale overdue timestamp left from the
+  // original approve would otherwise fire a false "download pending" notify.
+  // Two literal writes, not one with a computed status: tests/request-approval
+  // checks every status write in src/ by its literal value, and neither of
+  // these may touch approvedAt.
+  const demotedToApproved = toApproved.length === 0 ? [] : await prisma.mediaRequest.updateManyAndReturn({
+    where: { id: { in: toApproved }, status: "AVAILABLE", cleanedUpAt: null },
     data: { status: "APPROVED", pendingNotifyAt: null },
+    select: { id: true, requestedBy: true },
   });
-  return { reverted: result.count, revertedIds: new Set(toRevert.map((r) => r.id)) };
+  const demotedToPending = toPending.length === 0 ? [] : await prisma.mediaRequest.updateManyAndReturn({
+    where: { id: { in: toPending }, status: "AVAILABLE", cleanedUpAt: null },
+    data: { status: "PENDING", pendingNotifyAt: null },
+    select: { id: true, requestedBy: true },
+  });
+  // The live request lists follow exactly the rows that moved.
+  for (const r of demotedToApproved) announceStatus(r, "APPROVED");
+  for (const r of demotedToPending) announceStatus(r, "PENDING");
+  return {
+    reverted: demotedToApproved.length + demotedToPending.length,
+    revertedToPending: demotedToPending.length,
+    revertedIds: new Set(toRevert.map((r) => r.id)),
+  };
 }
 
 // The two library marking passes. Returns how many requests each source's pass

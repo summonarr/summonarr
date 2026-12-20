@@ -77,3 +77,41 @@ test("a fixed option list gains the active value it lacks, in numeric order", ()
   assert.deepEqual(o.optionsWithActive(["", "7", "7.5"], "7.2"), ["", "7", "7.2", "7.5"]);
   assert.notEqual(o.optionsWithActive(votes, "500"), votes, "never the caller's own array");
 });
+
+test("a labelled list gains the active value it lacks, right after the any entry", () => {
+  const list = [{ value: "", label: "All" }, { value: "28", label: "Action" }, { value: "35", label: "Comedy" }];
+  assert.deepEqual(o.labelledOptionsWithActive(list, "35"), list, "a listed value adds nothing");
+  assert.deepEqual(o.labelledOptionsWithActive(list, undefined), list);
+  const added = o.labelledOptionsWithActive(list, "99999", (v) => `#${v}`);
+  assert.deepEqual(added.map((x) => x.value), ["", "99999", "28", "35"]);
+  assert.equal(added[1].label, "#99999");
+  // A genre list that failed to load still shows the applied filter.
+  assert.deepEqual(o.labelledOptionsWithActive([{ value: "", label: "All" }], "18").map((x) => x.value), ["", "18"]);
+});
+
+test("a year list always holds the active year, bounded or not", () => {
+  const years = ["2027", "2026", "2025", "2024"];
+  assert.deepEqual(o.yearOptionsWithActive(years, "2026"), years);
+  assert.deepEqual(o.yearOptionsWithActive(years, "2035"), ["2035", ...years], "a future year from a link");
+  assert.deepEqual(o.yearOptionsWithActive(years, "1800"), [...years, "1800"]);
+  // /top: From is bounded by To. A From past the To keeps its own option.
+  assert.deepEqual(o.yearOptionsWithActive(years, undefined, { max: "2025" }), ["2025", "2024"]);
+  assert.deepEqual(o.yearOptionsWithActive(years, "2027", { max: "2025" }), ["2027", "2025", "2024"]);
+  assert.deepEqual(o.yearOptionsWithActive(years, "2024", { min: "2026" }), ["2027", "2026", "2024"]);
+});
+
+test("every filter dropdown is built through an active-holding list", async () => {
+  const { readFileSync } = await import("node:fs");
+  const bar = readFileSync(new URL("../src/components/media/filter-bar.tsx", import.meta.url), "utf8");
+  for (const active of ["f.genreId", "f.watchProvider", "f.certification"]) {
+    assert.match(bar, new RegExp(`\\],\\s*${active.replace(".", "\\.")},`), `${active} is passed to labelledOptionsWithActive`);
+  }
+  assert.match(bar, /yearOptionsWithActive\(years, f\.fromYear\)/);
+  assert.match(bar, /yearOptionsWithActive\(years, f\.toYear\)/);
+  assert.match(bar, /sortedProviders\.length > 0 \|\| f\.watchProvider/, "an applied service shows its select even with no provider list");
+  assert.doesNotMatch(bar, /\.\.\.years\.map/);
+  const top = readFileSync(new URL("../src/components/media/top-filter-bar.tsx", import.meta.url), "utf8");
+  assert.match(top, /yearOptionsWithActive\(years, f\.fromYear, \{ max: f\.toYear \}\)/);
+  assert.match(top, /yearOptionsWithActive\(years, f\.toYear, \{ min: f\.fromYear \}\)/);
+  assert.doesNotMatch(top, /years\.filter\(/);
+});

@@ -86,8 +86,21 @@ test("an Apply only takes rows in the catalog on a configured service", () => {
   assert.deepEqual(appliableStarterItems(items, () => true).map((i) => i.spec.id), ["r1", "s1"]);
   const card = read("starter-pack-card.tsx");
   assert.match(card, /const appliable = useMemo\(\(\) => appliableStarterItems\(items, serviceConfigured\), \[items, serviceConfigured\]\);/);
-  assert.match(card, /const interactive = !!spec && configured;/, "an unconfigured service's row can't be ticked");
+  assert.match(card, /const interactive = !!spec && configured && !paused;/, "an unconfigured service's or a paused row can't be ticked");
   assert.match(card, /init: jsonInit\("POST", \{ specIds: toApply \}\)/, "Apply sends only appliable ticks");
+});
+
+test("an Apply never takes a paused or withdrawn spec, so it is neither pre-ticked nor sent", () => {
+  const row = (id: string, application: { enabled: boolean } | null) => ({
+    item: { service: "RADARR" as const, kind: "QUALITY_PROFILE" as const, label: "l", rationale: "r", recommended: true },
+    spec: { id, name: id, trashId: id },
+    application: application ? { ...application, appliedAt: null, lastError: null } : null,
+  });
+  const items = [row("live", { enabled: true }), row("paused", { enabled: false }), row("new", null)];
+  const appliable = appliableStarterItems(items, () => true).map((i) => i.spec.id);
+  assert.deepEqual(appliable, ["live", "new"]);
+  // The pre-tick merge only sees appliable ids, so a recommended paused spec stays unticked.
+  assert.deepEqual([...mergeStarterSelection(new Set(["paused"]), new Set(), appliable, ["live", "paused", "new"])].sort(), ["live", "new"]);
 });
 
 test("the not-configured banner places its Settings link where the translation puts {settings}", () => {

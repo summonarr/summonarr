@@ -26,8 +26,8 @@
 //  - Event handling: Download flips APPROVED→AVAILABLE (one UPDATE covers both
 //    availableAt branches, pendingNotifyAt cleared, PENDING/DECLINED untouched) under the
 //    per-service advisory lock; the payload's id is verified against the arr's
-//    own API first. Radarr is tri-state (false → flip refused, true/null →
-//    proceed). Sonarr (guardrail 14a) flips ONLY on a confirmed-COMPLETE series
+//    own API first. Radarr is tri-state (false → flip refused, true → flip,
+//    null → DEFER: nothing written, re-verified after the scan). Sonarr (guardrail 14a) flips ONLY on a confirmed-COMPLETE series
 //    — every aired regular-season episode on disk, specials excluded — answers
 //    an in-progress import with {skipped, reason:"incomplete"} while still
 //    scheduling the library scan, refuses the forgery shapes (absent /
@@ -91,8 +91,8 @@ delete process.env.TMDB_READ_TOKEN;
   AsyncLocalStorage;
 
 // Scripted fetch: by default every call fails. The arr verify helpers catch
-// that, warn, and return null ("can't tell"). Radarr then goes ahead with the
-// flip; Sonarr defers it (guardrail 14a). Tests that need a real verify
+// that, warn, and return null ("can't tell"). Both Radarr and Sonarr then
+// defer the flip (guardrail 14a). Tests that need a real verify
 // answer install their own handler.
 type FetchCall = { url: string; init: RequestInit | undefined };
 const fetchCalls: FetchCall[] = [];
@@ -126,8 +126,15 @@ const { Prisma } = await import("@/generated/prisma");
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { arrSettingKey } = await import("../src/lib/arr-instances.ts");
+const { encryptToken } = await import("../src/lib/token-crypto.ts");
 const { POST: radarrPOST } = await import("../src/app/api/webhooks/radarr/route.ts");
 const { POST: sonarrPOST } = await import("../src/app/api/webhooks/sonarr/route.ts");
+const { sseEmitter } = await import("../src/lib/sse-emitter.ts");
+// The live request lists' feed: every request:updated a handler emitted.
+const requestSse: string[] = [];
+sseEmitter.on("event", (e: { type: string; requestId?: string; status?: string; userId?: string }) => {
+  if (e.type === "request:updated") requestSse.push(`${e.requestId}:${e.status}:${e.userId}`);
+});
 const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const { _resetArrHealthDedupeForTests } = await import("../src/lib/arr-health-notify.ts");
 
@@ -351,6 +358,19 @@ const mediaRequestStub = {
     }
     return { count };
   },
+  // The Download flips: the same write, answered with the rows that moved so
+  // exactly those are announced on the live request lists.
+  updateManyAndReturn: async (args: UpdateManyCall) => {
+    requestUpdateManyCalls.push(args);
+    const moved: Array<{ id: string; requestedBy: string }> = [];
+    for (const row of requests) {
+      if (!rowMatches(row as unknown as Record<string, unknown>, args.where)) continue;
+      Object.assign(row, args.data);
+      const r = row as unknown as { id: string; requestedBy: string };
+      moved.push({ id: r.id, requestedBy: r.requestedBy });
+    }
+    return moved;
+  },
   findFirst: async (args: { where: Record<string, unknown> }) => {
     const hit = requests.find((r) => rowMatches(r as unknown as Record<string, unknown>, args.where));
     return hit ? { ...hit } : null;
@@ -478,7 +498,12 @@ shadowPrismaModel(prisma, "deletionVote", {
     deletionVoteDeletes.push(args.where);
     return { count: 0 };
   },
+  count: async () => 0,
 });
+// The wipe's arrival read: no title holds a library row here, so a flip is
+// the title's arrival and every vote on it is spent.
+shadowPrismaModel(prisma, "plexLibraryItem", { findMany: async () => [] });
+shadowPrismaModel(prisma, "jellyfinLibraryItem", { findMany: async () => [] });
 
 // Push subscriptions: empty by default so grab-completed is "skipped-no-subs"
 // (never a network send). A test that needs "failed" seeds an iOS row with no
@@ -494,7 +519,24 @@ type PushSubRow = {
   user: { locale: string | null };
 };
 const pushSubRows: PushSubRow[] = [];
+// A device whose send gets NO ANSWER (the APNs relay, on a loopback literal so
+// there is no DNS, falls to the scripted fetch's refusal): worth repeating.
+const PUSH_RELAY_URL = "http://127.0.0.1:9/push";
 function seedFailedIosPush(userId = "user-1"): void {
+  settings.set("apnsRelayUrl", PUSH_RELAY_URL);
+  pushSubRows.push({
+    userId,
+    platform: "ios",
+    endpoint: `apns:device/unreachable-${userId}`,
+    p256dh: null,
+    auth: null,
+    deviceToken: encryptToken(`device-${userId}`),
+    publicKey: null,
+    user: { locale: null },
+  });
+}
+// A device that can never be reached (no token): a refusal, never repeated.
+function seedRefusedIosPush(userId = "user-1"): void {
   pushSubRows.push({
     userId,
     platform: "ios",
@@ -515,8 +557,18 @@ shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => pushSubRow
 // notifiedAvailable CAS, replayed against the request store with the same
 // predicate the real statement carries (notifiedAvailable=false, and status =
 // AVAILABLE when the SQL asks for it) so only a genuine winner comes back.
+// The grab push's recipient read (push.ts permissionHolderSubscriptions: one
+// active user by id) answers the admin who pressed Replace as an ADMIN while
+// they have a seeded device, so a grab push is still sent.
 shadowPrismaModel(prisma, "user", {
-  findMany: async () => [],
+  findMany: async (args?: { where?: Record<string, unknown> }) => {
+    const where = args?.where ?? {};
+    const id = where.id;
+    if (typeof id === "string" && where.deactivatedAt === null && Object.keys(where).length === 2) {
+      return pushSubRows.some((s) => s.userId === id) ? [{ id, role: "ADMIN", permissions: 0n }] : [];
+    }
+    return [];
+  },
   findUnique: async () => null,
 });
 const notificationRows: Array<{ userId: string; type: string; tmdbId: number | null }> = [];
@@ -540,7 +592,7 @@ shadowPrismaClientMethod(prisma, "$queryRaw", async (q: { sql: string; values: u
 });
 
 // $transaction: callback form (the route's advisory-lock txs) runs against the
-// shared in-memory delegates; array form (clearDeletionVotesForTmdbs) settles
+// shared in-memory delegates (the spent-votes wipe's too); array form settles
 // the already-started promises. txError makes the next callback-form tx throw
 // once — the rollback test's handle.
 let txError: Error | null = null;
@@ -552,11 +604,21 @@ const txDelegates = {
   },
   mediaRequest: mediaRequestStub,
   issueGrab: issueGrabStub,
+  // The claim re-reads its issue's status in the claim's transaction: a seeded
+  // grab carries it as issueStatus.
+  issue: {
+    findUnique: async (args: { where: { id: string } }) => {
+      const g = grabs.find((x) => x.issueId === args.where.id);
+      return g ? { status: g.issueStatus ?? "OPEN" } : null;
+    },
+  },
   outbox: outboxStub,
   radarrWantedItem: radarrWantedStub,
   radarrAvailableItem: radarrAvailableStub,
   sonarrWantedItem: sonarrWantedStub,
   sonarrAvailableItem: sonarrAvailableStub,
+  deletionVote: (prisma as unknown as Record<string, unknown>).deletionVote,
+  setting: (prisma as unknown as Record<string, unknown>).setting,
 };
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (typeof arg === "function") {
@@ -579,7 +641,7 @@ const SONARR_SECRET = "sonarr-default-secret";
 const SONARR_ANIME_SECRET = "sonarr-anime-secret";
 
 // Radarr: default (secret only — connection unconfigured, so the Download
-// verify is indeterminate → optimistic), a CONFIGURED legacy 4K instance
+// verify is indeterminate → deferred, nothing written), a CONFIGURED legacy 4K instance
 // (loopback IP literal: admin-mode SSRF allows it with no DNS), and a
 // registry-defined named instance "anime" (secret only). Sonarr: default +
 // "anime" via the registry, neither connection configured (named registry
@@ -729,6 +791,7 @@ function honourAgentUrl(): void {
 }
 
 beforeEach(() => {
+  requestSse.length = 0;
   warns.length = 0;
   errors.length = 0;
   fetchCalls.length = 0;
@@ -837,6 +900,7 @@ test("radarr: legacy shared webhookSecret authenticates the DEFAULT instance onl
   settings.set("webhookSecret", "legacy-shared-secret");
   const defaultRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "anime" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { res, body } = await post(
     radarrPOST,
@@ -855,6 +919,7 @@ test("radarr: equal-secret collision (misconfig) resolves to the default instanc
   settings.set(arrSettingKey("radarr", "anime", "WebhookSecret"), RADARR_SECRET);
   const defaultRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "anime" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { body } = await post(
     radarrPOST,
@@ -964,22 +1029,77 @@ test("radarr 4k Download → deferred poll → fan-out: the outbound request.ava
   );
 });
 
-test("radarr anime Download (connection unconfigured): optimistic flip, still scoped to anime, no network", async () => {
+test("radarr anime Download (connection unconfigured, secret held): DEFERS — no flip, no wanted delete, no network", async () => {
+  // A secret is all an instance needs to accept a delivery, so an instance
+  // with no connection settings answers "can't tell" for EVERY tmdbId. Flipping
+  // on that let anyone holding its secret mark any APPROVED request available.
   const defaultRow = seedRequest({ tmdbId: 550, mediaType: "MOVIE", arrInstance: "" });
   const animeRow = seedRequest({ tmdbId: 550, mediaType: "MOVIE", arrInstance: "anime" });
 
-  const { body } = await post(
+  const { res, body, tasks } = await post(
     radarrPOST,
     webhookReq("radarr", {
       token: RADARR_ANIME_SECRET,
       body: { eventType: "Download", movie: { tmdbId: 550, title: "Redline" } },
     }),
   );
-  assert.deepEqual(body, { ok: true, marked: 1 });
-  assert.equal(animeRow.status, "AVAILABLE");
+  assert.equal(res.status, 200);
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(animeRow.status, "APPROVED", "an unverifiable verdict never transitions a request");
   assert.equal(defaultRow.status, "APPROVED");
-  assert.deepEqual(radarrWantedDeletes, [{ tmdbId: 550, arrInstance: "anime" }]);
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, [], "the wanted cache is left to the next sync");
   assert.equal(fetchCalls.length, 0, "an unconfigured instance is indeterminate — no live check possible");
+  assert.equal(tasks.length, 1, "the library scan + deferred re-check is still scheduled");
+
+  // The deferred re-check is still unverifiable → still nothing written.
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const running = runTasks(tasks);
+    await drainMicrotasks();
+    mock.timers.tick(15_000);
+    await running;
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(animeRow.status, "APPROVED");
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, []);
+});
+
+test("radarr unverifiable Download: the deferred re-check flips once Radarr confirms the file", async () => {
+  settings.set(arrSettingKey("radarr", "", "Url"), "http://127.0.0.1:7880");
+  settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
+  const row = seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  // fetchHandler default: throws → unverifiable at delivery time.
+  const { body, tasks } = await post(
+    radarrPOST,
+    webhookReq("radarr", { token: RADARR_SECRET, body: { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } } }),
+  );
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(row.status, "APPROVED");
+
+  // Radarr answers by the time the scan settles.
+  fetchHandler = (raw) => {
+    const url = new URL(raw);
+    const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/v3/movie") return json([{ id: 31, tmdbId: 603, hasFile: true }]);
+    if (url.pathname === "/api/v3/queue") return json({ records: [], totalRecords: 0 });
+    throw new Error(`unexpected fetch ${raw}`);
+  };
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const running = runTasks(tasks);
+    await drainMicrotasks();
+    mock.timers.tick(15_000);
+    await running;
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(row.status, "AVAILABLE", "a CONFIRMED re-check flips");
+  assert.deepEqual(radarrWantedDeletes, [{ tmdbId: 603, arrInstance: "" }]);
 });
 
 test("radarr: the same body delivered to two instances is NOT a replay — the digest is keyed on the matched secret", async () => {
@@ -1000,6 +1120,7 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   const rePush = seedRequest({ tmdbId: 603, mediaType: "MOVIE", availableAt: new Date(1), pendingNotifyAt: new Date(2) });
   const pending = seedRequest({ tmdbId: 603, mediaType: "MOVIE", status: "PENDING" });
   const declined = seedRequest({ tmdbId: 603, mediaType: "MOVIE", status: "DECLINED" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
 
   const { res, body, tasks } = await post(
     radarrPOST,
@@ -1018,6 +1139,11 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   }
   assert.equal(pending.status, "PENDING", "only APPROVED requests flip on a Download");
   assert.equal(declined.status, "DECLINED");
+  assert.deepEqual(
+    requestSse.sort(),
+    [`${fresh.id}:AVAILABLE:user-1`, `${rePush.id}:AVAILABLE:user-1`].sort(),
+    "the live request lists hear exactly the rows that flipped",
+  );
 
   // Instance-scoped where-shapes, under the Radarr advisory lock (1001, 1).
   assert.ok(executeRawCalls.some((sql) => sql.includes("pg_advisory_xact_lock(1001, 1)")));
@@ -1043,8 +1169,8 @@ test("radarr Download: one UPDATE flips APPROVED→AVAILABLE on both availableAt
   assert.equal(replayDeletes.length, 0);
 
   // The void-fired deletion-vote wipe targeted this title.
-  await drainMicrotasks();
-  assert.deepEqual(deletionVoteDeletes, [{ tmdbId: { in: [603] }, mediaType: "MOVIE" }]);
+  for (let i = 0; i < 10; i++) await drainMicrotasks();
+  assert.deepEqual(deletionVoteDeletes, [{ tmdbId: 603, mediaType: "MOVIE" }]);
 });
 
 test("radarr forgery rejection: Radarr reports the movie has NO file → status flip refused", async () => {
@@ -1071,7 +1197,7 @@ test("radarr forgery rejection: Radarr reports the movie has NO file → status 
   assert.ok(warns.some((w) => w.includes("not confirmed downloaded in Radarr")));
 });
 
-test("radarr verification indeterminate (Radarr unreachable) → proceeds optimistically", async () => {
+test("radarr verification indeterminate (Radarr unreachable) → deferred, nothing written", async () => {
   settings.set(arrSettingKey("radarr", "", "Url"), "http://127.0.0.1:7880");
   settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
   const row = seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
@@ -1084,8 +1210,10 @@ test("radarr verification indeterminate (Radarr unreachable) → proceeds optimi
       body: { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } },
     }),
   );
-  assert.deepEqual(body, { ok: true, marked: 1 });
-  assert.equal(row.status, "AVAILABLE", "null (unverifiable) proceeds; the periodic sync reconciles");
+  assert.deepEqual(body, { ok: true, deferred: true, reason: "unverified" });
+  assert.equal(row.status, "APPROVED", "null (unverifiable) never transitions; the re-check or the periodic sync reconciles");
+  assert.equal(requestUpdateManyCalls.length, 0);
+  assert.deepEqual(radarrWantedDeletes, []);
   assert.ok(warns.some((w) => w.includes("[arr] isMovieDownloadedInRadarr failed:")));
 });
 
@@ -1209,6 +1337,7 @@ test("Health / HealthRestored reach the outbound channels as arr.health / arr.he
 
 test("radarr replay: an identical Download delivered twice → 409 with no double processing", async () => {
   seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
   const payload = { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } };
 
   const first = await post(radarrPOST, webhookReq("radarr", { token: RADARR_SECRET, body: payload }));
@@ -1225,6 +1354,7 @@ test("radarr replay: an identical Download delivered twice → 409 with no doubl
 
 test("radarr rollback: a handler failure clears the replay digest so the source-side retry can land", async () => {
   seedRequest({ tmdbId: 603, mediaType: "MOVIE" });
+  scriptRadarr(603, FILE_AFTER_GRAB);
   const payload = { eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } };
 
   txError = new Error("db down");
@@ -1486,6 +1616,28 @@ test("an unverified grab is returned for ONE later attempt, which claims it once
   assert.equal(grabUpdateManyCalls.length, 1);
 });
 
+test("a grab whose issue was RESOLVED while it waited for the later attempt is claimed but owes nothing: no push, no emit", async () => {
+  const { claimCompletedGrabs, retryUnverifiedGrabs } = await import("../src/lib/arr-webhook.ts");
+  const grab = { ...seedGrab({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" }), tmdbId: 603 };
+  agentRows.push(agentRow("arr.grab_completed"));
+  honourAgentUrl();
+  settings.set(arrSettingKey("radarr", "", "Url"), RADARR_DEFAULT_URL);
+  settings.set(arrSettingKey("radarr", "", "ApiKey"), "radarr-default-key");
+  const unverified = await claimCompletedGrabs([grab as never], "radarr", { arrInstance: "" });
+  assert.deepEqual(unverified.map((g) => g.id), [grab.id]);
+
+  // An admin resolves the issue before the deferred attempt runs.
+  grabs[0].issueStatus = "RESOLVED";
+  scriptRadarr(603, FILE_AFTER_GRAB);
+  const warnsBefore = warns.length;
+  await retryUnverifiedGrabs(unverified, "radarr", { arrInstance: "" });
+  await drainMicrotasks();
+  assert.ok((grabs[0].notifiedAt as Date | null) instanceof Date, "claimed, so no later delivery re-asks about it");
+  assert.equal(outboxRows.size, 0, "no push is queued for a resolved issue");
+  assert.ok(!warns.slice(warnsBefore).some((w) => w.includes("grab push") || w.includes("grab notification")), "and none is sent");
+  assert.equal(agentPosts().length, 0, "nor announced to the agents");
+});
+
 test("grab confirmation is bounded and instance-scoped: a file row past the read cap confirms nothing, and a sibling instance's grab is refuted without a call", async () => {
   const { confirmDeliveredGrabs, MAX_CONFIRM_ROWS } = await import("../src/lib/arr-grab-confirm.ts");
   const grab = { ...seedGrab({ tmdbId: 603, mediaType: "MOVIE", arrInstance: "" }), tmdbId: 603 };
@@ -1514,8 +1666,17 @@ test("a queued grab push is settled by any answer a retry would not change, and 
   assert.equal(outboxRows.has(key), false, "no subscription: settled");
 
   queue();
+  seedRefusedIosPush(grab.triggeredById);
+  assert.equal(await deliverGrabPush(grab.id, grabPushOf(grab as never), "[test]"), "rejected");
+  assert.equal(outboxRows.has(key), false, "every device refused: settled, a retry would be refused again");
+  assert.ok(warns.some((w) => w.includes("grab push skipped (rejected)")));
+
+  queue();
+  pushSubRows.length = 0;
   seedFailedIosPush(grab.triggeredById);
+  const relayBefore = fetchCalls.filter((c) => c.url === PUSH_RELAY_URL).length;
   assert.equal(await deliverGrabPush(grab.id, grabPushOf(grab as never), "[test]"), "failed");
+  assert.equal(fetchCalls.filter((c) => c.url === PUSH_RELAY_URL).length, relayBefore + 1, "the relay was asked and gave no answer");
   assert.equal(outboxRows.has(key), true, "a failed push stays owed");
   assert.equal(grabUpdateManyCalls.length, 0, "the claim is never touched");
 });
@@ -1819,6 +1980,7 @@ test("sonarr Download by tmdbId: instance-scoped flip + wanted eviction + tvdbId
   assert.ok(animeRow.availableAt instanceof Date);
   assert.equal(animeRow.pendingNotifyAt, null);
   assert.equal(defaultRow.status, "APPROVED", "an anime webhook must never flip a default-instance request");
+  assert.deepEqual(requestSse, [`${animeRow.id}:AVAILABLE:user-1`], "the live request lists hear exactly the row that flipped");
 
   // Wanted eviction scoped to the firing instance, under the Sonarr lock (1001, 2).
   assert.deepEqual(sonarrWantedDeletes, [{ tmdbId: 888, arrInstance: "anime" }]);
@@ -1864,6 +2026,7 @@ test("sonarr Download by tvdbId only: the request is matched via tvdbId and the 
   assert.deepEqual(body, { ok: true, marked: 1 });
   assert.equal(defaultRow.status, "AVAILABLE");
   assert.equal(animeRow.status, "APPROVED", "the tvdb path is arrInstance-scoped too");
+  assert.deepEqual(requestSse, [`${defaultRow.id}:AVAILABLE:user-1`], "the tvdb path announces exactly the row that flipped");
   // No tmdbId in the payload ⇒ no lookup round-trip; just the filtered library read.
   assert.equal(fetchCalls.length, 1);
   assert.ok(fetchCalls[0].url.startsWith(`${SONARR_DEFAULT_URL}/api/v3/series?tvdbId=5555`));

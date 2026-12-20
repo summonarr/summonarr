@@ -1,12 +1,13 @@
-import { prisma } from "./prisma";
+import { prisma, type PrismaTxClient } from "./prisma";
 import { getJellyfinAllUsers, setJellyfinDownloadPolicy } from "./jellyfin";
 import { getJellyfinConfig } from "./jellyfin-config";
 import { normalizeEmail } from "./email-normalize";
-import { type MediaInstanceKey, mediaInstanceLabel } from "./media-instances";
-import { getSyncableMediaInstances } from "./media-instance-registry";
+import { type MediaInstanceKey, DEFAULT_MEDIA_INSTANCE, mediaInstanceLabel } from "./media-instances";
+import { getSyncableMediaInstances, registeredSlugsForUpdateInTx } from "./media-instance-registry";
 import { offboardJellyfinIdentities } from "./jellyfin-offboarding";
 import { processSingleton } from "./process-singleton";
 import { emailLinkAllowed } from "./play-history-identity";
+import { BATCH_TX_TIMEOUT } from "./batch-write";
 
 interface PolicySyncResult {
   source: string;
@@ -28,33 +29,61 @@ interface InstanceSyncOutcome {
 // Pure guard for the Jellyfin user reconcile (soft-delete of departed users).
 // getJellyfinAllUsers only throws on a non-2xx, so a 200 with a truncated/
 // subset list (reduced API-key elevation, transient quirk) would wrongly
-// mass-deactivate everyone absent. Only reconcile when the fetch looks
-// complete: non-empty AND not a suspicious shrink versus the ACTIVE rows we
-// already had (inactive rows accumulate, so comparing against all rows would
-// make the guard read every run as a "shrink"). Exported for unit tests.
+// mass-deactivate everyone absent. The guard measures what the reconcile would
+// actually DO: `absentCount` is the active rows of this instance whose user is
+// missing from the fetch — exactly the rows the reconcile would turn inactive.
+// Comparing the fetch's size with the active rows instead let a truncated list
+// through whenever it was padded by users that are no deactivation's business:
+// disabled users (they are already inactive rows, but count in the fetch) and
+// brand-new users (no row yet). Safe only when the fetch is non-empty and the
+// departures stay within PRUNE_MAX_SHRINK, or there is nothing active to lose.
+// Exported for unit tests.
 export const PRUNE_MAX_SHRINK = 2; // tolerate small genuine departures per run
-export function isSafeToReconcileJellyfinUsers(fetchedCount: number, priorActiveCount: number): boolean {
-  return fetchedCount > 0 && (priorActiveCount === 0 || fetchedCount >= priorActiveCount - PRUNE_MAX_SHRINK);
+export function isSafeToReconcileJellyfinUsers(fetchedCount: number, priorActiveCount: number, absentCount: number): boolean {
+  return fetchedCount > 0 && (priorActiveCount === 0 || absentCount <= PRUNE_MAX_SHRINK);
 }
 
 // Escape hatch for the guard above. A genuinely shrinking server (3+ real
 // departures in one window) trips the shrink refusal — and because the ONLY
 // writer of `active: false` is the reconcile the refusal skips, the departed
-// rows stayed active forever, priorActiveCount never shrank, and the warn
-// fired every run with no remediation path (a permanent wedge unless enough
-// NEW users joined). A degraded fetch, by contrast, is transient noise. Split
-// the two by persistence: after the SAME fetched user-id set has been refused
-// RECONCILE_CONFIRM_RUNS consecutive runs, accept it as the server's real
-// state and reconcile anyway. In-memory per replica (the ledger idiom of
+// rows stayed active forever and the warn fired every run with no remediation
+// path. A degraded fetch, by contrast, is transient noise. Split the two by
+// persistence: once the SAME fetched user-id set has been refused
+// RECONCILE_CONFIRM_RUNS consecutive runs AND first seen at least
+// RECONCILE_CONFIRM_MIN_MS ago, accept it as the server's real state and
+// reconcile anyway. Both, because runs alone measure nothing: the sync is
+// triggered by the cron AND by an admin, so three runs can land minutes apart
+// inside one degraded spell. In-memory per replica (the ledger idiom of
 // guardrail 27) — a restart just restarts the count.
 export const RECONCILE_CONFIRM_RUNS = 3;
+export const RECONCILE_CONFIRM_MIN_MS = 3 * 60 * 60 * 1000;
 // Process-wide (guardrail 27a): the orchestrator's sync and the standalone cron
 // reach this from different route bundles, and per-chunk copies would split the
 // count.
 const refusedReconciles = processSingleton(
   "download-policy:refusedReconciles",
-  () => new Map<MediaInstanceKey, { signature: string; runs: number }>(),
+  () => new Map<MediaInstanceKey, { signature: string; runs: number; firstSeenAt: number }>(),
 );
+
+// The per-user write's transaction options. Its first statement waits on the
+// registry row's lock, and a media-instances save holds that row for up to
+// BATCH_TX_TIMEOUT (30 s). Under Prisma's defaults (2 s to get a connection,
+// 5 s for the whole transaction) every changed user in that window failed
+// with P2028. The timeout outlasts a save's hold with room for the writes; the
+// wait for a connection matches resolveMediaServerUser's.
+export const JELLYFIN_USER_WRITE_TX_OPTIONS = { maxWait: 10_000, timeout: BATCH_TX_TIMEOUT + 15_000 } as const;
+
+// Whether a NAMED instance is still registered, read under the registry row's
+// lock inside the caller's transaction (stillRegisteredInTx's rule in
+// server-watch-history-data.ts). A removal writes that row first and soft-
+// deletes the instance's MediaServerUser rows in the same transaction, so a
+// write ordered after it here sees the slug gone instead of leaving an active
+// row behind on a server that no longer exists (guardrails 28, 35). The default
+// instance has no registry entry.
+async function stillRegisteredInTx(tx: PrismaTxClient, instance: MediaInstanceKey): Promise<boolean> {
+  if (instance === DEFAULT_MEDIA_INSTANCE) return true;
+  return (await registeredSlugsForUpdateInTx(tx, "jellyfin")).has(instance);
+}
 
 /**
  * Fetches all users from each configured media server, upserts them into
@@ -74,8 +103,10 @@ const refusedReconciles = processSingleton(
  *   account it signs in as is signed out (jellyfin-offboarding.ts).
  */
 // `signal` is the caller's lock (guardrail 41): a lost lock stops the pass
-// between instances and skips the offboarding pass, which would otherwise sign
-// accounts out on a run no lock covers any more. Never checked mid-instance.
+// between users and between instances, and skips the reconcile and the
+// offboarding pass, which would otherwise mark users departed and sign
+// accounts out on a run no lock covers any more. The pass RETURNS what it did,
+// never throws.
 export async function syncDownloadPolicies(signal?: AbortSignal): Promise<PolicySyncResult[]> {
   const results: PolicySyncResult[] = [];
 
@@ -99,7 +130,7 @@ export async function syncDownloadPolicies(signal?: AbortSignal): Promise<Policy
     const cfg = await getJellyfinConfig(instance.slug);
     if (!cfg.url || !cfg.apiKey) continue; // defensive; getSyncableMediaInstances already filters to configured ones
     try {
-      const outcome = await syncJellyfinPolicies(instance.slug, cfg.url, cfg.apiKey, autoDisableNew);
+      const outcome = await syncJellyfinPolicies(instance.slug, cfg.url, cfg.apiKey, autoDisableNew, signal);
       results.push(outcome.result);
       if (outcome.noOpinion) noOpinion.push(instance.slug);
     } catch (err) {
@@ -219,10 +250,12 @@ async function syncJellyfinUser(
   ctx: { instance: MediaInstanceKey; baseUrl: string; apiKey: string; autoDisableNew: boolean; links: LinkIndex; result: PolicySyncResult },
   u: JellyfinUser,
   existing: ExistingJellyfinRow | null,
-): Promise<void> {
+): Promise<"synced" | "removed"> {
   const { instance, result } = ctx;
   // An admin set this row's account binding by hand — automatic resolution
-  // must not overwrite it on the next hourly run.
+  // must not overwrite it on the next hourly run. This run-start read is only
+  // the fast path: a pin can commit while the run is going, so the binding is
+  // written by the conditional update below, never by the upsert.
   const userId = existing?.manualUserLink ? null : resolveLinkedAccount(u, ctx.links);
 
   // For new/unsynced users: auto-disable if the setting is on, otherwise seed from server.
@@ -241,37 +274,56 @@ async function syncJellyfinUser(
   const newlyInactive = !active && existing?.active !== false;
 
   if (!existing || !jellyfinRowCurrent(existing, u, { active, userId })) {
-    await prisma.mediaServerUser.upsert({
-      where: { source_serverInstance_sourceUserId: { source: "jellyfin", serverInstance: instance, sourceUserId: u.id } },
-      create: {
-        source: "jellyfin",
-        serverInstance: instance,
-        sourceUserId: u.id,
-        username: u.name,
-        email: u.email ?? null,
-        isServerAdmin: u.isAdmin,
-        downloadsEnabled,
-        active,
-        // Pending in the SAME write as the inactive flag (guardrail 6j): the
-        // next run reads this row as already inactive and would never report
-        // the departure again, so the mark must not be a separate step.
-        offboardPending: newlyInactive,
-        ...(userId ? { userId } : {}),
-      },
-      update: {
-        username: u.name,
-        ...(u.email ? { email: u.email } : {}),
-        isServerAdmin: u.isAdmin,
-        active, // re-activate a returning (or re-enabled) user
-        // A new departure is pending. Nothing else touches the mark here: a
-        // returning user is decided "still a member" by the offboarding pass,
-        // which clears it.
-        ...(newlyInactive ? { offboardPending: true } : {}),
-        ...(userId ? { userId } : {}),
-        // Write server value only when we have no admin-set value yet (null).
-        ...(existing === null || existing.downloadsEnabled === null ? { downloadsEnabled } : {}),
-      },
-    });
+    // One transaction per changed row, under the registry row's lock: a server
+    // removed while this run was going must not get an active row back (its
+    // removal soft-deleted every row it had). Statements awaited in turn (23c).
+    const written = await prisma.$transaction(async (tx) => {
+      if (!(await stillRegisteredInTx(tx, instance))) return false;
+      await tx.mediaServerUser.upsert({
+        where: { source_serverInstance_sourceUserId: { source: "jellyfin", serverInstance: instance, sourceUserId: u.id } },
+        create: {
+          source: "jellyfin",
+          serverInstance: instance,
+          sourceUserId: u.id,
+          username: u.name,
+          email: u.email ?? null,
+          isServerAdmin: u.isAdmin,
+          downloadsEnabled,
+          active,
+          // Pending in the SAME write as the inactive flag (guardrail 6j): the
+          // next run reads this row as already inactive and would never report
+          // the departure again, so the mark must not be a separate step.
+          offboardPending: newlyInactive,
+          ...(userId ? { userId } : {}),
+        },
+        update: {
+          username: u.name,
+          ...(u.email ? { email: u.email } : {}),
+          isServerAdmin: u.isAdmin,
+          active, // re-activate a returning (or re-enabled) user
+          // A new departure is pending. Nothing else touches the mark here: a
+          // returning user is decided "still a member" by the offboarding pass,
+          // which clears it.
+          ...(newlyInactive ? { offboardPending: true } : {}),
+          // Write server value only when we have no admin-set value yet (null).
+          ...(existing === null || existing.downloadsEnabled === null ? { downloadsEnabled } : {}),
+        },
+      });
+      // The automatic binding, written only while the row is still unpinned AT
+      // WRITE TIME (guardrail 34): Postgres re-checks `manualUserLink = false`
+      // against the latest committed row, so an admin's pin that landed after
+      // this run read the rows is never overwritten. A row the upsert just
+      // created already carries it.
+      if (userId && existing && existing.userId !== userId) {
+        await tx.mediaServerUser.updateMany({
+          where: { source: "jellyfin", serverInstance: instance, sourceUserId: u.id, manualUserLink: false },
+          data: { userId },
+        });
+      }
+      return true;
+    }, JELLYFIN_USER_WRITE_TX_OPTIONS);
+    // The server was removed meanwhile: nothing written, nothing pushed.
+    if (!written) return "removed";
   }
   result.upserted++;
 
@@ -291,34 +343,45 @@ async function syncJellyfinUser(
       result.errors++;
     }
   }
+  return "synced";
 }
 
 // Whether this run may mark absent users inactive: the fetch looks complete, or
-// the same shrunken set has now been seen RECONCILE_CONFIRM_RUNS runs in a row.
-function reconcileAllowed(instance: MediaInstanceKey, users: readonly JellyfinUser[], priorActiveCount: number): boolean {
-  if (isSafeToReconcileJellyfinUsers(users.length, priorActiveCount)) {
+// the same shrunken set has now been seen RECONCILE_CONFIRM_RUNS runs in a row
+// over at least RECONCILE_CONFIRM_MIN_MS.
+function reconcileAllowed(
+  instance: MediaInstanceKey,
+  users: readonly JellyfinUser[],
+  priorActiveCount: number,
+  absentCount: number,
+): boolean {
+  if (isSafeToReconcileJellyfinUsers(users.length, priorActiveCount, absentCount)) {
     refusedReconciles.delete(instance);
     return true;
   }
   if (users.length === 0) return false;
   // Confirmation counter (see RECONCILE_CONFIRM_RUNS): a degraded fetch is
   // transient; a real mass departure repeats the IDENTICAL user-id set run
-  // after run. Only the same signature accumulates — any variation resets.
+  // after run. Only the same signature accumulates — any variation resets,
+  // first-seen time included.
   const signature = users.map((u) => u.id).sort().join(",");
   const prior = refusedReconciles.get(instance);
-  const runs = prior?.signature === signature ? prior.runs + 1 : 1;
-  if (runs >= RECONCILE_CONFIRM_RUNS) {
+  const now = Date.now();
+  const same = prior?.signature === signature;
+  const runs = same ? prior.runs + 1 : 1;
+  const firstSeenAt = same ? prior.firstSeenAt : now;
+  if (runs >= RECONCILE_CONFIRM_RUNS && now - firstSeenAt >= RECONCILE_CONFIRM_MIN_MS) {
     console.warn(
-      `[download-policy] Jellyfin user shrink for instance "${instance}" confirmed across ${runs} runs (fetched ${users.length}, ${priorActiveCount} active) — accepting it as the server's real state and reconciling`,
+      `[download-policy] Jellyfin user shrink for instance "${instance}" confirmed across ${runs} runs (fetched ${users.length}, ${absentCount} of ${priorActiveCount} active rows absent) — accepting it as the server's real state and reconciling`,
     );
     // The counter is cleared AFTER the reconcile write succeeds (guardrail
     // 27: ledger after the write it stands for) — clearing here would re-arm
-    // the full 3-run countdown whenever the write itself throws.
+    // the full countdown whenever the write itself throws.
     return true;
   }
-  refusedReconciles.set(instance, { signature, runs });
+  refusedReconciles.set(instance, { signature, runs, firstSeenAt });
   console.warn(
-    `[download-policy] Skipping Jellyfin user reconcile for instance "${instance}": fetched ${users.length} users but ${priorActiveCount} were active — refusing to mass-deactivate on a possibly-degraded response (${runs}/${RECONCILE_CONFIRM_RUNS} identical observations)`,
+    `[download-policy] Skipping Jellyfin user reconcile for instance "${instance}": ${absentCount} of ${priorActiveCount} active users are missing from a fetch of ${users.length} — refusing to mass-deactivate on a possibly-degraded response (${runs}/${RECONCILE_CONFIRM_RUNS} identical observations)`,
   );
   return false;
 }
@@ -334,9 +397,12 @@ async function reconcileDepartedJellyfinUsers(
   users: readonly JellyfinUser[],
   existingRows: readonly ExistingJellyfinRow[],
 ): Promise<void> {
-  const priorActiveCount = existingRows.filter((r) => r.active).length;
-  if (!reconcileAllowed(instance, users, priorActiveCount)) return;
   const currentIds = users.map((u) => u.id);
+  const fetched = new Set(currentIds);
+  const activeRows = existingRows.filter((r) => r.active);
+  // Exactly the rows the updateMany below would turn inactive.
+  const absentCount = activeRows.filter((r) => !fetched.has(r.sourceUserId)).length;
+  if (!reconcileAllowed(instance, users, activeRows.length, absentCount)) return;
   // Scoped by serverInstance — load-bearing (guardrail 28). Without this, a
   // user who exists only on a DIFFERENT Jellyfin server would look "absent"
   // from THIS instance's fetch and get incorrectly soft-deleted, destroying
@@ -349,12 +415,18 @@ async function reconcileDepartedJellyfinUsers(
   });
   // Only now is the confirmed-shrink observation consumed: a failed write
   // above keeps the counter, so the next hourly run reconciles immediately
-  // instead of restarting the 3-run countdown behind a log line that already
+  // instead of restarting the countdown behind a log line that already
   // claimed "reconciling".
   refusedReconciles.delete(instance);
 }
 
-async function syncJellyfinPolicies(instance: MediaInstanceKey, baseUrl: string, apiKey: string, autoDisableNew: boolean): Promise<InstanceSyncOutcome> {
+async function syncJellyfinPolicies(
+  instance: MediaInstanceKey,
+  baseUrl: string,
+  apiKey: string,
+  autoDisableNew: boolean,
+  signal?: AbortSignal,
+): Promise<InstanceSyncOutcome> {
   const result: PolicySyncResult = { source: mediaInstanceLabel("jellyfin", instance), upserted: 0, enforced: 0, errors: 0 };
 
   let users: JellyfinUser[];
@@ -372,14 +444,22 @@ async function syncJellyfinPolicies(instance: MediaInstanceKey, baseUrl: string,
   const existingMap = new Map(existingRows.map((r) => [r.sourceUserId, r]));
   const ctx = { instance, baseUrl, apiKey, autoDisableNew, links, result };
   for (const u of users) {
+    // A lost lock stops the pass between users (guardrail 41): nothing more is
+    // written, the reconcile is skipped, and the server counts as having given
+    // no opinion this run. Each user's write is whole on its own, and the next
+    // run picks up where this one stopped.
+    if (signal?.aborted) return { result, noOpinion: true };
     try {
-      await syncJellyfinUser(ctx, u, existingMap.get(u.id) ?? null);
+      // A server removed while the run was going stops its pass like a lost
+      // lock: no more writes, no reconcile, and no opinion for offboarding.
+      if ((await syncJellyfinUser(ctx, u, existingMap.get(u.id) ?? null)) === "removed") return { result, noOpinion: true };
     } catch (err) {
       console.warn(`[download-policy] Jellyfin upsert failed for ${u.name}:`, err instanceof Error ? err.message : String(err));
       result.errors++;
     }
   }
 
+  if (signal?.aborted) return { result, noOpinion: true };
   await reconcileDepartedJellyfinUsers(instance, users, existingRows);
   return { result, noOpinion: users.length === 0 };
 }

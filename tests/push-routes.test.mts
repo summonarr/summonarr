@@ -43,7 +43,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createECDH } from "node:crypto";
+import { createECDH, randomBytes } from "node:crypto";
 import dns from "node:dns/promises";
 
 // Next's async-local-storage shim captures globalThis.AsyncLocalStorage at
@@ -329,12 +329,14 @@ type DbUser = {
   notificationEmail: string | null;
 };
 const usersById = new Map<string, DbUser>();
-const sessionRows = new Set<string>();
+// sessionId → the AuthSession row's owner and sign-in time.
+const sessionRows = new Map<string, { userId: string; createdAt: Date }>();
+function authSessionRow(sessionId: string) {
+  const row = sessionRows.get(sessionId);
+  return row ? { id: `row-${sessionId}`, sessionId, ...row } : null;
+}
 shadowPrismaModel(prisma, "authSession", {
-  findUnique: async (args: { where: { sessionId: string } }) =>
-    sessionRows.has(args.where.sessionId)
-      ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId }
-      : null,
+  findUnique: async (args: { where: { sessionId: string } }) => authSessionRow(args.where.sessionId),
   update: async () => ({}),
 });
 shadowPrismaModel(prisma, "user", {
@@ -360,9 +362,15 @@ shadowPrismaModel(prisma, "auditLog", {
 // Every statement a push-registration transaction issues, in order: the
 // advisory lock (its SQL) and the cap count — so the lock-first pin can read it.
 const txOps: string[] = [];
+// Runs once when a transaction takes its advisory lock: what committed while
+// the transaction waited for it (a sign-out wipe, a password change).
+let onLock: (() => void) | null = null;
 const txObj = {
   $executeRaw: async (strings: TemplateStringsArray | string, ...values: unknown[]) => {
     txOps.push(`sql:${Array.isArray(strings) ? strings.join("?") : String(strings)}|${values.map(String).join(",")}`);
+    const hook = onLock;
+    onLock = null;
+    hook?.();
     return 0;
   },
   pushSubscription: {
@@ -375,14 +383,13 @@ const txObj = {
   pushSubscriptionRemoval: removalModel,
   setting: settingModel,
   authSession: {
-    findUnique: async (args: { where: { sessionId: string } }) =>
-      sessionRows.has(args.where.sessionId) ? { id: `row-${args.where.sessionId}` } : null,
+    findUnique: async (args: { where: { sessionId: string } }) => authSessionRow(args.where.sessionId),
     update: async () => ({}),
   },
   user: {
     findUnique: async (args: { where: { id: string } }) => {
       const u = usersById.get(args.where.id);
-      return u ? { sessionsRevokedAt: u.sessionsRevokedAt } : null;
+      return u ? { sessionsRevokedAt: u.sessionsRevokedAt, passwordChangedAt: u.passwordChangedAt } : null;
     },
     update: async () => ({}),
   },
@@ -402,12 +409,17 @@ const { POST: announcePost } = await import("../src/app/api/push/announce-update
 // ── fixtures ──────────────────────────────────────────────────────────────
 const COOKIE = getSessionCookieName();
 let seq = 0;
-async function mintSession(opts: { role?: string; permissions?: string } = {}): Promise<{ userId: string; token: string }> {
+// `signedInAt`: the AuthSession row's createdAt (default a minute ago, so a
+// removal a test writes is newer than the session). `userId` signs a second
+// session in to an account that already has one.
+async function mintSession(
+  opts: { role?: string; permissions?: string; signedInAt?: Date; userId?: string } = {},
+): Promise<{ userId: string; token: string; sessionId: string }> {
   seq++;
-  const userId = `user-${seq}`;
+  const userId = opts.userId ?? `user-${seq}`;
   const sessionId = `sess-${seq}`;
   const permissions = opts.permissions ?? "0";
-  usersById.set(userId, {
+  if (!usersById.has(userId)) usersById.set(userId, {
     role: opts.role ?? "USER",
     permissions: BigInt(permissions),
     mediaServer: null,
@@ -417,13 +429,20 @@ async function mintSession(opts: { role?: string; permissions?: string } = {}): 
     email: "u@example.com",
     notificationEmail: null,
   });
-  sessionRows.add(sessionId);
+  sessionRows.set(sessionId, { userId, createdAt: opts.signedInAt ?? new Date(Date.now() - 60_000) });
   const iat = Math.floor(Date.now() / 1000);
   const token = await signSessionJwt(
     { id: userId, role: opts.role ?? "USER", permissions, provider: "credentials", sessionId, expiresAt: iat + 86_400 },
     { expiresInSeconds: 7_200, iat },
   );
-  return { userId, token };
+  return { userId, token, sessionId };
+}
+
+// A real Web Push key pair as a browser sends it: a 65-byte on-curve P-256
+// point and a 16-byte auth secret, base64url.
+function validWebKeys(): { p256dh: string; auth: string } {
+  const ecdh = createECDH("prime256v1");
+  return { p256dh: Buffer.from(ecdh.generateKeys()).toString("base64url"), auth: randomBytes(16).toString("base64url") };
 }
 
 // A real, valid X9.63 uncompressed P-256 point (65 bytes, 0x04-prefixed) as
@@ -510,6 +529,7 @@ beforeEach(() => {
   subRows = [];
   removalRows = [];
   txOps.length = 0;
+  onLock = null;
   settings.clear();
   usersById.clear();
   sessionRows.clear();
@@ -543,8 +563,7 @@ test("every push route rejects a request with no session (401) and mutates no st
 
 test("POST /api/push/subscribe stores p256dh+auth encrypted EXACTLY ONCE (guardrail 7a round-trip) and keeps the sanitized label", async () => {
   const { userId, token } = await mintSession();
-  const P256DH = "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkFptL2WLDN"; // representative UA public key
-  const AUTH = "k9Xzm6H1c3RhbXBsZQ";
+  const { p256dh: P256DH, auth: AUTH } = validWebKeys(); // a real UA key pair
 
   const res = await callRoute(
     subscribePost,
@@ -592,17 +611,18 @@ test("POST /api/push/subscribe re-subscribing the same endpoint upserts in place
   const { token } = await mintSession();
   const endpoint = `${FCM}/rotating-device`;
 
-  await callRoute(subscribePost, pushReq("subscribe", { token, body: { endpoint, keys: { p256dh: "first-p256", auth: "first-auth" } } }));
+  await callRoute(subscribePost, pushReq("subscribe", { token, body: { endpoint, keys: validWebKeys() } }));
   assert.equal(subRows.length, 1);
 
   // Same endpoint, rotated keys → the row is UPDATED, not duplicated.
-  const res = await callRoute(subscribePost, pushReq("subscribe", { token, body: { endpoint, keys: { p256dh: "second-p256", auth: "second-auth" } } }));
+  const second = validWebKeys();
+  const res = await callRoute(subscribePost, pushReq("subscribe", { token, body: { endpoint, keys: second } }));
   assert.equal(res.status, 200);
   assert.equal(subRows.length, 1, "re-subscribing the same endpoint must not create a second row");
   const stored = subRows[0];
   assert.ok(stored.p256dh!.startsWith("enc:v1:"));
-  assert.equal(decryptToken(stored.p256dh!, "p"), "second-p256", "the rotated key must be re-encrypted, single-pass");
-  assert.equal(decryptToken(stored.auth!, "a"), "second-auth");
+  assert.equal(decryptToken(stored.p256dh!, "p"), second.p256dh, "the rotated key must be re-encrypted, single-pass");
+  assert.equal(decryptToken(stored.auth!, "a"), second.auth);
 });
 
 test("DELETE /api/push/subscribe by endpoint removes the caller's row even when the push service's DNS is down (no resolve needed)", async () => {
@@ -680,7 +700,7 @@ test("POST /api/push/subscribe returns 409 when the endpoint is already register
   const { token } = await mintSession();
   const res = await callRoute(
     subscribePost,
-    pushReq("subscribe", { token, body: { endpoint: `${FCM}/shared-endpoint`, keys: { p256dh: "p", auth: "a" } } }),
+    pushReq("subscribe", { token, body: { endpoint: `${FCM}/shared-endpoint`, keys: validWebKeys() } }),
   );
   assert.equal(res.status, 409);
   assert.deepEqual(await res.json(), { error: "Endpoint already registered to another user" });
@@ -692,7 +712,7 @@ test("POST /api/push/subscribe returns 409 when the endpoint is already register
 // ── per-user cap + removal tombstones (push-registration.ts) ─────────────────
 
 function webBody(slug: string, extra: Record<string, unknown> = {}) {
-  return { endpoint: `${FCM}/${slug}`, keys: { p256dh: "p-key", auth: "a-key" }, ...extra };
+  return { endpoint: `${FCM}/${slug}`, keys: validWebKeys(), ...extra };
 }
 function seedAgedWebSub(userId: string, slug: string, ageMs: number): SubRow {
   const row = seedWebSub(userId, slug);
@@ -719,6 +739,92 @@ test("both registration routes take the per-user lock BEFORE the cap count, and 
   assert.equal(txOps[0], `sql:SELECT pg_advisory_xact_lock(4620, hashtext(?))|${userId}`);
   assert.ok(txOps.indexOf("count") > 0, "the lock precedes the cap count");
   assert.equal(subRows.filter((r) => r.userId === userId).length, 2, "still exactly at the cap");
+});
+
+const IOS_TOKEN = "9f".repeat(32);
+function apnsBody(deviceToken = IOS_TOKEN) {
+  return { deviceToken, label: "iPhone" };
+}
+
+test("iOS Remove device sticks: the app's next-launch re-registration is refused 410 until it signs in again", async () => {
+  const { userId, token } = await mintSession();
+  assert.equal((await callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }))).status, 200);
+  const row = subRows.find((r) => r.platform === "ios")!;
+
+  const del = await callRoute(subscribeDelete, pushReq("subscribe", { method: "DELETE", token, body: { id: row.id } }));
+  assert.equal(del.status, 200);
+  assert.equal(subRows.length, 0);
+  assert.deepEqual(removalRows.map((r) => r.endpointHash), [pushEndpointHash(apnsEndpointFor(IOS_TOKEN))]);
+
+  // The app re-POSTs its token on every launch, under the same session.
+  const relaunch = await callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }));
+  assert.equal(relaunch.status, 410);
+  assert.deepEqual(Object.keys(await relaunch.json()), ["error"]);
+  assert.equal(subRows.length, 0, "the removed iPhone did not re-register itself");
+
+  // Signing in again on the device is a deliberate re-registration.
+  const fresh = await mintSession({ userId, signedInAt: new Date(Date.now() + 1_000) });
+  const again = await callRoute(apnsPost, pushReq("apns", { token: fresh.token, body: apnsBody() }));
+  assert.equal(again.status, 200);
+  assert.equal(subRows.length, 1);
+  assert.equal(removalRows.length, 0, "the tombstone is cleared");
+});
+
+test("a cap-evicted iPhone is tombstoned: its next launch can't come back and evict a browser in turn", async () => {
+  settings.set("maxPushSubscriptions", "2");
+  const { userId, token } = await mintSession();
+  assert.equal((await callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }))).status, 200);
+  subRows[0].createdAt = new Date(Date.now() - 5_000);
+  seedAgedWebSub(userId, "laptop", 4_000);
+  // A third device evicts the oldest: the iPhone.
+  assert.equal((await callRoute(subscribePost, pushReq("subscribe", { token, body: webBody("desktop") }))).status, 200);
+  assert.deepEqual(subRows.map((r) => r.platform).sort(), ["web", "web"]);
+
+  const relaunch = await callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }));
+  assert.equal(relaunch.status, 410);
+  assert.deepEqual(subRows.map((r) => r.endpoint).sort(), [`${FCM}/desktop`, `https://fcm.googleapis.com/fcm/send/laptop`].sort(), "both browsers stay");
+});
+
+test("guardrail 6g: a registration whose session was revoked while it waited for the lock writes nothing (both routes)", async () => {
+  // The wipe deleted the AuthSession row after withAuth's check.
+  for (const [label, run] of [
+    ["web", (token: string) => callRoute(subscribePost, pushReq("subscribe", { token, body: webBody("late") }))],
+    ["ios", (token: string) => callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }))],
+  ] as const) {
+    const { sessionId, token } = await mintSession();
+    onLock = () => sessionRows.delete(sessionId);
+    const res = await run(token);
+    assert.equal(res.status, 401, `${label}: a revoked session's registration is refused`);
+    assert.equal(subRows.length, 0, `${label}: nothing written after the wipe`);
+  }
+
+  // A password change (or sign-out everywhere) stamped a cutoff after this
+  // session's sign-in: the row may linger in a replica's view, the cutoff decides.
+  for (const field of ["passwordChangedAt", "sessionsRevokedAt"] as const) {
+    const { userId, token } = await mintSession();
+    onLock = () => {
+      usersById.get(userId)![field] = new Date();
+    };
+    const res = await callRoute(apnsPost, pushReq("apns", { token, body: apnsBody() }));
+    assert.equal(res.status, 401, `${field} after the sign-in refuses the registration`);
+    assert.equal(subRows.length, 0);
+  }
+});
+
+test("POST /api/push/subscribe refuses keys that are not Web Push keys with 400, writing nothing", async () => {
+  const { token } = await mintSession();
+  const good = validWebKeys();
+  for (const [label, keys] of [
+    ["short point", { p256dh: randomBytes(64).toString("base64url"), auth: good.auth }],
+    ["off-curve point", { p256dh: Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 1)]).toString("base64url"), auth: good.auth }],
+    ["15-byte auth", { p256dh: good.p256dh, auth: randomBytes(15).toString("base64url") }],
+    ["not base64url", { p256dh: good.p256dh, auth: "not base64!" }],
+  ] as const) {
+    const res = await callRoute(subscribePost, pushReq("subscribe", { token, body: { endpoint: `${FCM}/k`, keys } }));
+    assert.equal(res.status, 400, label);
+    assert.deepEqual(await res.json(), { error: "Push subscription keys are not valid Web Push keys" }, label);
+  }
+  assert.equal(subRows.length, 0);
 });
 
 test("Remove device sticks: after DELETE {id} the browser's page-load resync is refused 410 and re-creates nothing", async () => {
@@ -794,7 +900,7 @@ test("a cap-evicted browser is tombstoned: its resync can't come back and evict 
   assert.deepEqual(subRows.map((r) => r.endpoint), [`${FCM}/fresh`]);
 });
 
-test("removal tombstones are bounded per user: the newest are kept, iOS rows write none", async () => {
+test("removal tombstones are bounded per user: the newest are kept, and an iOS row is tombstoned too", async () => {
   const base = Date.now() - 1_000_000;
   for (let i = 0; i < MAX_PUSH_REMOVALS_PER_USER; i++) {
     removalRows.push({ id: `old-${i}`, userId: "u-many", endpointHash: `h${i}`, removedAt: new Date(base + i) });
@@ -804,23 +910,30 @@ test("removal tombstones are bounded per user: the newest are kept, iOS rows wri
 
   const iosEndpoint = apnsEndpointFor("ef".repeat(32));
   await tombstoneRemovedPushRowsInTx(tx, "u-many", [
-    { endpoint: `${FCM}/newest`, platform: "web" },
-    { endpoint: iosEndpoint, platform: "ios" },
+    { endpoint: `${FCM}/newest` },
+    { endpoint: iosEndpoint },
   ]);
   const mine = removalRows.filter((r) => r.userId === "u-many");
   assert.equal(mine.length, MAX_PUSH_REMOVALS_PER_USER);
   assert.ok(mine.some((r) => r.endpointHash === pushEndpointHash(`${FCM}/newest`)));
-  assert.equal(mine.some((r) => r.endpointHash === pushEndpointHash(iosEndpoint)), false, "the app re-registers deliberately");
-  assert.equal(mine.some((r) => r.id === "old-1"), true, "only one slot was needed");
-  assert.equal(mine.some((r) => r.id === "old-0"), false, "the oldest tombstone made room");
+  assert.ok(mine.some((r) => r.endpointHash === pushEndpointHash(iosEndpoint)), "the app re-POSTs its token on every launch");
+  assert.equal(mine.some((r) => r.id === "old-2"), true, "only two slots were needed");
+  assert.equal(mine.some((r) => r.id === "old-0" || r.id === "old-1"), false, "the oldest tombstones made room");
   assert.equal(removalRows.some((r) => r.id === "other-user"), true, "another user's tombstones are untouched");
+});
+
+test("an iOS row still under the legacy plaintext handle is tombstoned under the hashed handle the app's next registration derives", async () => {
+  const tx = txObj as unknown as Parameters<typeof tombstoneRemovedPushRowsInTx>[0];
+  const deviceToken = "cd".repeat(32);
+  await tombstoneRemovedPushRowsInTx(tx, "u-legacy", [{ endpoint: `apns:${deviceToken}` }]);
+  assert.deepEqual(removalRows.map((r) => r.endpointHash), [pushEndpointHash(apnsEndpointFor(deviceToken))]);
 });
 
 test("guardrail 6g: after the sign-out/password wipe a resync DOES restore the browser — the wipe writes no tombstone", async () => {
   const { userId, token } = await mintSession();
   seedWebSub(userId, "mine");
   const noop = { deleteMany: async () => ({ count: 0 }) };
-  const footholdTx = { pushSubscription: pushModel, discordLinkToken: noop, discordMergeCode: noop, verificationToken: noop };
+  const footholdTx = { pushSubscription: pushModel, discordLinkToken: noop, discordMergeCode: noop, verificationToken: noop, $executeRaw: async () => 0 };
   await clearSessionFootholdsInTx(footholdTx as unknown as Parameters<typeof clearSessionFootholdsInTx>[0], userId);
   assert.equal(subRows.length, 0);
   assert.equal(removalRows.length, 0);
@@ -1261,9 +1374,12 @@ test("POST /api/push/test: an internal fault on a web row is a fixed phrase and 
   settings.set("vapidPublicKey", keys.publicKey);
   settings.set("vapidPrivateKey", keys.privateKey);
   const web = await mintSession();
-  // The stored key material is not a valid P-256 point, so the send fails before
-  // any transport with an error whose text is the library's own.
-  seedWebSub(web.userId, "bad-key-slug");
+  // The stored key material will not decrypt, so the send fails before any
+  // transport with an error whose text is the library's own. (Keys that decrypt
+  // but are not Web Push keys are a WebPushError with status 0 instead — a
+  // refusal, not an internal fault.)
+  const bad = seedWebSub(web.userId, "bad-key-slug");
+  bad.p256dh = "enc:v1:not-a-real-ciphertext";
   errors.length = 0;
   const res = await callRoute(testPost, pushReq("test", { token: web.token }));
   assert.equal(res.status, 502);
@@ -1271,4 +1387,20 @@ test("POST /api/push/test: an internal fault on a web row is a fixed phrase and 
   assert.equal(body.results[0].ok, false);
   assert.equal(body.results[0].message, "The test push could not be sent");
   assert.ok(errors.some((e) => e.startsWith("[push] web test send failed")), errors.join(" | "));
+});
+
+test("POST /api/push/test: subscription keys this server refuses before any send read as the translated fixed phrase, with no status", async () => {
+  const { generateVapidKeys } = await import("../src/lib/web-push.ts");
+  const keys = generateVapidKeys();
+  settings.set("vapidPublicKey", keys.publicKey);
+  settings.set("vapidPrivateKey", keys.privateKey);
+  const web = await mintSession();
+  // Decrypts fine but is no P-256 point: sendPushNotification refuses it with
+  // a WebPushError of status 0 — no push service ever answered.
+  seedWebSub(web.userId, "not-a-point");
+  const res = await callRoute(testPost, pushReq("test", { token: web.token }));
+  const body = (await res.json()) as { results: Array<{ ok: boolean; status?: number; message?: string }> };
+  assert.equal(body.results[0].ok, false);
+  assert.equal(body.results[0].status, undefined, "no push service status to report");
+  assert.equal(body.results[0].message, "The test push could not be sent");
 });

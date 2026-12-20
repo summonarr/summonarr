@@ -8,7 +8,16 @@ import { notifyUserRequestComment, notifyAdminsRequestComment } from "./discord-
 import { notifyUserRequestCommentPush, notifyAdminsRequestCommentPush } from "./push";
 import { notifyUserRequestCommentEmail, notifyAdminsRequestCommentEmail } from "./email";
 import { translatorForUser } from "./i18n/server-locale";
-import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, settleOutbox } from "./outbox";
+import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, holdOutboxLock, settleOutbox } from "./outbox";
+
+export interface AnnounceOptions {
+  /**
+   * Resolve only once every channel has returned (and the row is settled). For
+   * the outbox drain, which bounds how many announcements send at once; the
+   * live path leaves it off so the request that wrote the comment never waits.
+   */
+  awaitChannels?: boolean;
+}
 
 export interface RequestCommentAnnouncement {
   request: {
@@ -72,7 +81,11 @@ function logFailure(channel: string) {
 // The channels still go out without being waited on; once all of them have
 // returned the outbox row is deleted. A failed recipient read settles nothing,
 // so the drain announces it again; a disabled recipient is settled (dropped).
-export async function announceRequestComment(a: RequestCommentAnnouncement): Promise<void> {
+export async function announceRequestComment(a: RequestCommentAnnouncement, opts: AnnounceOptions = {}): Promise<void> {
+  // The row stays owned while the channels send, however long they take (a
+  // Discord DM backlog can outlast the 30-minute lock): without the renewal the
+  // drain would take the lapsed row and announce the whole thing a second time.
+  const release = a.commentId ? holdOutboxLock(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [a.commentId]) : () => {};
   const sends: Array<Promise<unknown>> = [];
   let owed = false;
   try {
@@ -81,10 +94,17 @@ export async function announceRequestComment(a: RequestCommentAnnouncement): Pro
     owed = true;
     console.error("[request-comments] announce failed:", err instanceof Error ? err.message : err);
   }
-  if (a.commentId && !owed) {
-    const id = a.commentId;
-    void Promise.allSettled(sends).then(() => settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]));
-  }
+  const id = a.commentId;
+  const finish = async () => {
+    try {
+      await Promise.allSettled(sends);
+    } finally {
+      release();
+    }
+    if (id && !owed) await settleOutbox(OUTBOX_COMMENT_KIND, OUTBOX_ALL_CHANNELS, [id]);
+  };
+  if (opts.awaitChannels) await finish();
+  else void finish();
 }
 
 // Starts every channel (pushed onto `sends`, each already swallowing its own
@@ -96,8 +116,10 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
     const text = a.text.slice(0, 1_000);
     const media = { tmdbId: request.tmdbId, mediaType: request.mediaType };
 
-    // Outbound channels (webhook / ntfy / Gotify) hear about every comment.
-    emitNotificationEvent({
+    // Outbound channels (webhook / ntfy / Gotify) hear about every comment —
+    // emitted only once the recipient read below has answered, so a failed read
+    // (which leaves the whole announcement owed for the drain) emits nothing.
+    const emitAgents = () => emitNotificationEvent({
       event: "request.comment",
       media: { type: request.mediaType, tmdbId: request.tmdbId, title: request.title, posterPath: request.posterPath },
       request: { id: request.id, instance: request.arrInstance },
@@ -120,13 +142,17 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
         })
         .then((row) => ({ row }))
         .catch((err: unknown) => { logFailure("requester lookup")(err); return null; });
-      // The read failed: nobody is told now, and the announcement stays owed.
+      // The read failed: nobody is told now — the agents included — and the
+      // announcement stays owed, so the drain delivers it once, whole.
       if (!requester) return true;
+      emitAgents();
       if (!requester.row || requester.row.deactivatedAt != null) return false;
       const who = requester.row;
       const author = requesterFacingAuthor(a.authorDisplayName, who);
 
-      sends.push(notifyUserRequestComment(request.requestedBy, request.title, author, text, media).catch(logFailure("requester discord")));
+      // Discord labels the author itself, in the language its embed is written in
+      // (the instance default in the shared channel), so it gets the display name.
+      sends.push(notifyUserRequestComment(request.requestedBy, request.title, a.authorDisplayName, text, media).catch(logFailure("requester discord")));
       sends.push(notifyUserRequestCommentPush({
         userId: request.requestedBy, title: request.title, tmdbId: request.tmdbId, mediaType: request.mediaType, body: text, requestId: request.id,
       }).catch(logFailure("requester push")));
@@ -152,6 +178,7 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
       return false;
     }
 
+    emitAgents();
     if (audience.to === "managers") {
       sends.push(notifyAdminsRequestComment(request.title, a.authorName, text, { excludeUserId: a.authorId, ...media }).catch(logFailure("manager discord")));
       sends.push(notifyAdminsRequestCommentPush({

@@ -518,6 +518,17 @@ const txFacade = {
     dbOp("$executeRawUnsafe");
     return 0; // advisory lock — a no-op in a single-process harness
   },
+  // The credentials mint's locked re-read of the stored password hash
+  // (`SELECT "passwordHash" FROM "User" WHERE "id" = $1 FOR UPDATE`).
+  $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+    dbOp("$queryRaw");
+    const sql = strings.join("?");
+    if (!/SELECT "passwordHash" FROM "User" WHERE "id" = \? FOR UPDATE/.test(sql.replace(/\s+/g, " ").trim())) {
+      throw new Error(`unexpected $queryRaw: ${sql}`);
+    }
+    const row = users.find((u) => u.id === values[0]);
+    return row ? [{ passwordHash: row.passwordHash }] : [];
+  },
 };
 
 const fakePrisma = {
@@ -539,9 +550,20 @@ const fetchCalls: FetchCall[] = [];
 let respond: (url: URL, init?: RequestInit) => Response | Promise<Response> = () => {
   throw new Error("unexpected fetch — script a responder for this test");
 };
+// plex.tv's /api/v2/user asked with an instance's ADMIN token (every fixture
+// admin token starts "admin-") names the server OWNER — the membership gate
+// asks it to admit the owner by account id. Keyed per token, so a test can
+// give one server's owner a specific account; the default owner is nobody a
+// test signs in as.
+const plexOwnerByAdminToken = new Map<string, Record<string, unknown>>();
+const DEFAULT_PLEX_OWNER = { id: 990001, email: "server-owner@example.com", username: "Owner" };
 globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input));
   fetchCalls.push({ url, init });
+  const plexToken = new Headers(init?.headers).get("x-plex-token") ?? "";
+  if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user" && plexToken.startsWith("admin-")) {
+    return jsonResponse(plexOwnerByAdminToken.get(plexToken) ?? DEFAULT_PLEX_OWNER);
+  }
   return respond(url, init);
 }) as typeof fetch;
 
@@ -598,6 +620,7 @@ const {
   findOrCreateOidcUser,
   signInAndMintSession,
   AccountDeactivatedError,
+  PasswordChangedDuringSignInError,
   revokeSessionById,
   revokeAllUserSessions,
   PROVIDER_REBIND_REQUIRED,
@@ -995,6 +1018,34 @@ test("credentials: a tripped PER-IP bucket refuses valid credentials before the 
   assert.equal(auditDetails().reason, "rate_limited");
 });
 
+test("credentials: the per-IP bucket refuses before ANY DB read — the disableLocalLogin Setting included", async () => {
+  const ua = chromeUa("ipflood-nodb");
+  const ipKey = `login-ip:${untrustedBucketFor(ua)}`;
+  for (let i = 0; i < 20; i++) checkRateLimit(ipKey, 20, 5 * 60 * 1000);
+  dbCalls.length = 0;
+  assert.equal(await authorizeWithCredentials({ email: "flood@example.com", password: "guess" }, makeReq(ua)), null);
+  // The refusal's own audit row is the only DB touch; nothing is READ.
+  assert.deepEqual(dbCalls.filter((c) => c !== "auditLog.create"), [], "a refused attempt must cost no DB read");
+  // The account bucket was never reserved for it.
+  assert.equal(peekRateLimit(`login-email:${hashAuditEmail("flood@example.com")}`, 1, ACCOUNT_WINDOW_MS), true);
+  await flushAsync();
+  assert.equal(auditDetails().reason, "rate_limited");
+});
+
+test("credentials: disableLocalLogin still refuses before the user lookup, after the IP gate charged the attempt", async () => {
+  const ua = chromeUa("disabled-ip");
+  seedUser({ id: "u-dl", email: "dl@example.com", passwordHash: PASSWORD_HASH });
+  settings.set("disableLocalLogin", "true");
+  const ipKey = `login-ip:${untrustedBucketFor(ua)}`;
+  assert.equal(await authorizeWithCredentials({ email: "dl@example.com", password: PASSWORD }, makeReq(ua)), null);
+  assert.ok(!dbCalls.includes("user.findUnique"));
+  // One attempt was charged: 19 more fit, the 20th does not.
+  for (let i = 0; i < 19; i++) assert.equal(checkRateLimit(ipKey, 20, 5 * 60 * 1000), true);
+  assert.equal(checkRateLimit(ipKey, 20, 5 * 60 * 1000), false);
+  // No account-bucket hit for an attempt that was never judged.
+  assert.equal(peekRateLimit(`login-email:${hashAuditEmail("dl@example.com")}`, 1, ACCOUNT_WINDOW_MS), true);
+});
+
 // ── authorizeWithPlex ───────────────────────────────────────────────────────
 
 test("plex sign-in: unconfigured server fails closed; a friend on THIS server provisions; a stranger with a valid token is refused", async () => {
@@ -1244,6 +1295,106 @@ test("plex multi-instance: when every server's member list fails to load the ref
   await flushAsync();
   assert.equal(auditDetails().reason, "membership_check_failed");
   assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
+test("plex sign-in: a server that can't be identified (/identity down) is a failed membership check, audited membership_check_failed — never invalid_credentials", async () => {
+  const ua = chromeUa("plex-identity-down");
+  seedTwoPlexInstances();
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") {
+      return jsonResponse({ id: 4848, email: "member@example.com", username: "Member", thumb: "" });
+    }
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const result = await authorizeWithPlex({ plexToken: "plex-tok-identity-down" }, makeReq(ua));
+  assert.equal(result, null, "fails closed: an unidentified server admits nobody");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0, "plex.tv is never asked for an unscoped list");
+  assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
+test("plex sign-in: with /identity down the server OWNER (the stored admin email) still signs in; a member is still refused membership_check_failed", async () => {
+  const ua = chromeUa("plex-identity-down-owner");
+  seedTwoPlexInstances();
+  settings.set("plexAdminEmail", "  Owner@Example.com ");
+  let account: Record<string, unknown> = { id: 4949, email: "owner@example.com", username: "Owner", thumb: "" };
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-identity-down" }, makeReq(ua));
+  assert.ok(owner, "the owner's stored admin email admits them even when the friend list can't be read");
+  assert.equal(owner.email, "owner@example.com");
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0, "plex.tv is never asked for an unscoped list");
+
+  account = { id: 5050, email: "member@example.com", username: "Member", thumb: "" };
+  const member = await authorizeWithPlex({ plexToken: "plex-tok-member-identity-down" }, makeReq(ua));
+  assert.equal(member, null, "everyone else still fails closed");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
+  assert.ok(!users.some((u) => u.email === "member@example.com"));
+});
+
+test("plex sign-in: an owner whose plex.tv email changed (stale stored admin email) is admitted by their account id; anyone else is not", async () => {
+  const ua = chromeUa("plex-owner-moved");
+  seedTwoPlexInstances();
+  // Fresh admin tokens: the owner-id lookup is cached per token.
+  settings.set("plexAdminToken", "admin-owner-moved-default");
+  settings.set("plexRemoteAdminToken", "admin-owner-moved-remote");
+  settings.set("plexAdminEmail", "old-owner@example.com");
+  plexOwnerByAdminToken.set("admin-owner-moved-default", { id: 6060, email: "new-owner@example.com", username: "Owner" });
+  let account: Record<string, unknown> = { id: 6060, email: "new-owner@example.com", username: "Owner", thumb: "" };
+  const listXml = xmlResponse(friendsXml([{ email: "friend@example.com", machineId: "machine-1" }]));
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.hostname === "203.0.113.10" && url.pathname === "/identity") {
+      return jsonResponse({ MediaContainer: { machineIdentifier: "machine-1" } });
+    }
+    if (url.hostname === "203.0.113.20" && url.pathname === "/identity") {
+      return jsonResponse({ MediaContainer: { machineIdentifier: "machine-2" } });
+    }
+    if (url.hostname === "plex.tv" && url.pathname === "/api/users") return listXml.clone();
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-moved" }, makeReq(ua));
+  assert.ok(owner, "the owner is admitted by the account id behind the admin token");
+  assert.equal(owner.email, "new-owner@example.com");
+
+  account = { id: 6161, email: "stranger-moved@example.com", username: "Stranger", thumb: "" };
+  const stranger = await authorizeWithPlex({ plexToken: "plex-tok-stranger-moved" }, makeReq(ua));
+  assert.equal(stranger, null, "another account is not the owner");
+  await flushAsync();
+  assert.equal(auditDetails().reason, "invalid_credentials");
+});
+
+test("plex sign-in: with the friend list unreadable, the moved owner is still admitted by account id; a member still fails closed", async () => {
+  const ua = chromeUa("plex-owner-moved-down");
+  seedTwoPlexInstances();
+  settings.set("plexAdminToken", "admin-owner-down-default");
+  settings.set("plexRemoteAdminToken", "admin-owner-down-remote");
+  settings.set("plexAdminEmail", "old-owner@example.com");
+  plexOwnerByAdminToken.set("admin-owner-down-remote", { id: 7070, email: "moved@example.com", username: "Owner" });
+  let account: Record<string, unknown> = { id: 7070, email: "moved@example.com", username: "Owner", thumb: "" };
+  respond = (url) => {
+    if (url.hostname === "plex.tv" && url.pathname === "/api/v2/user") return jsonResponse(account);
+    if (url.pathname === "/identity") return new Response("bad gateway", { status: 502 });
+    throw new Error(`unexpected fetch to ${url}`);
+  };
+
+  const owner = await authorizeWithPlex({ plexToken: "plex-tok-owner-down" }, makeReq(ua));
+  assert.ok(owner, "the remote server's owner signs in by account id while its list can't be read");
+
+  account = { id: 7171, email: "member-down@example.com", username: "Member", thumb: "" };
+  const member = await authorizeWithPlex({ plexToken: "plex-tok-member-down" }, makeReq(ua));
+  assert.equal(member, null);
+  await flushAsync();
+  assert.equal(auditDetails().reason, "membership_check_failed");
 });
 
 test("plex multi-instance: a blank-config default (token without URL) is skipped, not fatal — the named instance still admits", async () => {
@@ -2035,6 +2186,42 @@ function mintableUser(id: string, opts: { ua?: string; rememberMe?: string } = {
     ...device,
   };
 }
+
+test("mint (credentials): a password change landing between the verify and the mint refuses the sign-in — no AuthSession row, no token", async () => {
+  seedUser({ id: "u-race", email: "race@example.com", passwordHash: PASSWORD_HASH });
+  const user = await authorizeWithCredentials({ email: "race@example.com", password: PASSWORD }, makeReq(chromeUa("race")));
+  assert.ok(user, "the password verified");
+
+  // The owner changes the password before this sign-in mints.
+  userById("u-race").passwordHash = await hashPassword("a brand new passphrase");
+  const before = authSessions.size;
+  await assert.rejects(signInAndMintSession({ user, providerId: "credentials" }), PasswordChangedDuringSignInError);
+  assert.equal(authSessions.size, before, "no session row may survive the change");
+  assert.ok(dbCalls.includes("$queryRaw"), "the stored hash is re-read under the row lock");
+
+  // A purge (hash nulled) refuses the same way.
+  const user2 = await authorizeWithCredentials({ email: "race@example.com", password: "a brand new passphrase" }, makeReq(chromeUa("race2")));
+  assert.ok(user2);
+  userById("u-race").passwordHash = null;
+  await assert.rejects(signInAndMintSession({ user: user2, providerId: "credentials" }), PasswordChangedDuringSignInError);
+});
+
+test("mint (credentials): an unchanged password mints inside the locked re-check; SSO mints never take it", async () => {
+  seedUser({ id: "u-steady", email: "steady@example.com", passwordHash: PASSWORD_HASH });
+  const user = await authorizeWithCredentials({ email: "steady@example.com", password: PASSWORD }, makeReq(chromeUa("steady")));
+  assert.ok(user);
+  dbCalls.length = 0;
+  const result = await signInAndMintSession({ user, providerId: "credentials" });
+  assert.ok(authSessions.has(result.sessionId));
+  assert.ok(dbCalls.includes("$queryRaw"));
+
+  // A provider with no verified password writes the row without the re-check.
+  seedUser({ id: "u-sso", email: "sso@example.com" });
+  dbCalls.length = 0;
+  const sso = await signInAndMintSession({ user: mintableUser("u-sso"), providerId: "plex" });
+  assert.ok(authSessions.has(sso.sessionId));
+  assert.ok(!dbCalls.includes("$queryRaw"));
+});
 
 test("mint (credentials): SignInResult + JWT claims, the AuthSession row, an emailHash-only audit, and the DB-resolved vs provider-pinned mediaServer", async () => {
   seedUser({

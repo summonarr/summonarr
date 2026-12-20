@@ -211,7 +211,16 @@ shadowPrismaModel(prisma, "webAuthnCredential", { findMany: async () => [] });
 shadowPrismaModel(prisma, "mfaRecoveryCode", { count: async () => 0 });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
   Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: unknown) => Promise<unknown>)(prisma));
-shadowPrismaClientMethod(prisma, "$queryRaw", async () => []);
+// The credentials mint re-reads the stored password hash under the user row's
+// lock; answer it from the in-memory users. Every other raw read answers [].
+shadowPrismaClientMethod(prisma, "$queryRaw", async (q: unknown, ...values: unknown[]) => {
+  const strings = Array.isArray(q) ? (q as readonly string[]) : [];
+  if (strings.join("?").includes('SELECT "passwordHash" FROM "User"')) {
+    const u = dbUsers.find((row) => row.id === values[0]) as { passwordHash?: string | null } | undefined;
+    return u ? [{ passwordHash: u.passwordHash ?? null }] : [];
+  }
+  return [];
+});
 shadowPrismaClientMethod(prisma, "$queryRawUnsafe", async () => []);
 shadowPrismaClientMethod(prisma, "$executeRaw", async () => 1);
 shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async () => 1);

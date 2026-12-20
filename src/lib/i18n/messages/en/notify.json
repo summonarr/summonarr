@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Movie",
   "notify.media.tv": "TV Show",
+  "notify.user.unnamed": "Unnamed user",
   "notify.issueType.BAD_VIDEO": "BAD VIDEO",
   "notify.issueType.WRONG_AUDIO": "WRONG AUDIO",
   "notify.issueType.MISSING_SUBTITLES": "MISSING SUBTITLES",
@@ -101,6 +102,7 @@
   "notify.account.event.signed-out-all": "Every device was signed out of your Summonarr account, including the one that asked.",
   "notify.account.event.signed-out-others": "Every other device was signed out of your Summonarr account.",
   "notify.account.event.discord-linked": "A Discord account was linked to your Summonarr account. It can now make requests and report issues as you.",
+  "notify.account.event.notification-email-cleared": "The notification email address on your Summonarr account was removed, so account and security emails no longer come to this address. If you didn't do this, change your password and sign out every device.",
   "notify.account.event.app-signed-in": "A Summonarr app signed in to your account. Device: {device}. An app stays signed in until it is signed out.",
   "notify.account.unknownDevice": "unknown device",
   "notify.account.event.sign-in-locked": "Too many wrong passwords were entered for your Summonarr account, so signing in with a password is paused for up to {minutes} minutes. Someone may be trying to guess your password.",
@@ -264,6 +266,7 @@
   "notify.bot.admin.tooMany": "Too many attempts — please wait.",
   "notify.bot.admin.handled": "This request has already been handled.",
   "notify.bot.admin.requestFallback": "Request",
+  "notify.bot.admin.unnamedAdmin": "an admin",
   "notify.bot.admin.approvedTitle": "✅ Approved — {title}",
   "notify.bot.admin.approvedArrFailedTitle": "⚠️ Approved (arr failed) — {title}",
   "notify.bot.admin.approvedBy": "Approved by **{admin}**",

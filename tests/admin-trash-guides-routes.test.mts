@@ -165,6 +165,9 @@ type Spec = {
   payload: unknown; upstreamSha: string | null; fetchedAt: Date;
 };
 let specs: Spec[] = [];
+// Specs whose default-instance application is paused (enabled: false), as the
+// starter pack's resolve reads them.
+const pausedSpecIds = new Set<string>();
 // When set, every trashSpec read throws it — used for the missing-schema path.
 let specReadThrows: Error | null = null;
 
@@ -208,7 +211,7 @@ shadowPrismaModel(prisma, "trashSpec", {
     });
     // Callers pass include: { applications: … } and read applications[0], so the
     // relation has to be present or the read throws on undefined.
-    return hit ? { ...hit, applications: [] } : null;
+    return hit ? { ...hit, applications: pausedSpecIds.has(hit.id) ? [{ enabled: false, appliedAt: null, lastError: "paused" }] : [] } : null;
   },
   findUnique: async (args: { where: { id: string } }) => {
     rec("trashSpec.findUnique", args.where);
@@ -340,6 +343,7 @@ function seedStarterPackSpecs(): void {
 beforeEach(() => {
   ops = [];
   specs = [];
+  pausedSpecIds.clear();
   specReadThrows = null;
   specReadThrowsFor = null;
   pgLockCalls = [];
@@ -479,6 +483,20 @@ test("starter-pack POST reports curated entries that have no matching spec as mi
   const body = await (await postStarter(t)).json();
   assert.equal(body.ok, false, "an unresolved curated entry means the pack did not fully apply");
   assert.equal(body.missing.length, STARTER_PACK.length);
+});
+
+test("starter-pack POST leaves out a curated spec whose application is paused, and reports it", async () => {
+  // A paused (or withdrawn-upstream) application must not be pushed, and the
+  // apply's recordSuccess must not erase its lastError.
+  const t = await mintSession();
+  seedStarterPackSpecs();
+  pausedSpecIds.add("curated-0");
+  const body = await (await postStarter(t)).json();
+  const applied = appliedSpecIds().flat();
+  assert.ok(!applied.includes("curated-0"), "a paused curated spec was applied");
+  assert.ok(applied.length > 0, "the other curated specs still apply");
+  assert.deepEqual(body.paused, [STARTER_PACK[0].label]);
+  assert.deepEqual(body.missing, []);
 });
 
 test("starter-pack POST with nothing resolvable applies nothing at all", async () => {

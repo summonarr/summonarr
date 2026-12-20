@@ -12,6 +12,7 @@ const OK = {
   ok: true as const,
   status: 200 as const,
   warning: null,
+  warnings: [],
   summary: { total: 1, executed: 1, skipped: 0, errors: 0, conflictSkippedByTable: {}, conflictSkippedTotal: 0 },
 };
 

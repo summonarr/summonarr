@@ -63,6 +63,11 @@ export function isPublicPath(pathname: string): boolean {
     isMachinePath(pathname) ||
     pathname === "/api/health" ||
     pathname === "/api/config/compat" ||
+    // An admin background restore's answer: a committed restore deletes every
+    // session, the restoring admin's included, so the poll can't need one. The
+    // job id plus the uploader's upload id are the capability, checked in the
+    // handler. Exact path, GET only in the route.
+    pathname === "/api/backup/restore-job" ||
     // Notification-email verification link is clicked from an email (possibly
     // logged-out / another device); the one-time token in the query IS the
     // credential. Token-authed inside the handler — see audit-routes exception.

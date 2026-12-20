@@ -1,4 +1,5 @@
 import { authActive } from "@/lib/auth";
+import { enforceMaintenance } from "@/lib/require-app-session";
 import { prisma } from "@/lib/prisma";
 import { readPushSubscriptionCap } from "@/lib/push-cap";
 import { isNotificationEmailEnabled } from "@/lib/email";
@@ -46,6 +47,9 @@ const AUTH_SESSIONS_SHOWN = 100;
 export default async function ProfilePage() {
   const session = await authActive();
   if (!session) redirect("/login");
+  // Reached with authActive() directly, so it applies the maintenance wall
+  // itself: the (app) layout's is skipped on client navigation.
+  await enforceMaintenance(session);
 
   const [user, hasPassword, discordInviteSetting, pushDevices, pushCap, authSessions, emailEnabled, calendarEnabled] = await Promise.all([
     prisma.user.findUnique({

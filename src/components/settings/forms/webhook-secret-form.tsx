@@ -63,8 +63,10 @@ function WebhookSecretField({
     if (!result.ok) return false;
     setSecretIsSet(value.length > 0);
     setRemoved(value.length === 0);
-    // The stored secret is write-only: the field goes back to empty.
-    setSecret("");
+    // The stored secret is write-only: the field goes back to empty — unless
+    // it changed while the save was in flight (typed, or a new Generate),
+    // which is a newer edit and stays.
+    setSecret((s) => (s === value ? "" : s));
     // The webhook URL list below is server-rendered from "does a secret
     // exist" flags; re-render it so the ?token= mask, the 4K copy row and
     // the "no secret" warning follow the save instead of waiting for a

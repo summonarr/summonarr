@@ -11,11 +11,11 @@ import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit, timedFetch } from "@/lib/client/fetch-json";
 import { threadCursorOf } from "@/lib/thread-cursor";
 import { TRUNCATED_HEADER } from "@/lib/truncation";
-import { check, v, type Schema } from "@/lib/validate";
+import { check, v, type Infer, type Schema } from "@/lib/validate";
+import { readApiError } from "@/lib/client/api-error";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { useSummonarrSession } from "@/components/auth/summonarr-session-provider";
 import { Permission, effectivePermissions, hasPermission, parsePermissions } from "@/lib/permissions";
-import { THREAD_READ_CAP } from "@/lib/api-body-limits";
 import { failedLoadState, isNearBottom, mergeThreadReload, prependOlder, type ThreadLoadState } from "@/lib/client/thread-view";
 
 interface IssueMessageData {
@@ -155,26 +155,44 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
     async ({ silent = false }: { silent?: boolean } = {}) => {
       const seq = ++loadSeqRef.current;
       if (!silent) setLoadState("loading");
-      const res = await fetchJson(withBasePath(`/api/issues/${encodeURIComponent(issueId)}/messages`), {
-        schema: ThreadSchema,
-        signal: lifeRef.current?.signal,
-      });
-      if (seq !== loadSeqRef.current) return;
-      if (!res.ok) {
-        if (res.kind === "aborted") return;
-        // A silent refresh failure keeps a healthy thread intact; one that
-        // superseded a first load still pending shows the error and Retry.
-        setLoadError(res.kind === "http" && res.error ? res.error : null);
+      // A plain timed fetch, not fetchJson: whether older messages remain is the
+      // route's X-Truncated header, which fetchJson does not expose.
+      let data: Infer<typeof ThreadSchema>;
+      let truncated: boolean;
+      try {
+        const res = await timedFetch(withBasePath(`/api/issues/${encodeURIComponent(issueId)}/messages`), {
+          signal: lifeRef.current?.signal,
+        });
+        if (!res.ok) {
+          const error = await readApiError(res, "");
+          if (seq !== loadSeqRef.current) return;
+          // A silent refresh failure keeps a healthy thread intact; one that
+          // superseded a first load still pending shows the error and Retry.
+          setLoadError(error || null);
+          setLoadState((s) => failedLoadState(s, silent));
+          return;
+        }
+        const parsed = check(ThreadSchema, await res.json());
+        if (!parsed.ok) throw new Error(parsed.error);
+        data = parsed.value;
+        truncated = res.headers.get(TRUNCATED_HEADER) === "true";
+      } catch {
+        if (lifeRef.current?.signal.aborted) return;
+        if (seq !== loadSeqRef.current) return;
+        setLoadError(null);
         setLoadState((s) => failedLoadState(s, silent));
         return;
       }
+      if (seq !== loadSeqRef.current) return;
       // Measured before the new list renders: was the reader at the bottom?
       const el = listRef.current;
       stickRef.current = silent && el ? isNearBottom(el) : true;
-      for (const m of res.data) pendingRef.current.delete(m.id);
+      for (const m of data) pendingRef.current.delete(m.id);
       const pending = new Set(pendingRef.current);
-      setMessages((prev) => mergeThreadReload(res.data, prev, pending));
-      setOlderState((s) => (s === "unknown" ? (res.data.length >= THREAD_READ_CAP ? "more" : "none") : s));
+      setMessages((prev) => mergeThreadReload(data, prev, pending));
+      // The route's own answer, never a guess from the list's length: a thread
+      // of exactly the cap has nothing older to load.
+      setOlderState((s) => (s === "unknown" ? (truncated ? "more" : "none") : s));
       setLoadError(null);
       setLoadState("ready");
     },
@@ -253,6 +271,9 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
       },
       [issueId, liveReload],
     ),
+    // The stream has no replay: a reply posted while it was down never
+    // announces itself, so re-read the thread once it is back.
+    { onReconnect: liveReload },
   );
 
   useEffect(() => {

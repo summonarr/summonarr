@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { maintenanceGuard } from "@/lib/maintenance";
 import { readJsonCapped } from "@/lib/body-size";
 import { withPermission, type SummonarrSession } from "@/lib/api-auth";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -6,9 +7,9 @@ import { tooManyRequests } from "@/lib/http";
 import { invalidateUserSession } from "@/lib/auth";
 import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
-import { Permission, hasPermission, parseAndValidatePermissions, defaultPermissionsForRole, presetExceeds, parseInstanceGrants, serializeInstanceGrants, parseMediaServerGrants, serializeMediaServerGrants, type InstanceAccess } from "@/lib/permissions";
-import { arrSlugsForGrantWriteInTx, getArrInstances } from "@/lib/arr-instance-registry";
-import { getMediaInstances, registeredSlugsForUpdateInTx } from "@/lib/media-instance-registry";
+import { Permission, hasPermission, effectivePermissions, parseAndValidatePermissions, defaultPermissionsForRole, presetExceeds, parseInstanceGrants, serializeInstanceGrants, parseMediaServerGrants, serializeMediaServerGrants } from "@/lib/permissions";
+import { arrSlugsForGrantWriteInTx } from "@/lib/arr-instance-registry";
+import { registeredSlugsForUpdateInTx } from "@/lib/media-instance-registry";
 import { isValidContentRatingCap } from "@/lib/content-rating";
 import {
   contentCapBeyondOwn,
@@ -76,6 +77,16 @@ interface EditContext {
 const json = (body: unknown, status: number) => NextResponse.json(body, { status });
 const notFound = (t: Translator) => json({ error: t("apiAdmin.common.notFound") }, 404);
 const beyondOwn = (t: Translator) => json({ error: t("apiAdmin.users.cannotGrantBeyondOwn") }, 403);
+// Thrown inside a grant edit's transaction when the delegate subset rule refuses
+// it, so nothing is written; commitField answers it with beyondOwn.
+class GrantBeyondOwnError extends Error {}
+
+// The permission bits a delegate's new mask ADDS over the target's effective
+// stored mask that the delegate does not hold itself. Removing or keeping a
+// bit the delegate lacks adds nothing.
+function addsBeyondOwn(next: bigint, targetRole: string, stored: bigint, callerPerms: bigint): boolean {
+  return (next & ~effectivePermissions(targetRole, stored) & ~callerPerms) !== 0n;
+}
 // The target holds management permissions the calling delegate lacks
 // (targetOutranksCaller, account-lifecycle.ts).
 const outranked = (t: Translator) => json({ error: t("apiAdmin.users.cannotManageBeyondOwn") }, 403);
@@ -86,6 +97,10 @@ export const PATCH = withPermission(Permission.MANAGE_USERS)(async (
   session
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-edit:${session.user.id}`, 20, 60 * 1000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));
@@ -194,6 +209,7 @@ async function commitField(
       });
     }
   } catch (err) {
+    if (err instanceof GrantBeyondOwnError) return beyondOwn(t);
     if (err instanceof TargetBecameAdminError) return json({ error: t("apiAdmin.users.onlyAdminModify") }, 403);
     if (err instanceof TargetOutranksCallerError) return outranked(t);
     if (err instanceof TargetGoneError || isPrismaErrorCode(err, "P2025")) return notFound(t);
@@ -292,7 +308,12 @@ async function editPermissions(ctx: EditContext, raw: string | undefined, expect
   }
 
   // Subset rule: a delegate may grant only bits it holds itself (effective mask).
-  if (!callerIsAdmin && (parsed & ~session.user.permissions) !== 0n) return beyondOwn(t);
+  // It is judged on what the edit ADDS over the target's stored mask, as the
+  // grant edits are: the editor sends the whole mask back with one box toggled,
+  // so judging every bit refused any change to an account an ADMIN had given a
+  // bit the delegate lacks — even taking that bit away. Re-judged in the write
+  // against the mask read under lock 42.
+  if (!callerIsAdmin && addsBeyondOwn(parsed, targetUser.role, targetUser.permissions, session.user.permissions)) return beyondOwn(t);
 
   // Never let the editor strip the ADMIN bit from a role=ADMIN user — demote the
   // role first (which routes through the last-admin CAS in editRole). Keeps the
@@ -317,10 +338,26 @@ async function editPermissions(ctx: EditContext, raw: string | undefined, expect
     // validates against the new role.
     // A checked write also matches the mask that was just compared, so an edit
     // landing between that read and this write is a miss too, never overwritten.
-    (db) => db.user.update({
-      where: { id, role: targetUser.role, ...(basis === "match" ? { permissions: targetUser.permissions } : {}) },
-      data: { permissions: parsed },
-    }),
+    async (db) => {
+      if (callerIsAdmin) {
+        return db.user.update({
+          where: { id, role: targetUser.role, ...(basis === "match" ? { permissions: targetUser.permissions } : {}) },
+          data: { permissions: parsed },
+        });
+      }
+      // A delegate's write runs under lock 42 (commitField). The mask the
+      // subset rule reads here is the one the write replaces: the update
+      // matches it, so an ADMIN's edit landing in between is a miss, never
+      // overwritten with a bit it was not judged against.
+      const stored = await db.user.findUnique({ where: { id }, select: { permissions: true, role: true } });
+      if (!stored || stored.role !== targetUser.role) throw new TargetGoneError();
+      if (basis === "match" && stored.permissions !== targetUser.permissions) throw new TargetGoneError();
+      if (addsBeyondOwn(parsed, stored.role, stored.permissions, session.user.permissions)) throw new GrantBeyondOwnError();
+      return db.user.update({
+        where: { id, role: stored.role, permissions: stored.permissions },
+        data: { permissions: parsed },
+      });
+    },
     { action: "USER_PERMISSIONS_CHANGE", details: { ...targetDetails(id, targetUser.name), before: targetUser.permissions.toString(), after: parsed.toString() } },
     { permissions: parsed.toString() },
   );
@@ -336,14 +373,6 @@ async function editInstanceGrants(ctx: EditContext, raw: unknown): Promise<NextR
     return json({ error: t("apiAdmin.users.instanceGrantsInvalid") }, 400);
   }
   const parsedGrants = parseInstanceGrants(raw);
-  if (!callerIsAdmin) {
-    const [radarr, sonarr] = await Promise.all([getArrInstances("radarr"), getArrInstances("sonarr")]);
-    const registry = new Map<string, InstanceAccess[]>();
-    for (const cfg of [...radarr, ...sonarr]) registry.set(cfg.slug, [...(registry.get(cfg.slug) ?? []), cfg]);
-    if (instanceGrantsBeyondOwn(parsedGrants, session.user.permissions, parseInstanceGrants(callerOwn?.instanceGrants), registry)) {
-      return beyondOwn(t);
-    }
-  }
   let grants = serializeInstanceGrants(parsedGrants);
   const prev = await prisma.user.findUnique({ where: { id }, select: { instanceGrants: true, name: true } });
   if (!prev) return notFound(t);
@@ -355,7 +384,17 @@ async function editInstanceGrants(ctx: EditContext, raw: unknown): Promise<NextR
     // 32), so only slugs registered NOW are written — decided under the lock a
     // removal's revoke holds, so neither can land between the other's steps.
     async (db) => {
-      grants = serializeInstanceGrants(onlyRegisteredInstanceGrants(parsedGrants, await arrSlugsForGrantWriteInTx(db)));
+      const registered = await arrSlugsForGrantWriteInTx(db);
+      // A delegate is judged on what this edit ADDS over the target's stored
+      // grants, read here: every grant writer and revoke holds the lock just
+      // taken, so this is the value the write replaces, never a stale one.
+      if (!callerIsAdmin) {
+        const stored = await db.user.findUnique({ where: { id }, select: { instanceGrants: true } });
+        if (instanceGrantsBeyondOwn(parsedGrants, session.user.permissions, parseInstanceGrants(callerOwn?.instanceGrants), parseInstanceGrants(stored?.instanceGrants))) {
+          throw new GrantBeyondOwnError();
+        }
+      }
+      grants = serializeInstanceGrants(onlyRegisteredInstanceGrants(parsedGrants, registered));
       await db.user.update({ where: { id }, data: { instanceGrants: grants } });
     },
     // `before` too, so the trail shows which grants a change removed.
@@ -384,16 +423,6 @@ async function editMediaServerGrants(ctx: EditContext, raw: unknown): Promise<Ne
     return json({ error: t("apiAdmin.users.mediaServerGrantsInvalid") }, 400);
   }
   const parsedGrants = parseMediaServerGrants(raw);
-  if (!callerIsAdmin) {
-    const [plex, jellyfin] = await Promise.all([getMediaInstances("plex"), getMediaInstances("jellyfin")]);
-    const registry = {
-      plex: new Map(plex.map((cfg) => [cfg.slug as string, cfg])),
-      jellyfin: new Map(jellyfin.map((cfg) => [cfg.slug as string, cfg])),
-    };
-    if (mediaServerGrantsBeyondOwn(parsedGrants, session.user.permissions, parseMediaServerGrants(callerOwn?.mediaServerGrants), registry)) {
-      return beyondOwn(t);
-    }
-  }
   let grants = serializeMediaServerGrants(parsedGrants);
   const prev = await prisma.user.findUnique({ where: { id }, select: { mediaServerGrants: true, name: true } });
   if (!prev) return notFound(t);
@@ -407,6 +436,14 @@ async function editMediaServerGrants(ctx: EditContext, raw: unknown): Promise<Ne
     async (db) => {
       const plex = await registeredSlugsForUpdateInTx(db, "plex");
       const jellyfin = await registeredSlugsForUpdateInTx(db, "jellyfin");
+      // Judged on what the edit ADDS over the stored map, read under the
+      // registry row locks every grant writer and revoke takes (see above).
+      if (!callerIsAdmin) {
+        const stored = await db.user.findUnique({ where: { id }, select: { mediaServerGrants: true } });
+        if (mediaServerGrantsBeyondOwn(parsedGrants, session.user.permissions, parseMediaServerGrants(callerOwn?.mediaServerGrants), parseMediaServerGrants(stored?.mediaServerGrants))) {
+          throw new GrantBeyondOwnError();
+        }
+      }
       grants = serializeMediaServerGrants(onlyRegisteredMediaServerGrants(parsedGrants, { plex, jellyfin }));
       await db.user.update({ where: { id }, data: { mediaServerGrants: grants } });
     },
@@ -602,6 +639,10 @@ export const DELETE = withPermission(Permission.MANAGE_USERS)(async (
   session
 ) => {
   const t = translatorForRequest(req);
+  // Account writes pause in maintenance for every caller but an ADMIN, as
+  // the request and issue delegates' writes do.
+  const maint = await maintenanceGuard(session);
+  if (maint) return maint;
   const { id } = await params;
   if (!checkRateLimit(`admin-user-delete:${session.user.id}`, 5, 60 * 1000)) {
     return tooManyRequests(60, t("apiAdmin.common.tooManyAttempts"));

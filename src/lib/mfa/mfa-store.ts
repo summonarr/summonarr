@@ -129,11 +129,25 @@ export function passwordVersion(passwordHash: string): string {
 
 // ─── second-factor verification (sign-in) ────────────────────────────────────
 
-export async function verifyTotpForUser(userId: string, code: string, nowMs = Date.now()): Promise<boolean> {
+// "replay": the code is right but for a step already spent — exactly the
+// stored lastUsedStep, or a step a concurrent request with the same code just
+// claimed. Producing one needs the right code, so a caller may refuse it
+// without counting it as a guess; any other code is "invalid".
+export type TotpCheck = "ok" | "replay" | "invalid";
+
+export async function checkTotpForUser(userId: string, code: string, nowMs = Date.now()): Promise<TotpCheck> {
   const row = await prisma.userTotp.findUnique({ where: { userId } });
-  if (!row?.enabledAt || !row.secret) return false;
+  if (!row?.enabledAt || !row.secret) return "invalid";
   const verdict = verifyTotp(row.secret, code, { nowMs, lastUsedStep: row.lastUsedStep });
-  if (!verdict.ok) return false;
+  if (!verdict.ok) {
+    // Only the very step last accepted is a replay. An OLDER step still inside
+    // the drift window was never used here, so it reads as a wrong code.
+    if (verdict.reason === "replay") {
+      const matched = verifyTotp(row.secret, code, { nowMs });
+      if (matched.ok && matched.step === row.lastUsedStep) return "replay";
+    }
+    return "invalid";
+  }
   // Replay protection: the step must still be newer than the stored one AT
   // WRITE TIME. A concurrent request with the same code loses this CAS.
   const res = await prisma.userTotp.updateMany({
@@ -144,7 +158,11 @@ export async function verifyTotpForUser(userId: string, code: string, nowMs = Da
     },
     data: { lastUsedStep: verdict.step },
   });
-  return res.count === 1;
+  return res.count === 1 ? "ok" : "replay";
+}
+
+export async function verifyTotpForUser(userId: string, code: string, nowMs = Date.now()): Promise<boolean> {
+  return (await checkTotpForUser(userId, code, nowMs)) === "ok";
 }
 
 export async function consumeRecoveryCode(userId: string, input: string): Promise<boolean> {
@@ -208,6 +226,10 @@ export async function verifyPasskeyForUser(
   return { ok: true };
 }
 
+// verifySecondFactor's reason for a right TOTP code whose step was already
+// spent: refused, but not a guess (lockout.ts counts no strike for it).
+export const TOTP_REPLAY_REASON = "totp-replay";
+
 export type SecondFactorInput =
   | { method: "totp"; code: string }
   | { method: "recovery"; code: string }
@@ -221,7 +243,9 @@ export async function verifySecondFactor(
   ctx: { webauthnChallenge?: string; webauthnConfig: WebAuthnConfig | null },
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (input.method === "totp") {
-    return (await verifyTotpForUser(userId, input.code)) ? { ok: true } : { ok: false, reason: "totp" };
+    const check = await checkTotpForUser(userId, input.code);
+    if (check === "ok") return { ok: true };
+    return { ok: false, reason: check === "replay" ? TOTP_REPLAY_REASON : "totp" };
   }
   if (input.method === "recovery") {
     return (await consumeRecoveryCode(userId, input.code)) ? { ok: true } : { ok: false, reason: "recovery" };

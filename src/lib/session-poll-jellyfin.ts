@@ -10,7 +10,9 @@ import { type MediaInstanceKey, activeSessionId } from "@/lib/media-instances";
 import { mapLimit } from "@/lib/concurrency";
 import {
   continuingUpdateFields,
+  capPolledSessions,
   finalizeAbsentSessions,
+  afterItemChangeFinalize,
   forceFinalizeSession,
   hasStoredPoster,
   lookupSessionPosters,
@@ -50,7 +52,8 @@ type ExistingJellyfinRows = {
 };
 
 export async function syncJellyfinSessions(instance: MediaInstanceKey, baseUrl: string, apiKey: string, reanchored: boolean): Promise<SyncResult> {
-  const sessions = await getJellyfinSessions(baseUrl, apiKey);
+  // Bounded work per tick; a cut list is incomplete, so no absence sweep below.
+  const { sessions, truncated } = capPolledSessions("jellyfin", instance, await getJellyfinSessions(baseUrl, apiKey));
   const now = new Date();
 
   const valid = sessions.filter((s) => s.playSessionId && s.userId);
@@ -87,12 +90,14 @@ export async function syncJellyfinSessions(instance: MediaInstanceKey, baseUrl: 
   // (the filter on getJellyfinSessions) during pause-related transitions —
   // browser tab background, app reload, network reconnect — without the user
   // actually stopping. Real stops are detected within ~60s as the trade-off.
-  // Nothing is selected when the boot re-anchor failed (guardrail 21).
+  // Nothing is selected when the boot re-anchor failed (guardrail 21), or when
+  // the list was cut (sessions past the cap were not seen, not absent).
   const sweptEnded = await finalizeAbsentSessions({
     source: "jellyfin",
     instance,
     seen: seenSessionKeys,
     reanchored,
+    complete: !truncated,
     nowMs: now.getTime(),
   });
   return tickResult(outcomes, sweptEnded);
@@ -270,7 +275,9 @@ async function writeJellyfinSession(tick: JellyfinTick, r: ResolvedJellyfinSessi
       // On failure the old row survives, so a create here either no-ops onto
       // it (same id) or opens a second row beside it. The next tick sees the
       // item change again and retries the finalize.
-      if (!(await forceFinalizeSession(existing, tick.now, "itemId-change finalize", sessionId))) return "skipped";
+      const finalized = await forceFinalizeSession(existing, tick.now, "itemId-change finalize", sessionId);
+      if (finalized === "failed") return "skipped";
+      return afterItemChangeFinalize(sessionId, finalized, () => createJellyfinSession(tick, r, sessionId));
     } else {
       return updateContinuing(tick, r, existing);
     }

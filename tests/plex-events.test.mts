@@ -156,6 +156,9 @@ let settingUpsertError: Error | null = null;
 // When set, a setting upsert waits on it before it lands.
 let settingUpsertGate: Promise<void> | null = null;
 let playHistoryCreateError: Error | null = null;
+// Rows a deleteMany removes; null = always one. Lets a test say which of the
+// CAS delete and the stop's force-clean actually removed the row.
+let activeDeleteCount: ((args: ActiveWhereArgs) => number) | null = null;
 // When set, every playHistory.createMany waits on it; the counters track how
 // many are waiting at once.
 let playHistoryCreateGate: Promise<void> | null = null;
@@ -247,7 +250,7 @@ const fakePrisma = {
     },
     deleteMany: async (args: ActiveWhereArgs) => {
       rec("activeSession", "deleteMany", args);
-      return { count: 1 };
+      return { count: activeDeleteCount ? activeDeleteCount(args) : 1 };
     },
   },
   playHistory: {
@@ -609,7 +612,16 @@ test("GUARDRAIL 21: the boot re-anchor updateMany runs before any ActiveSession 
   await reconcilePlexEventStream();
   await waitFor(() => sseFetches().length >= 1, "the first SSE subscribe (bootstrap completes before it)");
 
-  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession");
+  // The re-anchor first reads every row's pre-boot lastSeenAt (where-less,
+  // select-only) so an absence finalize can record the real stop time; that
+  // read feeds no grace check. Everything else must come after the write.
+  const isPreBootRead = (c: DbCall) =>
+    c.model === "activeSession" && c.op === "findMany"
+    && !(c.args as { where?: unknown } | undefined)?.where
+    && Boolean((c.args as { select?: { lastSeenAt?: boolean } } | undefined)?.select?.lastSeenAt);
+  const preBootIdx = dbCalls.findIndex(isPreBootRead);
+  const firstActiveIdx = dbCalls.findIndex((c) => c.model === "activeSession" && !isPreBootRead(c));
+  assert.ok(preBootIdx !== -1 && preBootIdx < firstActiveIdx, "the pre-boot lastSeenAt read happens before the re-anchor write");
   assert.notEqual(firstActiveIdx, -1, "the first connect must touch ActiveSession");
   const first = dbCalls[firstActiveIdx];
   assert.equal(
@@ -937,6 +949,52 @@ test("a real stop threads the SSE viewOffset into the PlayHistory row, ledgers t
   const [casDelete, forceClean] = deletesFor("plex:stop-real");
   assert.equal(casDelete.where?.lastSeenAt, row.lastSeenAt, "recordCompletedSession's delete is CAS-guarded on the lastSeenAt it read");
   assert.equal(forceClean.where?.lastSeenAt, undefined, "the SSE force-clean delete is unconditional — SSE stop is authoritative even if the poller bumped lastSeenAt");
+});
+
+test("a stop of a play too short to record removes the card at once: a sessions snapshot, no history refresh", async () => {
+  plexSnapshotSessions = [];
+  armLiveRow("stop-short", {
+    playtimeMs: 1_000n,
+    progressMs: 1_000n,
+    startedAt: new Date(Date.now() - 3_000),
+    lastSeenAt: new Date(Date.now() - 1_000),
+  });
+  // Realistic counts: the CAS delete removes the row, the force-clean finds none.
+  activeDeleteCount = (args) => (args.where?.lastSeenAt !== undefined ? 1 : 0);
+  const evBefore = sseEvents.length;
+  const histBefore = historyRows().length;
+  try {
+    pushFrame(playingFrame({ sessionKey: "stop-short", state: "stopped", viewOffset: 1_000 }));
+    await waitFor(() => deletesFor("plex:stop-short").length === 2, "both ActiveSession deletes");
+    await drain(40);
+  } finally {
+    activeDeleteCount = null;
+  }
+  assert.equal(historyRows().length, histBefore, "too short to record");
+  const after = sseEvents.slice(evBefore);
+  assert.equal(after.filter((e) => e.type === "activity:sessions").length, 1, "the card leaves the grid now");
+  assert.equal(after.filter((e) => e.type === "activity:history-updated").length, 0);
+});
+
+test("a stop whose force-clean is what removed the row pushes a sessions snapshot after it", async () => {
+  plexSnapshotSessions = [];
+  armLiveRow("stop-forced", {
+    playtimeMs: 1_000n,
+    progressMs: 1_000n,
+    startedAt: new Date(Date.now() - 3_000),
+    lastSeenAt: new Date(Date.now() - 1_000),
+  });
+  // The poller bumped lastSeenAt meanwhile: the CAS delete misses.
+  activeDeleteCount = (args) => (args.where?.lastSeenAt !== undefined ? 0 : 1);
+  const evBefore = sseEvents.length;
+  try {
+    pushFrame(playingFrame({ sessionKey: "stop-forced", state: "stopped", viewOffset: 1_000 }));
+    await waitFor(() => deletesFor("plex:stop-forced").length === 2, "both ActiveSession deletes");
+    await drain(40);
+  } finally {
+    activeDeleteCount = null;
+  }
+  assert.equal(sseEvents.slice(evBefore).filter((e) => e.type === "activity:sessions").length, 1);
 });
 
 test("a stop naming ANOTHER item than the row's finalizes the previous item from its own playhead, not the next item's", async () => {
@@ -1488,6 +1546,60 @@ test("a token change restarts the stream with the new token and never reconnects
   assert.equal(reanchorCalls().length, 1, "guardrail 21: the config-change reconnect must not re-run the boot re-anchor either");
 });
 
+test("an unchanged bootstrap failure warns once across reconnects (guardrail 7b); a successful bootstrap re-arms it", async () => {
+  const bootstrapWarns = () => warns.filter((w) => w.includes("bootstrap reconcile failed")).length;
+  // Each token change restarts the stream at once (no backoff wait) and re-runs the bootstrap.
+  const reconnectWith = async (token: string) => {
+    const before = sessionFetches().length;
+    const old = currentStream();
+    plexAdminToken = token;
+    await reconcilePlexEventStream();
+    await waitFor(() => sessionFetches().length === before + 1, `the bootstrap snapshot for ${token}`);
+    await drain(30);
+    old.end(); // the old loop sees it no longer owns the stream after its backoff and exits
+  };
+  const start = bootstrapWarns();
+  try {
+    plexSnapshotStatus = 500;
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 1, "the first failure warns");
+    await reconnectWith(TOKEN2);
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 1, "the same failure on later reconnects is not repeated");
+
+    plexSnapshotStatus = 200;
+    await reconnectWith(TOKEN2);
+    plexSnapshotStatus = 500;
+    await reconnectWith(TOKEN1);
+    assert.equal(bootstrapWarns(), start + 2, "a failure after a successful bootstrap warns again");
+  } finally {
+    plexSnapshotStatus = 200;
+  }
+  await reconnectWith(TOKEN2);
+  await sleepMs(1_300); // let the superseded loops wake from their 1s backoff and exit
+  await drain(20);
+});
+
+// The persistent-outage warn only fires once the backoff has reached its 60s
+// ceiling, which is too slow to drive on the real clock this suite reconnects
+// on — so its routing through warnOnChange is pinned on the source.
+test("the persistent-outage warn goes through warnOnChange and is re-armed only once a stream STAYED up (guardrail 7b)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const src = await readFile(new URL("../src/lib/plex-events.ts", import.meta.url), "utf8");
+  assert.ok(!/console\.warn\([^)]*connection failing repeatedly/.test(src), "no bare console.warn for the repeated-failure line");
+  assert.match(src, /warnOnChange\(this\.connectionWarnKey\(\), msg, `\[plex-events\] \$\{this\.label\(\)\} connection failing repeatedly/);
+  // A proxy that accepts the stream and then drops it is the same outage: the
+  // key is forgotten with the uptime-earned backoff reset, never on open.
+  const FORGET = "forgetWarnOnChange(this.connectionWarnKey())";
+  assert.equal(src.split(FORGET).length - 1, 1, "exactly one place forgets the outage");
+  const stable = src.indexOf("Date.now() - connectedAt >= STABLE_CONNECTION_MS) {");
+  assert.ok(stable > 0, "the uptime-earned backoff reset exists");
+  const branch = src.slice(stable, src.indexOf("\n      }", stable));
+  assert.ok(branch.includes("this.backoffMs = INITIAL_BACKOFF_MS;") && branch.includes(FORGET), `forgotten with the backoff reset: ${branch}`);
+  const open = src.indexOf("await this.openEventStream(");
+  assert.ok(!src.slice(open, src.indexOf("await readSseFrames(", open)).includes("forgetWarnOnChange"), "opening the stream does not forget the outage");
+});
+
 test("removing the Plex config stops the loop for good, with no crash and no console.error anywhere", async () => {
   plexServerUrl = null;
   plexAdminToken = null;
@@ -1799,6 +1911,21 @@ test("the bootstrap absence sweep finalizes at most three sessions at once and a
   const after = sseEvents.slice(evBefore);
   assert.equal(after.filter((e) => e.type === "activity:history-updated").length, 1, "one history-updated for the pass, not one per session");
   assert.equal(after.filter((e) => e.type === "activity:sessions").length, 1, "one sessions snapshot for the pass");
+});
+
+test("a bootstrap sweep of plays too short to record ledgers them and refreshes the cards, but not the history", async () => {
+  const { finalizeBootstrapAbsentSessions } = await import("../src/lib/plex-events.ts");
+  const evBefore = sseEvents.length;
+  const histBefore = historyRows().length;
+  const now = Date.now();
+  await finalizeBootstrapAbsentSessions([
+    activeRow("sweep-short", { playtimeMs: 1_000n, progressMs: 1_000n, startedAt: new Date(now - 125_000), lastSeenAt: new Date(now - 120_000) }),
+  ] as never, now);
+  assert.equal(historyRows().length, histBefore, "too short to record");
+  assert.equal(isPlexSessionRecentlyFinalized("plex:sweep-short"), true, "still ledgered against re-create");
+  const after = sseEvents.slice(evBefore);
+  assert.equal(after.filter((e) => e.type === "activity:history-updated").length, 0, "no history row, no refetch");
+  assert.equal(after.filter((e) => e.type === "activity:sessions").length, 1, "the card still leaves the grid");
 });
 
 test("a bootstrap absence sweep whose every finalize failed announces nothing and ledgers nothing", async () => {

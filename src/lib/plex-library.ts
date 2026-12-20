@@ -233,6 +233,18 @@ export interface PlexSectionWalkOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * A Plex `addedAt` (epoch seconds) as a Date, or null when it can't be one: a
+ * value past the Date range (or not finite) made an Invalid Date, which the
+ * library write rejects — failing the whole Plex arm over one item's field.
+ * An unusable value is treated as missing, for that item only.
+ */
+export function plexAddedAtDate(sec: number | undefined | null): Date | null {
+  if (typeof sec !== "number" || !Number.isFinite(sec)) return null;
+  const d = new Date(sec * 1000);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function libraryItemData(item: PlexMetadataItem): PlexLibraryItemData {
   return {
     filePath:      firstPartFile(item),
@@ -241,7 +253,7 @@ function libraryItemData(item: PlexMetadataItem): PlexLibraryItemData {
     year:          item.year !== undefined ? String(item.year) : null,
     overview:      item.summary ?? null,
     contentRating: item.contentRating ?? null,
-    addedAt:       item.addedAt !== undefined ? new Date(item.addedAt * 1000) : null,
+    addedAt:       plexAddedAtDate(item.addedAt),
   };
 }
 
@@ -425,11 +437,15 @@ export async function hasPlexItemByTmdbId(
   tmdbId: number,
   mediaType: "movie" | "tv",
   sections?: PlexSection[],
+  selectedKeys?: Set<string>,
 ): Promise<boolean> {
   const plexType = mediaType === "movie" ? 1 : 2;
   const sectionType = mediaType === "movie" ? "movie" : "show";
   const allSections = sections ?? await getPlexLibrarySections(serverUrl, token).catch(() => [] as PlexSection[]);
-  const matching = allSections.filter((s) => s.type === sectionType);
+  // Only the server's selected libraries count, the rule the sync's walks
+  // apply (no selection = every section): a title imported into a section the
+  // admin left out is never stored, so it must not read as available either.
+  const matching = allSections.filter((s) => s.type === sectionType && (!selectedKeys?.size || selectedKeys.has(s.key)));
   // Sections whose guid read answered "none": the ones worth a second look. A
   // section that failed outright would fail the second read too.
   const missed: PlexSection[] = [];

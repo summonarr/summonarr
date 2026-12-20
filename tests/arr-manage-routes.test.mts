@@ -834,6 +834,8 @@ test("a task run names one of the instance's OWN scheduled tasks; a library-wide
     if (c.path === "/api/v3/system/task") return json([{ id: 1, name: "RSS Sync", taskName: "RssSync", interval: 15, lastDuration: "00:00:02.5" }]);
     if (c.path === "/api/v3/command" && c.method === "GET") return json([{ id: 4, name: "Rss Sync", commandName: "RSS Sync", status: "completed", body: { secretPath: "/x" } }, { id: 5, commandName: "Backup", status: "queued" }]);
     if (c.path === "/api/v3/command" && c.method === "POST") return json({ id: 6 }, 201);
+    if (c.path === "/api/v3/command/4" && c.method === "GET") return json({ id: 4, commandName: "RSS Sync", status: "completed" });
+    if (c.path === "/api/v3/command/5" && c.method === "GET") return json({ id: 5, commandName: "Backup", status: "queued" });
     if (c.path === "/api/v3/command/5" && c.method === "DELETE") return new Response("", { status: 200 });
     return undefined;
   }, sonarrBase);

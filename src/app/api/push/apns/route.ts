@@ -9,7 +9,13 @@ import type { Translator } from "@/lib/i18n/translate";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { isFeatureEnabled } from "@/lib/features";
 import { apnsEndpointFor, legacyApnsEndpointFor } from "@/lib/apns-endpoint";
-import { evictOldestForCapInTx, lockUserPushRegistrationsInTx } from "@/lib/push-registration";
+import {
+  clearPushEndpointRemovalInTx,
+  evictOldestForCapInTx,
+  liveRegisteringSessionInTx,
+  lockUserPushRegistrationsInTx,
+  pushEndpointRemovedAtInTx,
+} from "@/lib/push-registration";
 import { readPushSubscriptionCap } from "@/lib/push-cap";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { parseApnsDeviceToken, parseApnsPublicKey, parsePushLabel } from "@/lib/push-body";
@@ -75,11 +81,28 @@ export const POST = withAuth(async (req, _ctx, session) => {
   let inserting = false;
   const outcome = await prisma.$transaction(async (tx) => {
     await lockUserPushRegistrationsInTx(tx, userId);
+    // The session again, under the lock: a sign-out everywhere or password
+    // change that committed since withAuth checked it has wiped this user's
+    // registrations, and this one must not land after the wipe (guardrail 6g).
+    const live = await liveRegisteringSessionInTx(tx, userId, session.sessionId);
+    if (!live) return "revoked" as const;
     // Ownership again, under the lock: the per-user lock doesn't serialize two
     // ACCOUNTS, so another account may have registered this device since the
     // check above.
     const owner = await tx.pushSubscription.findUnique({ where: { endpoint }, select: { userId: true } });
     if (owner && owner.userId !== userId) return "taken" as const;
+    // A device the user removed (Profile → Devices) or the cap evicted stays
+    // removed: the app re-POSTs its token on every launch, so without this the
+    // removal undid itself, and an evicted iPhone coming back evicted another
+    // device for good. A session signed in AFTER the removal is a deliberate
+    // re-registration (signing in again on the device), and clears it.
+    if (!owner && !legacyRow) {
+      const removedAt = await pushEndpointRemovedAtInTx(tx, userId, endpoint);
+      if (removedAt) {
+        if (live.createdAt.getTime() <= removedAt.getTime()) return "gone" as const;
+        await clearPushEndpointRemovalInTx(tx, userId, endpoint);
+      }
+    }
     // The caller's own legacy-handle row: rename it onto the hashed handle (so
     // the update below reaches it, keeping its createdAt for the cap's
     // oldest-first eviction), or drop it if the hashed row already exists. A
@@ -127,6 +150,12 @@ export const POST = withAuth(async (req, _ctx, session) => {
   });
 
   if (outcome === "taken") return deviceTaken(t);
+  if (outcome === "revoked") return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (outcome === "gone") {
+    // The app swallows a failed registration and tries again on its next
+    // launch; it gets this same answer until it signs in again.
+    return NextResponse.json({ error: t("apiUser.push.subscriptionRemoved") }, { status: 410 });
+  }
   return NextResponse.json({ ok: true });
 });
 

@@ -1,6 +1,8 @@
 import { defineCronRoute } from "@/lib/cron-route";
 import { TRAKT_SYNC_LOCK_ID } from "@/lib/advisory-lock";
-import { syncTraktUsers, traktRunProblems } from "@/lib/trakt-user";
+import { FOR_YOU_FEATURE_KEY, getTraktOAuthConfig, syncTraktUsers, traktRunProblems } from "@/lib/trakt-user";
+import { isFeatureEnabled } from "@/lib/features";
+import { WATCHLIST_AUTO_REQUEST_FEATURE_KEY } from "@/lib/auto-request";
 
 // Per-user Trakt (src/lib/trakt-user.ts, guardrail 34c): for every connected
 // user, file new titles on their Trakt watchlist as requests (watchlist
@@ -11,6 +13,16 @@ import { syncTraktUsers, traktRunProblems } from "@/lib/trakt-user";
 export const POST = defineCronRoute({
   target: "trakt",
   lockId: TRAKT_SYNC_LOCK_ID,
+  // No run, no lock, no ledger row while there is nothing to do — the same
+  // checks syncTraktUsers makes first (guardrail 7b).
+  async skipReason() {
+    if (!(await getTraktOAuthConfig())) return "Trakt not configured";
+    const [autoRequestOn, forYouOn] = await Promise.all([
+      isFeatureEnabled(WATCHLIST_AUTO_REQUEST_FEATURE_KEY),
+      isFeatureEnabled(FOR_YOU_FEATURE_KEY),
+    ]);
+    return autoRequestOn || forYouOn ? null : "feature disabled";
+  },
   async run({ signal, actor, elapsedMs }) {
     // Observes the lock's AbortSignal at every user and title boundary and
     // returns early on abort (guardrail 41).

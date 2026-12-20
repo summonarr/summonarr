@@ -16,6 +16,7 @@ const {
   enforcedQuota,
   alertAdminsNewRequest,
   ADMIN_ALERT_BUDGET,
+  requesterLabel,
 } = await import("../src/lib/request-policy.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
 
@@ -194,4 +195,39 @@ test("one account raises at most ADMIN_ALERT_BUDGET admin alerts an hour; past i
   // The budget is per acting account.
   assert.equal(alertFor("someone-else", scheduled), true);
   assert.equal(scheduled.length, ADMIN_ALERT_BUDGET + 1);
+});
+
+// ── how an admin alert names the requester ──────────────────────────────────
+// The Discord channel and the outbound agents (webhook, ntfy, Gotify) can be
+// read by people who are not admins: a requester with no display name is named
+// by a generic label, never by their email or account id.
+
+test("requesterLabel: the display name, else a generic label — never an email", () => {
+  assert.equal(requesterLabel("Alice"), "Alice");
+  assert.equal(requesterLabel("  Alice  "), "Alice");
+  assert.equal(requesterLabel(null), "Unnamed user");
+  assert.equal(requesterLabel(""), "Unnamed user");
+  assert.equal(requesterLabel("   "), "Unnamed user");
+});
+
+test("the admin request and issue alerts name the requester through requesterLabel only", async () => {
+  const { readFileSync } = await import("node:fs");
+  const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+  const fields: string[] = [];
+  for (const file of ["src/lib/request-create.ts", "src/lib/request-bulk.ts"]) {
+    const code = read(file);
+    const calls = [...code.matchAll(/alertAdminsNewRequest\(\{([\s\S]*?)\}\s*(?:,|\))/g)];
+    assert.ok(calls.length > 0, `${file}: the alert call was found`);
+    for (const c of calls) {
+      const m = /requestedBy:\s*([^\n]+)/.exec(c[1]);
+      assert.ok(m, `${file}: the alert names a requester`);
+      fields.push(m[1]);
+    }
+  }
+  const issue = /const reportedBy\s*=\s*([^\n]+)/.exec(read("src/lib/issue-create.ts"));
+  assert.ok(issue, "issue-create.ts: the fan-out names a reporter");
+  fields.push(issue[1]);
+  for (const rhs of fields) {
+    assert.match(rhs, /^requesterLabel\([^()]*\.name\),?;?$/, rhs);
+  }
 });

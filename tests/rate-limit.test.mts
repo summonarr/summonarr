@@ -106,6 +106,32 @@ test("getClientIp ignores the spoofable leftmost X-Forwarded-For entry", () => {
   }
 });
 
+test("getClientIp strips a proxy-appended port and never trusts X-Real-IP beside an X-Forwarded-For", () => {
+  const orig = process.env.TRUST_PROXY;
+  const origHops = process.env.TRUSTED_PROXY_HOPS;
+  process.env.TRUST_PROXY = "true";
+  delete process.env.TRUSTED_PROXY_HOPS;
+  try {
+    // Azure / IIS ARR append the peer as ip:port.
+    const forged = { "x-real-ip": "9.9.9.9", "user-agent": "UA/1" };
+    assert.equal(getClientIp(new Headers({ ...forged, "x-forwarded-for": "1.1.1.1, 5.6.7.8:51234" })), "5.6.7.8");
+    assert.equal(getClientIp(new Headers({ ...forged, "x-forwarded-for": "[2001:db8::7]:443" })), "2001:db8::7");
+    assert.equal(getClientIp(new Headers({ ...forged, "x-forwarded-for": "[2001:db8::7]" })), "2001:db8::7");
+    // A bare IPv6 entry is not mistaken for ip:port.
+    assert.equal(getClientIp(new Headers({ ...forged, "x-forwarded-for": "2001:db8::7" })), "2001:db8::7");
+    // An unreadable chain is the untrusted bucket — never the client-supplied X-Real-IP.
+    const junk = getClientIp(new Headers({ ...forged, "x-forwarded-for": "not-an-ip" }));
+    assert.notEqual(junk, "9.9.9.9");
+    assert.equal(junk.startsWith("unknown:"), true);
+    assert.equal(junk, getClientIp(new Headers({ "user-agent": "UA/1" })));
+    // X-Real-IP still answers when no X-Forwarded-For was sent at all.
+    assert.equal(getClientIp(new Headers(forged)), "9.9.9.9");
+  } finally {
+    if (orig === undefined) delete process.env.TRUST_PROXY; else process.env.TRUST_PROXY = orig;
+    if (origHops === undefined) delete process.env.TRUSTED_PROXY_HOPS; else process.env.TRUSTED_PROXY_HOPS = origHops;
+  }
+});
+
 test("getClientIp falls back to a stable non-IP bucket when proxy is untrusted", () => {
   const orig = process.env.TRUST_PROXY;
   delete process.env.TRUST_PROXY; // untrusted
@@ -225,13 +251,17 @@ test("an XFF chain shorter than the hop count clamps to the leftmost entry", () 
   });
 });
 
-test("a non-IP XFF candidate is rejected, falling through to X-Real-IP", () => {
+test("a non-IP XFF candidate is rejected and does NOT fall through to X-Real-IP", () => {
   withEnv({ TRUST_PROXY: "true", TRUSTED_PROXY_HOPS: undefined }, () => {
+    // With an XFF chain present, X-Real-IP may be the client's own header
+    // passed through by an appending proxy — the untrusted bucket answers.
     const h = new Headers({
       "x-forwarded-for": "not-an-ip",
       "x-real-ip": "203.0.113.9",
     });
-    assert.equal(getClientIp(h), "203.0.113.9");
+    const bucket = getClientIp(h);
+    assert.notEqual(bucket, "203.0.113.9");
+    assert.equal(bucket.startsWith("unknown:"), true);
   });
 });
 

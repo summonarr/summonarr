@@ -461,7 +461,7 @@ test("the missing list builders keep an honest listing whole, judged row by row"
   assert.deepEqual(series.map((s) => [s.arrId, s.missing]), [[5, 2]]);
 });
 
-test("planSeriesSearch takes a 200k-episode season's missing ids one by one, never a spread push", () => {
+test("planSeriesSearch takes a 200k-episode season's missing ids one by one, at most MAX_TITLE_EPISODES of them, and says the plan was cut", () => {
   const n = 200_000;
   const rows = [
     { id: n + 1, seasonNumber: 1, episodeNumber: 0, hasFile: true, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" },
@@ -469,8 +469,23 @@ test("planSeriesSearch takes a 200k-episode season's missing ids one by one, nev
   ];
   const plan = M.planSeriesSearch(rows, NOW);
   assert.deepEqual(plan.seasons, []);
-  assert.equal(plan.episodeIds.length, n);
-  assert.deepEqual([plan.episodeIds[0], plan.episodeIds.at(-1)], [1, n]);
+  assert.equal(plan.episodeIds.length, T.MAX_TITLE_EPISODES);
+  assert.deepEqual([plan.episodeIds[0], plan.episodeIds.at(-1)], [1, T.MAX_TITLE_EPISODES]);
+  assert.equal(plan.truncated, true);
+
+  // Exactly at the cap is the whole plan: no flag.
+  const atCap = M.planSeriesSearch(rows.slice(0, T.MAX_TITLE_EPISODES + 1), NOW);
+  assert.equal(atCap.episodeIds.length, T.MAX_TITLE_EPISODES);
+  assert.ok(!("truncated" in atCap));
+});
+
+test("planSeriesSearch counts an episode id once: a repeated row is neither searched twice nor a season of two", () => {
+  const on = { id: 9, seasonNumber: 1, episodeNumber: 1, hasFile: true, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" };
+  const gap = { id: 3, seasonNumber: 1, episodeNumber: 2, hasFile: false, monitored: true, airDateUtc: "2020-01-01T00:00:00Z" };
+  assert.deepEqual(M.planSeriesSearch([on, gap, gap, gap], NOW), { seasons: [], episodeIds: [3] });
+  // One missing episode repeated in a season with no file is not a whole-season search.
+  const lone = { ...gap, seasonNumber: 2 };
+  assert.deepEqual(M.planSeriesSearch([lone, lone], NOW), { seasons: [], episodeIds: [3] });
 });
 
 const AIRED = "2020-01-01T00:00:00Z";
@@ -522,6 +537,80 @@ test("the manual import episode picker keeps at most MAX_TITLE_EPISODES of 100k 
   assert.deepEqual(queueData.projectImportEpisodes(junk.list), []);
   assert.ok(junk.reads() <= T.MAX_TITLE_EPISODES * T.PROJECTION_SCAN_FACTOR, `read ${junk.reads()} rows`);
   assert.deepEqual(queueData.projectImportEpisodes({ not: "a list" }), []);
+});
+
+test("the import re-match targets keep at most MAX_IMPORT_TARGETS, read a bounded prefix of non-library titles, and dedupe through a Set", () => {
+  const cap = queueData.MAX_IMPORT_TARGETS;
+  const all = queueData.projectImportTargets(Array.from({ length: BIG }, (_, i) => ({ id: i + 1, title: `T${i}`, year: 2000 })));
+  assert.equal(all.length, cap);
+  // A lookup of titles the instance doesn't have (no positive id) never reaches the cap.
+  const outside = counted(Array.from({ length: BIG }, (_, i) => ({ id: 0, title: `T${i}` })));
+  assert.deepEqual(queueData.projectImportTargets(outside.list), []);
+  assert.ok(outside.reads() <= cap * T.PROJECTION_SCAN_FACTOR, `read ${outside.reads()} rows`);
+  let picked: ReturnType<typeof queueData.projectImportTargets> = [];
+  const visits = searchVisits(() => {
+    picked = queueData.projectImportTargets([{ id: 4, title: "A" }, { id: 4, title: "B" }, { id: 2, title: "C", year: 1999 }]);
+  });
+  assert.deepEqual(picked, [{ id: 4, title: "A", year: null }, { id: 2, title: "C", year: 1999 }]);
+  assert.equal(visits, 0);
+});
+
+test("selectedRawRows reads the same bounded prefix as the import itself, and keeps at most QUEUE_IMPORT_MAX_FILES rows", async () => {
+  const I = await import("../src/lib/arr-queue-import.ts");
+  const { QUEUE_IMPORT_MAX_FILES } = await import("../src/lib/api-body-limits.ts");
+  const path = (i: number) => `/downloads/f${i}.mkv`;
+  const selections = new Map(Array.from({ length: QUEUE_IMPORT_MAX_FILES + 10 }, (_, i) => [path(i), {}] as const));
+  const all = I.selectedRawRows(Array.from({ length: BIG }, (_, i) => ({ path: path(i) })), selections);
+  assert.equal(all.length, QUEUE_IMPORT_MAX_FILES);
+  const unchosen = counted(Array.from({ length: BIG }, (_, i) => ({ path: `/other/${i}.mkv` })));
+  assert.deepEqual(I.selectedRawRows(unchosen.list, selections), []);
+  assert.ok(unchosen.reads() <= QUEUE_IMPORT_MAX_FILES * T.PROJECTION_SCAN_FACTOR, `read ${unchosen.reads()} rows`);
+  // The reprocess answer is read the same bounded prefix deep.
+  const answer = counted(Array.from({ length: BIG }, (_, i) => ({ path: `/other/${i}.mkv` })));
+  I.mergeReprocessed([{ path: path(1), row: { path: path(1) } }], answer.list);
+  assert.ok(answer.reads() <= QUEUE_IMPORT_MAX_FILES * T.PROJECTION_SCAN_FACTOR, `read ${answer.reads()} answer rows`);
+});
+
+test("projectHistoryRecords keeps at most its cap and reads a bounded prefix of unusable records", async () => {
+  const { MAX_HISTORY_RECORDS } = await import("../src/lib/arr-history.ts");
+  const few = projectHistoryRecords("radarr", "", Array.from({ length: 50 }, (_, i) => ({ id: i + 1, movieId: 3 })), 10);
+  assert.deepEqual(few.map((e) => e.id), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  const junk = counted(Array.from({ length: MAX_HISTORY_RECORDS * T.PROJECTION_SCAN_FACTOR + BIG }, () => 0));
+  assert.deepEqual(projectHistoryRecords("radarr", "", junk.list), []);
+  assert.ok(junk.reads() <= MAX_HISTORY_RECORDS * T.PROJECTION_SCAN_FACTOR, `read ${junk.reads()} records`);
+  const many = counted(Array.from({ length: MAX_HISTORY_RECORDS + BIG }, (_, i) => ({ id: i + 1 })));
+  assert.equal(projectHistoryRecords("sonarr", "", many.list).length, MAX_HISTORY_RECORDS);
+  assert.ok(many.reads() <= MAX_HISTORY_RECORDS, `read ${many.reads()} records`);
+});
+
+test("a title's history read keeps one event past Replace file's limit, so a longer history still reads as incomplete there", async () => {
+  const { MAX_TITLE_HISTORY } = await import("../src/lib/arr-title-data.ts");
+  assert.equal(MAX_TITLE_HISTORY, R.MAX_REPLACE_HISTORY + 1);
+  const { loadTitleHistory } = await import("../src/lib/arr-title-data.ts");
+  answers.set(`${RADARR}/api/v3/movie/3`, () => ({ id: 3, tmdbId: 30, title: "M" }));
+  answers.set(`${RADARR}/api/v3/history/movie`, () => Array.from({ length: MAX_TITLE_HISTORY + 50 }, (_, i) => ({ id: i + 1 })));
+  const events = await loadTitleHistory("radarr", "", 3);
+  assert.equal(events.length, MAX_TITLE_HISTORY);
+  assert.equal(R.indexReplaceHistory(events).complete, false);
+});
+
+test("a release search keeps at most MAX_RELEASES, reads a bounded prefix, and never cleans a refused release's reasons", async () => {
+  const Rel = await import("../src/lib/arr-releases.ts");
+  const release = (i: number, downloadAllowed = true, rejections: unknown = []) => ({
+    guid: `g${i}`, indexerId: 1, downloadAllowed, quality: { quality: { id: 1 } }, rejections,
+  });
+  const all = Rel.filterAndSortReleases(Array.from({ length: Rel.MAX_RELEASES + 100 }, (_, i) => release(i)), null);
+  assert.equal(all.length, Rel.MAX_RELEASES);
+  // Releases the arr refuses: none kept, a bounded prefix read, and their reasons never touched.
+  const reasons = counted(Array.from({ length: 1_000 }, (_, i) => `r${i}`));
+  const refused = counted(Array.from({ length: Rel.MAX_RELEASES * T.PROJECTION_SCAN_FACTOR + BIG }, (_, i) => release(i, false, reasons.list)));
+  assert.deepEqual(Rel.filterAndSortReleases(refused.list, null), []);
+  assert.ok(refused.reads() <= Rel.MAX_RELEASES * T.PROJECTION_SCAN_FACTOR, `read ${refused.reads()} releases`);
+  assert.equal(reasons.reads(), 0);
+  // One release's reasons: at most MAX_REJECTIONS_CLEANED cleaned, blanks included.
+  const blanks = counted(Array.from({ length: BIG }, () => "   "));
+  assert.deepEqual(Rel.toArrRelease(release(1, true, blanks.list))!.rejections, []);
+  assert.ok(blanks.reads() <= Rel.MAX_REJECTIONS_CLEANED, `cleaned ${blanks.reads()} reasons`);
 });
 
 // ── Radarr/Sonarr health and the webhook check ──────────────────────────────
@@ -814,6 +903,18 @@ test("readQueueListing says when the page ceiling, not the list's end, stopped i
   served = [];
   const listing = await queueData.readQueueListing({ url: RADARR, apiKey: "radarr-key" }, "radarr");
   assert.deepEqual([listing.records.length, listing.total, listing.truncated, listing.stopped, listing.pages], [queueData.MAX_PAGES * queueData.PAGE_SIZE, HOSTILE_PAGE, true, false, queueData.MAX_PAGES]);
+});
+
+test("a queue page that isn't a paging resource is the instance's error, never an empty complete queue", async () => {
+  for (const notAPage of [{}, null, { message: "upstream error page" }, [1, 2, 3]]) {
+    answers.clear();
+    answers.set(`${RADARR}/api/v3/queue`, () => notAPage);
+    served = [];
+    await assert.rejects(
+      queueData.readQueueListing({ url: RADARR, apiKey: "radarr-key" }, "radarr"),
+      /Radarr sent an unusable queue page answer/,
+    );
+  }
 });
 
 // A PagingResource with no totalRecords (a non-conforming arr): full pages

@@ -34,7 +34,9 @@ import {
   episodesFor,
   episodesOf,
   followUpSearch,
-  isInteractiveGrab,
+  indexInteractiveGrabs,
+  interactiveGrabIn,
+  type InteractiveGrabIndex,
   parseReplaceFollowUp,
   planMarks,
   redownloadCovers,
@@ -124,7 +126,8 @@ const MAX_FILES = ISSUE_FILES_MAX_IDS;
 const LIMIT_PER_MIN = 10;
 
 // The issues with a replace running now (this process — guardrail 17's single
-// long-lived server). Claimed before the CAS, released when the replace ends.
+// long-lived server). Claimed before the files are re-read, released when the
+// replace ends or is refused.
 const inFlight = processSingleton("issue-replace-inflight", () => new Set<string>());
 // The JOIN key is the whole request, not the issue: a second POST naming another
 // instance, other files or another follow-up joined the first job and reported its
@@ -353,9 +356,10 @@ async function readRedownloadSettings(service: ArrService, instance: string): Pr
  *                it was never read;
  *   unreadable — the read failed: every grab is taken as interactive, so its
  *                files are searched for here;
- *   read       — the title's history as the arr sent it.
+ *   read       — the title's interactive grabs, indexed once from the history
+ *                the arr sent (each mark is then a Set lookup, guardrail 5i).
  */
-type GrabHistory = { kind: "notNeeded" } | { kind: "unreadable" } | { kind: "read"; raw: unknown };
+type GrabHistory = { kind: "notNeeded" } | { kind: "unreadable" } | { kind: "read"; index: InteractiveGrabIndex };
 
 /**
  * The title's history as the arr sends it — only to read each grab's
@@ -366,18 +370,18 @@ async function readGrabHistory(service: ArrService, instance: string, arrId: num
     const cfg = await configuredArrCfg(service, instance);
     const path = service === "radarr" ? `/api/v3/history/movie?movieId=${arrId}` : `/api/v3/history/series?seriesId=${arrId}`;
     const raw = await arrFetch<unknown>(cfg, path, { quietErrors: true });
-    return raw === null ? { kind: "unreadable" } : { kind: "read", raw };
+    return raw === null ? { kind: "unreadable" } : { kind: "read", index: indexInteractiveGrabs(service, arrId, raw) };
   } catch {
     return { kind: "unreadable" };
   }
 }
 
 /** Whether a mark's grab counts as picked by hand (see GrabHistory). */
-function markIsInteractive(history: GrabHistory, service: ArrService, arrId: number, mark: ReplaceMark): boolean {
+function markIsInteractive(history: GrabHistory, mark: ReplaceMark): boolean {
   switch (history.kind) {
     case "notNeeded": return false;
     case "unreadable": return true;
-    case "read": return isInteractiveGrab(service, arrId, history.raw, mark.grab);
+    case "read": return interactiveGrabIn(history.index, mark.grab);
   }
 }
 
@@ -567,6 +571,8 @@ async function remonitorAndMark(run: ReplaceRun, deleted: readonly ReplaceableFi
   // Availability — a movie that isn't "available" yet is searched for here.
   const available = service !== "radarr" || run.loaded.raw?.isAvailable !== false;
   const covered = new Set<number>();
+  // Each mark's files by id, not a scan of every deleted file per mark (5i).
+  const deletedById = new Map(deleted.map((f) => [f.id, f]));
   let marked = 0;
   let redownloading = 0;
   for (const mark of marks) {
@@ -588,8 +594,8 @@ async function remonitorAndMark(run: ReplaceRun, deleted: readonly ReplaceableFi
     // files (off, unreadable, or an interactive grab with that switch off ⇒
     // searched for here) — and only when none of them is still unmonitored:
     // the arr's redownload searches monitored items only.
-    const interactive = markIsInteractive(history, service, arrId, mark);
-    const markFiles = deleted.filter((f) => mark.fileIds.includes(f.id));
+    const interactive = markIsInteractive(history, mark);
+    const markFiles = mark.fileIds.flatMap((id) => deletedById.get(id) ?? []);
     if (redownloadCovers(settings, interactive, available) && !markFiles.some(monitor.stillUnmonitored)) {
       redownloading++;
       for (const fileId of mark.fileIds) covered.add(fileId);
@@ -785,40 +791,48 @@ export const POST = withAdmin(async (req, { params }: RouteContext, session) => 
     return tooManyRequests(60, t("apiUser.common.tooManyRequestsLater"));
   }
 
-  // Re-read the files and the history NOW (guardrail 5e): the page's list may
-  // be stale, and only the instance's own answer decides what is deleted.
-  const loaded = await loadIssueFiles(issue, body.instance, t);
-  if (loaded instanceof NextResponse) return loaded;
-  const { service, instance } = loaded.target;
-  const chosen = chooseFiles(loaded.files, fileIds);
-  if (!chosen) return NextResponse.json({ error: t("apiUser.issues.replaceFile.notInScope") }, { status: 409 });
-
-  const ctx = auditContext(req, session);
-  const run: ReplaceRun = {
-    issue,
-    loaded,
-    chosen,
-    then,
-    userId: session.user.id,
-    t,
-    audit: (action, details) => {
-      void logAudit({
-        userId: session.user.id,
-        userName: session.user.name ?? session.user.email ?? null,
-        action,
-        target: `${service}:${instance}:${loaded.arrId}`,
-        details,
-        ...ctx,
-      });
-    },
-  };
-
   // One replace per issue at a time — claimed synchronously (no await between
-  // the check and the add), BEFORE the CAS, so the loser writes nothing.
-  // runClaimedReplace releases the claim.
+  // the check and the add), BEFORE the files are re-read, so a second POST can
+  // never act on a file list read while another replace of this issue was
+  // deleting. Every refusal below releases it; once handed to
+  // runClaimedReplace, that releases it (or the background job does).
   if (inFlight.has(id)) {
     return NextResponse.json({ error: t("apiUser.issues.replaceFile.alreadyRunning") }, { status: 409 });
   }
   inFlight.add(id);
-  return runClaimedReplace(issue, run, background ? jobKey(id, instance, then, fileIds) : null, session, req);
+  let handedOff = false;
+  try {
+    // Re-read the files and the history NOW (guardrail 5e): the page's list may
+    // be stale, and only the instance's own answer decides what is deleted.
+    const loaded = await loadIssueFiles(issue, body.instance, t);
+    if (loaded instanceof NextResponse) return loaded;
+    const { service, instance } = loaded.target;
+    const chosen = chooseFiles(loaded.files, fileIds);
+    if (!chosen) return NextResponse.json({ error: t("apiUser.issues.replaceFile.notInScope") }, { status: 409 });
+
+    const ctx = auditContext(req, session);
+    const run: ReplaceRun = {
+      issue,
+      loaded,
+      chosen,
+      then,
+      userId: session.user.id,
+      t,
+      audit: (action, details) => {
+        void logAudit({
+          userId: session.user.id,
+          userName: session.user.name ?? session.user.email ?? null,
+          action,
+          target: `${service}:${instance}:${loaded.arrId}`,
+          details,
+          ...ctx,
+        });
+      },
+    };
+
+    handedOff = true;
+    return runClaimedReplace(issue, run, background ? jobKey(id, instance, then, fileIds) : null, session, req);
+  } finally {
+    if (!handedOff) inFlight.delete(id);
+  }
 });

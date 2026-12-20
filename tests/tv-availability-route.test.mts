@@ -489,6 +489,26 @@ test("the un-narrowed provider's library is never probed for a single-provider u
   assert.equal(opsOf("jellyfinLibraryItem.findFirst").length, 0);
 });
 
+test("a switched-off integration's stale episode rows mark nothing owned (the badges' rule)", async () => {
+  const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
+  plexHolders = [{ tmdbId: 1399, serverInstance: "" }];
+  jellyfinHolders = [{ tmdbId: 1399, serverInstance: "" }];
+  episodes = [
+    { tmdbId: 1399, source: "plex", seasonNumber: 1, episodeNumber: 1 },
+    { tmdbId: 1399, source: "jellyfin", seasonNumber: 2, episodeNumber: 1 },
+  ];
+  settings.set("feature.integration.plex", "false");
+  invalidateFeatureFlagCache();
+  try {
+    const body = await (await get(await mintSession(), "?tmdbId=1399")).json();
+    assert.deepEqual(body, { source: "jellyfin", seasons: [{ seasonNumber: 2, episodes: [1] }] });
+    assert.equal(opsOf("plexLibraryItem.findFirst").length, 0, "the disabled server is not even probed");
+  } finally {
+    settings.clear();
+    invalidateFeatureFlagCache();
+  }
+});
+
 // ── season/episode shaping ───────────────────────────────────────────────────
 
 test("the same episode present on both sources is de-duplicated", async () => {

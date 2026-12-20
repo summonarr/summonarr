@@ -3,7 +3,7 @@ import { withAuth } from "@/lib/api-auth";
 import { parsePageParam } from "@/lib/pagination";
 import { getMostPopularOnServer, POPULAR_PER_PAGE, type PopularSort } from "@/lib/play-history";
 import { attachAllAvailability } from "@/lib/attach-all";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { isFeatureEnabled } from "@/lib/features";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -40,7 +40,8 @@ export const GET = withAuth(async (request, _ctx, session) => {
   const requestedPage = parsePageParam(sp);
 
   try {
-    const show4k = await getShow4kVisibility(session);
+    // Per type: movies and TV are enriched apart, each with its own backend's answer.
+    const show4k = await getShow4kVisibilityByType(session);
     const [moviesResult, tvResult] = await Promise.all([
       mediaTypeFilter === "tv" ? SKIPPED : getMostPopularOnServer({ mediaType: "MOVIE", sort, page: requestedPage }),
       mediaTypeFilter === "movies" ? SKIPPED : getMostPopularOnServer({ mediaType: "TV", sort, page: requestedPage }),
@@ -55,8 +56,8 @@ export const GET = withAuth(async (request, _ctx, session) => {
       resolvePopularTitles(tvResult.items, "tv", DETAIL_CONCURRENCY),
     ]);
     // attachAllAvailability is generic, so the play stats come back typed.
-    const enrich = (items: PopularTitle[]) => attachAllAvailability(items, session.user.id, { show4k });
-    const [movies, tv] = await Promise.all([enrich(movieTitles), enrich(tvTitles)]);
+    const enrich = (items: PopularTitle[], fourK: boolean) => attachAllAvailability(items, session.user.id, { show4k: fourK });
+    const [movies, tv] = await Promise.all([enrich(movieTitles, show4k.movie), enrich(tvTitles, show4k.tv)]);
 
     // normalize emits `keywords` as a names array (string[]) at the source, so
     // the getMovieDetails/getTVDetails shape ships straight through — no per-route

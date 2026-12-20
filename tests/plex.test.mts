@@ -122,6 +122,7 @@ const {
   getPlexTmdbIds,
   getPlexTVEpisodes,
   getPlexEpisodesForShow,
+  getPlexEpisodeKeys,
   getPlexSessions,
   getPlexMarkers,
   terminatePlexSession,
@@ -727,6 +728,40 @@ test("getPlexTVEpisodes maps episodes through the show ratingKey→tmdb table, f
   ]);
 });
 
+test("an addedAt past the Date range reads as missing for that item only — never an Invalid Date that fails the library or episode write", async () => {
+  const S = "http://plex-addedat-range.test:32400";
+  respond = () =>
+    mediaContainer(
+      [
+        { type: "movie", ratingKey: "1", title: "Far Future", addedAt: 1e16, Guid: [{ id: "tmdb://1" }] },
+        { type: "movie", ratingKey: "2", title: "Normal", addedAt: 1_700_000_000, Guid: [{ id: "tmdb://2" }] },
+      ],
+      { totalSize: 2 },
+    );
+  const items = await getPlexSectionTmdbIds(S, "t", "5", "movie");
+  assert.equal(items.get(1)?.addedAt, null);
+  assert.deepEqual(items.get(2)?.addedAt, new Date(1_700_000_000_000));
+
+  const S2 = "http://plex-addedat-range-eps.test:32400";
+  respond = (url) => {
+    if (url.searchParams.get("type") === "2") {
+      return mediaContainer([{ ratingKey: "301", title: "Show", Guid: [{ id: "tmdb://1399" }] }], { totalSize: 1 });
+    }
+    return mediaContainer(
+      [
+        { grandparentRatingKey: "301", parentIndex: 1, index: 1, addedAt: 1e16 },
+        { grandparentRatingKey: "301", parentIndex: 1, index: 2, addedAt: 1_700_000_000 },
+      ],
+      { totalSize: 2 },
+    );
+  };
+  const episodes = await getPlexTVEpisodes(S2, "t", undefined, [{ key: "7", title: "Shows", type: "show" as const }]);
+  assert.deepEqual(episodes, [
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null },
+    { tmdbId: 1399, seasonNumber: 1, episodeNumber: 2, addedAt: new Date(1_700_000_000_000) },
+  ]);
+});
+
 test("getPlexTVEpisodes returns [] without fetching the episode page when no show resolves to a tmdb id", async () => {
   const S = "http://plex-eps2.test:32400";
   respond = (url) => {
@@ -842,6 +877,48 @@ test("getPlexEpisodesForShow pages the show's allLeaves and stamps the caller's 
     fetchCalls[0].raw,
     `${S}/library/metadata/444/allLeaves?X-Plex-Container-Start=0&X-Plex-Container-Size=1000`,
   );
+});
+
+test("a replacing single-show episode read rejects an allLeaves listing that came back short — fix-match replaces a show's cache with it", async () => {
+  const S = "http://plex-leafshort.test:32400";
+  // Mid-refresh: the first page, then an empty page while the server still counts more.
+  respond = (url) => {
+    if (url.pathname !== "/library/metadata/445/allLeaves") throw new Error(`unexpected fetch ${url}`);
+    const start = url.searchParams.get("X-Plex-Container-Start");
+    if (start === "0") return mediaContainer([{ ratingKey: "9001", parentIndex: 1, index: 1 }, { ratingKey: "9002", parentIndex: 1, index: 2 }], { totalSize: 6 });
+    return mediaContainer([], { totalSize: 6 });
+  };
+  await assert.rejects(getPlexEpisodesForShow(S, "t", "445", 777), /came back short: 2 of 6/);
+  await assert.rejects(getPlexEpisodeKeys(S, "t", "445"), /came back short: 2 of 6/);
+});
+
+test("a show-by-show merge walk drops the one show whose allLeaves came back short and keeps every other show", async () => {
+  const S = "http://plex-leafshort-merge.test:32400";
+  respond = (url) => {
+    const start = url.searchParams.get("X-Plex-Container-Start");
+    if (url.pathname === "/library/metadata/445/allLeaves") {
+      if (start === "0") return mediaContainer([{ ratingKey: "9001", parentIndex: 1, index: 1 }, { ratingKey: "9002", parentIndex: 1, index: 2 }], { totalSize: 6 });
+      return mediaContainer([], { totalSize: 6 });
+    }
+    if (url.pathname === "/library/metadata/446/allLeaves") {
+      return mediaContainer([{ ratingKey: "9101", parentIndex: 2, index: 3 }], { totalSize: 1 });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    const episodes = await getPlexTVEpisodes(
+      S, "t", undefined, [], new Map([["445", [777]], ["446", [888]]]), undefined, { showsOnly: true },
+    );
+    assert.deepEqual(
+      episodes.map((e) => [e.tmdbId, e.seasonNumber, e.episodeNumber]),
+      [[888, 2, 3]],
+      "the short show contributes nothing (its cached rows stay); the healthy show is still merged",
+    );
+  } finally {
+    console.warn = warn;
+  }
 });
 
 // ── getPlexSessions ─────────────────────────────────────────────────────────
@@ -1106,6 +1183,22 @@ test("terminatePlexSession hits the exact terminate URL with an encoded reason a
 
 // ── hasPlexItemByTmdbId ─────────────────────────────────────────────────────
 
+test("hasPlexItemByTmdbId asks only the server's selected sections (no selection = every section)", async () => {
+  const S = "http://plex-has-sel.test:32400";
+  // Every section holds the title; only the selection decides which are asked.
+  respond = () => okJson({ MediaContainer: { totalSize: 1 } });
+  const sections = [
+    { key: "1", title: "Movies", type: "movie" as const },
+    { key: "2", title: "4K", type: "movie" as const },
+  ];
+  const start = fetchCalls.length;
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set(["9"])), false, "an excluded section's copy is not 'available'");
+  assert.equal(fetchCalls.length, start, "no unselected section is asked");
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set(["2"])), true);
+  assert.match(fetchCalls[start].raw, /\/library\/sections\/2\/all\?/);
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set()), true);
+});
+
 test("hasPlexItemByTmdbId queries only matching-type sections with a guid filter and a one-item container; trailing slash normalized", async () => {
   const S = "http://plex-has1.test:32400/"; // trailing slash — item URL must use the stripped base
   respond = () => okJson({ MediaContainer: { totalSize: 1 } });
@@ -1293,6 +1386,16 @@ test("getPlexFriendEmails direct contract: a non-2xx /api/users THROWS; valid em
     ids: new Set(["1", "3", "4"]),
     emails: new Set(["friend@example.com"]),
   });
+});
+
+test("getPlexFriendEmails: a server that can't be identified THROWS (a failed read, never an empty member list) and plex.tv is never asked", async () => {
+  const S = "http://plex-friends-noid.test:32400";
+  respond = (url) => {
+    if (url.pathname === "/identity") return okJson({ error: "x" }, 503);
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  await assert.rejects(() => getPlexFriendEmails("admin-tok", S), /could not be identified/);
+  assert.equal(fetchCalls.filter((c) => c.url.pathname === "/api/users").length, 0);
 });
 
 // ── getPlexWatchHistory (the never-watched report's upstream evidence) ───────

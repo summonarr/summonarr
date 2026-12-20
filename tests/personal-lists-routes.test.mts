@@ -250,7 +250,16 @@ shadowPrismaModel(prisma, "user", {
   update: async () => ({}),
 });
 
-shadowPrismaModel(prisma, "setting", { findUnique: async () => null, findMany: async () => [] });
+// Empty by default; the maintenance tests switch it on.
+const settings = new Map<string, string>();
+shadowPrismaModel(prisma, "setting", {
+  findUnique: async (args: { where: { key: string } }) => {
+    const value = settings.get(args.where.key);
+    return value === undefined ? null : { key: args.where.key, value };
+  },
+  findMany: async (args: { where?: { key?: { in?: string[] } } } = {}) =>
+    (args.where?.key?.in ?? [...settings.keys()]).filter((k) => settings.has(k)).map((key) => ({ key, value: settings.get(key) })),
+});
 
 // resolveMediaMeta's first two tiers (TmdbMediaCore, the details TmdbCache
 // blob). Default to misses so the existing tests keep exercising the tier-3
@@ -331,6 +340,7 @@ beforeEach(() => {
   errors.length = 0;
   tmdbOk = true;
   dbUp = true;
+  settings.clear();
 });
 
 // ── auth ─────────────────────────────────────────────────────────────────────
@@ -507,6 +517,34 @@ for (const list of LISTS) {
     assert.equal(seen.find((s) => s.q === "?page=abc")!.page, 1);
     assert.equal(seen.find((s) => s.q === "?page=3")!.page, 3);
     assert.equal(seen.find((s) => s.q === "?page=999999999")!.page, 10_000);
+  });
+}
+
+// Maintenance: adding to or removing from a personal list is a write, refused
+// like the Discord watchlist buttons; reading stays open; an ADMIN passes.
+for (const list of LISTS) {
+  test(`${list.name}: POST and DELETE are refused during maintenance with nothing written; GET stays open; an ADMIN passes`, async () => {
+    settings.set("maintenanceEnabled", "true");
+    const me = await mintSession();
+    const post = await inScope(() =>
+      list.mod.POST(mk(`/api/${list.name}`, me.token, { method: "POST", body: JSON.stringify({ tmdbId: 603, mediaType: "MOVIE", title: "The Matrix" }) }), undefined),
+    );
+    assert.equal(post.status, 503);
+    const del = await inScope(() =>
+      list.mod.DELETE(mk(`/api/${list.name}`, me.token, { method: "DELETE", query: "?tmdbId=603&mediaType=MOVIE" }), undefined),
+    );
+    assert.equal(del.status, 503);
+    assert.equal(opsOf(`${list.model}.create`).length, 0);
+    assert.equal(opsOf(`${list.model}.deleteMany`).length, 0);
+    assert.deepEqual(fetchCalls, []);
+    const get = await inScope(() => list.mod.GET(mk(`/api/${list.name}`, me.token, { method: "GET" }), undefined));
+    assert.equal(get.status, 200);
+
+    const admin = await mintSession({ role: "ADMIN", permissions: Permission.ADMIN });
+    const adminDel = await inScope(() =>
+      list.mod.DELETE(mk(`/api/${list.name}`, admin.token, { method: "DELETE", query: "?tmdbId=603&mediaType=MOVIE" }), undefined),
+    );
+    assert.equal(adminDel.status, 200);
   });
 }
 

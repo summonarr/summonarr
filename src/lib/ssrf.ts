@@ -185,11 +185,51 @@ const PRIVATE_BLOCKED: readonly AddrRule[] = [
   isLocalUseNat64,
 ];
 
+// Alibaba Cloud's instance metadata service, 100.100.100.200. It sits in the
+// CGNAT range (100.64/10) the admin policy allows, so it needs its own block —
+// the 169.254/16 rule never sees it. User policy already blocks all of CGNAT.
+function isAlibabaMetadata(addr: string): boolean {
+  return addr === "100.100.100.200";
+}
+
+// Oracle Cloud's instance metadata service, 192.0.0.192. It sits in the IETF
+// protocol-assignment block (192.0.0.0/24), which only the PRIVATE rules block,
+// so the admin policy needs it carved out the same way.
+function isOracleMetadata(addr: string): boolean {
+  return addr === "192.0.0.192";
+}
+
+// RFC 8215 local-use NAT64 (64:ff9b:1::/48) under the ADMIN policy. The user
+// policy blocks the whole range; the admin policy allows private space, so a
+// translated address must be judged by the IPv4 it reaches —
+// 64:ff9b:1::a9fe:a9fe is 169.254.169.254 behind the local translator. The
+// /96 layout (bits 48–95 zero) carries the IPv4 in the low 32 bits: unwrap it
+// and apply the admin policy to that. Any other layout (another RFC 6052 prefix
+// length) can't be unwrapped reliably and is blocked — an admin server is never
+// addressed that way.
+function isBlockedLocalUseNat64ForAdmin(addr: string): boolean {
+  if (!isLocalUseNat64(addr)) return false;
+  const v = ipv6ToBigInt(addr);
+  if (v === null) return true;
+  if (((v >> 32n) & 0xffffffffffffn) !== 0n) return true;
+  const low32 = v & 0xffffffffn;
+  const v4 = `${(low32 >> 24n) & 0xffn}.${(low32 >> 16n) & 0xffn}.${(low32 >> 8n) & 0xffn}.${low32 & 0xffn}`;
+  return !passesPolicy(v4, ADMIN_POLICY);
+}
+
 // The full policy, for user-supplied and trusted-host URLs.
 const USER_POLICY: readonly AddrRule[] = [...ALWAYS_BLOCKED, ...PRIVATE_BLOCKED];
-// For admin-configured server URLs: private space is fine, but the AWS IPv6
-// metadata address — which the ULA carve-out would let through — is not.
-const ADMIN_POLICY: readonly AddrRule[] = [...ALWAYS_BLOCKED, isAwsIpv6Imds];
+// For admin-configured server URLs: private space is fine, but cloud metadata
+// the private carve-out would let through is not — the AWS IPv6 address (ULA),
+// Alibaba's (CGNAT), Oracle's (192.0.0.0/24), and any metadata address behind
+// local-use NAT64.
+const ADMIN_POLICY: readonly AddrRule[] = [
+  ...ALWAYS_BLOCKED,
+  isAwsIpv6Imds,
+  isAlibabaMetadata,
+  isOracleMetadata,
+  isBlockedLocalUseNat64ForAdmin,
+];
 
 function passesPolicy(addr: string, rules: readonly AddrRule[]): boolean {
   // Embedded-IPv4 IPv6 — unwrap so IPv4 rules apply to ::ffff:1.2.3.4,

@@ -74,6 +74,18 @@ export function upstreamStatusKey(source: NwSource, instance: string): string {
   return `${UPSTREAM_STATUS_PREFIX}${source}:${instance}`;
 }
 
+// When one server's recording starts counting again (an ISO time): written
+// when a named server is de-registered or a Jellyfin slug is pointed at another
+// server. PlayHistory keeps the old server's rows under the slug (guardrail 19),
+// so without it a server later registered under that slug inherits their
+// coverage: the earliest play reads as "recorded since", and the new server's
+// titles are judged over a window it was never watched in (guardrail 14d).
+const INSTANCE_COVERAGE_PREFIX = "playHistoryTrackedSince:";
+
+export function instanceCoverageStampKey(source: NwSource, instance: string): string {
+  return `${INSTANCE_COVERAGE_PREFIX}${source}:${instance}`;
+}
+
 export function parseUpstreamStatus(raw: string | null | undefined): NwUpstreamStatus | null {
   if (!raw) return null;
   try {
@@ -890,6 +902,7 @@ async function loadCoverage(
         OR: [
           { key: { in: Object.values(TRACKING_STAMP_KEYS) } },
           { key: { startsWith: UPSTREAM_STATUS_PREFIX } },
+          { key: { startsWith: INSTANCE_COVERAGE_PREFIX } },
         ],
       },
       select: { key: true, value: true },
@@ -920,7 +933,16 @@ async function loadCoverage(
     // time tracking (global or this source) was switched back on, and the
     // retention cutoff — a play before it is deleted (or about to be), so it
     // can never be evidence and a window must never reach back past it.
-    c.since = first ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff) : null;
+    // So is the last time this slug was pointed at a different server: plays
+    // before it were another server's.
+    // A slug re-pointed with NO play recorded since is the server now under
+    // it with nothing recorded yet — "no history", exactly like a brand-new
+    // slug — never a window opened at the stamp on the strength of the old
+    // server's plays.
+    const instanceSince = parseStampDate(settings.get(instanceCoverageStampKey(s.source, s.serverInstance)));
+    const last = s._max?.startedAt ?? null;
+    const recordedSinceReset = instanceSince === null || (last !== null && last.getTime() >= instanceSince.getTime());
+    c.since = first && recordedSinceReset ? latestDate(first, globalSince, sourceSince[s.source], retentionCutoff, instanceSince) : null;
   }
   // A holding server with nothing recorded yet still needs its entry, or the
   // verdict would read it as "untracked" instead of "no history". Servers with
@@ -939,7 +961,7 @@ async function loadCoverage(
   };
 }
 
-// Each server's earliest surviving recorded play. A whole-table aggregate, so it
+// Each server's earliest (and latest) surviving recorded play. A whole-table aggregate, so it
 // is shared for a few minutes rather than paid on every detail page an admin
 // opens, and dropped whenever the activity cache is (a finalize, a history
 // delete). The hourly retention purge does NOT clear it — which is safe only
@@ -947,7 +969,7 @@ async function loadCoverage(
 // first play from before the cutoff can never open a window over purged rows.
 const FIRST_PLAY_TTL_MS = 5 * 60 * 1000;
 const firstPlayCache = processSingleton("never-watched:first-play", () => ({
-  value: null as Array<{ source: string; serverInstance: string; _min: { startedAt: Date | null } }> | null,
+  value: null as Array<{ source: string; serverInstance: string; _min: { startedAt: Date | null }; _max?: { startedAt: Date | null } }> | null,
   at: 0,
   generation: -1,
 }));
@@ -957,7 +979,7 @@ async function firstPlayPerServer() {
   const c = firstPlayCache;
   if (c.value && c.generation === generation && Date.now() - c.at < FIRST_PLAY_TTL_MS) return c.value;
   return coalesce(`never-watched:first-play:${generation}`, async () => {
-    const rows = await prisma.playHistory.groupBy({ by: ["source", "serverInstance"], _min: { startedAt: true } });
+    const rows = await prisma.playHistory.groupBy({ by: ["source", "serverInstance"], _min: { startedAt: true }, _max: { startedAt: true } });
     if (currentActivityGeneration() === generation) {
       c.value = rows;
       c.at = Date.now();

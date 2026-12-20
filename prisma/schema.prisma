@@ -1492,6 +1492,11 @@ model PlayHistory {
   // 30+ range-scoped aggregate queries from a smaller heap when filters are set.
   @@index([source, startedAt(sort: Desc)])
   @@index([mediaType, startedAt(sort: Desc)])
+  // The earliest play per server (MIN(startedAt) GROUP BY source,
+  // serverInstance): the watch grade's coverage start and never-watched's
+  // per-server coverage. Each group's minimum is the first entry of its range,
+  // instead of a scan of every row of the source.
+  @@index([source, serverInstance, startedAt])
   // The never-watched verdict's narrowed read (the ADMIN detail-page chip, the
   // cleanup delete's re-judgement) looks a show's plays up by `sourceShowId IN
   // (…)` with no source predicate; without this it is a sequential scan of the

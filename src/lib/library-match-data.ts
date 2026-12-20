@@ -356,6 +356,28 @@ export function findMatchFlag(
   return report?.flags.find((f) => f.server === server && f.serverInstance === serverInstance && f.itemKey === itemKey) ?? null;
 }
 
+/**
+ * Every title one server item sits on NOW, per the stored library rows holding
+ * its key on that server (canonical key OR the copies' key list — 37, 37c).
+ * The match check's flag names the title it saw at check time; a title-mode fix
+ * or a sync may have moved the item since, and a fix-match job's conflict scope
+ * must cover where it is now (fix-match-conflicts.ts).
+ */
+export async function currentTitlesOfItem(
+  server: "plex" | "jellyfin", serverInstance: string, mediaType: "MOVIE" | "TV", itemKey: string,
+): Promise<number[]> {
+  const rows: Array<{ tmdbId: number }> = server === "plex"
+    ? await prisma.plexLibraryItem.findMany({
+      where: { serverInstance, mediaType, OR: [{ plexRatingKey: itemKey }, { plexRatingKeys: { has: itemKey } }] },
+      select: { tmdbId: true },
+    })
+    : await prisma.jellyfinLibraryItem.findMany({
+      where: { serverInstance, mediaType, OR: [{ jellyfinItemId: itemKey }, { jellyfinItemIds: { has: itemKey } }] },
+      select: { tmdbId: true },
+    });
+  return Array.from(new Set(rows.map((r) => r.tmdbId).filter((id) => Number.isInteger(id) && id > 0)));
+}
+
 // The interactive-tx client of the EXTENDED prisma (the generated
 // Prisma.TransactionClient is not assignable to it — see account-lifecycle.ts).
 type TxClient = PrismaTxClient;

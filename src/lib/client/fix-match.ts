@@ -27,7 +27,9 @@ export type FixMatchRequest = {
   issueId?: string;
   issueTitle?: string;
 } & (
-  | { tmdbId: number; itemKey?: undefined }
+  // Title mode. onlyKeys narrows the remap to these copies of the title (the
+  // bad-match fix names the one wrong copy); without it every copy moves.
+  | { tmdbId: number; itemKey?: undefined; onlyKeys?: string[] }
   // Item mode: one item the library match check flagged; the server reads its
   // current id from the stored report.
   | { itemKey: string; tmdbId?: undefined }

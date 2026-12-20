@@ -91,13 +91,41 @@ export function guidCarriesTmdb(item: unknown, tmdbId: number): boolean {
 
 // Which title a Plex item currently claims. A row's `plexRatingKeys` also holds
 // keys that merely ride along (a conflated item, guardrail 37c).
-//   "old"     — still the id being replaced; safe to remap
+//   "old"     — still the id being replaced (and no TMDB id but the old one
+//               and the destination); safe to remap
+//   "conflated" — names the old id AND another TMDB id that is not the
+//               destination: one Plex item every title it names keeps a row
+//               for (guardrails 37b/37c). Rematching it would take it off
+//               those other titles too, so it is left alone on Plex and stays
+//               on the old row as it is.
 //   "correct" — already the destination id; join that row, don't remap again
-//   "other"   — a different title; leave that item alone
-export function classifyPlexCopy(item: unknown, oldTmdbId: number, correctTmdbId: number): "old" | "correct" | "other" {
-  if (guidCarriesTmdb(item, oldTmdbId)) return "old";
+//   "other"   — a different title (it names another TMDB id); leave that item alone
+//   "unclaimed" — no TMDB id at all, in its Guid list or a legacy themoviedb://
+//                 guid. A legacy-agent item (imdb://, thetvdb://) the sync
+//                 resolved to the old id reads this way: it is NOT shown to be
+//                 another title, so it stays on the old row as a copy that
+//                 could not be re-matched, never dropped.
+export type PlexCopyClaim = "old" | "conflated" | "correct" | "other" | "unclaimed";
+export function classifyPlexCopy(item: unknown, oldTmdbId: number, correctTmdbId: number): PlexCopyClaim {
+  if (guidCarriesTmdb(item, oldTmdbId)) {
+    const keep = new Set([String(oldTmdbId), String(correctTmdbId)]);
+    return tmdbIdsOf(item).some((id) => !keep.has(id)) ? "conflated" : "old";
+  }
   if (guidCarriesTmdb(item, correctTmdbId)) return "correct";
-  return "other";
+  return tmdbIdsOf(item).length > 0 ? "other" : "unclaimed";
+}
+
+// Every TMDB id a Plex item names, in its Guid list or its legacy agent guid.
+function tmdbIdsOf(item: unknown): string[] {
+  const ids: string[] = [];
+  for (const id of plexGuidIds(item)) {
+    const m = /^tmdb:\/\/(\d+)/.exec(id);
+    if (m) ids.push(m[1]);
+  }
+  const guid = isRecord(item) ? stringOr(item.guid) : "";
+  const legacy = /themoviedb:\/\/(\d+)/.exec(guid);
+  if (legacy) ids.push(legacy[1]);
+  return ids;
 }
 
 export type PlexConfirmation = {
@@ -494,7 +522,7 @@ export async function plexCopyClaim(
   ratingKey: string,
   oldTmdbId: number,
   correctTmdbId: number,
-): Promise<"old" | "correct" | "other" | null> {
+): Promise<PlexCopyClaim | null> {
   const cfg = await getPlexConfig(instance);
   if (!cfg.url || !cfg.token) return null;
   const safeKey = String(parseInt(ratingKey, 10) || 0);

@@ -61,6 +61,8 @@ let radarrMovies: Record<string, unknown[]> = {};
 let sonarrSeries: unknown[] = [];
 let deleteStatus: (origin: string, path: string) => number = () => 200;
 let listingStatus: (origin: string) => number = () => 200;
+// Runs before a DELETE answers — lets a test hold one title's delete back.
+let deleteGate: ((origin: string, path: string) => Promise<void>) | null = null;
 // Runs before a listing answers — lets a test park one listing mid-flight.
 let listingHook: ((origin: string, path: string) => Promise<void>) | null = null;
 
@@ -70,6 +72,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   calls.push({ origin: url.origin, method, path: url.pathname, query: url.search });
   if (method === "DELETE") {
     seq.push(`delete ${url.origin}${url.pathname}`);
+    if (deleteGate) await deleteGate(url.origin, url.pathname);
     const status = deleteStatus(url.origin, url.pathname);
     // Radarr/Sonarr answer a successful delete with an EMPTY body.
     return new Response(status === 200 ? "" : "boom", { status });
@@ -157,12 +160,17 @@ shadowPrismaModel(prisma, "setting", {
   deleteMany: async () => ({ count: 0 }),
 });
 
-type Lib = { tmdbId: number; mediaType: "MOVIE" | "TV"; serverInstance: string; title: string; year: string | null; addedAt: Date | null };
+type Lib = { tmdbId: number; mediaType: "MOVIE" | "TV"; serverInstance: string; title: string; year: string | null; addedAt: Date | null; plexRatingKey?: string | null; plexRatingKeys?: string[] };
 let plexLib: Lib[] = [];
 const inIds = (where: { tmdbId?: { in?: number[] } } | undefined, id: number | null) =>
   !where?.tmdbId?.in || (id !== null && where.tmdbId.in.includes(id));
 shadowPrismaModel(prisma, "plexLibraryItem", {
-  findMany: async (args: { where?: { tmdbId?: { in?: number[] } } }) => plexLib.filter((r) => inIds(args.where, r.tmdbId)),
+  // A bare tmdbId + mediaType is the execute re-check's read of one title's copies.
+  findMany: async (args: { where?: { tmdbId?: number | { in?: number[] }; mediaType?: string } }) => {
+    const w = args.where;
+    if (typeof w?.tmdbId === "number") return plexLib.filter((r) => r.tmdbId === w.tmdbId && r.mediaType === w.mediaType);
+    return plexLib.filter((r) => inIds(w as { tmdbId?: { in?: number[] } }, r.tmdbId));
+  },
 });
 shadowPrismaModel(prisma, "jellyfinLibraryItem", { findMany: async () => [] });
 // Plays attributed by tmdb id — the never-watched loader's first evidence read.
@@ -221,7 +229,18 @@ shadowPrismaModel(prisma, "mediaRequest", {
   },
 });
 shadowPrismaModel(prisma, "watchlistItem", { groupBy: async () => [] });
-shadowPrismaModel(prisma, "activeSession", { findMany: async () => [] });
+// Sessions the execute's last-moment re-check finds (titleChangedSinceConfirmation);
+// the report's own read stays empty. Each entry answers a findFirst whose
+// where it matches.
+let liveSessions: Array<(where: unknown) => boolean> = [];
+const sessionChecks: unknown[] = [];
+shadowPrismaModel(prisma, "activeSession", {
+  findMany: async () => [],
+  findFirst: async (args: { where: unknown }) => {
+    sessionChecks.push(args.where);
+    return liveSessions.some((m) => m(args.where)) ? { id: "s1" } : null;
+  },
+});
 shadowPrismaModel(prisma, "upstreamWatchEvidence", { findMany: async () => [] });
 let protections: Array<{ tmdbId: number; mediaType: string; title: string | null; reason: string | null; addedBy?: string; createdAt: Date }> = [];
 const protectionUpserts: Array<{ create: Record<string, unknown>; update: Record<string, unknown> }> = [];
@@ -230,6 +249,8 @@ const protectionUpserts: Array<{ create: Record<string, unknown>; update: Record
 let protectionsGate: Promise<void> | null = null;
 let protectionReads = 0;
 shadowPrismaModel(prisma, "cleanupProtection", {
+  findUnique: async (args: { where: { tmdbId_mediaType: { tmdbId: number; mediaType: string } } }) =>
+    protections.find((p) => p.tmdbId === args.where.tmdbId_mediaType.tmdbId && p.mediaType === args.where.tmdbId_mediaType.mediaType) ?? null,
   findMany: async (args: { where?: { tmdbId?: { in?: number[] } }; take?: number }) => {
     protectionReads++;
     const seen = protections.filter((p) => inIds(args.where, p.tmdbId)).slice(0, args.take ?? Infinity);
@@ -287,7 +308,14 @@ shadowPrismaModel(prisma, "auditLog", {
 });
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (Array.isArray(arg)) return Promise.all(arg);
-  throw new Error("interactive transaction not expected in cleanup routes");
+  // The only interactive one: the spent-votes wipe (clearDeletionVotesForTmdbs)
+  // — its deletes, the title's vote lock, then the re-arm reads.
+  const p = prisma as unknown as Record<string, unknown>;
+  return (arg as (tx: unknown) => Promise<unknown>)({
+    deletionVote: p.deletionVote,
+    setting: p.setting,
+    $executeRaw: async () => 0,
+  });
 });
 
 const report = await import("../src/app/api/admin/cleanup/route.ts");
@@ -347,6 +375,8 @@ const deletes = () => calls.filter((c) => c.method === "DELETE");
 // protected; 300 = show on Sonarr; 400 = movie no *arr manages; 500 = movie with
 // a pending request.
 beforeEach(() => {
+  liveSessions = [];
+  sessionChecks.length = 0;
   seq = [];
   calls = [];
   afterTasks.length = 0;
@@ -357,6 +387,7 @@ beforeEach(() => {
   deleteStatus = () => 200;
   listingStatus = () => 200;
   listingHook = null;
+  deleteGate = null;
   protectionsGate = null;
   protectionReads = 0;
   protectionUpserts.length = 0;
@@ -621,6 +652,65 @@ test("a Radarr instance answering 200 with something that isn't a listing is unr
 
 // ── 5/6: partial failure + the no-re-download stamp ─────────────────────────
 
+// The run judges once, then deletes for minutes: a title that changed after
+// the confirmation is re-checked right before its own stamp and delete.
+type SessionWhere = { OR?: Array<{ tmdbId?: number; source?: string; serverInstance?: string; sourceItemId?: { in: string[] }; sourceShowId?: { in: string[] } }> };
+const sessionFor = (test: (o: NonNullable<SessionWhere["OR"]>[number]) => boolean) => (where: unknown) => ((where as SessionWhere).OR ?? []).some(test);
+
+test("execute: a title someone started playing after the confirmation is left alone — nothing stamped or deleted, reported as changed", async () => {
+  // Planned (the report saw no session), then a session for the show appears.
+  liveSessions = [sessionFor((o) => o.tmdbId === 300)];
+  const body = await (await execute(await mintSession(), { items: [MOVIE_100, SHOW_300], confirmTargets: 3 })).json();
+  const show = body.results.find((r: { tmdbId: number }) => r.tmdbId === 300);
+  assert.equal(show.status, "failed");
+  assert.equal(show.changedSinceConfirmation, true);
+  assert.match(show.reason, /changed after you confirmed/);
+  assert.deepEqual(show.deleted, []);
+  assert.deepEqual(deletes().map((c) => c.path).sort(), ["/api/v3/movie/11", "/api/v3/movie/21"], "only the movie went");
+  assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null, "the show's request was never stamped");
+  assert.ok(!audits.some((a) => a.target === "cleanup:TV:300"), "nothing deleted, nothing audited");
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 100).status, "deleted");
+});
+
+test("execute: a session with no tmdb id still holds the title back by its library copy's key", async () => {
+  plexLib.find((r) => r.tmdbId === 300)!.plexRatingKeys = ["k300", "k300b"];
+  plexLib.find((r) => r.tmdbId === 100)!.plexRatingKey = "k100";
+  liveSessions = [sessionFor((o) => o.source === "plex" && o.serverInstance === "" && (o.sourceShowId?.in.includes("k300b") ?? false))];
+  const body = await (await execute(await mintSession(), { items: [MOVIE_100, SHOW_300], confirmTargets: 3 })).json();
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 300).changedSinceConfirmation, true);
+  assert.equal(body.results.find((r: { tmdbId: number }) => r.tmdbId === 100).status, "deleted");
+  // A movie is matched by its own item, a show by the show key.
+  const movieCheck = sessionChecks.find((w) => ((w as SessionWhere).OR ?? []).some((o) => o.tmdbId === 100)) as SessionWhere;
+  assert.ok(movieCheck.OR!.some((o) => o.sourceItemId?.in.includes("k100")));
+});
+
+test("execute: a title protected after the confirmation is left alone", async () => {
+  const report = protections.slice();
+  // The report's read (findMany) still sees the old list; the re-check reads the row.
+  protections.push({ tmdbId: 300, mediaType: "TV", title: "Show 300", reason: null, createdAt: new Date() });
+  const findMany = (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany;
+  (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany = async () => report;
+  try {
+    const body = await (await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 })).json();
+    assert.equal(body.results[0].changedSinceConfirmation, true);
+    assert.deepEqual(deletes(), []);
+    assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null);
+  } finally {
+    (prisma as unknown as { cleanupProtection: { findMany: unknown } }).cleanupProtection.findMany = findMany;
+  }
+});
+
+test("execute: a re-check that can't be read deletes nothing (fail closed)", async () => {
+  liveSessions = [() => { throw new Error("db down"); }];
+  const body = await (await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 })).json();
+  assert.equal(body.results[0].status, "failed");
+  assert.match(body.results[0].bookkeepingError, /db down/);
+  assert.equal(body.results[0].changedSinceConfirmation, undefined, "it did not change: it could not be checked");
+  assert.match(body.results[0].reason, /safety check .* could not be read/, "the panel is given a sentence to show, not just the bookkeeping text it drops");
+  assert.deepEqual(deletes(), []);
+  assert.equal(requests.find((r) => r.id === "r300")!.cleanedUpAt, null);
+});
+
 test("execute: requests are stamped cleanedUpAt BEFORE the first delete, and audit lands AFTER it", async () => {
   await execute(await mintSession(), { items: [SHOW_300], confirmTargets: 1 });
   const stamp = seq.findIndex((s) => s.startsWith("mediaRequest.updateMany") && s.includes("cleanedUpAt"));
@@ -753,6 +843,38 @@ test("an unknown-outcome delete re-asserts the stamp too, so a concurrent execut
   assert.ok(requests.find((r) => r.id === "r300")!.cleanedUpAt instanceof Date, "Sonarr may have removed the show — it must stay stamped");
 });
 
+// Two titles of ONE execute whose requests overlap — one TVDB series filed
+// under two TMDB ids — run side by side (TITLE_CONCURRENCY 2). Both read the
+// shared request as theirs before either stamps it. The first title's delete
+// goes through; the second's is refused AFTER the first finished, and its
+// unstamp must not clear the stamp on a title that is gone (guardrail 14b).
+test("two titles of one run sharing a request: the refused one can't unstamp what the deleted one stamped", async () => {
+  requests.find((r) => r.id === "r300")!.tvdbId = 3000;
+  plexLib.push({ tmdbId: 301, mediaType: "TV", serverInstance: "", title: "Show 301", year: "2019", addedAt: new Date("2024-01-01T00:00:00.000Z") });
+  votes.push({ tmdbId: 301, mediaType: "TV", n: 2 });
+  sonarrSeries.push({ id: 32, tmdbId: 301, tvdbId: 3000, title: "Show 301", status: "ended", statistics: { sizeOnDisk: 500 } });
+  deleteStatus = (_origin, path) => (path === "/api/v3/series/32" ? 400 : 200);
+  // Show 301's refusal lands only once show 300 has finished (re-assert included).
+  deleteGate = async (_origin, path) => {
+    if (path !== "/api/v3/series/32") return;
+    assert.ok(await settleUntil(() => seq.some((s) => s === "audit LIBRARY_CLEANUP_DELETE cleanup:TV:300")), "show 300 finished first");
+  };
+  const body = await (await execute(await mintSession(), { items: [SHOW_300, { tmdbId: 301, mediaType: "TV" }], confirmTargets: 2 })).json();
+  const byId = new Map(body.results.map((r: { tmdbId: number; status: string }) => [r.tmdbId, r.status]));
+  assert.equal(byId.get(300), "deleted");
+  assert.equal(byId.get(301), "failed");
+  assert.ok(requests.find((r) => r.id === "r300")!.cleanedUpAt instanceof Date, "show 300 is gone from Sonarr — its request must stay stamped");
+});
+
+test("every title's stamp time is its own: no two titles of a process share one", async () => {
+  const { allocateCleanupStamp } = await import("../src/lib/library-cleanup-execute.ts");
+  const base = new Date("2020-01-01T00:00:00.000Z");
+  const a = allocateCleanupStamp(base);
+  const b = allocateCleanupStamp(base);
+  assert.ok(a.getTime() >= base.getTime());
+  assert.ok(b.getTime() > a.getTime(), "a later allocation is at least 1 ms past the last");
+});
+
 test("control: a DEFINITE refusal with nothing deleted re-asserts nothing — the older stamp is left as it was, and this call's own stamps go", async () => {
   const otherNow = new Date("2026-10-01T00:00:00.000Z");
   requests.find((r) => r.id === "r300")!.cleanedUpAt = otherNow;
@@ -830,11 +952,13 @@ for (const failing of ["findMany", "updateMany"] as const) {
     try {
       const res = await execute(token, { items: [MOVIE_100, SHOW_300], confirmTargets: 3 });
       assert.equal(res.status, 200, "one title's DB error is never the whole batch's 500");
-      const body = await res.json() as { deletedCount: number; failedCount: number; results: Array<{ tmdbId: number; status: string; deleted: string[]; bookkeepingError?: string }> };
+      const body = await res.json() as { deletedCount: number; failedCount: number; results: Array<{ tmdbId: number; status: string; deleted: string[]; bookkeepingError?: string; reason?: string }> };
       const movie = body.results.find((r) => r.tmdbId === 100)!;
       assert.equal(movie.status, "failed");
       assert.deepEqual(movie.deleted, []);
       assert.equal(movie.bookkeepingError, "simulated pool timeout");
+      // The panel shows `reason`; bookkeepingError never reaches it.
+      assert.match(movie.reason ?? "", /could not be marked as cleaned up/);
       assert.equal(deletes().filter((c) => c.path.startsWith("/api/v3/movie/")).length, 0, "no stamp ⇒ no delete (guardrail 14b)");
       assert.equal(body.results.find((r) => r.tmdbId === 300)!.status, "deleted");
       assert.equal(body.deletedCount, 1);

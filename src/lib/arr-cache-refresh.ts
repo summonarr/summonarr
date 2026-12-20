@@ -75,7 +75,9 @@ export type ArrCacheRefresh = {
   | { outcome: "default-failed" }
   /** The locked rewrite threw and rolled back: nothing was written. */
   | { outcome: "write-failed"; error: unknown }
-  | { outcome: "written"; syncedSlugs: string[]; wanted: number; available: number }
+  /** `partialSlugs`: the synced instances whose result was PARTIAL (a Sonarr
+   *  series whose tvdb→tmdb mapping failed): a title it holds may have no row. */
+  | { outcome: "written"; syncedSlugs: string[]; partialSlugs: string[]; wanted: number; available: number }
 );
 
 /**
@@ -150,6 +152,7 @@ export async function refreshArrCache(service: ArrService): Promise<ArrCacheRefr
     failedSlugs,
     outcome: "written",
     syncedSlugs: writable.map((w) => w.slug),
+    partialSlugs: writable.filter((w) => w.result.partial === true).map((w) => w.slug),
     wanted: wantedCount,
     available: availableCount,
   };

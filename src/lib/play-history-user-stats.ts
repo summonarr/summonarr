@@ -59,10 +59,13 @@ async function computePlayStatsForServerUsers(ids: string[], zone: string) {
     // Raw counts are reserved for technical/resource analytics (codec, transcode, bitrate, avg session):
     // the hours cover every row, and the average leaves zero-length rows out,
     // as in the global summary, so the two figures agree.
-    summary: () => prisma.$queryRawUnsafe<{ plays: bigint; hours: number | null; avg_secs: number | null }[]>(
+    // `devices` counts every distinct device deviceList draws from: that list
+    // stops at its top 6, so its length is no total.
+    summary: () => prisma.$queryRawUnsafe<{ plays: bigint; hours: number | null; avg_secs: number | null; devices: bigint }[]>(
       `SELECT COUNT(*) FILTER (WHERE "watched" = true)::bigint AS plays,
               ${PLAY_HOURS_SQL} AS hours,
-              AVG(NULLIF("playDuration", 0))::float8 AS avg_secs
+              AVG(NULLIF("playDuration", 0))::float8 AS avg_secs,
+              COUNT(DISTINCT "device") FILTER (WHERE "watched" = true)::bigint AS devices
        FROM "PlayHistory" WHERE ${byIds}`,
       ...all.params,
     ),
@@ -176,6 +179,7 @@ async function computePlayStatsForServerUsers(ids: string[], zone: string) {
     resolutionBreakdown: r.resolutionBreakdown.map((x) => ({ resolution: x.resolution, count: count(x.count) })),
     userHeatmap: r.userHeatmap.map((h) => ({ dow: h.dow, hour: h.hour, count: count(h.count) })),
     deviceList: r.deviceList.map((d) => ({ device: d.device, count: count(d.count) })),
+    deviceTotal: count(r.summary[0]?.devices),
   };
 }
 

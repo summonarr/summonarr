@@ -148,6 +148,11 @@ WORKDIR /app
 # libpq is floored for the same reason: on 2026-11-15 the v0.40.0 release
 # build replayed this layer with libpq 18.6-r0 (76 HIGH postgresql CVEs, fixed in
 # 18.7-r0) and the pre-push Trivy gate refused it.
+# busybox is floored for the same reason (it also covers busybox-binsh and
+# ssl_client, which share its version): on 2026-12-18 the v0.41.6 release's
+# arm64 leg got busybox 1.37.0-r31 (CVE-2026-38754 HIGH, fixed in r32;
+# CVE-2026-38753, fixed in r33) because Alpine's aarch64 builder lagged x86_64,
+# and the per-arch Trivy scan refused the image, so 0.41.6 never published.
 # postgresql17-client (~4 MB: pg_dump, psql, pg_restore) is for the entrypoint's
 # opt-in pre-upgrade dump (SUMMONARR_PRE_UPGRADE_DUMP_DIR); the Postgres sidecar
 # is 17, and pg_dump must not be older than the server.
@@ -155,7 +160,7 @@ WORKDIR /app
 # Remove npm and npx — the entrypoint uses node directly; no npm needed at runtime.
 # This eliminates the entire class of npm-bundled CVEs (picomatch, brace-expansion, etc).
 RUN apk upgrade --no-cache && \
-    apk add --no-cache 'libssl3>=3.5.9-r1' 'libcrypto3>=3.5.9-r1' 'zlib>=1.3.2-r1' 'libpq>=18.7-r0' \
+    apk add --no-cache 'libssl3>=3.5.9-r1' 'libcrypto3>=3.5.9-r1' 'zlib>=1.3.2-r1' 'libpq>=18.7-r0' 'busybox>=1.37.0-r33' 'busybox-binsh>=1.37.0-r33' 'ssl_client>=1.37.0-r33' \
         postgresql17-client tini && \
     rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 

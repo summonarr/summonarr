@@ -71,3 +71,16 @@ test("a failure's line stays until the next run; success and pending clear thems
 test("phase 1: an empty outcome list is not reported as every server failing", () => {
   assert.equal(fillLibraryStep([]).allFailed, false);
 });
+
+test("a server skipped because another sync of it held the lock is pending, never a green 'done'", () => {
+  const running = { outcome: { kind: "running" as const }, text: "Plex already running" };
+  const step = fillLibraryStep([synced, running]);
+  assert.deepEqual([step.allFailed, step.degraded, step.pending], [false, false, true]);
+  assert.equal(fillWarmEnd(step, { status: 200, data: { fetched: 5 } }, t, "en").phase, "pending");
+});
+
+test("a warm that had no TMDB credentials is a failure, never a green 'TMDB: 0 items'", () => {
+  const end = fillWarmEnd(fillLibraryStep([synced]), { status: 200, data: { total: 0, fetched: 0, tmdbUnconfigured: true } }, t, "en");
+  assert.deepEqual(end, { phase: "error", summary: "Plex 3 items · adminManage.library.fill.tmdbUnconfigured" });
+  assert.equal(fillResetDelayMs(end.phase), null, "the line stays until the next run");
+});

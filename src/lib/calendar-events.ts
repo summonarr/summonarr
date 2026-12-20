@@ -31,6 +31,12 @@ export interface CalendarTitle {
 export interface CalendarWindow {
   from: string;
   to: string;
+  /**
+   * The UTC day the window was built around (`calendarWindow` sets it). The
+   * event cap keeps events from this day forward first; absent, `from` stands
+   * in, so every event counts as upcoming.
+   */
+  today?: string;
 }
 
 export interface MovieReleaseDates {
@@ -86,6 +92,7 @@ export function calendarWindow(now: Date): CalendarWindow {
   return {
     from: isoDay(new Date(now.getTime() - CALENDAR_PAST_DAYS * day)),
     to: isoDay(new Date(now.getTime() + CALENDAR_FUTURE_DAYS * day)),
+    today: isoDay(now),
   };
 }
 
@@ -282,6 +289,23 @@ function compareEvents(a: IcsEvent, b: IcsEvent): number {
   return 0;
 }
 
+/**
+ * Cap date-sorted events at MAX_CALENDAR_EVENTS. A subscriber cares about what
+ * is coming, so the cap fills from `today` forward first (nearest first) and
+ * spends only what is left on the look-back, newest past events first. A
+ * plain head slice of the ascending list kept the whole 30-day look-back and
+ * dropped the latest upcoming releases instead. Output stays sorted by date.
+ */
+export function capCalendarEvents(sorted: readonly IcsEvent[], today: string): IcsEvent[] {
+  if (sorted.length <= MAX_CALENDAR_EVENTS) return [...sorted];
+  let firstUpcoming = sorted.findIndex((e) => e.date >= today);
+  if (firstUpcoming === -1) firstUpcoming = sorted.length;
+  const upcoming = sorted.slice(firstUpcoming, firstUpcoming + MAX_CALENDAR_EVENTS);
+  const room = MAX_CALENDAR_EVENTS - upcoming.length;
+  const past = room > 0 ? sorted.slice(Math.max(0, firstUpcoming - room), firstUpcoming) : [];
+  return [...past, ...upcoming];
+}
+
 /** First occurrence of each (mediaType, tmdbId); its display title wins. */
 export function dedupeCalendarTitles<T extends { mediaType: string; tmdbId: number }>(titles: readonly T[]): T[] {
   const seen = new Set<string>();
@@ -298,7 +322,8 @@ export function dedupeCalendarTitles<T extends { mediaType: string; tmdbId: numb
 /**
  * Build the feed's events. Titles are deduplicated by (mediaType, tmdbId) —
  * the first occurrence's display title wins. Output is sorted by date, then
- * UID, and capped at MAX_CALENDAR_EVENTS (nearest dates kept).
+ * UID, and capped at MAX_CALENDAR_EVENTS — upcoming events first, then the
+ * look-back (capCalendarEvents).
  *
  * `siteUrl` is the absolute app root (AUTH_URL origin + BASE_PATH, no trailing
  * slash), or null to omit links. `tr` writes the event labels in the feed
@@ -322,7 +347,7 @@ export function buildCalendarEvents(
     }
   }
   events.sort(compareEvents);
-  return events.slice(0, MAX_CALENDAR_EVENTS);
+  return capCalendarEvents(events, w.today ?? w.from);
 }
 
 /** Parse either TV cache blob into CalendarTvInfo, or null when unusable. */

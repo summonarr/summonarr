@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { AccountDeactivatedError, buildDeviceMeta, signInAndMintSession } from "@/lib/auth";
+import { AccountDeactivatedError, buildDeviceMeta, PasswordChangedDuringSignInError, signInAndMintSession } from "@/lib/auth";
 import { buildSignInResponse, disabledAccountResponse } from "@/lib/sign-in-response";
 import { readJsonCapped } from "@/lib/body-size";
 import { checkRateLimit, reserveRateLimit, getClientIp, ipBucketKey, refundHit } from "@/lib/rate-limit";
@@ -172,12 +172,19 @@ export async function POST(req: NextRequest) {
         role: user.role,
         rememberMe: claims.rememberMe,
         ...device,
+        // The fingerprint the challenge was issued for: the mint re-checks it
+        // under the user row's lock (guardrail 6i), so a password change that
+        // commits after the unlocked check above still refuses this session.
+        _passwordVersion: claims.pwv,
       },
       providerId: "credentials",
       secondFactor: input.method,
     });
   } catch (err) {
     if (err instanceof AccountDeactivatedError) return disabledAccountResponse(t);
+    // The password changed while the factor was being verified: the challenge
+    // is dead, answered exactly like the unlocked check above.
+    if (err instanceof PasswordChangedDuringSignInError) return expired(t);
     throw err;
   }
   return buildSignInResponse(req, result);
@@ -241,6 +248,14 @@ async function verifyClaimedFactor(
       if (!judgedWrong) refund();
       fail("mfa_locked", userId, { method: input.method });
       return NextResponse.json({ error: t("apiAuth.mfa.locked") }, { status: 429 });
+    }
+    if (verdict.replay) {
+      // A right code for a step just spent (guardrail 6d): refused, but not a
+      // strike — neither the account hit nor a failure on the challenge.
+      const failures = releaseToken(claims.jti, { failed: false });
+      refund();
+      fail("mfa_invalid", userId, { method: input.method, check: verdict.reason, failures });
+      return NextResponse.json({ error: t("apiAuth.mfa.codeAlreadyUsed") }, { status: 401 });
     }
     // The reserved account hit is KEPT (a real failed second factor), and the
     // token edges toward burning (counted synchronously at release).

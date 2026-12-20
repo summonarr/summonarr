@@ -2,12 +2,18 @@ import { randomUUID } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import {
   signSessionJwt,
+  verifySessionJwt,
   verifySessionToken,
   isTransportAllowed,
   type SessionClaims,
   type SessionTransport,
 } from "@/lib/session-jwt";
-import { cachedSessionCheckIsStale, markSessionForceRevoked, shouldForceDbCheck } from "@/lib/session-revocation";
+import {
+  cachedSessionCheckIsStale,
+  markSessionForceRevoked,
+  markUserForceRevalidate,
+  shouldForceDbCheck,
+} from "@/lib/session-revocation";
 import { getCachedPlexAllowlist, getConfirmedPlexAllowlist } from "@/lib/plex-membership";
 import type { PlexServerMembers } from "@/lib/plex";
 import {
@@ -18,6 +24,9 @@ import {
   serializePermissions,
 } from "@/lib/permissions";
 import { coalesce } from "@/lib/concurrency";
+import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { processSingleton } from "@/lib/process-singleton";
+import { logAudit } from "@/lib/audit";
 
 // Verify-and-refresh for the Summonarr session JWT.
 //
@@ -126,6 +135,7 @@ export async function verifyAndRefreshSession(
     // The JWT's own exp (= the session deadline, re-signed that way on every
     // slow-path check) is all the time-based enforcement the fast path needs —
     // jose already rejected an expired token above.
+    if (transport === "cookie") endSessionReplacedBy(sessionId);
     return { claims };
   }
 
@@ -148,9 +158,115 @@ export async function verifyAndRefreshSession(
   // stale cookie is dead the moment the rotation lands). The key carries the
   // transport too: a pre-claim token that is valid on both gets re-signed bound
   // to the one it arrived on, so the two results are not interchangeable.
-  return coalesce(`session-verify:${transport}:${allowRotation ? "r" : "n"}:${token}`, () =>
+  const result = await coalesce(`session-verify:${transport}:${allowRotation ? "r" : "n"}:${token}`, () =>
     verifyAgainstDb(claims, sessionId, { transport, allowRotation, now }),
   );
+  // Keyed on the PRESENTED sessionId: a rotation in this verify renamed the row,
+  // but the pending entry was recorded under the id the sign-in minted.
+  if (result && transport === "cookie") endSessionReplacedBy(sessionId);
+  return result;
+}
+
+// ── The session a browser sign-in replaced ─────────────────────────────────
+//
+// Signing in again in the same browser overwrites that browser's session
+// cookie, so the session it held would otherwise stay listed, and valid for any
+// copy of its token, until its deadline. It is NOT ended at sign-in: the
+// sign-in response can be lost (a dropped connection, a proxy error, a closed
+// tab), and the browser would then be left holding a cookie for a session that
+// no longer exists — signed out by its own sign-in. Instead the sign-in records
+// the cookie it is replacing here (rememberReplacedBrowserSession, called from
+// sign-in-response.ts), keyed by the NEW session's id, and the old session ends
+// on the new session's first successful COOKIE-transport verify — proof that
+// the browser received the new cookie and is using it. A bearer verify never
+// consumes an entry (guardrail 6h: the entry is about a browser's cookie).
+//
+// In memory only (processSingleton, guardrail 27a): an entry lost to a restart,
+// or one whose new cookie never comes back within REPLACED_SESSION_TTL_MS,
+// leaves the old session exactly as it was before this sign-in — listed and
+// revocable by hand. Never the other way round.
+
+type ReplacedSessionEntry = { oldToken: string; recordedAt: number };
+
+const REPLACED_SESSION_TTL_MS = 60 * 60 * 1000;
+const REPLACED_SESSION_MAX = 10_000;
+
+const replacedSessions = processSingleton(
+  "session-refresh:replacedSessions",
+  () => new Map<string, ReplacedSessionEntry>(),
+);
+
+/**
+ * Records that the browser session carried by `oldToken` (the request's session
+ * cookie, unverified) is replaced by `newSessionId`. Synchronous, so the entry
+ * exists before the sign-in response leaves. Bounded: the oldest entry is
+ * dropped past REPLACED_SESSION_MAX, and expired entries are pruned on write.
+ */
+export function rememberReplacedBrowserSession(newSessionId: string, oldToken: string): void {
+  if (!newSessionId || !oldToken) return;
+  const now = Date.now();
+  for (const [key, entry] of replacedSessions) {
+    // Map order is insertion order, so the first live entry ends the sweep.
+    if (now - entry.recordedAt < REPLACED_SESSION_TTL_MS) break;
+    replacedSessions.delete(key);
+  }
+  replacedSessions.delete(newSessionId);
+  replacedSessions.set(newSessionId, { oldToken, recordedAt: now });
+  while (replacedSessions.size > REPLACED_SESSION_MAX) {
+    const oldest = replacedSessions.keys().next().value;
+    if (oldest === undefined) break;
+    replacedSessions.delete(oldest);
+  }
+}
+
+/** Test hook: how many replaced sessions are waiting for their new cookie. */
+export function pendingReplacedSessionCount(): number {
+  return replacedSessions.size;
+}
+
+// Never throws and is never awaited by the verify: the request in hand must
+// not wait on (or fail with) the old session's delete. The entry is taken
+// before any await, so a page's burst of sibling requests ends the old session
+// once. A failed delete puts the entry back for the next request to retry.
+function endSessionReplacedBy(newSessionId: string): void {
+  if (replacedSessions.size === 0) return;
+  const entry = replacedSessions.get(newSessionId);
+  if (!entry) return;
+  replacedSessions.delete(newSessionId);
+  if (Date.now() - entry.recordedAt >= REPLACED_SESSION_TTL_MS) return;
+  void revokeReplacedSession(newSessionId, entry);
+}
+
+async function revokeReplacedSession(newSessionId: string, entry: ReplacedSessionEntry): Promise<void> {
+  try {
+    // Only a COOKIE-bound session is a browser's session to end (guardrail
+    // 6h): a native token planted as a cookie never verifies here, so a native
+    // device is never signed out by a browser sign-in.
+    const old = await verifySessionJwt(entry.oldToken, "cookie");
+    if (!old?.sessionId || old.sessionId === newSessionId) return;
+    const deleted = await prisma.authSession.deleteMany({ where: { sessionId: old.sessionId } });
+    if (deleted.count === 0) return; // already revoked, rotated away or expired
+    // After the delete committed (guardrail 27).
+    markSessionForceRevoked(old.sessionId);
+    // Post-commit, so the swallowing variant (guardrail 26). Under the owner's
+    // user: target, named by id and display name only, never the email
+    // (guardrail 33).
+    void logAudit({
+      userId: old.id,
+      userName: old.name ?? null,
+      action: "SESSION_REVOKE",
+      target: `user:${old.id}`,
+      details: {
+        targetUserId: old.id,
+        ...(old.name ? { targetUser: old.name } : {}),
+        ...(old.deviceLabel ? { deviceLabel: old.deviceLabel } : {}),
+        reason: "replaced_by_sign_in",
+      },
+    });
+  } catch (err) {
+    if (!replacedSessions.has(newSessionId)) replacedSessions.set(newSessionId, entry);
+    console.warn("[auth] ending the replaced browser session failed:", err instanceof Error ? err.message : err);
+  }
 }
 
 // Fast path: the token was DB-validated recently enough to skip the DB round
@@ -285,8 +401,9 @@ function isRevokedForUser(claims: SessionClaims, dbUser: SessionUser): boolean {
 // (unconfigured / plex.tv error) — fail open and don't revoke.
 //
 // True when the user is no longer shared: ALL of their sessions (every device)
-// are then revoked by advancing sessionsRevokedAt past their tokens' iat, and
-// this request is refused.
+// are then revoked (revokeAllUserSessions: every row deleted and
+// sessionsRevokedAt advanced past their tokens' iat), and this request is
+// refused.
 //
 // A miss in the CACHED set never revokes on its own: that set can predate a
 // share (sign-in asks plex.tv live, so a member invited since the last fetch
@@ -295,12 +412,20 @@ function isRevokedForUser(claims: SessionClaims, dbUser: SessionUser): boolean {
 // coalesced plex.tv read at most). A server that cannot be re-read keeps
 // answering from its last-known set, except for a session that signed in after
 // that set was read and before the server was seen failing: that fails open.
+// The ADMIN role OR the ADMIN permission bit — the same rule as isAdminTarget
+// (account-lifecycle.ts). Restated rather than imported: that module is
+// server-only and pulls the purge/audit graph into the proxy bundle.
+function isAdminAccount(dbUser: Pick<SessionUser, "role" | "permissions">): boolean {
+  if (dbUser.role === "ADMIN") return true;
+  return typeof dbUser.permissions === "bigint" && (dbUser.permissions & Permission.ADMIN) !== 0n;
+}
+
 async function plexMembershipRevoked(
   claims: SessionClaims,
   dbUser: SessionUser,
   sessionCreatedAt: Date | null | undefined,
 ): Promise<boolean> {
-  if (claims.provider !== "plex" || dbUser.role === "ADMIN") return false;
+  if (claims.provider !== "plex" || isAdminAccount(dbUser)) return false;
   const allowlist = await getCachedPlexAllowlist();
   if (!allowlist) return false;
   const candidateEmails = [dbUser.notificationEmail, dbUser.email, claims.email]
@@ -318,16 +443,49 @@ async function plexMembershipRevoked(
     sessionCreatedAt instanceof Date ? sessionCreatedAt.getTime() : 0,
   );
   if (!confirmed || memberOf(confirmed)) return false;
-  await prisma.user
-    .update({ where: { id: claims.id }, data: { sessionsRevokedAt: new Date() } })
-    .catch(() => {});
+  // Every device's row goes too, not only the cutoff: a cutoff alone left the
+  // rows listed as live devices (a native one forever). Best-effort as before —
+  // a failed revoke still refuses this request, and the next slow-path check
+  // tries again.
+  await revokeAllUserSessions(claims.id).catch(() => {});
   return true;
+}
+
+// Signs `userId` out everywhere: deletes every AuthSession row and stamps
+// sessionsRevokedAt = now. The read, the delete and the stamp share one
+// $transaction, so either all of them land or none do. Without it, a failed
+// stamp could leave the rows deleted but no cutoff set, and a JWT still inside
+// its short dbCheckedAt fast-path window could keep working. The in-memory
+// marks follow the commit (guardrail 27). Re-exported by auth.ts; it lives here
+// because the Plex membership re-check above calls it and this module cannot
+// import auth.ts (auth.ts → session-server.ts → here).
+export async function revokeAllUserSessions(
+  userId: string,
+  guard?: (tx: Parameters<Parameters<typeof prisma.$transaction>[0]>[0]) => Promise<void>,
+): Promise<void> {
+  const sessionIds = await prisma.$transaction(async (tx) => {
+    if (guard) await guard(tx); // e.g. role re-read under lock 42 (admin routes)
+    const sessions = await tx.authSession.findMany({
+      where: { userId },
+      select: { sessionId: true },
+    });
+    await tx.authSession.deleteMany({ where: { userId } });
+    await tx.user.update({
+      where: { id: userId },
+      data: { sessionsRevokedAt: new Date() },
+    });
+    return sessions.map((s) => s.sessionId);
+  });
+
+  for (const sessionId of sessionIds) markSessionForceRevoked(sessionId);
+  markUserForceRevalidate(userId);
 }
 
 // The claims carrying the DB's current role and permissions (raw decimal;
 // effectivePermissions() is applied later when building the session for
 // handlers — claimsToSession / auth() — never to the stored value), with
-// dbCheckedAt = now. Null when a rotation was needed and failed.
+// dbCheckedAt = now. Null when a rotation was needed and the session row is
+// gone; a rotation that failed for any other reason throws.
 //
 // Privilege change (role OR permissions) → rotate sessionId so a leaked
 // pre-change token cannot be replayed. Renaming the AuthSession row is the
@@ -362,13 +520,21 @@ async function refreshPrivileges(
   if (!privilegeChanged) return fresh;
   if (!ctx.allowRotation) return { ...fresh, role: dbUser.role };
 
+  // Null ONLY when the row is really gone (revoked between the read and the
+  // rename — P2025 is the same answer from the update). Any other failure (a
+  // pool timeout, a dropped connection) PROPAGATES: the caller can't tell it
+  // from an outage, and the proxy answers a protected request 503 +
+  // Retry-After instead of signing the user out.
   const newSessionId = randomUUID();
   const rotated = await prisma.$transaction(async (tx) => {
     const existingRow = await tx.authSession.findUnique({ where: { sessionId }, select: { id: true } });
     if (!existingRow) return false;
     await tx.authSession.update({ where: { sessionId }, data: { sessionId: newSessionId } });
     return true;
-  }).catch(() => false);
+  }).catch((err: unknown) => {
+    if (isPrismaErrorCode(err, "P2025")) return false;
+    throw err;
+  });
   if (!rotated) return null;
   // After the rename committed (guardrail 27).
   markSessionForceRevoked(sessionId);

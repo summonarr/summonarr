@@ -288,3 +288,20 @@ test("isPublicAuthHost errs toward private so a LAN deployment is never bricked"
     assert.equal(isPublicAuthHost(priv), false, `${JSON.stringify(priv)} must read as private`);
   }
 });
+
+test("an IPv4-mapped IPv6 literal is judged as the IPv4 address it carries", () => {
+  for (const host of ["[::ffff:192.168.1.5]", "[::ffff:c0a8:105]", "[::FFFF:C0A8:105]:3000", "[::ffff:127.0.0.1]", "::ffff:10.0.0.2"]) {
+    assert.equal(isLocalHost(host), true, host);
+  }
+  for (const host of ["[::ffff:8.8.8.8]", "[::ffff:808:808]"]) {
+    assert.equal(isLocalHost(host), false, host);
+  }
+  assert.equal(isPublicAuthHost("[::ffff:c0a8:105]"), false);
+  assert.equal(isPublicAuthHost("[::ffff:8.8.8.8]"), true);
+});
+
+test(".localdomain is a private suffix", () => {
+  assert.equal(isLocalHost("nas.localdomain"), true);
+  assert.equal(isLocalHost("nas.localdomain:3001"), true);
+  assert.equal(isPublicAuthHost("nas.localdomain"), false);
+});

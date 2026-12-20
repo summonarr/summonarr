@@ -7,9 +7,13 @@ import { posterPathKey, resolvePosterMap } from "./poster-cache";
 import type { Prisma } from "@/generated/prisma";
 
 // The ActiveSession columns a now-playing card shows — everything but the
-// poller's bookkeeping (sessionKey, lastSeenAt, playtime, the item keys).
+// poller's bookkeeping (lastSeenAt, playtime, the item keys). `sessionKey` is
+// the server's CURRENT key for the stream (the Jellyfin poller rewrites it when
+// the PlaySessionId changes, while `id` stays frozen at create), so Terminate
+// reads it rather than parsing the id.
 export const ACTIVE_SESSION_SNAPSHOT_SELECT = {
   id: true,
+  sessionKey: true,
   source: true,
   state: true,
   mediaServerUserId: true,

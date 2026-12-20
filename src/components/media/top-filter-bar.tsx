@@ -8,7 +8,7 @@ import { useT } from "@/components/i18n/i18n-provider";
 import { pendingFlag, pendingValue } from "@/lib/browse-filters";
 import type { Translator } from "@/lib/i18n/translate";
 import { voteCountLabel } from "./filter-bar";
-import { optionsWithActive } from "./filter-bar-options";
+import { optionsWithActive, yearOptionsWithActive } from "./filter-bar-options";
 import { RemovableChip, buildYears } from "./filter-chip";
 import { usePendingFilters } from "./use-pending-filters";
 
@@ -222,14 +222,14 @@ export function TopFilterBar({
 
         <FilterSelect label={t("media.filter.fromYearLabel")} value={f.fromYear} onChange={(fromYear) => push({ fromYear })}>
           <option value="">{t("media.filter.fromYear")}</option>
-          {years.filter((y) => !f.toYear || Number(y) <= Number(f.toYear)).map((y) => (
+          {yearOptionsWithActive(years, f.fromYear, { max: f.toYear }).map((y) => (
             <option key={y} value={y}>{y}</option>
           ))}
         </FilterSelect>
 
         <FilterSelect label={t("media.filter.toYearLabel")} value={f.toYear} onChange={(toYear) => push({ toYear })}>
           <option value="">{t("media.filter.toYear")}</option>
-          {years.filter((y) => !f.fromYear || Number(y) >= Number(f.fromYear)).map((y) => (
+          {yearOptionsWithActive(years, f.toYear, { min: f.fromYear }).map((y) => (
             <option key={y} value={y}>{y}</option>
           ))}
         </FilterSelect>

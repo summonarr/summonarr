@@ -9,7 +9,7 @@ import { getCacheStaleMany } from "@/lib/tmdb-cache";
 import { attachAllAvailability } from "@/lib/attach-all";
 import { getUserHiddenSet, hiddenKeyOf } from "@/lib/hidden";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
-import { getShow4kVisibility } from "@/lib/four-k-visibility";
+import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { isFeatureEnabled } from "@/lib/features";
 import { prisma } from "@/lib/prisma";
 
@@ -372,7 +372,8 @@ export async function runTopRatedQuery(input: {
 
   const [sources, show4k, plexEnabled, jellyfinEnabled, hidden] = await Promise.all([
     loadTopRatedSources(query.mediaType !== "tv", query.mediaType !== "movies"),
-    getShow4kVisibility(session),
+    // Per type, applied by each item's own type: one enrich serves both pools.
+    getShow4kVisibilityByType(session),
     isFeatureEnabled("feature.integration.plex"),
     isFeatureEnabled("feature.integration.jellyfin"),
     getUserHiddenSet(userId),

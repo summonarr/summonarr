@@ -24,10 +24,19 @@ export interface TerminateTarget {
 // on a named instance's session would send the instance slug as part of the
 // sessionKey and the server would 404 it (and resolve against the wrong
 // server's snapshot). Null for a source that can't be stopped from here.
-export function terminateTargetFor(sessionId: string): TerminateTarget | null {
+//
+// The id is frozen at create, but the Jellyfin poller rewrites the row's
+// `sessionKey` to the current PlaySessionId (an audio or quality change starts a
+// new one), so the row's own `sessionKey` wins when the snapshot carries it; the
+// key parsed from the id is only the fallback.
+export function terminateTargetFor(sessionId: string, currentSessionKey?: string | null): TerminateTarget | null {
   const { source, sessionKey, serverInstance } = parseActiveSessionId(sessionId);
   if (source !== "plex" && source !== "jellyfin") return null;
-  return { endpoint: TERMINATE_ENDPOINTS[source], sessionKey, serverInstance };
+  return {
+    endpoint: TERMINATE_ENDPOINTS[source],
+    sessionKey: currentSessionKey || sessionKey,
+    serverInstance,
+  };
 }
 
 // The credits chip's range: `end` null reads "runs to the end" (start+). A

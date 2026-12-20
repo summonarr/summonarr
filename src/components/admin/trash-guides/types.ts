@@ -86,6 +86,8 @@ export interface ApplyResult {
   remoteId?: number;
   error?: string;
   recreated?: boolean;
+  /** A profile written with custom formats it could not apply or find in the catalog. */
+  warnings?: string[];
 }
 
 export type ActionState = "idle" | "running" | "ok" | "error";
@@ -178,6 +180,7 @@ export const APPLY_RESULT: Schema<ApplyResult> = v.object({
   remoteId: v.optional(v.number()),
   error: v.optional(v.string()),
   recreated: v.optional(v.boolean()),
+  warnings: v.optional(v.array(v.string())),
 });
 
 const STARTER_PACK_ITEM: Schema<StarterPackItem> = v.object({

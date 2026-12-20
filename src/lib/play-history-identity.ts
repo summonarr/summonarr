@@ -5,6 +5,8 @@ import { prisma } from "./prisma";
 import { sanitizeForLog } from "./sanitize";
 import { normalizeEmail } from "./email-normalize";
 import { pickPlexRowForKey } from "./plex-dedupe";
+import { registeredSlugsForUpdateInTx } from "./media-instance-registry";
+import { DEFAULT_MEDIA_INSTANCE } from "./media-instances";
 
 // Map a source-native show key (Plex ratingKey / Jellyfin itemId) to its tmdbId
 // via the cached library tables. Returns null when unmapped or the key is empty.
@@ -249,7 +251,23 @@ export async function resolveMediaServerUser(params: {
     // An admin corrected (or deliberately cleared) this row's account binding.
     // Automatic resolution must not overwrite it — this poll runs every 5s, so
     // without the guard a manual fix would survive for seconds at most.
+    // This read is only the fast path: the admin's PATCH takes no lock of ours,
+    // so a pin can commit between it and the write. The binding is therefore
+    // written by the conditional update below, never by the upsert.
     if (existing?.manualUserLink) userId = null;
+
+    // A NEW row on a named server is created inactive when that server was
+    // removed after this poll read it (guardrails 28, 35): the removal soft-
+    // deleted every row the server had, under the registry row's lock, and an
+    // active row created after it would outlive the server. The play itself
+    // still lands on the row. Read under the same lock (stillRegisteredInTx's
+    // rule in server-watch-history-data.ts), and only for a create — an update
+    // never touches `active`, so the common path takes no registry lock.
+    const removedServer =
+      !existing
+      && serverInstance !== DEFAULT_MEDIA_INSTANCE
+      && (source === "plex" || source === "jellyfin")
+      && !(await registeredSlugsForUpdateInTx(tx, source)).has(serverInstance);
 
     const record = await tx.mediaServerUser.upsert({
       where: { source_serverInstance_sourceUserId: { source, serverInstance, sourceUserId } },
@@ -263,12 +281,12 @@ export async function resolveMediaServerUser(params: {
         userId,
         serverMachineId: serverMachineId ?? null,
         ...(isServerAdmin !== undefined ? { isServerAdmin } : {}),
+        ...(removedServer ? { active: false } : {}),
       },
       update: {
         username,
         ...(email ? { email } : {}),
         ...(thumbUrl ? { thumbUrl } : {}),
-        ...(userId ? { userId } : {}),
         ...(serverMachineId ? { serverMachineId } : {}),
         // Set-only on existing rows: a transient mismatch between the admin
         // token's plex user id and the row we're upserting (e.g. token
@@ -279,6 +297,18 @@ export async function resolveMediaServerUser(params: {
       },
       select: { id: true },
     });
+
+    // The automatic binding, written only while the row is still unpinned AT
+    // WRITE TIME: Postgres re-checks `manualUserLink = false` against the latest
+    // committed row, so an admin's pin that landed after the read above is never
+    // overwritten (guardrail 34). Awaited after the upsert, never beside it (23c).
+    // A row this upsert just created already carries the binding.
+    if (userId && existing) {
+      await tx.mediaServerUser.updateMany({
+        where: { source, serverInstance, sourceUserId, manualUserLink: false },
+        data: { userId },
+      });
+    }
 
     return record.id;
     // maxWait is explicit because the default (2s) is short against a pool of 5:

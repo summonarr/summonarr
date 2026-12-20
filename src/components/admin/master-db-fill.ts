@@ -3,7 +3,11 @@
 // button shows, and its colour.
 //
 // - A step with no answer yet (a library server, the warm) may still be
-//   running on the server: "pending", never a failure (guardrail 37a).
+//   running on the server: "pending", never a failure (guardrail 37a). A
+//   server skipped because another sync of it already held its lock is
+//   pending too: this run never synced it, and that sync may still change rows.
+// - A warm that could not run (no TMDB credentials) is a failure, never a
+//   green "TMDB: 0 items".
 // - A failure never hides what the earlier step did: the warm's error rides
 //   after the per-server library results, so the admin can tell whether the
 //   library sync itself went through.
@@ -24,7 +28,7 @@ export interface FillLibraryStep {
   allFailed: boolean;
   /** Some server failed: the run goes on, but can't end green. */
   degraded: boolean;
-  /** Some server hasn't answered yet: the run goes on, but can't end green. */
+  /** Some server hasn't answered yet, or another sync of it was running: the run goes on, but can't end green. */
   pending: boolean;
 }
 
@@ -33,7 +37,7 @@ export function fillLibraryStep(outcomes: readonly { outcome: LibrarySyncOutcome
     texts: outcomes.map((o) => o.text),
     allFailed: outcomes.length > 0 && outcomes.every((o) => o.outcome.kind === "failed"),
     degraded: outcomes.some((o) => o.outcome.kind === "failed"),
-    pending: outcomes.some((o) => o.outcome.kind === "noAnswer"),
+    pending: outcomes.some((o) => o.outcome.kind === "noAnswer" || o.outcome.kind === "running"),
   };
 }
 
@@ -48,6 +52,7 @@ const WarmCounts = v.object({
   backfilled: v.optional(v.unknown()),
   skipped: v.optional(v.unknown()),
   failed: v.optional(v.unknown()),
+  tmdbUnconfigured: v.optional(v.unknown()),
 });
 const countOf = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
 
@@ -78,6 +83,12 @@ export function fillWarmEnd(
   }
   const read = check(WarmCounts, warm.data);
   const counts = read.ok ? read.value : {};
+  // No TMDB credentials: the warm did nothing, and its all-zero counts would
+  // read as a fully warm cache.
+  if (counts.tmdbUnconfigured === true) {
+    parts.push(t("adminManage.library.fill.tmdbUnconfigured"));
+    return { phase: "error", summary: parts.join(" · ") };
+  }
   const fetched = countOf(counts.fetched);
   const backfilled = countOf(counts.backfilled);
   const skipped = countOf(counts.skipped);

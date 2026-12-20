@@ -6,6 +6,7 @@
 // through arrFetch (guardrail 5). Nothing is cached; nothing in Summonarr is
 // written except the audit rows the routes add.
 import { ArrResponseError, arrErrorKind, arrFetch, arrFetchNoContent, type ArrCfg } from "./arr";
+import { asRecord } from "./arr-client";
 import type { ArrErrorKind } from "./arr-error-kind";
 import { configuredArrCfg, enabledArrInstances, postArrCommand, type ArrInstanceRef, type ArrService } from "./arr-admin";
 import {
@@ -148,8 +149,19 @@ export class CommandNotQueuedError extends Error {}
 /** Cancel a command that is still QUEUED (the arr refuses to stop a started one). */
 export async function cancelCommand(service: ArrService, instance: string, commandId: number): Promise<void> {
   const cfg = await configuredArrCfg(service, instance);
-  const commands = projectCommands(await arrFetch<unknown>(cfg, "/api/v3/command"), Number.MAX_SAFE_INTEGER);
-  if (!commands.some((c) => c.id === commandId && c.status === "queued")) throw new CommandNotQueuedError();
+  // The one command, read now — never a search of the whole list, whose read
+  // is bounded (MAX_COMMANDS_READ) and would call a queued command past that
+  // prefix "not queued". An unknown id is a 404: not queued either.
+  let raw: unknown;
+  try {
+    raw = await arrFetch<unknown>(cfg, `/api/v3/command/${commandId}`);
+  } catch (err) {
+    if (err instanceof ArrResponseError && err.status === 404) throw new CommandNotQueuedError();
+    throw err;
+  }
+  const row = asRecord(raw);
+  const status = typeof row?.status === "string" ? row.status.toLowerCase() : "";
+  if (!row || row.id !== commandId || status !== "queued") throw new CommandNotQueuedError();
   try {
     await arrFetchNoContent(cfg, `/api/v3/command/${commandId}`, { method: "DELETE" });
   } catch (err) {

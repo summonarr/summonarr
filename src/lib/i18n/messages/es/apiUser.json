@@ -116,6 +116,7 @@
   "apiUser.push.endpointUnrecognized": "El endpoint push no pertenece a un servicio push reconocido",
   "apiUser.push.fieldsRequired": "endpoint, keys.p256dh y keys.auth son obligatorios",
   "apiUser.push.fieldsTooLong": "Los campos de la suscripción push superan la longitud máxima",
+  "apiUser.push.keysInvalid": "Las claves de la suscripción push no son claves Web Push válidas",
   "apiUser.push.idOrEndpointRequired": "id o endpoint es obligatorio",
   "apiUser.push.noSubscription": "No se encontró ninguna suscripción push para tu cuenta — registra la app o suscríbete primero en un navegador.",
   "apiUser.push.subscriptionRemoved": "Se eliminó el registro push de este dispositivo. Vuelve a activar las notificaciones para usarlo.",

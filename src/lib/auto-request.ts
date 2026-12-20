@@ -1,3 +1,4 @@
+import type { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
 import { AUTO_REQUEST_MASK, Permission, canAutoRequest, effectivePermissions } from "@/lib/permissions";
@@ -275,6 +276,24 @@ export function hasAutoRequestBit(u: { role: string; permissions: bigint }): boo
   return (perms & (AUTO_REQUEST_MASK | Permission.ADMIN)) !== 0n;
 }
 
+// A polled source reads its users once at the start of a run, and a user's turn
+// (plus their list read) can come minutes later. Re-read the user just before
+// filing: still active, still matching the source's own opt-in (`where`), still
+// holding an AUTO_REQUEST* bit — and file under THESE permissions, never the
+// run-start copy. Null means file nothing for them this run. A failed read
+// throws to the caller's per-user error handling, so it files nothing either
+// (fail closed).
+export async function currentAutoRequestUser(
+  userId: string,
+  where: Prisma.UserWhereInput = {},
+): Promise<AutoRequestCronUser | null> {
+  const user = await prisma.user.findFirst({
+    where: { ...where, id: userId, deactivatedAt: null, purgedAt: null },
+    select: { id: true, role: true, permissions: true, name: true, email: true },
+  });
+  return user && hasAutoRequestBit(user) ? user : null;
+}
+
 export interface AutoRequestTally {
   requested: number;
   refused: number;
@@ -319,12 +338,21 @@ export async function fileAutoRequestTitles(
   });
   const byKey = new Map(ledger.map((r) => [`${r.mediaType}:${r.tmdbId}`, r]));
   const now = Date.now();
-  const due: typeof titles = [];
+  const due: Array<{ tmdbId: number; mediaType: "MOVIE" | "TV"; lastTriedAt: number | null }> = [];
   for (const t of titles) {
-    if (shouldAttemptAutoRequest(byKey.get(`${t.mediaType}:${t.tmdbId}`), now)) due.push(t);
+    const row = byKey.get(`${t.mediaType}:${t.tmdbId}`);
+    if (shouldAttemptAutoRequest(row, now)) due.push({ ...t, lastTriedAt: row ? row.updatedAt.getTime() : null });
     else tally.alreadyHandled++;
   }
   if (due.length === 0) return;
+  // The cap must not follow list order: a list read movies-then-shows (Trakt)
+  // with more retrying movies than the cap would defer every show, run after
+  // run. Never-tried titles first (in list order), then retries oldest attempt
+  // first, so every due title reaches the front eventually.
+  due.sort((a, b) => {
+    if (a.lastTriedAt === null || b.lastTriedAt === null) return (a.lastTriedAt === null ? 0 : 1) - (b.lastTriedAt === null ? 0 : 1);
+    return a.lastTriedAt - b.lastTriedAt;
+  });
   const batch = due.slice(0, MAX_AUTO_REQUESTS_PER_USER_PER_RUN);
   if (due.length > batch.length) tally.deferred = (tally.deferred ?? 0) + (due.length - batch.length);
 

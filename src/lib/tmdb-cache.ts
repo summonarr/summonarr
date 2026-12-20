@@ -48,9 +48,42 @@ const DETAILS_MEDIA_PREFIXES = ["movie:", "tv:"] as const;
 export const SERVE_STALE_RATINGS_WHERE = SERVE_STALE_RATINGS_PREFIXES.map((p) => ({ key: { startsWith: p } }));
 export const SERVE_STALE_DETAILS_WHERE = DETAILS_MEDIA_PREFIXES.map((p) => ({ key: { startsWith: p, endsWith: DETAILS_SUFFIX } }));
 
+// The personal iCal feed's date blobs (calendar-feed.ts) are read REGARDLESS of
+// expiry, so the /api/sync purge keeps them for a grace past it
+// (sync-orchestrator-tmdb-purge.ts) — and the lazy delete below must keep them
+// too, or the first plain getCache read after expiry (the refetch's own cache
+// check) drops the row before a failed refetch could fall back to it.
+//   movie:<id>:release-info:v2   (arr.ts getMovieReleaseInfo)
+//   tv:<id>:calendar:v1          (tmdb.ts getTVCalendarInfo)
+//   tv:<id>:season:<n>           (tmdb.ts getTVSeasonEpisodes)
+// The season shape must END in the season number: the display-only language
+// overlay `tv:<id>:season:<n>:<lang>` shares the prefix and still expires at
+// once. Prisma has no regex filter, so "ends in a digit" is ten `endsWith`
+// terms (TMDB language tags end in letters). The predicate and the `where`
+// shapes are one definition, pinned to agree in tests/tmdb-cache.test.mts.
+const CALENDAR_SUFFIX_SHAPES = [
+  { prefix: "movie:", suffix: ":release-info:v2" },
+  { prefix: "tv:", suffix: ":calendar:v1" },
+] as const;
+const SEASON_PREFIX = "tv:";
+const SEASON_MARK = ":season:";
+const DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
+
+export function isStaleCalendarKey(key: string): boolean {
+  if (CALENDAR_SUFFIX_SHAPES.some((s) => key.startsWith(s.prefix) && key.endsWith(s.suffix))) return true;
+  return key.startsWith(SEASON_PREFIX) && key.includes(SEASON_MARK) && DIGITS.some((d) => key.endsWith(d));
+}
+
+/** The purge's `where` shapes for the calendar blobs — the same rule as isStaleCalendarKey. */
+export const STALE_CALENDAR_KEY_SHAPES = [
+  ...CALENDAR_SUFFIX_SHAPES.map((s) => ({ key: { startsWith: s.prefix, endsWith: s.suffix } })),
+  { key: { startsWith: SEASON_PREFIX, contains: SEASON_MARK }, OR: DIGITS.map((d) => ({ key: { endsWith: d } })) },
+];
+
 export function isServeStaleKey(key: string): boolean {
   return SERVE_STALE_RATINGS_PREFIXES.some((p) => key.startsWith(p))
-    || DETAILS_MEDIA_PREFIXES.some((p) => key.startsWith(p) && key.endsWith(DETAILS_SUFFIX));
+    || DETAILS_MEDIA_PREFIXES.some((p) => key.startsWith(p) && key.endsWith(DETAILS_SUFFIX))
+    || isStaleCalendarKey(key);
 }
 
 // ── Reads ───────────────────────────────────────────────────────────────────
@@ -188,18 +221,30 @@ export async function getCacheStaleMany<T>(
   return out;
 }
 
-// Upsert a JSON-serialised value under `key`, valid for `ttlSeconds`.
+// Upsert a JSON-serialised value under `key`, valid for `ttlSeconds` — a fresh
+// fetch, so the row's `cachedAt` is stamped now.
 export async function setCache<T>(key: string, data: T, ttlSeconds: number): Promise<void> {
-  await setCacheUntil(key, data, new Date(Date.now() + ttlSeconds * 1000));
+  const now = new Date();
+  const serialised = JSON.stringify(data);
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  await prisma.tmdbCache.upsert({
+    where: { key },
+    update: { data: serialised, cachedAt: now, expiresAt },
+    create: { key, data: serialised, cachedAt: now, expiresAt },
+  });
 }
 
 // Upsert a JSON-serialised value under `key`, valid until `expiresAt` — an
-// in-place upgrade of a row read through getCacheEntry keeps the row's own expiry.
+// in-place upgrade of a row read through getCacheEntry keeps the row's own
+// expiry AND its `cachedAt`: the prewarm triage reads the row's original TTL as
+// `expiresAt - cachedAt`, so restamping `cachedAt` on an upgrade made the row
+// look short-lived and delayed its re-warm. A row that vanished meanwhile is
+// created stamped now.
 export async function setCacheUntil<T>(key: string, data: T, expiresAt: Date): Promise<void> {
   const serialised = JSON.stringify(data);
   await prisma.tmdbCache.upsert({
     where: { key },
-    update: { data: serialised, cachedAt: new Date(), expiresAt },
+    update: { data: serialised, expiresAt },
     create: { key, data: serialised, cachedAt: new Date(), expiresAt },
   });
 }

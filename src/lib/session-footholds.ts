@@ -1,5 +1,6 @@
 import type { prisma } from "@/lib/prisma";
 import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
+import { pushRegistrationLockQuery } from "@/lib/push-registration";
 
 // State that a session holder can PLANT and that outlives the session itself
 // (guardrail 6g). A password change or "sign out everywhere" is the owner's
@@ -29,7 +30,7 @@ import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
 // does the same).
 type FootholdClient = Pick<
   typeof prisma,
-  "pushSubscription" | "discordLinkToken" | "discordMergeCode" | "verificationToken"
+  "pushSubscription" | "discordLinkToken" | "discordMergeCode" | "verificationToken" | "$executeRaw"
 >;
 
 // The identifier carries the user id, so the prefix matches only THIS user's
@@ -41,7 +42,14 @@ function pendingNotificationEmailWhere(userId: string) {
 // The ONE list of foothold deletes. Both forms below are built from it, so a
 // table added here is cleared by the password change (array form) AND by every
 // sign-out-everywhere / admin revoke / 2FA reset (interactive form).
+//
+// The push delete runs under the per-user registration lock (4620,
+// push-registration.ts), the lock /api/push/subscribe and /api/push/apns hold
+// while they write: a registration that passed its auth check before this wipe
+// either commits first (and this delete removes its row) or waits and then
+// finds its session gone (liveRegisteringSessionInTx) — never lands after.
 const FOOTHOLD_DELETES = [
+  (db: FootholdClient, userId: string) => pushRegistrationLockQuery(db, userId),
   (db: FootholdClient, userId: string) => db.pushSubscription.deleteMany({ where: { userId } }),
   (db: FootholdClient, userId: string) => db.discordLinkToken.deleteMany({ where: { userId } }),
   (db: FootholdClient, userId: string) => db.discordMergeCode.deleteMany({ where: { userId } }),

@@ -1,5 +1,6 @@
+import { translatorFor } from "@/lib/i18n/server-locale";
 import { discordUserOf, type CommandContext, type CommandInteraction } from "../types";
-import { editOriginal, interactionTranslator, interactionTranslatorSync } from "../reply";
+import { editOriginal, interactionLocale, interactionTranslatorSync } from "../reply";
 import { holdsAutoApproveRole, loadDiscordCommandSettings } from "../request-gates";
 import { handleIssueCommand } from "./issue";
 import { handleLinkCommand } from "./link";
@@ -38,7 +39,8 @@ export async function handleCommand(interaction: CommandInteraction): Promise<vo
 
   const channelId = interaction.channel_id;
   const memberRoles: string[] = interaction.member?.roles ?? [];
-  const t = await interactionTranslator(interaction, discordUserId);
+  const locale = await interactionLocale(interaction, discordUserId);
+  const t = translatorFor(locale);
 
   // A failed read here propagates: the caller's timeout wrapper reports it to the user.
   // One query for the three keys: each command would otherwise take three of
@@ -62,7 +64,7 @@ export async function handleCommand(interaction: CommandInteraction): Promise<vo
   }
 
   const ctx: CommandContext = {
-    interaction, t, appId, token, interactionId, discordUserId, discordUsername, data, requireLinked, isExemptByRole,
+    interaction, t, locale, appId, token, interactionId, discordUserId, discordUsername, data, requireLinked, isExemptByRole,
   };
 
   try {

@@ -81,6 +81,7 @@ type DbUser = {
   passwordHash: string | null;
 };
 type SessionRow = {
+  id: string; // the row's stable primary key — a privilege rotation renames sessionId, never id
   sessionId: string;
   userId: string;
   deviceType: string;
@@ -98,16 +99,44 @@ const authSessionRows = new Map<string, SessionRow>();
 let singleRevokeLedgerAtDelete: boolean | undefined;
 let revokeAllLedgerAtDelete: boolean | undefined;
 let deleteThrows = false; // flip tx.authSession.delete to reject (revoke-failure path)
+// Runs inside the tx just before a delete: a privilege rotation landing between
+// the route's read and the revoke's delete.
+let beforeTxDelete: (() => void) | null = null;
+// Runs inside the tx just before the revoke-others read: a rotation of the
+// caller's own row landing after the kept row was resolved.
+let beforeTxFindMany: (() => void) | null = null;
+
+type IdFilter = string | { not?: string; in?: string[] };
+type SessionWhere = { id?: IdFilter; sessionId?: IdFilter; userId?: string; expiresAt?: { gt?: Date } };
+function idMatches(value: string, f: IdFilter | undefined): boolean {
+  if (f === undefined) return true;
+  if (typeof f === "string") return value === f;
+  if (f.not !== undefined && value === f.not) return false;
+  if (f.in !== undefined && !f.in.includes(value)) return false;
+  return true;
+}
+function rowMatches(r: SessionRow, w: SessionWhere): boolean {
+  return idMatches(r.id, w.id) && idMatches(r.sessionId, w.sessionId)
+    && (w.userId === undefined || r.userId === w.userId)
+    && (w.expiresAt?.gt === undefined || r.expiresAt.getTime() > w.expiresAt.gt.getTime());
+}
+function findRow(w: SessionWhere): SessionRow | null {
+  return [...authSessionRows.values()].find((r) => rowMatches(r, w)) ?? null;
+}
+// A rotation: the row keeps its id and is re-keyed under a new sessionId.
+function renameSession(oldSid: string, newSid: string): void {
+  const row = authSessionRows.get(oldSid);
+  if (!row) throw new Error(`no row ${oldSid}`);
+  authSessionRows.delete(oldSid);
+  authSessionRows.set(newSid, { ...row, sessionId: newSid });
+}
 
 shadowPrismaModel(prisma, "authSession", {
-  findUnique: async (args: { where: { sessionId: string } }) =>
-    authSessionRows.get(args.where.sessionId) ?? null,
-  findMany: async (args: { where: { userId: string; expiresAt?: { gt?: Date } } }) => {
+  findUnique: async (args: { where: SessionWhere }) => findRow(args.where),
+  findMany: async (args: { where: SessionWhere }) => {
     rec("authSession.findMany", args);
-    const after = args.where.expiresAt?.gt;
     return [...authSessionRows.values()]
-      .filter((r) => r.userId === args.where.userId)
-      .filter((r) => after === undefined || r.expiresAt.getTime() > after.getTime())
+      .filter((r) => rowMatches(r, args.where))
       .sort((a, b) => b.lastSeenAt.getTime() - a.lastSeenAt.getTime());
   },
   // lastSeenAt fire-and-forget touch on the auth path — no-op.
@@ -132,34 +161,32 @@ shadowPrismaModel(prisma, "auditLog", {
 // state at delete-time so guardrail 27 (mark-after-write) is observable.
 const txObj = {
   authSession: {
-    findUnique: async (args: { where: { sessionId: string } }) =>
-      authSessionRows.get(args.where.sessionId) ?? null,
-    delete: async (args: { where: { sessionId: string } }) => {
-      const row = authSessionRows.get(args.where.sessionId);
-      if (row) singleRevokeLedgerAtDelete = shouldForceDbCheck(row.userId, args.where.sessionId);
+    findUnique: async (args: { where: SessionWhere }) => findRow(args.where),
+    delete: async (args: { where: SessionWhere }) => {
+      if (beforeTxDelete) { beforeTxDelete(); beforeTxDelete = null; }
+      const row = findRow(args.where);
+      if (row) singleRevokeLedgerAtDelete = shouldForceDbCheck(row.userId, row.sessionId);
       if (deleteThrows) throw new Error("stubbed authSession.delete failure");
-      authSessionRows.delete(args.where.sessionId);
+      if (row) authSessionRows.delete(row.sessionId);
       rec("tx.authSession.delete", args);
-      return {};
+      return row ? { sessionId: row.sessionId } : {};
     },
-    // revokeOtherUserSessionsInTx's shape: the rows' ids first, then the delete,
-    // both keyed { userId, sessionId?: { not: <kept> } }.
-    findMany: async (args: { where: { userId: string; sessionId?: { not: string } } }) => {
+    // revokeOtherUserSessionsInTx's shape: the kept row resolved by sessionId,
+    // the rows read by id, then deleted by those ids.
+    findMany: async (args: { where: SessionWhere }) => {
       rec("tx.authSession.findMany", args);
-      const notSid = args.where.sessionId?.not;
-      return [...authSessionRows]
-        .filter(([sid, row]) => row.userId === args.where.userId && !(notSid && sid === notSid))
-        .map(([sessionId]) => ({ sessionId }));
+      if (beforeTxFindMany) { beforeTxFindMany(); beforeTxFindMany = null; }
+      return [...authSessionRows.values()]
+        .filter((r) => rowMatches(r, args.where))
+        .map((r) => ({ id: r.id, sessionId: r.sessionId }));
     },
-    deleteMany: async (args: { where: { userId: string; sessionId?: { not: string } } }) => {
+    deleteMany: async (args: { where: SessionWhere }) => {
       rec("tx.authSession.deleteMany", args);
-      revokeAllLedgerAtDelete = shouldForceDbCheck(args.where.userId, "probe-session");
-      const notSid = args.where.sessionId?.not;
+      revokeAllLedgerAtDelete = shouldForceDbCheck(args.where.userId ?? "", "probe-session");
       let count = 0;
-      for (const [sid, row] of [...authSessionRows]) {
-        if (row.userId !== args.where.userId) continue;
-        if (notSid && sid === notSid) continue;
-        authSessionRows.delete(sid);
+      for (const row of [...authSessionRows.values()]) {
+        if (!rowMatches(row, args.where)) continue;
+        authSessionRows.delete(row.sessionId);
         count++;
       }
       return { count };
@@ -177,6 +204,9 @@ const txObj = {
       return {};
     },
   },
+  // The foothold wipe's per-user push-registration lock (4620), taken before
+  // its push delete.
+  $executeRaw: async () => { rec("tx.pushRegistrationLock", null); return 0; },
   // What a signed-out device could have planted (guardrail 6g) goes in the same tx.
   pushSubscription: { deleteMany: async (args: unknown) => { rec("tx.pushSubscription.deleteMany", args); return { count: 0 }; } },
   discordLinkToken: { deleteMany: async (args: unknown) => { rec("tx.discordLinkToken.deleteMany", args); return { count: 0 }; } },
@@ -216,6 +246,7 @@ async function mintSession(opts: {
     passwordHash: opts.passwordHash ?? null,
   });
   authSessionRows.set(sessionId, {
+    id: `row-${sessionId}`,
     sessionId,
     userId,
     deviceType: "desktop",
@@ -236,6 +267,7 @@ async function mintSession(opts: {
 // A second (non-caller) device for a user — no JWT, just an AuthSession row.
 function addDevice(userId: string, sessionId: string, over: Partial<SessionRow> = {}): void {
   authSessionRows.set(sessionId, {
+    id: `row-${sessionId}`,
     sessionId,
     userId,
     deviceType: "mobile",
@@ -287,6 +319,8 @@ beforeEach(() => {
   singleRevokeLedgerAtDelete = undefined;
   revokeAllLedgerAtDelete = undefined;
   deleteThrows = false;
+  beforeTxDelete = null;
+  beforeTxFindMany = null;
   // Fresh user/session ids per test (seq keeps climbing), so no cross-test ledger
   // bleed — a userId marked in an earlier test is never reused here.
 });
@@ -416,6 +450,19 @@ test("DELETE non-self by an SSO user (no password) turns on session recency: a r
   assert.ok(authSessionRows.has("sess-sso-b"), "a stale SSO session cannot revoke other devices");
 });
 
+test("DELETE racing a privilege rotation still revokes the device: the row is deleted by its primary key and its NEW sessionId is force-revoked", async () => {
+  const caller = await mintSession();
+  // The rotation renames the row's sessionId after the route looked it up and
+  // before the revoke's delete runs. A delete keyed on the old sessionId would
+  // match nothing and report success while the device stays signed in.
+  beforeTxDelete = () => renameSession(caller.sessionId, "sess-rotated-self");
+
+  const res = await del(caller.token, { sessionId: caller.sessionId });
+  assert.equal(res.status, 200);
+  assert.equal(authSessionRows.has("sess-rotated-self"), false, "the renamed row is gone");
+  assert.equal(shouldForceDbCheck("someone-else", "sess-rotated-self"), true, "the id the device now carries is force-revoked");
+});
+
 test("DELETE surfaces a revoke DB failure as 500 and NEVER marks the ledger (guardrail 27: no phantom mark on a failed write)", async () => {
   const caller = await mintSession();
   deleteThrows = true; // the tx delete inside revokeSessionById rejects
@@ -473,9 +520,9 @@ test("revoke-all (includeCurrent=false) deletes every OTHER device, keeps the ca
   assert.equal(authSessionRows.has("sess-phone"), false);
   assert.equal(authSessionRows.has("sess-tv"), false);
   assert.ok(authSessionRows.has(caller.sessionId), "the caller stays signed in when includeCurrent=false");
-  // The deleteMany excluded the caller's session id.
-  const dm = opsOf("tx.authSession.deleteMany")[0].args as { where: { userId: string; sessionId?: { not: string } } };
-  assert.equal(dm.where.sessionId?.not, caller.sessionId);
+  // The deleteMany names the rows read, by primary key — never the caller's.
+  const dm = opsOf("tx.authSession.deleteMany")[0].args as { where: { userId: string; id: { in: string[] } } };
+  assert.deepEqual([...dm.where.id.in].sort(), ["row-sess-phone", "row-sess-tv"]);
   // Each revoked session is force-revoked by id too, so a cached check of it
   // can't ride the fast path on this replica.
   assert.equal(shouldForceDbCheck("someone-else", "sess-phone"), true, "a revoked session id is marked");
@@ -488,6 +535,18 @@ test("revoke-all (includeCurrent=false) deletes every OTHER device, keeps the ca
   const userWrites = opsOf("tx.user.update").map((o) => (o.args as { data: Record<string, unknown> }).data);
   assert.equal(userWrites.filter((d) => d.sessionsRevokedAt instanceof Date).length, 1, "the cross-replica cutoff is bumped");
   assertFootholdsCleared(caller.userId);
+});
+
+test("revoke-all (includeCurrent=false) keeps the caller's row by its primary key: a rotation renaming it mid-transaction does not sign the caller out", async () => {
+  const caller = await mintSession({ passwordHash: PASSWORD_HASH });
+  addDevice(caller.userId, "sess-other-r");
+  beforeTxFindMany = () => renameSession(caller.sessionId, "sess-caller-rotated");
+
+  const res = await postRevokeAll(caller.token, { confirmPassword: CORRECT_PASSWORD });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true, count: 1, includeCurrent: false });
+  assert.ok(authSessionRows.has("sess-caller-rotated"), "the caller's renamed row survives");
+  assert.equal(authSessionRows.has("sess-other-r"), false, "the other device is signed out");
 });
 
 // Guardrail 6g: the compromise response takes what a signed-out device could

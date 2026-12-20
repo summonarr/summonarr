@@ -543,7 +543,7 @@ test("a vote alert queued again (the title re-crossed the threshold) replaces th
 
 test("after a restart the drain sends a vote alert that is STILL owed, and drops one that is not", async () => {
   await prisma.setting.create({ data: { key: "deletionVoteThreshold", value: "2" } });
-  await prisma.setting.create({ data: { key: "deletionVoteNotified:603:MOVIE", value: "1" } });
+  await prisma.setting.create({ data: { key: "deletionVoteNotified:603:MOVIE", value: "at:2" } });
   await castVotes(2);
 
   await queueAlert();

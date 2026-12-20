@@ -192,10 +192,12 @@ shadowPrismaModel(prisma, "mediaRequest", {
   },
 });
 shadowPrismaModel(prisma, "watchlistItem", { groupBy: async () => [] });
-shadowPrismaModel(prisma, "activeSession", { findMany: async () => [] });
+shadowPrismaModel(prisma, "activeSession", { findMany: async () => [], findFirst: async () => null });
 shadowPrismaModel(prisma, "upstreamWatchEvidence", { findMany: async () => [] });
 let protections: Array<{ tmdbId: number; mediaType: string; title: string | null; reason: string | null; createdAt: Date }> = [];
 shadowPrismaModel(prisma, "cleanupProtection", {
+  findUnique: async (args: { where: { tmdbId_mediaType: { tmdbId: number; mediaType: string } } }) =>
+    protections.find((p) => p.tmdbId === args.where.tmdbId_mediaType.tmdbId && p.mediaType === args.where.tmdbId_mediaType.mediaType) ?? null,
   findMany: async (args: { where?: { tmdbId?: { in?: number[] } } }) => {
     return protections.filter((p) => inIds(args.where, p.tmdbId));
   },

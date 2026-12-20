@@ -40,7 +40,7 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
-const { getMovieDetails, getTVDetails, getPersonDetails } = await import("../src/lib/tmdb.ts");
+const { getMovieDetails, getTVDetails, getPersonDetails, getTVCalendarInfo, tvCalendarKey } = await import("../src/lib/tmdb.ts");
 
 type CacheRow = { key: string; data: string; cachedAt: Date; expiresAt: Date };
 const cacheRows = new Map<string, CacheRow>();
@@ -241,4 +241,31 @@ test("getPersonDetails: writes under person:v3 and a v2 row (duplicates possible
   assert.equal(fetchCalls.length, 1, "the v2 row must not serve as a cache hit");
   assert.ok(cacheUpserts.some((u) => u.key === "person:v3:6384"), `no v3 write: ${cacheUpserts.map((u) => u.key).join(", ")}`);
   assert.ok(!cacheUpserts.some((u) => u.key === "person:v2:6384"));
+});
+
+// ── degraded 200s are served but never cached ──────────────────────────────
+
+test("getPersonDetails: a 200 without combined_credits.cast is served but not cached; a full one is", async () => {
+  respond = () => jsonResponse({ id: 77, name: "Someone", profile_path: null, known_for_department: "Acting" });
+  const degraded = await getPersonDetails(77);
+  assert.equal(degraded.name, "Someone");
+  assert.deepEqual(degraded.credits, []);
+  assert.ok(!cacheUpserts.some((u) => u.key === "person:v3:77"), "an empty filmography from a degraded answer is never cached");
+
+  respond = () => jsonResponse({ id: 77, name: "Someone", combined_credits: { cast: [], crew: [] } });
+  await getPersonDetails(77);
+  assert.ok(cacheUpserts.some((u) => u.key === "person:v3:77"), "a real (even empty) credits list is cached");
+});
+
+test("getTVCalendarInfo: a 200 without seasons is served but not cached; a full one is", async () => {
+  respond = () => jsonResponse({ id: 88, name: "Show", status: "Returning Series" });
+  const degraded = await getTVCalendarInfo(88);
+  assert.equal(degraded.status, "Returning Series");
+  assert.deepEqual(degraded.seasons, []);
+  assert.ok(!cacheUpserts.some((u) => u.key === tvCalendarKey(88)), "an empty season list from a degraded answer is never cached");
+
+  respond = () => jsonResponse({ id: 88, name: "Show", status: "Returning Series", seasons: [{ season_number: 1, air_date: "2020-01-01", episode_count: 8 }] });
+  const full = await getTVCalendarInfo(88);
+  assert.equal(full.seasons.length, 1);
+  assert.ok(cacheUpserts.some((u) => u.key === tvCalendarKey(88)));
 });

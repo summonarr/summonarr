@@ -111,6 +111,8 @@ shadowPrismaModel(prisma, "verificationToken", { deleteMany: noopDeleteMany });
 // The revoke helpers run their reads and deletes in a $transaction, behind the
 // lock-42 role re-read: the tx is the shadowed client itself.
 shadowPrismaClientMethod(prisma, "$executeRawUnsafe", async () => 0);
+// The foothold wipe's per-user push-registration lock (sign out everywhere).
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 0);
 shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma));
 
 const sessionsRoute = await import("../src/app/api/admin/users/[id]/sessions/route.ts");
@@ -298,6 +300,8 @@ const record = (op: string) => async () => { purgeOps.push(op); return { count: 
 const purgeTx = {
   account: { deleteMany: record("account.deleteMany") },
   authSession: { deleteMany: record("authSession.deleteMany") },
+  // The per-user 2FA lock the purge takes before deleting the factors.
+  $executeRaw: async () => { purgeOps.push("mfaLock"); return 0; },
   userTotp: { deleteMany: record("userTotp.deleteMany") },
   webAuthnCredential: { deleteMany: record("webAuthnCredential.deleteMany") },
   mfaRecoveryCode: { deleteMany: record("mfaRecoveryCode.deleteMany") },

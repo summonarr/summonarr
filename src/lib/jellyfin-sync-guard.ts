@@ -16,8 +16,18 @@
 // of what would be lost (a new or genuinely empty server is never blocked):
 //   - "empty": no movies AND no shows at all.
 //   - "empty-type": a type with stored rows comes back with zero titles while a
-//     selected (or, with no selection, any) library of it still exists — a
-//     mixed or untyped library counts as one of each.
+//     selected (or, with no selection, any) library of it still exists. A mixed
+//     or untyped library counts as one of each, ALWAYS — even when the server
+//     also lists a typed library of that kind that the selection leaves out.
+//     Stored rows carry no library of origin, so "the admin deselected the
+//     Movies library on purpose" and "the selected mixed library is mid-scan"
+//     look the same from here, and the two mistakes are not equal: holding
+//     keeps the rows and is reported degraded every run until a Resync clears
+//     it, while not holding wipes the rows and demotes AVAILABLE requests. So
+//     a selected mixed library holds the type whenever rows of it are stored
+//     (every lost type is, by definition). A deliberate deselection beside a
+//     mixed library is therefore cleared by the admin's Resync, like a library
+//     that really was emptied.
 //   - "missing-library": a type with stored rows comes back with zero titles,
 //     no selected library of it exists, and a selected library id is not on the
 //     server any more (recreating a library gives it a NEW id).
@@ -33,9 +43,13 @@ export interface JellyfinFolderRef {
   collectionType: "movies" | "tvshows" | string;
 }
 
-/** Can this library hold titles of `collectionType`? A mixed or untyped one can hold both. */
+function isTyped(folder: JellyfinFolderRef): boolean {
+  return folder.collectionType === "movies" || folder.collectionType === "tvshows";
+}
+
+/** Can this library hold titles of `collectionType`? A mixed or untyped one can hold both (see the header). */
 function folderHolds(folder: JellyfinFolderRef, collectionType: "movies" | "tvshows"): boolean {
-  if (folder.collectionType === "movies" || folder.collectionType === "tvshows") return folder.collectionType === collectionType;
+  if (isTyped(folder)) return folder.collectionType === collectionType;
   return true;
 }
 
@@ -68,8 +82,8 @@ export function jellyfinHoldReason(input: JellyfinHoldInput): JellyfinHoldReason
   if (movieCount === 0 && tvCount === 0) return { kind: "empty" };
 
   const missing = missingSelectedIds(selectedIds, folders);
-  const covers = (collectionType: "movies" | "tvshows") =>
-    folders.some((f) => folderHolds(f, collectionType) && (!selectedIds?.size || selectedIds.has(f.id)));
+  const inScope = (f: JellyfinFolderRef) => !selectedIds?.size || selectedIds.has(f.id);
+  const covers = (collectionType: "movies" | "tvshows") => folders.some((f) => folderHolds(f, collectionType) && inScope(f));
   const lost: Array<{ mediaType: "MOVIE" | "TV"; collectionType: "movies" | "tvshows" }> = [];
   if (movieCount === 0 && heldMovieRows > 0) lost.push({ mediaType: "MOVIE", collectionType: "movies" });
   if (tvCount === 0 && heldTvRows > 0) lost.push({ mediaType: "TV", collectionType: "tvshows" });

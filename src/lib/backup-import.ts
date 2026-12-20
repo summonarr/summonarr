@@ -9,7 +9,7 @@
 
 import { promises as fsp, createReadStream } from "node:fs";
 import path from "node:path";
-import { restoreScratchDir } from "@/lib/restore-scratch";
+import { markScratchDirLive, releaseScratchDir, restoreScratchDir } from "@/lib/restore-scratch";
 import { prisma, type PrismaTxClient } from "@/lib/prisma";
 import {
   hasEncryptedMagic,
@@ -26,7 +26,16 @@ import {
 import { tokenEncryptionKeyFingerprint } from "@/lib/token-crypto";
 import { invalidateCachedSessionChecks } from "@/lib/session-revocation";
 import { clearArrSnapshots } from "@/lib/arr-snapshot";
+import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
 import { lockSetupInTx } from "@/lib/setup-lock";
+import { readBodyBytesCapped } from "@/lib/body-size";
+import {
+  NO_FINGERPRINT_WARNING,
+  SESSIONS_KEPT_WARNING,
+  SIGNED_OUT_WARNING,
+  TEK_MISMATCH_WARNING,
+  duplicateRowsSkippedWarning,
+} from "@/lib/backup-messages";
 
 // Verbose INSERT-per-row encoding inflates row data 3–5×. The validated
 // statements are spooled to a temp file (never held in memory), so this cap
@@ -42,6 +51,43 @@ function configuredMaxRestoreBytes(): number {
 }
 export const MAX_PLAINTEXT_BYTES = configuredMaxRestoreBytes();
 export const MAX_CIPHERTEXT_BYTES = MAX_PLAINTEXT_BYTES + 4096;
+
+// The single-request restore routes (/api/admin/backup/db-import,
+// /api/setup/import) take at most what the chunk routes take per chunk. Next
+// buffers every non-GET body for proxy.ts only up to proxyClientMaxBodySize
+// (next.config.ts) and TRUNCATES past it rather than refusing, so a larger
+// single-request upload reached the decryptor cut short and failed as "invalid
+// password or corrupted backup". Anything bigger goes through the chunked
+// upload. Keep it equal to the chunk routes' MAX_CHUNK_BYTES, below the proxy
+// limit (tests/security-invariants.test.mts).
+export const MAX_SINGLE_RESTORE_BODY_BYTES = 20 * 1024 * 1024;
+
+/**
+ * The body of a single-request restore, or why it can't be one: over the cap
+ * by its Content-Length, or (with no Content-Length) by reading it up to the
+ * cap; or empty.
+ */
+export async function singleRestoreBody(
+  req: Request,
+): Promise<{ body: ReadableStream<Uint8Array> } | { refused: "tooLarge" | "empty" }> {
+  const declared = parseInt(req.headers.get("content-length") ?? "", 10);
+  if (!Number.isNaN(declared)) {
+    if (declared > MAX_SINGLE_RESTORE_BODY_BYTES) return { refused: "tooLarge" };
+    return req.body ? { body: req.body } : { refused: "empty" };
+  }
+  // No length declared (chunked transfer): read it, giving up past the cap.
+  const bytes = await readBodyBytesCapped(req, MAX_SINGLE_RESTORE_BODY_BYTES);
+  if (bytes === null) return { refused: "tooLarge" };
+  if (bytes.length === 0) return { refused: "empty" };
+  return {
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+  };
+}
 // 10 minutes minimum, then one second per MB of plaintext, so a multi-GB
 // restore isn't rolled back by a timeout sized for 500 MB. Every statement is
 // its own round trip inside the one transaction, so a dump of many small rows
@@ -85,6 +131,7 @@ class StatementSpool {
     if (this.parts.length === 0) return;
     if (!this.fh) {
       this.dir = await fsp.mkdtemp(path.join(await restoreScratchDir(), "summonarr-restore-"));
+      markScratchDirLive(this.dir);
       this.file = path.join(this.dir, "statements.bin");
       this.fh = await fsp.open(this.file, "w", 0o600);
     }
@@ -135,6 +182,7 @@ class StatementSpool {
     this.fh = null;
     if (this.dir) {
       await fsp.rm(this.dir, { recursive: true, force: true }).catch(() => {});
+      releaseScratchDir(this.dir);
       this.dir = null;
     }
   }
@@ -510,14 +558,17 @@ export type BackupImportSummary = {
 };
 
 export type BackupImportResult =
-  | { ok: true; status: 200; summary: BackupImportSummary; warning: string | null }
+  // `warnings` are the separate English sentences (backup-messages.ts), which
+  // the routes translate; `warning` is them joined, for logs and tests.
+  | { ok: true; status: 200; summary: BackupImportSummary; warning: string | null; warnings: readonly string[] }
   | { ok: false; status: number; error: string; errors?: string[]; summary?: BackupImportSummary };
 
 export type BackupImportMode = "setup" | "admin";
 
 // Options of one restore. `keepSessions` is the first-run transfer opt-in
-// (guardrail 6g): the dump's AuthSession rows and revocation cutoffs are left
-// as they came, so sessions from the old server keep working on a new one. It
+// (guardrail 6g): the dump's AuthSession rows, revocation cutoffs and session
+// footholds (push registrations, pending link/merge/verification codes,
+// calendar feed tokens) are left as they came, so sessions from the old server keep working on a new one. It
 // takes effect ONLY in "setup" mode — an admin restore always wipes sessions,
 // whatever a caller passes.
 export type BackupImportOptions = { keepSessions?: boolean };
@@ -801,9 +852,7 @@ function fingerprintVerdict(parsed: ParsedDump): BackupFailure | { warnings: str
     };
   }
   if (!received) {
-    warnings.push(
-      `This backup has no schema fingerprint (it was created by an older version). Proceeding, but if the schema has drifted the restore will roll back partway through.`,
-    );
+    warnings.push(NO_FINGERPRINT_WARNING);
   }
   // Encrypted secrets (API keys, OAuth tokens, SMTP password) are AES-encrypted with
   // TOKEN_ENCRYPTION_KEY. Restoring onto a server with a DIFFERENT key leaves them as
@@ -811,14 +860,29 @@ function fingerprintVerdict(parsed: ParsedDump): BackupFailure | { warnings: str
   // and the operator can re-enter the secrets afterward).
   const currentTekFingerprint = tokenEncryptionKeyFingerprint();
   if (parsed.tekFingerprint && currentTekFingerprint && parsed.tekFingerprint !== currentTekFingerprint) {
-    warnings.push(
-      `This backup's encrypted secrets (API keys, tokens, SMTP password, two-factor authenticator secrets) were encrypted with a different TOKEN_ENCRYPTION_KEY than this server uses — they will restore but won't be decryptable. Re-enter them in Settings after the restore.`,
-    );
+    warnings.push(TEK_MISMATCH_WARNING);
   }
   return { warnings };
 }
 
-const TRUNCATE_STMT = `TRUNCATE TABLE ${BACKUP_TABLES.map((t) => `"public"."${t}"`).join(", ")} RESTART IDENTITY`;
+// The sync's staging buffers are NOT truncated. A sync loads its rows into
+// them OUTSIDE any transaction (library-staging.ts, episode-cache.ts) and then
+// swaps them in under its own advisory lock, so no lock the restore could take
+// covers the load: a TRUNCATE landing between the load and the swap emptied the
+// buffer, and the swap then deleted the source's rows and copied in only what
+// was staged after the restore — often nothing, a wiped library until the next
+// full sync. Every staged row is scoped to its run's random runId and swept by
+// age, so leaving them is safe: the restored live tables are replaced by that
+// sync's fresh copy (or kept), and a dump's own staged rows (an export taken
+// mid-sync) replay under a runId no live run uses and are swept like any
+// crashed run's.
+export const RESTORE_UNTRUNCATED_TABLES: ReadonlySet<string> = new Set([
+  "TVEpisodeCacheStaging",
+  "PlexLibraryItemStaging",
+  "JellyfinLibraryItemStaging",
+] satisfies (typeof BACKUP_TABLES)[number][]);
+
+const TRUNCATE_STMT = `TRUNCATE TABLE ${BACKUP_TABLES.filter((t) => !RESTORE_UNTRUNCATED_TABLES.has(t)).map((t) => `"public"."${t}"`).join(", ")} RESTART IDENTITY`;
 
 // INSERT INTO "public"."<Table>" (...) ...  — capture the table name to attribute
 // conflict-skipped rows in the response summary. Statements are already validated
@@ -829,7 +893,9 @@ const INSERT_TABLE_RE = /^INSERT INTO "public"\."([^"]+)"/i;
 // Older exports (pre-snapshot fix) could emit duplicate rows when a sync wrote
 // between paginated SELECTs. Force-append ON CONFLICT DO NOTHING so the restore
 // tolerates those dumps instead of aborting on the first collision. The
-// TRUNCATE guarantees the only duplicates possible are within the dump itself.
+// TRUNCATE guarantees the only duplicates possible are within the dump itself
+// (bar the untruncated staging buffers, whose skipped rows are not counted: a
+// second restore of the same dump meets the first one's leftovers there).
 // The "already has a conflict clause" test must be anchored at the end of the
 // statement: an unanchored /ON CONFLICT/i also matches that text inside row
 // data (an issue message quoting a Postgres error, a cached TMDB overview),
@@ -839,6 +905,10 @@ const INSERT_TABLE_RE = /^INSERT INTO "public"\."([^"]+)"/i;
 function withConflictTail(stmt: string): string {
   return stmt.startsWith("INSERT") && !HAS_CONFLICT_TAIL_RE.test(stmt) ? `${stmt} ON CONFLICT DO NOTHING` : stmt;
 }
+
+// Every account's pending notification-email verifications ("notif-email:<id>:…"),
+// derived from the per-user prefix so the two can't drift.
+const NOTIF_EMAIL_IDENTIFIER_PREFIX = verifyIdentifierPrefixFor("").slice(0, -1);
 
 type RestoreCounts = { executed: number; conflictSkippedByTable: Record<string, number>; conflictSkippedTotal: number };
 
@@ -852,6 +922,9 @@ async function restoreInTransaction(
   keepSessionsOpt: boolean,
 ): Promise<{ rejected: { status: number; error: string } } | RestoreCounts> {
   const counts: RestoreCounts = { executed: 0, conflictSkippedByTable: {}, conflictSkippedTotal: 0 };
+  // Loaded on demand, like the cache invalidation below: it pulls in the
+  // never-watched loader, which every importer of this module doesn't need.
+  const { resetEveryInstanceCoverageInTx } = await import("@/lib/instance-coverage-reset");
   const rejection = await prisma.$transaction(async (tx) => {
     // Advisory lock 43 (setup-lock.ts) is shared with /api/auth/register and the setup
     // gates. Holding it inside the TRUNCATE+INSERT transaction guarantees a racing register
@@ -868,12 +941,18 @@ async function restoreInTransaction(
       const affected = await tx.$executeRawUnsafe(withConflictTail(stmt));
       counts.executed++;
       const m = INSERT_TABLE_RE.exec(stmt);
-      if (m && typeof affected === "number" && affected === 0) {
+      if (m && typeof affected === "number" && affected === 0 && !RESTORE_UNTRUNCATED_TABLES.has(m[1])) {
         const table = m[1];
         counts.conflictSkippedByTable[table] = (counts.conflictSkippedByTable[table] ?? 0) + 1;
         counts.conflictSkippedTotal++;
       }
     }
+    // The restored PlayHistory lacks every play since the backup was taken,
+    // so no server's never-watched coverage may reach back over that gap
+    // (guardrail 14d): every recorded slug counts again from now, and the
+    // upstream snapshots go until their next refresh. Always — the
+    // keep-sessions option is about sessions only.
+    await resetEveryInstanceCoverageInTx(tx);
     // A restore must not bring back sessions (guardrail 6g). The dump carries
     // the AuthSession rows AND each user's sessionsRevokedAt/passwordChangedAt
     // as of when it was taken, so restoring an older backup resurrected every
@@ -885,9 +964,28 @@ async function restoreInTransaction(
     // The one exception is a first-run restore onto a NEW server whose operator
     // ticked "keep sessions" (keepsSessions): nothing live exists there to
     // protect, and the point is that the old server's sessions keep working.
+    //
+    // The footholds a "sign out everywhere" or password change clears go too
+    // (session-footholds.ts): the dump also carries the push registrations,
+    // pending Discord link/merge codes, pending notification-email
+    // verifications and calendar feed tokens as of when it was taken, so an
+    // older backup would hand back a channel the owner had cut. Every account,
+    // one statement at a time (guardrail 23c). No PushSubscriptionRemoval
+    // tombstone is written: the owner's own devices re-register on their own.
+    // The backup's OWN tombstones go with the registrations they describe: one
+    // for a device the owner removed and later turned back on (which cleared it
+    // live) would otherwise refuse that device's re-registration after the
+    // restore wiped its row.
     if (!keepSessionsOpt) {
       await tx.authSession.deleteMany({});
-      await tx.user.updateMany({ data: { sessionsRevokedAt: new Date() } });
+      await tx.pushSubscription.deleteMany({});
+      await tx.pushSubscriptionRemoval.deleteMany({});
+      await tx.discordLinkToken.deleteMany({});
+      await tx.discordMergeCode.deleteMany({});
+      await tx.verificationToken.deleteMany({ where: { identifier: { startsWith: NOTIF_EMAIL_IDENTIFIER_PREFIX } } });
+      await tx.user.updateMany({
+        data: { sessionsRevokedAt: new Date(), calendarTokenHash: null, calendarTokenCreatedAt: null },
+      });
     }
     return null;
   }, { timeout: restoreTxTimeoutMs(plaintextBytes, spool.count), maxWait: 10_000 });
@@ -1004,15 +1102,9 @@ async function runBackupImport(
 
   await afterCommittedRestore();
 
-  warnings.push(
-    keepSessionsOpt
-      ? "Sessions from the backup were KEPT. They work only if this server uses the same NEXTAUTH_SECRET as the old one; otherwise every account must sign in again. A session that was signed out or revoked after the backup was taken works again."
-      : "Every account was signed out by the restore (sessions in the backup are never brought back). Sign in again.",
-  );
+  warnings.push(keepSessionsOpt ? SESSIONS_KEPT_WARNING : SIGNED_OUT_WARNING);
   if (restored.conflictSkippedTotal > 0) {
-    warnings.push(
-      `${restored.conflictSkippedTotal} duplicate row(s) in the backup were skipped on restore (the dump contained internal duplicates, e.g. from an older export). The restore is otherwise complete.`,
-    );
+    warnings.push(duplicateRowsSkippedWarning(restored.conflictSkippedTotal));
   }
 
   return {
@@ -1027,5 +1119,6 @@ async function runBackupImport(
       conflictSkippedTotal: restored.conflictSkippedTotal,
     },
     warning: warnings.length ? warnings.join(" ") : null,
+    warnings,
   };
 }

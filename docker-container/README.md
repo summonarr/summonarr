@@ -194,7 +194,7 @@ Each job also has a URL override (`SYNC_URL`, `UPCOMING_SYNC_URL`, `RATINGS_SYNC
 | ------------------------------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `BASE_PATH`                    | **build-time only**; starts with `/`, no trailing `/` | Serve under a subpath, e.g. `/request`. Baked into the client bundle at build, so a runtime env var can't move the app. Don't set a runtime value that differs from the build value: the server-side redirects, the OIDC callback, the email-confirm link, the cron loop and the health probe read it at runtime and would then point at the wrong prefix. See [Sub-path deployment](#sub-path-deployment-base_path). |
 | `TRUSTED_PROXY_HOPS`           | integer; default `1`             | Number of trusted reverse proxies in front of the app. Selects which `X-Forwarded-For` entry (Nth from the right) is the real client IP for per-IP rate limiting. Only relevant when `TRUST_PROXY=true`; raise it if you chain proxies (e.g. Cloudflare → Nginx). Capped at `5`; a value that isn't a whole number from 1 to 5 falls back (a typo to `1`), and the boot log says which value is used. |
-| `SUMMONARR_VERSION`            | image tag; default `latest`      | Pin the GHCR image tag. Example: `SUMMONARR_VERSION=0.41.6` (no `v` — the published tags are bare semver).                                                                                                   |
+| `SUMMONARR_VERSION`            | image tag; default `latest`      | Pin the GHCR image tag. Example: `SUMMONARR_VERSION=0.41.7` (no `v` — the published tags are bare semver).                                                                                                   |
 | `SUMMONARR_PRE_UPGRADE_DUMP_DIR` | writable dir in the container; default unset (off) | Take a `pg_dump` here before a schema-changing upgrade. Mount a volume at it. See [Pre-upgrade safety dump](#pre-upgrade-safety-dump-opt-in). `SUMMONARR_PRE_UPGRADE_DUMP_KEEP` (default `3`) and `SUMMONARR_PRE_UPGRADE_DUMP_TIMEOUT` (seconds, default `900`) tune it. |
 | `SUMMONARR_ACCEPT_DATA_LOSS`   | `true` to enable; default unset  | Apply schema changes with `--accept-data-loss`. Applies on **every** boot while set (a warning is logged each time) — unset it after the boot that needs it. |
 | `DELAYED_JOBS_MAX_PENDING`     | integer; default `500`           | Upper bound on queued+running jobs. Raise only if you see delayed-job drops in the logs.                                                                        |
@@ -520,9 +520,9 @@ docker compose exec -T postgres psql -U summonarr -d summonarr < summonarr.sql
 
 ## Health, observability, troubleshooting
 
-- **Health endpoint** — `GET /api/health` returns a lightweight JSON payload. It's the Docker `healthcheck` target: the image's `HEALTHCHECK` and both compose files probe it with busybox `wget` (no Node process per probe). Its start period is 5 minutes, because the database wait, an opt-in pre-upgrade dump and `prisma db push` all run before the server starts; the first passing probe ends it early. If you run the pre-upgrade dump on a large database under Swarm or an autoheal sidecar (anything that restarts an *unhealthy* container), raise `start_period` further. Under a sub-path deployment the probe targets `${BASE_PATH}/api/health` (the image bakes `BASE_PATH` into both the probe and the cron loop), so prefix the path when probing manually:
+- **Health endpoint** — `GET /api/health` returns a lightweight JSON payload. It's the Docker `healthcheck` target: the image's `HEALTHCHECK` and both compose files probe it with busybox `wget` (no Node process per probe). Its start period is 5 minutes, because the database wait, an opt-in pre-upgrade dump and `prisma db push` all run before the server starts; the first passing probe ends it early. If you run the pre-upgrade dump on a large database under Swarm or an autoheal sidecar (anything that restarts an *unhealthy* container), raise `start_period` further. Under a sub-path deployment the probe targets `${BASE_PATH}/api/health` (the image bakes `BASE_PATH` into both the probe and the cron loop), so prefix the path when probing manually. Run the command through the container's own shell (single quotes) so `BASE_PATH` and `PORT` are the container's values, not your host's, and pass `-Y off` so a configured `http_proxy` is not used for the loopback call:
   ```bash
-  docker compose exec summonarr wget -qO- "http://localhost:3000${BASE_PATH}/api/health"
+  docker compose exec summonarr sh -c 'wget -Y off -qO- "http://127.0.0.1:${PORT:-3000}${BASE_PATH}/api/health"'
   ```
 - **Debug endpoint** — admin-only. `GET /api/admin/debug/arr-state?tmdbId=<id>&type=movie|tv` dumps cache rows, `attachArrPending` output, a live Radarr/Sonarr probe, the tvdb→tmdb mapping, wanted-table counts, and the most recent `LIBRARY_SYNC` audit row. **Start here** when a request is "stuck pending" or a badge looks wrong.
 - **Audit log** — **Admin → Audit Log** surfaces every sync run, webhook delivery, admin mutation, and webhook auth failure. PII is scrubbed on `SCRUB_AUDIT_PII_INTERVAL`.
@@ -730,7 +730,7 @@ Before upgrading across a minor version, skim the commit history for `feat`/`per
 Pin to a specific version instead of `latest` by setting `SUMMONARR_VERSION` in `.env`:
 
 ```dotenv
-SUMMONARR_VERSION=0.41.6
+SUMMONARR_VERSION=0.41.7
 ```
 
 To pick up new variables added to `.env.example` between releases, re-fetch it side-by-side and diff:

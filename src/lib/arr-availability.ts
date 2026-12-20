@@ -84,7 +84,7 @@ export async function sonarrIncompleteKeys(
 // dropped. Its tables are not read at all then. The flags are the cached
 // process-wide read (features.ts); a flag read that fails falls back to reading
 // the cache, the behaviour from before the gate.
-async function arrIntegrationsOn(): Promise<{ radarr: boolean; sonarr: boolean }> {
+export async function arrIntegrationsOn(): Promise<{ radarr: boolean; sonarr: boolean }> {
   try {
     const flags = await getFeatureFlags();
     return { radarr: flags["feature.integration.radarr"] !== false, sonarr: flags["feature.integration.sonarr"] !== false };

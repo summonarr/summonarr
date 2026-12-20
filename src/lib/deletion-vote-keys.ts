@@ -6,10 +6,10 @@
 export const DELETION_VOTE_THRESHOLD_KEY = "deletionVoteThreshold";
 
 /**
- * The one-shot marker of a title whose threshold alert already fired. Created
- * with createMany(skipDuplicates) by the vote that crosses the threshold; any
- * path that drops the tally below it deletes the marker so a re-crossing alerts
- * again.
+ * The one-shot marker of a title whose threshold alert already fired. Upserted
+ * by the vote that crosses the threshold, its value the threshold it fired at
+ * (`at:<n>`, voteMarkerValue in deletion-vote-threshold.ts); any path that drops
+ * the tally below it deletes the marker so a re-crossing alerts again.
  */
 export function deletionVoteMarkerKey(tmdbId: number, mediaType: string): string {
   return `deletionVoteNotified:${tmdbId}:${mediaType}`;

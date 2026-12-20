@@ -272,6 +272,45 @@ function encryptPayload(input: EncryptInput): Uint8Array {
   return new Uint8Array(Buffer.concat([header, ciphertext]));
 }
 
+// ---------- Subscription keys ----------
+
+// base64url, unpadded as browsers send it (a padded value is accepted too).
+const BASE64URL_RE = /^[A-Za-z0-9_-]+={0,2}$/;
+
+function decodeStrictBase64Url(value: string): Uint8Array | null {
+  return BASE64URL_RE.test(value) ? base64UrlDecode(value) : null;
+}
+
+// A subscription's keys as RFC 8291 needs them: p256dh a 65-byte uncompressed
+// point ON the P-256 curve, auth a 16-byte secret. Null when either is not.
+function decodeSubscriptionKeys(
+  p256dh: string,
+  auth: string,
+): { uaPublicRaw: Uint8Array; uaPublicKey: ReturnType<typeof createPublicKey>; authSecret: Uint8Array } | null {
+  const uaPublicRaw = decodeStrictBase64Url(p256dh);
+  const authSecret = decodeStrictBase64Url(auth);
+  if (!uaPublicRaw || uaPublicRaw.length !== 65 || uaPublicRaw[0] !== 0x04) return null;
+  if (!authSecret || authSecret.length !== 16) return null;
+  try {
+    // Rebuild a Node KeyObject for the UA public key from its raw coordinates;
+    // a point off the curve is refused here.
+    const uaPublicKey = createPublicKey({
+      key: { kty: "EC", crv: "P-256", ...pointToJwk(uaPublicRaw) },
+      format: "jwk",
+    });
+    return { uaPublicRaw, uaPublicKey, authSecret };
+  } catch {
+    return null;
+  }
+}
+
+// Whether a browser's subscription keys can ever be sent to. Checked when the
+// subscription is registered (/api/push/subscribe), so keys that would fail
+// every send are refused once instead of stored.
+export function isValidSubscriptionKeys(p256dh: string, auth: string): boolean {
+  return decodeSubscriptionKeys(p256dh, auth) !== null;
+}
+
 // ---------- Public API ----------
 
 // A TTL header is a non-negative whole number of seconds.
@@ -294,39 +333,42 @@ export async function sendPushNotification(
   }
   const audience = endpointUrl.origin;
 
-  const jwt = buildVapidJwt({
-    audience,
-    contact: options.contact,
-    publicKey: options.vapidPublicKey,
-    privateKey: options.vapidPrivateKey,
-  });
+  // Status 0 for every key problem below, like the endpoint above: no push
+  // service answered, and the same keys fail the same way on every attempt, so
+  // the caller reads it as refused, never as a send worth repeating.
+  let jwt: string;
+  try {
+    jwt = buildVapidJwt({
+      audience,
+      contact: options.contact,
+      publicKey: options.vapidPublicKey,
+      privateKey: options.vapidPrivateKey,
+    });
+  } catch {
+    throw new WebPushError(0, "", "Invalid VAPID key");
+  }
 
   // Generate ephemeral AS (application server) ECDH keypair
   const as = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const asPublicRaw = exportUncompressedPoint(as.publicKey);
 
   // Decode UA's public key + auth secret
-  const uaPublicRaw = base64UrlDecode(subscription.keys.p256dh);
-  if (uaPublicRaw.length !== 65 || uaPublicRaw[0] !== 0x04) {
-    throw new Error("Invalid subscription p256dh: expected 65-byte uncompressed P-256 point");
-  }
-  const authSecret = base64UrlDecode(subscription.keys.auth);
-  if (authSecret.length !== 16) {
-    throw new Error(`Invalid subscription auth secret: expected 16 bytes, got ${authSecret.length}`);
-  }
-
-  // Rebuild a Node KeyObject for the UA public key from its raw coordinates
-  const uaPublicKey = createPublicKey({
-    key: { kty: "EC", crv: "P-256", ...pointToJwk(uaPublicRaw) },
-    format: "jwk",
-  });
+  const keys = decodeSubscriptionKeys(subscription.keys.p256dh, subscription.keys.auth);
+  if (!keys) throw new WebPushError(0, "", "Invalid subscription keys");
+  const { uaPublicRaw, uaPublicKey, authSecret } = keys;
 
   // ECDH shared secret (32 bytes for P-256)
   const ecdhSecret = new Uint8Array(diffieHellman({ privateKey: as.privateKey, publicKey: uaPublicKey }));
 
   const salt = new Uint8Array(randomBytes(16));
+  const plaintext = new TextEncoder().encode(payload);
+  // Status 0 like the key problems above: no push service answered, and the
+  // same payload is too large on every attempt.
+  if (plaintext.length > MAX_PUSH_PAYLOAD_BYTES) {
+    throw new WebPushError(0, "", `Web Push payload is ${plaintext.length} bytes, over the ${MAX_PUSH_PAYLOAD_BYTES}-byte single-record limit`);
+  }
   const body = encryptPayload({
-    payload: new TextEncoder().encode(payload),
+    payload: plaintext,
     uaPublicKeyRaw: uaPublicRaw,
     authSecret,
     salt,

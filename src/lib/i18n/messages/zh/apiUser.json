@@ -116,6 +116,7 @@
   "apiUser.push.endpointUnrecognized": "推送端点不属于已识别的推送服务",
   "apiUser.push.fieldsRequired": "需要 endpoint、keys.p256dh 和 keys.auth",
   "apiUser.push.fieldsTooLong": "推送订阅字段超出最大长度",
+  "apiUser.push.keysInvalid": "推送订阅的密钥不是有效的 Web Push 密钥",
   "apiUser.push.idOrEndpointRequired": "需要 id 或 endpoint",
   "apiUser.push.noSubscription": "你的账户没有推送订阅——请先注册应用或在浏览器中订阅。",
   "apiUser.push.subscriptionRemoved": "此设备的推送注册已被移除。请重新开启通知以继续使用。",

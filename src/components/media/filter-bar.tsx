@@ -19,6 +19,8 @@ import {
   SORT_OPTIONS,
   VOTE_COUNT_OPTIONS,
   optionsWithActive,
+  labelledOptionsWithActive,
+  yearOptionsWithActive,
   activeRatingValue,
   filterChips,
   ratingDelta,
@@ -96,18 +98,25 @@ export function FilterBar({
           label={t("media.filter.genreLabel")}
           value={f.genreId ?? ""}
           onChange={(v) => push({ genreId: v || undefined })}
-          options={[{ value: "", label: t("media.filter.allGenres") }, ...genres.map((g) => ({ value: String(g.id), label: g.name }))]}
+          options={labelledOptionsWithActive(
+            [{ value: "", label: t("media.filter.allGenres") }, ...genres.map((g) => ({ value: String(g.id), label: g.name }))],
+            f.genreId,
+          )}
         />
 
-        {sortedProviders.length > 0 && (
+        {(sortedProviders.length > 0 || f.watchProvider) && (
           <FilterSelect
             label={t("media.filter.serviceLabel")}
             value={f.watchProvider ?? ""}
             onChange={(v) => push({ watchProvider: v || undefined })}
-            options={[
-              { value: "", label: t("media.filter.allServices") },
-              ...sortedProviders.map((p) => ({ value: String(p.provider_id), label: p.provider_name })),
-            ]}
+            options={labelledOptionsWithActive(
+              [
+                { value: "", label: t("media.filter.allServices") },
+                ...sortedProviders.map((p) => ({ value: String(p.provider_id), label: p.provider_name })),
+              ],
+              f.watchProvider,
+              (id) => t("media.filter.serviceChip", { id }),
+            )}
           />
         )}
 
@@ -116,10 +125,14 @@ export function FilterBar({
             label={t("media.filter.certLabel")}
             value={f.certification ?? ""}
             onChange={(v) => push({ certification: v || undefined })}
-            options={[
-              { value: "", label: t("media.filter.certAny") },
-              ...CERTIFICATION_CAPS.map((c) => ({ value: c, label: t("media.filter.certUpTo", { rating: c }) })),
-            ]}
+            options={labelledOptionsWithActive(
+              [
+                { value: "", label: t("media.filter.certAny") },
+                ...CERTIFICATION_CAPS.map((c) => ({ value: c, label: t("media.filter.certUpTo", { rating: c }) })),
+              ],
+              f.certification,
+              (rating) => t("media.filter.certUpTo", { rating }),
+            )}
           />
         )}
 
@@ -141,14 +154,14 @@ export function FilterBar({
           label={t("media.filter.fromYearLabel")}
           value={f.fromYear ?? ""}
           onChange={(v) => push({ fromYear: v || undefined })}
-          options={[{ value: "", label: t("media.filter.fromYear") }, ...years.map((y) => ({ value: y, label: y }))]}
+          options={[{ value: "", label: t("media.filter.fromYear") }, ...yearOptionsWithActive(years, f.fromYear).map((y) => ({ value: y, label: y }))]}
         />
 
         <FilterSelect
           label={t("media.filter.toYearLabel")}
           value={f.toYear ?? ""}
           onChange={(v) => push({ toYear: v || undefined })}
-          options={[{ value: "", label: t("media.filter.toYear") }, ...years.map((y) => ({ value: y, label: y }))]}
+          options={[{ value: "", label: t("media.filter.toYear") }, ...yearOptionsWithActive(years, f.toYear).map((y) => ({ value: y, label: y }))]}
         />
 
         <FilterToggleButton

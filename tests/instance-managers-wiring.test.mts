@@ -56,10 +56,11 @@ for (const [label, path] of [["arr", ARR_UI], ["media", MEDIA_UI]] as const) {
   test(`${label} manager: the editors, Add and Refresh are disabled while a save is in flight, and edits can't clear "saving"`, () => {
     const src = read(path);
     assert.match(src, /const saving = status === "saving";/);
-    // The media manager also locks while a reload is in flight (its answer
+    // Both managers also lock while a reload is in flight (its answer
     // replaces every draft too): `locked` is saving or refreshing.
-    const lock = label === "media" ? "locked" : "saving";
-    if (label === "media") assert.match(src, /const locked = saving \|\| refreshing;/);
+    const lock = "locked";
+    assert.match(src, /const refreshing = action\.busy\("load"\);/);
+    assert.match(src, /const locked = saving \|\| refreshing;/);
     assert.match(src, new RegExp(`<fieldset disabled=\\{${lock}( \\|\\| loadFailed)?\\} className="min-w-0 space-y-4">\\s*\\{drafts\\.map\\(`), "the draft cards sit in a disabled fieldset");
     assert.match(src, new RegExp(`onClick=\\{addInstance\\} disabled=\\{${lock}( \\|\\| loadFailed)?\\}`));
     assert.match(src, new RegExp(`onClick=\\{\\(\\) => \\(dirty \\? setConfirmRefresh\\(true\\) : load\\(\\)\\)\\} disabled=\\{${lock}\\}`));
@@ -130,7 +131,7 @@ test("media manager: a reload clears the last save's connection badges", () => {
 
 test("arr manager: only the latest option fetch for a slug may write its options", () => {
   const src = read(ARR_UI);
-  const fetchOptions = src.slice(src.indexOf("const fetchOptions = useCallback("), src.indexOf("const load = useCallback("));
+  const fetchOptions = src.slice(src.indexOf("const fetchOptions = useCallback("), src.indexOf("const applyList = useCallback("));
   assert.match(fetchOptions, /optionsSeq\.current\[slug\] = seq;/);
   assert.match(fetchOptions, /if \(latest\(\)\) setOptionsBySlug\(\(prev\) => \(\{ \.\.\.prev, \[slug\]: data \}\)\);/);
   assert.match(fetchOptions, /if \(latest\(\)\) setOptionsBySlug\(\(prev\) => \(\{ \.\.\.prev, \[slug\]: "error" \}\)\);/);
@@ -159,4 +160,18 @@ test("arr manager: the options are narrowed once, with no casts or non-null asse
   assert.match(src, /const ready: ArrOptions \| null = opts && typeof opts === "object" \? opts : null;/);
   assert.doesNotMatch(src, /\(opts as ArrOptions\)/);
   assert.doesNotMatch(src, /languageProfiles!/);
+});
+
+test("arr manager: a removed server's options and test result never reach a new draft with its slug", () => {
+  const src = read(ARR_UI);
+  const remove = src.slice(src.indexOf("const removeInstance = (id: number) => {"), src.indexOf("async function save()"));
+  assert.match(remove, /optionsSeq\.current\[slug\] = \(optionsSeq\.current\[slug\] \?\? 0\) \+ 1;/);
+  assert.match(remove, /setOptionsBySlug\(\(prev\) => withoutKey\(prev, slug\)\);/);
+  assert.match(remove, /setTests\(\(prev\) => withoutKey\(prev, slug\)\);/);
+  assert.match(remove, /!drafts\.some\(\(d\) => d\.id !== id && d\.slug === slug\)/, "kept while another card uses the slug");
+  // A save or a load that drops a server drops its options too.
+  const apply = src.slice(src.indexOf("const applyList = useCallback("), src.indexOf("const load = useCallback("));
+  assert.match(apply, /for \(const slug of Object\.keys\(optionsSeq\.current\)\) optionsSeq\.current\[slug\] \+= 1;/);
+  assert.match(apply, /setOptionsBySlug\(\{\}\);/);
+  assert.ok(apply.indexOf("setOptionsBySlug({});") < apply.indexOf("void fetchOptions("), "cleared before the refetch");
 });

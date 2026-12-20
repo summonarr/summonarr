@@ -437,11 +437,17 @@ export function effectiveImportRows(
   return out;
 }
 
-/** The arr's rows for the chosen paths, before corrections — what the catalog loader needs to see. */
+/**
+ * The arr's rows for the chosen paths, before corrections — what the catalog
+ * loader needs to see. The same bounded prefix as effectiveImportRows, so the
+ * catalog is loaded for exactly the rows the command can carry (guardrail 5i).
+ */
 export function selectedRawRows(raw: unknown, selections: ReadonlyMap<string, ImportOverride>): Array<{ row: ManualImportRow; override: ImportOverride }> {
   if (!Array.isArray(raw)) return [];
   const out: Array<{ row: ManualImportRow; override: ImportOverride }> = [];
-  for (const r of raw as ManualImportRow[]) {
+  const scanned = Math.min(raw.length, QUEUE_IMPORT_MAX_FILES * PROJECTION_SCAN_FACTOR);
+  for (let i = 0; i < scanned && out.length < QUEUE_IMPORT_MAX_FILES; i++) {
+    const r = raw[i] as ManualImportRow;
     const path = r && typeof r === "object" ? validPath(r.path) : null;
     const override = path !== null ? selections.get(path) : undefined;
     if (override !== undefined) out.push({ row: r, override });
@@ -534,7 +540,9 @@ export function mergeReprocessed(
 ): ManualImportRow[] {
   const byPath = new Map<string, ManualImportRow>();
   if (Array.isArray(answer)) {
-    for (const a of answer as ManualImportRow[]) {
+    // A bounded prefix of the arr's answer: it can only speak for the rows sent (guardrail 5i).
+    for (let i = 0, n = Math.min(answer.length, QUEUE_IMPORT_MAX_FILES * PROJECTION_SCAN_FACTOR); i < n; i++) {
+      const a = answer[i] as ManualImportRow;
       const p = a && typeof a === "object" ? validPath(a.path) : null;
       if (p !== null) byPath.set(p, a);
     }

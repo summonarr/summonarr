@@ -71,6 +71,13 @@ test("a cleanup result with uncertain: true shows the neutral note; the type car
   assert.ok(en("adminManage")["adminManage.cleanup.result.uncertain"]);
 });
 
+test("a cleanup result's translated reason is shown whenever the answer carries one — a re-check that couldn't be read has no changedSinceConfirmation flag", () => {
+  const panel = read("src/components/admin/cleanup-delete.tsx");
+  const body = panel.slice(panel.indexOf("export function CleanupResultPanel"));
+  assert.match(body, /\{r\.reason && \(\s*<span style=\{\{ color: "var\(--ds-fg-muted\)" \}\}> \{r\.reason\}<\/span>/);
+  assert.match(read("src/lib/cleanup-plan-answer.ts"), /reason: v\.optional\(v\.string\(\)\),/);
+});
+
 test("the execute step still puts `uncertain` on each result (the field the panel reads), and the route answers the results as they are", () => {
   const exec = read("src/lib/library-cleanup-execute.ts");
   assert.match(exec, /uncertain\?: true;/);

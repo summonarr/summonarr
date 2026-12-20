@@ -32,7 +32,8 @@ export type AccountSecurityEvent =
   | "discord-linked"
   | "sign-in-locked"
   | "step-up-locked"
-  | "app-signed-in";
+  | "app-signed-in"
+  | "notification-email-cleared";
 
 // How each event reads in the email. A lockout changed nothing on the account
 // and the owner can still sign in once it lifts, so its advice is the password
@@ -49,6 +50,7 @@ const EMAIL_PRESENTATION = {
   "sign-in-locked": { subjectKey: "notify.account.subject", headingKey: "notify.account.lockedHeading", ctaPath: "/profile", advice: "mfa" },
   "step-up-locked": { subjectKey: "notify.account.subject", headingKey: "notify.account.stepUpLockedHeading", ctaPath: "/profile#sessions", advice: "account" },
   "app-signed-in": { subjectKey: "notify.account.subject.app-signed-in", headingKey: "notify.account.heading.app-signed-in", ctaPath: "/profile#sessions", advice: "sign-in" },
+  "notification-email-cleared": { subjectKey: "notify.account.subject", headingKey: "notify.account.heading", ctaPath: "/profile", advice: "account" },
 } as const satisfies Record<AccountSecurityEvent, { subjectKey: string; headingKey: string; ctaPath: string; advice: "account" | "mfa" | "sign-in" }>;
 
 // Per-event extras for the sentence. Only the events that use them read them.
@@ -57,6 +59,11 @@ export interface AccountSecurityDetail {
   device?: string | null;
   /** sign-in-locked / step-up-locked: how long the pause lasts, in minutes. */
   minutes?: number;
+  /**
+   * notification-email-cleared: the address that was removed. The notice goes
+   * THERE — the account's current address is the one a hijacker just changed.
+   */
+  toEmail?: string | null;
 }
 
 // Pure so the wording rules are testable without a mailer: the event sentence,
@@ -75,7 +82,7 @@ export function accountSecurityMessage(
     return t(`notify.account.event.${event}`, detail.minutes !== undefined ? { minutes: detail.minutes } : undefined);
   }
   const sentence = t(`notify.account.event.${event}`);
-  if (event === "discord-linked") return sentence;
+  if (event === "discord-linked" || event === "notification-email-cleared") return sentence;
   const items: string[] = [];
   if (linked.discordId) items.push(t("notify.account.linked.discord", { id: linked.discordId }));
   if (linked.traktUsername) items.push(t("notify.account.linked.trakt", { name: linked.traktUsername }));
@@ -100,7 +107,7 @@ export async function notifyAccountSecurityEvent(
       },
     });
     if (!user) return;
-    const to = resolveUserNotificationEmail(user);
+    const to = detail.toEmail?.trim() || resolveUserNotificationEmail(user);
     if (!to) return;
     const t = translatorForUser(user);
     const present = EMAIL_PRESENTATION[event];

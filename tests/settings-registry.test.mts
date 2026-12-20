@@ -214,3 +214,23 @@ test("GET presentation: secrets masked, URL credentials stripped, the rest as st
   assert.equal(R.presentSettingValue("donationVenmo", "http://u:p@x/"), "http://u:p@x/", "not a server URL");
   assert.equal(R.presentSettingValue("siteTitle", "Home"), "Home");
 });
+
+test("every save-on-flip switch skips the write cooldown, so a quick undo is not refused", async () => {
+  const { readdirSync } = await import("node:fs");
+  const dir = new URL("../src/components/settings/forms/", import.meta.url);
+  const keys = new Set<string>();
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".tsx")) continue;
+    const src = readFileSync(new URL(name, dir), "utf8");
+    for (const m of src.matchAll(/<SettingToggle\b[^>]*?\bsettingKey="([\w.]+)"/g)) keys.add(m[1]);
+    for (const m of src.matchAll(/\buseSettingToggle\(\s*"([\w.]+)"/g)) keys.add(m[1]);
+  }
+  for (const key of ["disableLocalLogin", "enableUserEmails", "jellyfinRestrictSignIn", "enableMachineSession", "request4kAll", "requireMfaForAdmins"]) {
+    assert.ok(keys.has(key), `${key} is found as a switch`);
+  }
+  for (const key of keys) {
+    const def = R.SETTINGS_REGISTRY.get(key as Parameters<typeof R.SETTINGS_REGISTRY.get>[0]);
+    assert.ok(def, key);
+    assert.equal(def.cooldownExempt, true, `${key} saves on every flip and must skip the write cooldown`);
+  }
+});

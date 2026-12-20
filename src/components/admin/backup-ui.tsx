@@ -172,6 +172,9 @@ function useDbImport() {
       outcome = await uploadInChunks({
         file,
         endpoint: withBasePath("/api/admin/backup/db-import-chunk"),
+        // The restore signs every session out, this admin's included, so its
+        // answer is read by capability (job id + upload id), not by session.
+        jobEndpoint: withBasePath("/api/backup/restore-job"),
         onProgress: setProgress,
         signal: abort.signal,
       });
@@ -599,6 +602,28 @@ function ImportSummaryPanel({ result, summary }: { result: ImportResult; summary
           }}
         >
           {result.warning}
+        </div>
+      )}
+      {result.ok && (
+        // A restore that committed deleted every session, this admin's
+        // included: the page still shows its answer, but nothing else works
+        // until they sign in again.
+        <div
+          role="status"
+          style={{
+            marginTop: 12,
+            padding: "8px 10px",
+            borderRadius: 6,
+            border: "1px solid var(--ds-border)",
+            color: "var(--ds-fg)",
+            fontSize: 11.5,
+            lineHeight: 1.5,
+          }}
+        >
+          {t("adminManage.backup.signedOutAfterRestore")}{" "}
+          <a href={withBasePath("/login")} style={{ color: "var(--ds-accent-text)", fontWeight: 600 }}>
+            {t("adminManage.backup.signInAgain")}
+          </a>
         </div>
       )}
       {result.errors && result.errors.length > 0 && (

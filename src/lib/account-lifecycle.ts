@@ -2,7 +2,7 @@ import "server-only";
 
 import { prisma, type PrismaTxClient } from "./prisma";
 import { verifyIdentifierPrefixFor } from "./notification-email-verify";
-import { deleteAllMfaInTx } from "./mfa/mfa-store";
+import { deleteAllMfaInTx, lockUserMfaInTx } from "./mfa/mfa-store";
 import { scrubTargetPiiFromAudit, scrubLegacySessionRevokePii, scrubOwnedRequestPii, scrubRequesterPii } from "./audit-scrub";
 import { REDACTED_USER_NAME } from "./audit";
 import { MANAGEMENT_MASK, Permission, effectivePermissions } from "./permissions";
@@ -276,8 +276,9 @@ export async function markLegacyPurgedAccounts(): Promise<void> {
 // personal data in place and severs every identity link, leaving the user's
 // requests / votes / issues attached to a de-identified "Deleted user" row.
 //
-// Runs INSIDE the caller's $transaction. Throws NotDeactivatedError when the
-// account is still active: purge is deliberately a two-step operation (disable,
+// Runs INSIDE the caller's $transaction. Throws TargetGoneError when the row no
+// longer exists (hard-deleted since the route's read, e.g. a Discord shadow
+// account merged away), and NotDeactivatedError when the account is still active: purge is deliberately a two-step operation (disable,
 // then purge) so an admin can never destroy a live user's data in one click, and
 // that precondition is what makes a last-admin CAS unnecessary here — a disabled
 // row is already out of the active-admin count.
@@ -294,7 +295,7 @@ export async function purgeUserDataInTx(
     where: { id },
     select: { deactivatedAt: true, purgedAt: true, email: true, plexUserId: true },
   });
-  if (!row) throw new NotDeactivatedError();
+  if (!row) throw new TargetGoneError();
   if (row.purgedAt) return; // idempotent — already scrubbed
   if (!row.deactivatedAt) throw new NotDeactivatedError();
 
@@ -352,7 +353,9 @@ async function purgeCredentialsInTx(tx: TxClient, id: string): Promise<void> {
   // passkey public key and every recovery-code hash. They authenticate nothing
   // once the password is nulled below, but they are this person's credential
   // data and an erasure must not leave it behind. Same write set as the admin
-  // reset and the self-service disable.
+  // reset and the self-service disable — and under the same per-user 2FA lock
+  // (4610), so an enrollment in flight can't commit a factor past the delete.
+  await lockUserMfaInTx(tx, id);
   await deleteAllMfaInTx(tx, id);
 }
 

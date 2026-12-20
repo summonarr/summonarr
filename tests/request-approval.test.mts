@@ -216,6 +216,20 @@ const READERS = [
   "src/app/(app)/admin/stats/page.tsx",
   // The request "Why?" status counts download failures since the approval.
   "src/app/api/requests/[id]/arr-status/route.ts",
+  // The outbox drain sends an approval notice for an AVAILABLE request only
+  // when the approval stood (approvedAt set, flipped soon after the notice).
+  "src/lib/outbox-drain.ts",
+  // The sync's demote of a vanished AVAILABLE row sends it back to APPROVED
+  // only when the title was approved, else to PENDING, so a never-approved
+  // request is never re-pushed to Radarr/Sonarr.
+  "src/lib/sync-orchestrator-marking.ts",
+  // The sync's re-push sends a mirror copy (APPROVED, no approval of its own)
+  // only while a request for the title on its instance still carries one, so a
+  // declined source is never undone by its mirror.
+  "src/lib/sync-orchestrator-arr.ts",
+  // greenlitTitleKeys: the ONE "title still greenlit" rule both of the above
+  // read (a standing approval: approvedAt set, APPROVED or AVAILABLE).
+  "src/lib/sync-orchestrator-shared.ts",
 ];
 // Readers that name the column inside raw SQL. The AST write scan below can't
 // see into SQL text, so each one is held to read-only SQL instead: no
@@ -433,7 +447,9 @@ test("computed-status writes: a copy records no approval of its own, bulk stamps
   while (!ts.isConditionalExpression(conditional) && conditional !== bulk.data) conditional = conditional.parent;
   assert.ok(ts.isConditionalExpression(conditional), "the bulk stamp sits under a condition");
   assert.equal(conditional.condition.getText(), "isAutoApproved", "only an auto-approved bulk row records approval");
-  assert.match(sourceFile(bulk.file).getText(), /const isAutoApproved = !mirror && p\.autoApprove;/, "a mirrored bulk row is never auto-approved");
+  // Auto-approve is decided before the mirror, as in request-create.ts: an
+  // auto-approved row is never a mirror, and a mirror never auto-approved.
+  assert.match(sourceFile(bulk.file).getText(), /const mirror = !isAutoApproved && greenlitKeys\.has\(k\);/, "an auto-approved bulk row is never a mirror copy");
 });
 
 // The batch claim used to compute its status (`typedStatus === "APPROVED" ? new

@@ -1,6 +1,7 @@
 {
   "notify.media.movie": "Película",
   "notify.media.tv": "Serie",
+  "notify.user.unnamed": "Usuario sin nombre",
   "notify.issueType.BAD_VIDEO": "Mala calidad de vídeo",
   "notify.issueType.WRONG_AUDIO": "Audio incorrecto",
   "notify.issueType.MISSING_SUBTITLES": "Faltan subtítulos",
@@ -101,6 +102,7 @@
   "notify.account.event.signed-out-all": "Se cerró la sesión de tu cuenta de Summonarr en todos los dispositivos, incluido el que lo solicitó.",
   "notify.account.event.signed-out-others": "Se cerró la sesión de tu cuenta de Summonarr en todos los demás dispositivos.",
   "notify.account.event.discord-linked": "Se vinculó una cuenta de Discord a tu cuenta de Summonarr. Ahora puede hacer solicitudes y reportar problemas en tu nombre.",
+  "notify.account.event.notification-email-cleared": "Se eliminó la dirección de correo de notificaciones de tu cuenta de Summonarr, así que los correos de cuenta y seguridad ya no llegarán a esta dirección. Si no fuiste tú, cambia tu contraseña y cierra la sesión en todos los dispositivos.",
   "notify.account.event.app-signed-in": "Una app de Summonarr inició sesión en tu cuenta. Dispositivo: {device}. Una app mantiene la sesión iniciada hasta que se cierra.",
   "notify.account.unknownDevice": "dispositivo desconocido",
   "notify.account.event.sign-in-locked": "Se introdujeron demasiadas contraseñas incorrectas en tu cuenta de Summonarr, así que el inicio de sesión con contraseña queda en pausa durante un máximo de {minutes} minutos. Es posible que alguien esté intentando adivinar tu contraseña.",
@@ -264,6 +266,7 @@
   "notify.bot.admin.tooMany": "Demasiados intentos; espera un momento.",
   "notify.bot.admin.handled": "Esta solicitud ya se gestionó.",
   "notify.bot.admin.requestFallback": "Solicitud",
+  "notify.bot.admin.unnamedAdmin": "un administrador",
   "notify.bot.admin.approvedTitle": "✅ Aprobada — {title}",
   "notify.bot.admin.approvedArrFailedTitle": "⚠️ Aprobada (falló arr) — {title}",
   "notify.bot.admin.approvedBy": "Aprobada por **{admin}**",

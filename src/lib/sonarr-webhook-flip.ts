@@ -9,6 +9,7 @@ import { lockArrCacheInTx } from "./arr-cache-refresh";
 import { resolveSingleTvdbToTmdb } from "./arr";
 import { clearDeletionVotesForTmdbs } from "./notify-available";
 import { sanitizeForLog } from "./sanitize";
+import { announceStatus } from "./request-transition";
 
 export interface SonarrFlipResult {
   /** Requests flipped. */
@@ -48,15 +49,16 @@ export async function flipApprovedSonarrRequests(
 async function flipByTmdbId(tmdbId: number, tvdbId: number | null, arrInstance: string): Promise<number> {
   // Advisory lock 1001,2 keeps a concurrent Sonarr sync from overwriting the
   // wanted table mid-transaction.
-  return prisma.$transaction(async (tx) => {
+  const flipped = await prisma.$transaction(async (tx) => {
     await lockArrCacheInTx(tx, "sonarr");
     // One UPDATE covers both a fresh approval (availableAt null) and a re-push
     // of an already-available title. Clearing pendingNotifyAt stops the
     // approve-time 90s backstop firing a false "download pending" after a
     // later revert.
-    const updated = await tx.mediaRequest.updateMany({
+    const updated = await tx.mediaRequest.updateManyAndReturn({
       where: { tmdbId, mediaType: "TV", arrInstance, status: "APPROVED" },
       data: { status: "AVAILABLE", availableAt: new Date(), pendingNotifyAt: null },
+      select: { id: true, requestedBy: true },
     });
     await tx.sonarrWantedItem.deleteMany({ where: { tmdbId, arrInstance } });
     // Sonarr CONFIRMED the series complete (this only runs then): the available
@@ -74,8 +76,15 @@ async function flipByTmdbId(tmdbId: number, tvdbId: number | null, arrInstance: 
         data: { tvdbId },
       });
     }
-    return updated.count;
+    return updated;
   }, { timeout: 30_000 });
+  announceFlipped(flipped);
+  return flipped.length;
+}
+
+// After the commit: the live request lists follow exactly the rows that moved.
+function announceFlipped(rows: ReadonlyArray<{ id: string; requestedBy: string }>): void {
+  for (const r of rows) announceStatus(r, "AVAILABLE");
 }
 
 async function flipByTvdbId(
@@ -102,19 +111,22 @@ async function flipByTvdbId(
   if (noPayloadTmdbId && cacheTmdbId === null) {
     console.warn(`[webhooks/sonarr] no tmdbId for tvdbId ${sanitizeForLog(tvdbId)}; its cache rows are left to the next sync`);
   }
-  const count = await prisma.$transaction(async (tx) => {
+  const flipped = await prisma.$transaction(async (tx) => {
     await lockArrCacheInTx(tx, "sonarr");
     // One UPDATE covers both availableAt branches, as on the tmdbId path.
-    const updated = await tx.mediaRequest.updateMany({
+    const updated = await tx.mediaRequest.updateManyAndReturn({
       where: { tvdbId, mediaType: "TV", arrInstance, status: "APPROVED" },
       data: { status: "AVAILABLE", availableAt: new Date(), pendingNotifyAt: null },
+      select: { id: true, requestedBy: true },
     });
     if (cacheTmdbId !== null) {
       await tx.sonarrWantedItem.deleteMany({ where: { tmdbId: cacheTmdbId, arrInstance } });
       await tx.sonarrAvailableItem.createMany({ data: [{ tmdbId: cacheTmdbId, arrInstance }], skipDuplicates: true });
     }
-    return updated.count;
+    return updated;
   }, { timeout: 30_000 });
+  announceFlipped(flipped);
+  const count = flipped.length;
   if (count === 0) return { count, effectiveTmdbId: null, effectiveTvdbId: null };
   if (tied) void clearDeletionVotesForTmdbs([{ tmdbId: tied.tmdbId, mediaType: "TV" }]);
   return { count, effectiveTmdbId: null, effectiveTvdbId: tvdbId };

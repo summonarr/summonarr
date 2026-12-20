@@ -5,9 +5,13 @@ import { prisma } from "@/lib/prisma";
 import { getPlexTVEpisodes, getPlexLibrarySections } from "@/lib/plex";
 import { getPlexConfig } from "@/lib/plex-config";
 import { buildPlexShowKeyMap } from "@/lib/plex-legacy-resolve";
+import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "@/lib/plex-dedupe";
+import { plexLibraryRow } from "@/lib/library-rows";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { getJellyfinTVEpisodes } from "@/lib/jellyfin";
 import { getJellyfinConfig } from "@/lib/jellyfin-config";
 import { earliestAddedPerEpisode, replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache";
+import { unconfiguredNamedServerHoldsRows } from "@/lib/episode-cache-hold";
 import { parseLibrarySelection } from "@/lib/library-resync";
 import { getCronActor } from "@/lib/cron-auth";
 import { readJsonCappedOr } from "@/lib/body-size";
@@ -119,6 +123,7 @@ async function rebuildEpisodeSource(
   }
 
   const episodes: EpisodeCacheRow[] = [];
+  const readSlugs: string[] = [];
   let configured = 0;
   let complete = true;
   for (const inst of instances) {
@@ -126,6 +131,7 @@ async function rebuildEpisodeSource(
       const fetched = await instanceEpisodes(inst);
       if (fetched === null) continue; // unconfigured contributes nothing and is not a failure
       configured++;
+      readSlugs.push(inst.slug);
       // Element-wise, never `push(...array)`: this accumulator unions every
       // configured instance's episodes, so spreading it as call arguments hits
       // V8's argument ceiling on a large library and the catch below would
@@ -134,8 +140,13 @@ async function rebuildEpisodeSource(
     } catch (err) {
       // A config or selection read that failed is a server we could not read:
       // counted as configured, so its rows are never wiped by a partial union.
+      // A held short answer is the same: its shows are missing from the union.
       configured++;
       complete = false;
+      if (err instanceof ShortAnswerHeld) {
+        errors.push(`${errorLabel(service, inst.slug, inst.name)}: ${err.message}`);
+        continue;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[sync/tv-episodes] ${service} episode sync failed for instance "${inst.slug}":`, msg);
       errors.push(`${errorLabel(service, inst.slug, inst.name)}: ${msg}`);
@@ -145,6 +156,15 @@ async function rebuildEpisodeSource(
   if (!complete) {
     // Deliberately NOT a partial write — see the all-or-nothing note above.
     console.warn(`[sync/tv-episodes] ${service} episode cache left untouched — at least one server failed, and a partial union would wipe it.`);
+    return "skipped";
+  }
+  // A registered named server that was not read (unconfigured: an admin
+  // mid-edit, a blanked token) keeps its library rows (guardrail 35), but its
+  // episodes are absent from the union, so the whole-namespace rewrite would
+  // wipe the shows only it holds. Hold, exactly as the orchestrator does; a
+  // failed check holds too.
+  if (await unconfiguredNamedServerHoldsRows(source, readSlugs, "sync/tv-episodes")) {
+    errors.push(`${service}: a registered server that is not configured still holds library rows; episode cache kept`);
     return "skipped";
   }
 
@@ -179,6 +199,11 @@ async function rebuildEpisodeSource(
 // internal fallback walk can't see them and this rewrite is whole-table. The
 // map build throws when legacy lookups fell short of shows this server already
 // stores; the caller counts that as a failed server and keeps the cache.
+//
+// The map then loses the keys the conflated-ratingKey dedupe takes off a title
+// (guardrail 37b), exactly as both library writers strip them before their
+// episode walks: a dropped dedupe loser has no library row, so it gets no
+// episode rows either, and the namespace digest stops flapping between writers.
 async function plexInstanceEpisodes(inst: MediaInstanceConfig): Promise<EpisodeCacheRow[] | null> {
   const cfg = await getPlexConfig(inst.slug);
   if (!cfg.url || !cfg.token) return null;
@@ -186,8 +211,14 @@ async function plexInstanceEpisodes(inst: MediaInstanceConfig): Promise<EpisodeC
   const token = cfg.token;
   const selected = await readSelection(plexSettingKey(inst.slug, "Libraries"));
   const sections = await getPlexLibrarySections(serverUrl, token);
-  const showKeys = await buildPlexShowKeyMap(serverUrl, token, selected, sections, inst.slug);
-  return getPlexTVEpisodes(serverUrl, token, selected, sections, showKeys);
+  const { tvIds, ratingKeyToTmdb } = await buildPlexShowKeyMap(serverUrl, token, selected, sections, inst.slug);
+  const tvRows = Array.from(tvIds.entries()).map(([tmdbId, d]) => plexLibraryRow(tmdbId, d, "TV", inst.slug));
+  const keptTvRows = await deduplicatePlexRowsByRatingKey(tvRows, "TV", inst.slug, "sync");
+  const showKeys = withoutLostShowKeys(ratingKeyToTmdb, lostCanonicalKeys(tvRows, keptTvRows));
+  const episodes = await getPlexTVEpisodes(serverUrl, token, selected, sections, showKeys);
+  if (episodes.length === 0) await holdShortAnswer("plex", inst.slug);
+  forgetWarnOnChange(holdWarnKey("plex", inst.slug));
+  return episodes;
 }
 
 // One Jellyfin server's episodes; null when it is not configured.
@@ -195,7 +226,41 @@ async function jellyfinInstanceEpisodes(inst: MediaInstanceConfig): Promise<Epis
   const cfg = await getJellyfinConfig(inst.slug);
   if (!cfg.url || !cfg.apiKey) return null;
   const selected = await readSelection(jellyfinSettingKey(inst.slug, "Libraries"));
-  return getJellyfinTVEpisodes(cfg.url.replace(/\/$/, ""), cfg.apiKey, selected);
+  const episodes = await getJellyfinTVEpisodes(cfg.url.replace(/\/$/, ""), cfg.apiKey, selected);
+  if (episodes.length === 0) await holdShortAnswer("jellyfin", inst.slug);
+  forgetWarnOnChange(holdWarnKey("jellyfin", inst.slug));
+  return episodes;
+}
+
+// A server that answered with NO shows (or no episodes) while it holds stored
+// TV library rows is the orchestrator's short-answer hold (plexHoldReason /
+// jellyfinHoldReason: a server mid-scan or just started, a library recreated
+// under a new key). Counted into the union as nothing, it would let the
+// whole-namespace replace wipe every show only that server holds, whenever
+// another server's episodes keep the union non-empty. So the server is held
+// like a failed fetch and the source's cache is left as it is. Narrower than
+// those rules on purpose: only the TV half matters here, and a type deselected
+// on purpose clears itself — the orchestrator's next run (or the admin's
+// Resync) replaces that server's TV rows, after which nothing is held.
+class ShortAnswerHeld extends Error {}
+
+function holdWarnKey(source: EpisodeSource, slug: string): string {
+  return `sync/tv-episodes:short:${source}:${slug}`;
+}
+
+async function holdShortAnswer(source: EpisodeSource, slug: string): Promise<void> {
+  const where = { serverInstance: slug, mediaType: "TV" as const };
+  const held = source === "plex"
+    ? await prisma.plexLibraryItem.count({ where })
+    : await prisma.jellyfinLibraryItem.count({ where });
+  if (held === 0) return;
+  const service = source === "plex" ? "Plex" : "Jellyfin";
+  warnOnChange(
+    holdWarnKey(source, slug),
+    "held",
+    `[sync/tv-episodes] ${service} instance "${slug}" returned no shows or episodes but has stored TV library rows — ${source} episode cache kept (check the selected libraries, or whether the server is still scanning)`,
+  );
+  throw new ShortAnswerHeld("returned no shows or episodes while it holds stored TV library rows; episode cache kept");
 }
 
 // These strings are shown to the admin, not logged, so the DEFAULT server keeps

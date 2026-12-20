@@ -103,7 +103,7 @@ const wanted = table();
 const available = table();
 const txDelegates = {
   $executeRaw: async () => 0,
-  mediaRequest: { updateMany: async () => ({ count: 0 }) },
+  mediaRequest: { updateMany: async () => ({ count: 0 }), updateManyAndReturn: async () => [] },
   radarrWantedItem: wanted.delegate,
   radarrAvailableItem: available.delegate,
 };
@@ -250,9 +250,10 @@ test("a VERIFIED Download moves the movie to AVAILABLE; an unverifiable one inse
   assert.equal((await deliver({ eventType: "Download", movie: { tmdbId: 603, title: "The Matrix" } })).status, 200);
   assert.deepEqual([has(wanted, 603), has(available, 603)], [false, true]);
 
-  // Radarr unreachable (verdict null): the flip proceeds as before, but nothing claims availability.
+  // Radarr unreachable (verdict null): the delivery is deferred — the cache is
+  // left exactly as the last sync wrote it, and nothing claims availability.
   wanted.rows.add("605:");
   fetchHandler = () => { throw new Error("down"); };
   assert.equal((await deliver({ eventType: "Download", movie: { tmdbId: 605, title: "Maybe" } })).status, 200);
-  assert.deepEqual([has(wanted, 605), has(available, 605)], [false, false]);
+  assert.deepEqual([has(wanted, 605), has(available, 605)], [true, false]);
 });

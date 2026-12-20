@@ -6,14 +6,15 @@ import { resolvePlexLegacyGuidsDetailed, mergeResolvedLegacyItems, storedRowsLos
 import { getPlexConfig } from "./plex-config";
 import { buildSeriesItemIdIndex, getJellyfinSyncFolders, getJellyfinTmdbIds, getJellyfinTVEpisodes, type JellyfinLibraryItemData, type JellyfinTVEpisodeData } from "./jellyfin";
 import { getJellyfinConfig } from "./jellyfin-config";
-import { getSyncableMediaInstances, getMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
-import { plexSettingKey, jellyfinSettingKey, DEFAULT_MEDIA_INSTANCE } from "./media-instances";
+import { getSyncableMediaInstances, type MediaInstanceConfig } from "./media-instance-registry";
+import { plexSettingKey, jellyfinSettingKey } from "./media-instances";
 import { syncDownloadPolicies } from "./download-policy";
 import { patchPlexShowFilePaths, replacePlexLibraryForInstances, replaceJellyfinLibraryForInstances, type PlexLibraryRow, type JellyfinLibraryRow } from "./library-staging";
 import { replaceEpisodeCacheForSource } from "./episode-cache";
+import { unconfiguredNamedServerHoldsRows } from "./episode-cache-hold";
 import { withAdvisoryLock, DOWNLOAD_POLICIES_LOCK_ID } from "./advisory-lock";
 import { parseLibrarySelection, stampLibrarySyncSuccess } from "./library-resync";
-import { deduplicatePlexRowsByRatingKey } from "./plex-dedupe";
+import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "./plex-dedupe";
 import { plexLibraryRow, jellyfinLibraryRow } from "./library-rows";
 import { warnOnChange, forgetWarnOnChange } from "./log-dedup";
 import { plexHoldNeedsCounts, plexHoldReason } from "./plex-sync-guard";
@@ -77,6 +78,30 @@ export interface LibraryArm<D> {
 }
 function emptyLibraryArm<D>(): LibraryArm<D> {
   return { movieIds: new Map(), tvIds: new Map(), movieSlugs: new Map(), tvSlugs: new Map(), succeeded: false };
+}
+
+/**
+ * Drop from `arm` every server slug not in `registered`, and any title only
+ * those servers held. The arms capture the instance list before their
+ * multi-minute walk, so a server removed meanwhile still contributes presence
+ * here after the sweep deleted its rows; marking off that presence would claim
+ * and announce titles no registered server holds. Returns the slugs dropped,
+ * sorted. Mutates the arm.
+ */
+export function dropDeregisteredPresence<D>(arm: LibraryArm<D>, registered: ReadonlySet<string>): string[] {
+  const dropped = new Set<string>();
+  const prune = (slugs: Map<number, Set<string>>, ids: Map<number, D>) => {
+    for (const [tmdbId, holders] of [...slugs]) {
+      for (const slug of [...holders]) {
+        if (registered.has(slug)) continue;
+        dropped.add(slug);
+        removePresence(slugs, ids, tmdbId, slug);
+      }
+    }
+  };
+  prune(arm.movieSlugs, arm.movieIds);
+  prune(arm.tvSlugs, arm.tvIds);
+  return [...dropped].sort();
 }
 
 // Union each fetched server into the arm's shared maps — downstream only asks
@@ -312,6 +337,7 @@ async function syncPlexLibraries(
             finalTvRows,
             droppedMovieIds: droppedTmdbIds(movieRows, finalMovieRows),
             droppedTvIds:    droppedTmdbIds(tvRows, finalTvRows),
+            lostTvKeys:      lostCanonicalKeys(tvRows, finalTvRows),
           };
         }),
       );
@@ -321,6 +347,14 @@ async function syncPlexLibraries(
       for (const { slug, droppedMovieIds, droppedTvIds } of rowsByInstance) {
         for (const tmdbId of droppedMovieIds) removePresence(arm.movieSlugs, arm.movieIds, tmdbId, slug);
         for (const tmdbId of droppedTvIds)    removePresence(arm.tvSlugs,    arm.tvIds,    tmdbId, slug);
+      }
+      // The episode walk below reads each show's tmdb ids from ratingKeyToTmdb:
+      // a title the dedupe took off a conflated key must not get that key's
+      // episodes (a dropped title has no library row at all; a re-pointed one
+      // keeps its own clean copy's).
+      for (const entry of writable) {
+        const done = rowsByInstance.find((r) => r.slug === entry.slug);
+        if (done && done.lostTvKeys.length > 0) entry.ratingKeyToTmdb = withoutLostShowKeys(entry.ratingKeyToTmdb, done.lostTvKeys);
       }
       // Staged swap (replacePlexLibraryForInstances): the rows are bulk-loaded
       // into PlexLibraryItemStaging OUTSIDE any transaction, then swapped across
@@ -421,38 +455,6 @@ async function writePlexEpisodeCache(
 // episode fetch did too. Pure.
 function episodesCoverEveryServer(allEpisodesFetched: boolean, writableCount: number, fetchedCount: number): boolean {
   return allEpisodesFetched && writableCount === fetchedCount && writableCount > 0;
-}
-
-// TVEpisodeCache has no serverInstance column, so the whole-table rewrite also
-// replaces the episodes a REGISTERED-but-unconfigured named server contributed
-// (an admin mid-edit, a blanked token) — while its library rows are deliberately
-// kept (guardrail 35). Hold the rewrite while such a server still holds library
-// rows: its episodes stay until it is reconfigured or de-registered. The same
-// predicate as the demote veto (libraryCoverage); the synthesized default ("")
-// is excluded for the same reason. A failed read holds too — never rewrite on a
-// guess.
-async function unconfiguredNamedServerHoldsRows(source: "plex" | "jellyfin", writtenSlugs: readonly string[]): Promise<boolean> {
-  try {
-    const written = new Set(writtenSlugs);
-    const registered = await getMediaInstances(source);
-    const missing = registered.filter((i) => i.slug !== DEFAULT_MEDIA_INSTANCE && !written.has(i.slug)).map((i) => i.slug);
-    if (missing.length === 0) return false;
-    const where = { serverInstance: { in: missing } };
-    const held = source === "plex"
-      ? await prisma.plexLibraryItem.findFirst({ where, select: { tmdbId: true } })
-      : await prisma.jellyfinLibraryItem.findFirst({ where, select: { tmdbId: true } });
-    if (!held) return false;
-    warnOnChange(
-      `episode-cache-held:${source}`,
-      missing.join(","),
-      `[sync] ${source} episode cache not rewritten: ${missing.length} registered server(s) are not configured but still hold library rows, ` +
-        "so their episodes would be wiped. Reconfigure or remove them to resume.",
-    );
-    return true;
-  } catch (err) {
-    console.warn(`[sync] ${source} episode cache held: could not read the registered servers:`, err instanceof Error ? err.message : String(err));
-    return true;
-  }
 }
 
 type JellyfinFetched = {

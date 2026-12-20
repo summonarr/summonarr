@@ -8,6 +8,7 @@ import { getBlacklistSet } from "@/lib/blacklist";
 import { batchCreateMany, BATCH_TX_TIMEOUT } from "@/lib/batch-write";
 import { qualityMultiplier, withTmdbTerm } from "@/lib/recommendation-quality";
 import { isFeatureEnabled } from "@/lib/features";
+import { titlesHiddenFromUserId, type MediaTitleKey } from "@/lib/media-visibility";
 import {
   emptyGraphResult,
   fetchFallbackPool,
@@ -1379,6 +1380,7 @@ function tallyCandidates(
   graphed: ReadonlyMap<string, TmdbMedia[]>,
   coWatched: ReadonlyMap<string, TmdbMedia[]>,
   excluded: KnownTitles,
+  coWatchHidden: ReadonlySet<string>,
 ): CandidateTally {
   const tally: CandidateTally = { scored: new Map(), languageWeight: new Map(), totalLanguageWeight: 0, coveredSeeds: 0, rawSuggestions: 0 };
   for (const seed of seeds) {
@@ -1403,7 +1405,12 @@ function tallyCandidates(
     // coverage count and rawSuggestions: `conclusive` asks whether TMDB's half
     // of the graph answered, and co-watch edges must never let a shelf built
     // during a TMDB outage pass for a complete one.
+    // A target held only on servers this viewer has no grant for gets no
+    // co-watch credit (guardrail 35a): the edges are built from every server's
+    // plays, so the credit alone would tell the viewer what a restricted server
+    // holds. Skipped in place, so the positions behind it keep their factor.
     coWatched.get(seedKey)?.forEach((item, position) => {
+      if (coWatchHidden.has(candidateKey(item.id, toDbMediaType(item.mediaType)))) return;
       creditCandidate(tally, excluded, seed, item, seed.weight * COWATCH_WEIGHT * positionFactor(position));
     });
   }
@@ -1446,6 +1453,32 @@ async function readSeedSuggestions(seeds: Seed[]): Promise<{ graphed: Map<string
   return { graphed, coWatched };
 }
 
+// The co-watch targets hidden from this viewer (guardrail 35a), as
+// candidateKeys. The aggregate counts plays on every server, a restricted one
+// included, so its edges can name a title the viewer can't see anywhere. The
+// library is asked only when something IS hidden from this viewer (an
+// unrestricted deployment, an ADMIN or a fully granted user reads no library
+// row), and with no co-watch edges (the switch off) nothing is read at all.
+// A failed read fails CLOSED: every target is treated as hidden, so the shelf
+// ranks on TMDB suggestions alone.
+async function coWatchHiddenKeys(userId: string, coWatched: ReadonlyMap<string, TmdbMedia[]>): Promise<Set<string>> {
+  if (coWatched.size === 0) return new Set();
+  const targets = new Map<string, MediaTitleKey>();
+  for (const items of coWatched.values()) {
+    for (const item of items) {
+      const mediaType = toDbMediaType(item.mediaType);
+      targets.set(candidateKey(item.id, mediaType), { tmdbId: item.id, mediaType });
+    }
+  }
+  try {
+    const hidden = await titlesHiddenFromUserId(userId, [...targets.values()]);
+    return new Set(hidden.map((h) => candidateKey(h.tmdbId, h.mediaType)));
+  } catch (err) {
+    console.warn("[recommendations] co-watch visibility read failed; ranking on TMDB suggestions alone:", err instanceof Error ? err.message : err);
+    return new Set(targets.keys());
+  }
+}
+
 // Pure(ish) compute — no writes, and no upstream call of any kind. Returns no
 // candidates for a cold-start user (zero eligible seeds). Read `conclusive`
 // before acting on an empty `candidates`: the two empties mean different things.
@@ -1480,7 +1513,8 @@ export async function computeRecommendationsForUser(
     collectAbandonedTitleKeys(linkedServerUserIds, Date.now()),
   ]);
   const suggestions = await readSeedSuggestions(seeds);
-  const tally = tallyCandidates(seeds, suggestions.graphed, suggestions.coWatched, excluded);
+  const coWatchHidden = await coWatchHiddenKeys(userId, suggestions.coWatched);
+  const tally = tallyCandidates(seeds, suggestions.graphed, suggestions.coWatched, excluded, coWatchHidden);
 
   // The post-accumulation passes, in this order: the decay-sum sets each score,
   // and the two multipliers then scale the bounded score, not the raw sum.
@@ -1544,7 +1578,11 @@ async function buildFallbackCandidates(
   try {
     // Trending first (fetchFallbackPool): the dedupe below keeps the first copy,
     // so a title on both lists reads as trending.
-    pool = await fetchFallbackPool();
+    const read = await fetchFallbackPool();
+    // A list that did not fully answer makes the whole pool an outage: a shelf
+    // built from the lists that did would replace a good one as if conclusive.
+    if (!read.complete) return { candidates: [], poolAvailable: false };
+    pool = read.items;
   } catch (err) {
     console.warn("[recommendations] fallback pool unavailable; leaving the shelf as-is:", err);
     return { candidates: [], poolAvailable: false };
@@ -1694,6 +1732,34 @@ export interface WarmRecommendationsResult {
   // The history import threw outright: serverHistory is then all zeros (nothing
   // was counted), not an invented tally.
   serverHistoryFailed?: true;
+}
+
+// How the warm-recommendations cron reports a run: the problem count (above 0
+// the run is degraded, X-Cron-Degraded) and the `error` it answers with.
+//   - A failed graph refresh counts: no user is recomputed at all (there is no
+//     live fallback, guardrail 40), so the run must not look like a clean run
+//     where nobody happened to change.
+//   - A history import cut short by its budget counts: server users were left
+//     unread, and a first import that never fits would otherwise stay silent.
+//   - So does a history import that threw, and each server or identity it
+//     could not read: their seeds go stale, so the run is not a clean one.
+export function warmRunProblems(result: WarmRecommendationsResult): { problems: number; error: string } {
+  const historyCut = result.serverHistory.aborted;
+  const historyThrew = result.serverHistoryFailed === true;
+  const unreadServers = result.serverHistory.failedServers;
+  const unreadIdentities = result.serverHistory.failedIdentities;
+  const historyProblems = (historyCut ? 1 : 0) + (historyThrew ? 1 : 0) + unreadServers + unreadIdentities;
+  const messages: string[] = [];
+  if (result.graphFailed) messages.push("the recommendation graph refresh failed — no user was recomputed and every shelf was left as-is");
+  else if (result.usersFailed > 0 || historyProblems === 0) messages.push(`${result.usersFailed} user(s) failed to warm`);
+  if (historyThrew) messages.push("the media servers' history import failed; seeds read what was stored before");
+  if (unreadServers > 0) messages.push(`${unreadServers} media server(s) could not be read for their history`);
+  if (unreadIdentities > 0) messages.push(`${unreadIdentities} server user(s) could not be read for their history`);
+  if (historyCut) messages.push("the media servers' history import ran out of time before every server user was read; the rest is read next run");
+  return {
+    problems: result.usersFailed + (result.graphFailed ? 1 : 0) + historyProblems,
+    error: messages.join("; "),
+  };
 }
 
 // One user's shelf, recomputed from their plan and stored: the number of rows
@@ -2024,7 +2090,20 @@ export async function getUserRecommendations(
   // drift-excluded rows BACKFILL from ranks below the serve line instantly —
   // but the slice must stay, or every render's availability/ratings enrichment
   // fan-out grows by the reserve's size for no visible benefit.
-  const surviving = cached.filter((row) => !currentlyKnown.has(candidateKey(row.tmdbId, row.mediaType)));
+  //
+  // A title held only on servers the viewer has no grant for NOW is dropped too
+  // (guardrail 35a): the shelf was computed under the grants of its run, and a
+  // co-watch pick (indistinguishable once stored) can name a restricted
+  // server's holding. Nothing restricted, an ADMIN or a fully granted viewer
+  // reads no library row.
+  const hiddenNow = new Set(
+    (await titlesHiddenFromUserId(userId, cached.map((row) => ({ tmdbId: row.tmdbId, mediaType: row.mediaType }))))
+      .map((h) => candidateKey(h.tmdbId, h.mediaType)),
+  );
+  const surviving = cached.filter((row) => {
+    const k = candidateKey(row.tmdbId, row.mediaType);
+    return !currentlyKnown.has(k) && !hiddenNow.has(k);
+  });
   const served = surviving.slice(0, MAX_SERVED_RECOMMENDATIONS);
 
   // Match tiers are computed over the REAL picks only. Fallback rows are

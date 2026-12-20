@@ -488,3 +488,23 @@ test("coverage marks which servers HOLD titles: a status-only or history-only se
     assert.equal(cov.get("jellyfin:gone")?.holds ?? false, false, "history kept for a server that holds nothing (19/28)");
   });
 });
+
+test("a slug re-pointed at another server counts its recording only from then: the old server's plays are no coverage", async () => {
+  const { instanceCoverageStampKey } = await import("../src/lib/never-watched-data.ts");
+  const { clearActivityCache } = await import("../src/lib/play-history-cache.ts");
+  plays.push(play({ serverInstance: "remote", tmdbId: 999996, mediaType: "MOVIE", startedAt: d("2025-01-01") }));
+  clearActivityCache(); // the first-play aggregate is cached per activity generation
+  const since = async () => (await loadLibraryWatchFacts(null, { now: NOW })).coverage.find((c) => c.server === "plex:remote")?.since?.toISOString();
+  assert.equal(await since(), d("2025-01-01").toISOString(), "no stamp: the first recorded play");
+  await withStatuses({ [instanceCoverageStampKey("plex", "remote")]: d("2026-06-01").toISOString() }, async () => {
+    // Nothing recorded since the re-point: the server now under the slug has
+    // no history yet, exactly like a brand-new slug — never a window opened
+    // at the stamp on the old server's plays.
+    assert.equal(await since(), undefined, "no play since the stamp: no history");
+    plays.push(play({ serverInstance: "remote", tmdbId: 999995, mediaType: "MOVIE", startedAt: d("2026-07-01") }));
+    clearActivityCache();
+    assert.equal(await since(), d("2026-06-01").toISOString(), "a play since: the re-registration stamp is the later bound");
+    const other = (await loadLibraryWatchFacts(null, { now: NOW })).coverage.find((c) => c.server === "plex")?.since?.toISOString();
+    assert.equal(other, d("2025-01-01").toISOString(), "another server on the same source is not moved");
+  });
+});

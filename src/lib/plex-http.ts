@@ -36,10 +36,14 @@ export function plexTvXmlHeaders(adminToken: string): Record<string, string> {
   return { "X-Plex-Client-Identifier": PLEX_CLIENT_ID, "X-Plex-Token": adminToken };
 }
 
+// An empty token sends NO X-Plex-Token header, not an empty one: a call made
+// on purpose without a token (getPlexMachineId identifying an address before
+// any credential may follow it) asks anonymously, and an empty header is
+// neither a credential nor anonymous.
 function plexServerHeaders(token: string): Record<string, string> {
   return {
     Accept: "application/json",
-    "X-Plex-Token": token,
+    ...(token !== "" ? { "X-Plex-Token": token } : {}),
     ...PLEX_CLIENT_IDENTITY,
     "User-Agent": "Summonarr/1.0 (Node.js)",
   };

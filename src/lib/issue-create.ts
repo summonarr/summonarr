@@ -6,6 +6,7 @@ import { notifyAdminsNewIssueDiscord } from "@/lib/discord-notify";
 import { emitSSE } from "@/lib/sse-emitter";
 import { resolveTvdbIdFromTmdbId } from "@/lib/arr";
 import { resolveMediaMeta } from "@/lib/request-meta";
+import { requesterLabel } from "@/lib/request-policy";
 import { sanitizeOptional } from "@/lib/sanitize";
 import { loadPlaybackContext } from "@/lib/issue-playback-context-data";
 import { getVisibleServerInstances } from "@/lib/media-visibility";
@@ -199,7 +200,7 @@ async function persistIssue(
 
 /** The admin fan-out for a new issue (outbound agents, email, push, Discord). Never throws. */
 function adminFanOut(session: SummonarrSession, issue: Issue, filing: ValidatedIssue, verified: { title: string; posterPath: string | null }) {
-  const reportedBy = session.user.name ?? session.user.email ?? session.user.id;
+  const reportedBy = requesterLabel(session.user.name);
   const { mediaType: mt, tmdbId, issueType, note } = filing;
   return async () => {
     emitNotificationEvent({

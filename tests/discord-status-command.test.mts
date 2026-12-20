@@ -39,15 +39,24 @@ let requestReads = 0;
   },
   radarrWantedItem: { findMany: async () => [] },
   sonarrWantedItem: { findMany: async () => [] },
+  // Cached TMDB translations, keyed `<movie|tv>:<id>:i18n:v2`.
+  tmdbCache: {
+    findMany: async ({ where }: { where: { key: { in: string[] } } }) =>
+      where.key.in.filter((k) => translations.has(k)).map((k) => ({
+        key: k, data: translations.get(k)!, expiresAt: new Date(Date.now() + 3_600_000),
+      })),
+  },
 };
+const translations = new Map<string, string>();
 
 const { handleStatusCommand } = await import("../src/lib/discord-interactions/commands/status.ts");
 
 const t = (key: string) => key;
-function ctx(requireLinked: boolean) {
+function ctx(requireLinked: boolean, locale: "en" | "es" = "en") {
   return {
     interaction: {} as never,
     t: t as never,
+    locale,
     appId: "app",
     token: `tok-${Math.random()}`,
     interactionId: "i",
@@ -59,7 +68,7 @@ function ctx(requireLinked: boolean) {
   };
 }
 
-beforeEach(() => { edits.length = 0; requestReads = 0; user = null; });
+beforeEach(() => { edits.length = 0; requestReads = 0; user = null; translations.clear(); });
 
 test("a deactivated account is told it is deactivated and reads no requests", async () => {
   user = { id: "u1", email: "u1@example.com", deactivatedAt: new Date() };
@@ -86,4 +95,18 @@ test("an active linked account lists its requests", async () => {
   await handleStatusCommand(ctx(true));
   assert.equal(edits.length, 1);
   assert.match(edits[0], /Arrival/);
+});
+
+test("titles are written in the reply's language from cached translations; an uncached title keeps its stored text", async () => {
+  user = { id: "u1", email: "u1@example.com", deactivatedAt: null };
+  translations.set("movie:329865:i18n:v2", JSON.stringify({ es: { title: "La llegada" } }));
+  await handleStatusCommand(ctx(true, "es"));
+  assert.equal(edits.length, 1);
+  assert.match(edits[0], /La llegada/);
+  assert.doesNotMatch(edits[0], /Arrival/);
+
+  edits.length = 0;
+  translations.clear();
+  await handleStatusCommand(ctx(true, "es"));
+  assert.match(edits[0], /Arrival/, "no cached translation: the stored title, and no TMDB call (fetch would throw)");
 });

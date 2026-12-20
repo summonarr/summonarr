@@ -20,6 +20,23 @@ import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { clearCandidateCache } from "@/lib/fix-match-candidate-cache";
 import { invalidateStatsTimeZone } from "@/lib/stats-time-zone-data";
 import { invalidateWatchGradeSettings } from "@/lib/watch-grade-data";
+import { clearMediaServerUserResolveCache } from "@/lib/session-poll-shared";
+import { invalidateShow4kVisibilityCache } from "@/lib/four-k-visibility";
+import { expirePlexMembershipCache } from "@/lib/plex-membership";
+import { getMediaInstances } from "@/lib/media-instance-registry";
+
+// Every Plex server's membership set was read with the pre-restore admin
+// token(s). Marked expired, never dropped, exactly as a token change does
+// (served stale while the refetch runs, so there is no fail-open window). The
+// restored registry names the servers; a slug it no longer lists is never
+// consulted again, so it needs nothing.
+async function expireRestoredPlexMembership(): Promise<void> {
+  try {
+    for (const instance of await getMediaInstances("plex")) expirePlexMembershipCache(instance.slug);
+  } catch (err) {
+    console.warn("[backup/import] Plex membership expiry after restore failed:", err);
+  }
+}
 
 export function invalidateCachesAfterRestore(): void {
   invalidatePublicKeyCache();
@@ -37,4 +54,9 @@ export function invalidateCachesAfterRestore(): void {
   clearRecentlyAddedCache();
   invalidateNeverWatchedReport();
   clearCandidateCache();
+  // The poller's identity → MediaServerUser id memo: a restored table has other
+  // ids, and a stale one fails the next ActiveSession write's foreign key.
+  clearMediaServerUserResolveCache();
+  invalidateShow4kVisibilityCache();
+  void expireRestoredPlexMembership();
 }

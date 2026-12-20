@@ -3,13 +3,13 @@ import { settleLimit } from "./concurrency";
 import { prisma } from "./prisma";
 import { notifyUsersRequestsApproved, notifyUsersRequestsAvailable, notifyUsersRequestsDeclined } from "./discord-notify";
 import { notifyUsersRequestsApprovedPush, notifyUsersRequestsAvailablePush, notifyUsersRequestsDeclinedPush } from "./push";
-import { emailBatch, notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
+import { EMAIL_SEND_CONCURRENCY, emailBatch, notifyUserRequestApprovedEmail, notifyUserRequestDeclinedEmail, notifyUserRequestAvailableEmail } from "./email";
 import { resolveUserNotificationEmail } from "./notification-email";
 import { claimAvailableNotificationWinners } from "./notify-available";
 import { buildNotificationData } from "./notification-data";
 import { emitNotificationEvents } from "./notify-agents";
 import type { NotifyEvent } from "./notify-events";
-import { OUTBOX_APPROVED_KIND, OUTBOX_AVAILABLE_KIND, OUTBOX_DECLINED_KIND, settleOutbox, type AvailableChannel, type NoticeChannel } from "./outbox";
+import { OUTBOX_APPROVED_KIND, OUTBOX_AVAILABLE_KIND, OUTBOX_DECLINED_KIND, holdOutboxLock, settleOutbox, type AvailableChannel, type NoticeChannel } from "./outbox";
 
 interface RequestInfo {
   requestedBy: string;
@@ -192,11 +192,15 @@ const AVAILABLE_SENDERS: Record<AvailableChannel, (winners: AvailableWinner[], l
 export async function deliverAvailableChannel(channel: AvailableChannel, winners: AvailableWinner[], logScope: string): Promise<void> {
   if (winners.length === 0) return;
   let failed: FailedIndexes;
+  // The rows stay owned while the channel sends, however long it takes.
+  const release = holdOutboxLock(OUTBOX_AVAILABLE_KIND, channel, winners.map((w) => w.id));
   try {
     failed = await AVAILABLE_SENDERS[channel](winners, logScope);
   } catch (err) {
     console.error(`[${logScope}] ${channel} available notify failed:`, err instanceof Error ? err.message : err);
     return;
+  } finally {
+    release();
   }
   const owed = owedIds(winners, failed, channel, logScope);
   await settleOutbox(OUTBOX_AVAILABLE_KIND, channel, winners.filter((w) => !owed.has(w.id)).map((w) => w.id));
@@ -339,10 +343,6 @@ export async function notifyUsersRequestsAvailableEmail(
   return failed.sort((a, b) => a - b);
 }
 
-// SMTP connections are the scarce resource, not CPU: every real relay caps concurrent
-// connections per client (Office 365 allows 3, Gmail ~10). Stay under the tightest.
-const EMAIL_SEND_CONCURRENCY = 3;
-
 // Poll for up to 12 minutes (24 × 30 s) before giving up — long enough for a
 // slow Plex/Jellyfin library scan to pick up the file after a webhook.
 const ITEM_POLL_INTERVAL_MS = 30_000;
@@ -360,16 +360,25 @@ const ITEM_POLL_MAX = 24;
 // up on the next tick.
 const inFlightPolls = new Map<string, Promise<void>>();
 
+// `restrictedOnly` marks a type whose configured servers are ALL restricted
+// (visibleAvailabilityChecks): it has no probe, but it is configured — a
+// requester on it is never satisfied here, and the sync's grant-aware sweep
+// notifies them. With no probe at all and such a type present, nothing is
+// claimed: "no server configured" would burn every requester's once-only
+// claim (guardrail 14) off a library nobody looked at.
 export async function pollAndNotifyAvailable(
   pending: PendingAvailableRequest[],
   checkPlex: (() => Promise<boolean>) | null,
   checkJellyfin: (() => Promise<boolean>) | null,
   logScope: string,
+  restrictedOnly: { plex: boolean; jellyfin: boolean } = { plex: false, jellyfin: false },
 ): Promise<void> {
-  const plexConfigured = !!checkPlex;
-  const jellyfinConfigured = !!checkJellyfin;
+  const plexConfigured = !!checkPlex || restrictedOnly.plex;
+  const jellyfinConfigured = !!checkJellyfin || restrictedOnly.jellyfin;
 
-  if (!plexConfigured && !jellyfinConfigured) {
+  if (!checkPlex && !checkJellyfin) {
+    // Only restricted servers: nothing this poll may look at — the sync decides.
+    if (plexConfigured || jellyfinConfigured) return;
     // No polling happens on this branch — nothing to coalesce.
     await notifyAvailablePerServer(pending, false, false, false, false, logScope);
     return;
@@ -404,7 +413,10 @@ export async function pollAndNotifyAvailable(
       const allSatisfied = pending.every((req) =>
         satisfiedFor(req.user?.mediaServer ?? null, inPlex, inJellyfin, plexConfigured, jellyfinConfigured),
       );
-      if (allSatisfied) break;
+      // Every probe already found the title: more polling can't change a
+      // verdict (a requester on a restricted-only type waits for the sync).
+      const probesDone = (!checkPlex || inPlex) && (!checkJellyfin || inJellyfin);
+      if (allSatisfied || probesDone) break;
     }
 
     await notifyAvailablePerServer(pending, inPlex, inJellyfin, plexConfigured, jellyfinConfigured, logScope);
@@ -610,18 +622,23 @@ async function deliverStatusChannel(
   logScope: string,
 ): Promise<void> {
   const live = targets.filter((t) => owners.has(t.requestedBy));
+  const kind = status === "APPROVED" ? OUTBOX_APPROVED_KIND : OUTBOX_DECLINED_KIND;
   let failed: FailedIndexes = undefined;
+  // The rows stay owned while the channel sends, however long it takes.
+  const release = holdOutboxLock(kind, channel, live.map((t) => t.id));
   try {
     if (live.length > 0) failed = await STATUS_SENDERS[channel](status, live, owners, logScope);
   } catch (err) {
     console.error(`[${logScope}] ${CHANNEL_LOG_LABEL[channel]} notify failed:`, err instanceof Error ? err.message : err);
     return;
+  } finally {
+    release();
   }
   // The senders' indexes are into `live`: the failed ones stay owed; every
   // other target — a disabled requester's included — is settled.
   const owed = owedIds(live, failed, channel, logScope);
   await settleOutbox(
-    status === "APPROVED" ? OUTBOX_APPROVED_KIND : OUTBOX_DECLINED_KIND,
+    kind,
     channel,
     targets.filter((t) => !owed.has(t.id)).map((t) => t.id),
   );

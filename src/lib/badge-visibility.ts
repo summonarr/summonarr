@@ -8,6 +8,10 @@ type BadgeSession = { user: Pick<SummonarrSession["user"], "permissions" | "medi
 // Admins (ADMIN bit) and issue managers see both badges regardless of their own
 // mediaServer preference; regular users only see the badge for the server they
 // authenticated with. Uses bits so granular MANAGE_ISSUES etc get full context.
+// An account with NO assigned media server (a local-credentials or OIDC account
+// an admin never pinned) sees both, like recentlyAddedSources' "unpinned sees
+// the union" — so its cards carry availability and Hide Available works for it.
+// An unrecognised value is still a pin to something else: no badge.
 export function getBadgeVisibility(
   session: BadgeSession | null,
   integrations?: { plex?: boolean; jellyfin?: boolean },
@@ -23,6 +27,10 @@ export function getBadgeVisibility(
   const { mediaServer, permissions } = session.user;
 
   if (hasPermission(permissions, [Permission.ADMIN, Permission.MANAGE_ISSUES])) {
+    return { showPlex: plexIntegration, showJellyfin: jellyfinIntegration };
+  }
+
+  if (mediaServer == null) {
     return { showPlex: plexIntegration, showJellyfin: jellyfinIntegration };
   }
 

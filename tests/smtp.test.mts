@@ -518,6 +518,7 @@ test("no AUTH advertised + auth configured → fail closed, credentials never se
   });
   const err = asSmtpError(r.error);
   assert.equal(err.message, "Server does not advertise any AUTH mechanism");
+  assert.equal(err.permanent, true);
   // Nothing credential-shaped and no envelope command ever hit the wire.
   assert.equal(r.writes.some((w) => w.startsWith("AUTH")), false);
   assert.equal(r.writes.some((w) => w.startsWith("MAIL FROM")), false);
@@ -532,6 +533,7 @@ test("no mutually supported mechanism → SmtpError listing the server's offer",
   });
   const err = asSmtpError(r.error);
   assert.equal(err.message, "No supported AUTH mechanism (server offers: CRAM-MD5, XOAUTH2)");
+  assert.equal(err.permanent, true);
   assert.equal(r.writes.some((w) => w.startsWith("AUTH")), false);
 });
 
@@ -549,6 +551,7 @@ test("plaintext channel + AUTH advertised, no allowPlaintextAuth → refuse befo
     err.message,
     "Refusing to send SMTP credentials over an unencrypted connection (server did not offer STARTTLS)",
   );
+  assert.equal(err.permanent, true);
   assert.equal(r.writes.some((w) => w.startsWith("AUTH")), false);
   assert.equal(r.writes.some((w) => w.startsWith("MAIL FROM")), false);
   const b64pass = Buffer.from("topsecret", "utf8").toString("base64");
@@ -570,6 +573,7 @@ test("requireTLS with no STARTTLS advertised fails closed before any envelope co
   });
   const err = asSmtpError(r.error);
   assert.equal(err.message, "Server does not advertise STARTTLS but requireTLS is set");
+  assert.equal(err.permanent, true);
   assert.deepEqual(r.writes, [`EHLO ${EXPECTED_EHLO}\r\n`]);
 });
 
@@ -629,6 +633,7 @@ test("server rejection → SmtpError with code and multi-line text joined by new
   assert.equal(err.code, 550);
   assert.equal(err.name, "SmtpError");
   assert.equal(err.message, "SMTP server returned 550: user unknown\nmailbox unavailable here");
+  assert.equal(err.permanent, false);
   // Failed before DATA — no message payload was written.
   assert.equal(r.writes.includes("DATA\r\n"), false);
 });
@@ -647,6 +652,8 @@ test("SmtpError shape: name, inheritance, optional code", () => {
   assert.ok(bare instanceof Error);
   assert.equal(bare.code, undefined);
   assert.equal(new SmtpError("slow down", 421).code, 421);
+  assert.equal(bare.permanent, false);
+  assert.equal(new SmtpError("policy", undefined, { permanent: true }).permanent, true);
 });
 
 // ─── CRLF injection defense (From/To) ───────────────────────────────────────

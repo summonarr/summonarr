@@ -442,3 +442,35 @@ test("an incomplete upload is never handed to the importer, and is not pinned as
     await clearSession(id);
   }
 });
+
+test("the boot sweep of stale scratch dirs never removes a live upload's dir; once cleared, the dir is no longer held", async () => {
+  const { sweepStaleRestoreScratch } = await import("../src/lib/restore-scratch.ts");
+  // A private scratch root: the sweep below ages every dir in it, and the OS
+  // temp dir may hold another process's live upload.
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "import-session-sweep-test-"));
+  const prevOverride = process.env.RESTORE_TMP_DIR;
+  process.env.RESTORE_TMP_DIR = root;
+  const id = crypto.randomUUID();
+  const r = await startSession({ uploadId: id, totalSize: 4, totalChunks: 1 });
+  if (prevOverride === undefined) delete process.env.RESTORE_TMP_DIR;
+  else process.env.RESTORE_TMP_DIR = prevOverride;
+  if (!r.ok) assert.fail("session must start");
+  assert.equal(path.dirname(r.session.tempDir), root);
+  try {
+    // A clock a week ahead makes every dir look stale: only the live mark keeps it.
+    const { removed } = await sweepStaleRestoreScratch({ roots: [root], now: Date.now() + 7 * 86_400_000 });
+    assert.ok(!removed.includes(r.session.tempDir), "a live upload's dir must survive the sweep");
+    assert.equal(await dirGone(r.session.tempDir), false);
+  } finally {
+    await clearSession(id);
+  }
+  // Re-create the path the session used, as a crash would have left it: it is
+  // no longer held by the session, so a stale copy is swept.
+  await fs.mkdir(r.session.tempDir);
+  try {
+    const { removed } = await sweepStaleRestoreScratch({ roots: [root], now: Date.now() + 7 * 86_400_000 });
+    assert.ok(removed.includes(r.session.tempDir), "a released dir is swept like any leftover");
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

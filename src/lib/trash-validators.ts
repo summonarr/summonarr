@@ -86,6 +86,15 @@ export function isCustomFormatGroupPayload(v: unknown): v is TrashCustomFormatGr
   return true;
 }
 
+// The score set a quality profile picks from each custom format's
+// trash_scores. Upstream names it trash_score_set (e.g. sqp-1-1080p.json);
+// score_set is read too, for a payload stored under that name.
+export function profileScoreSet(profile: { trash_score_set?: unknown; score_set?: unknown }): string {
+  if (typeof profile.trash_score_set === "string" && profile.trash_score_set !== "") return profile.trash_score_set;
+  if (typeof profile.score_set === "string" && profile.score_set !== "") return profile.score_set;
+  return "default";
+}
+
 export function isQualityProfilePayload(v: unknown): v is TrashQualityProfile {
   if (!isObject(v)) return false;
   if (!nonEmptyString(v.trash_id)) return false;
@@ -95,7 +104,7 @@ export function isQualityProfilePayload(v: unknown): v is TrashQualityProfile {
   for (const key of ["minFormatScore", "cutoffFormatScore", "minUpgradeFormatScore"] as const) {
     if (!optional(v[key], finiteNumber)) return false;
   }
-  for (const key of ["cutoff", "language", "score_set", "trash_description"] as const) {
+  for (const key of ["cutoff", "language", "trash_score_set", "score_set", "trash_description"] as const) {
     if (!optional(v[key], isString)) return false;
   }
   // buildProfileBody reads items[] and formatItems{} — both optional but must be array/object
