@@ -9,6 +9,7 @@ import { applyQualityProfiles } from "./trash-apply-profile";
 import { formatArrError, recordAllFailed, storedPayload, toApplyResult, toArrInstance } from "./trash-apply-common";
 import { fetchTrashTree, type TrashTree } from "./trash-github";
 import { refreshCatalog, type RefreshResult } from "./trash-refresh";
+import { describeSchemaError } from "./trash-schema-error";
 import { isCustomFormatGroupPayload } from "./trash-validators";
 import { foldedApplyError } from "./trash-sync-text";
 import type { ApplyOptions, ApplyResult, SpecIdentity } from "./trash-types";
@@ -225,10 +226,20 @@ async function refreshServices(signal: AbortSignal | undefined, errors: string[]
       refreshed.push(r);
       errors.push(...r.errors.map((e) => `${service}: ${e}`));
     } catch (err) {
-      errors.push(`${service} refresh: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[trash] ${service} catalog refresh failed:`, err);
+      errors.push(`${service} refresh: ${storeFailureText(err, "could not read or save the catalog")}`);
     }
   }
   return refreshed;
+}
+
+// What a run's errors[] says about a thrown failure past the tree fetch. These
+// lines reach the SETTINGS_CHANGE audit row and the Run-now answer, and a
+// store failure's text can name the database host or a query, so the text
+// stays in the log — as the admin refresh route answers it. A missing-schema
+// error keeps its actionable "run prisma db push" hint.
+function storeFailureText(err: unknown, what: string): string {
+  return describeSchemaError(err) ?? `${what} (see the server log)`;
 }
 
 async function stampLastRefresh(): Promise<void> {
@@ -270,7 +281,9 @@ async function applyEveryInstance(
         if (applications.length === 0) continue;
         applied.push(...(await applySpecs(applications.map((a) => a.trashSpecId), inst.slug, { signal })));
       } catch (err) {
-        errors.push(`${service}${inst.slug ? ` (${inst.slug})` : ""} apply: ${err instanceof Error ? err.message : String(err)}`);
+        const label = `${service}${inst.slug ? ` (${inst.slug})` : ""}`;
+        console.error(`[trash] ${label} apply failed:`, err);
+        errors.push(`${label} apply: ${storeFailureText(err, "the apply stopped")}`);
       }
     }
   }

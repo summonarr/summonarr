@@ -41,6 +41,8 @@ export interface MyStatsData {
   userHeatmap: { dow: number; hour: number; count: number }[];
   platformBreakdown: { platform: string; count: number }[];
   deviceList: { device: string; count: number }[];
+  // Every distinct device the user played on; deviceList is capped by its query.
+  deviceTotal?: number;
   topMedia: {
     title: string;
     tmdbId: number | null;
@@ -154,7 +156,7 @@ export function MyStatsView({ data: s }: { data: MyStatsData }) {
         <ActivityCard>
           <SectionHeader
             label={t("personal.stats.devices")}
-            sub={t("personal.stats.knownCount", { count: s.deviceList.length })}
+            sub={t("personal.stats.knownCount", { count: s.deviceTotal ?? s.deviceList.length })}
           />
           <HorizontalBars
             items={s.deviceList.slice(0, 6).map((d) => ({ label: d.device, count: d.count }))}

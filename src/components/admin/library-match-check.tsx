@@ -447,8 +447,15 @@ export function LibraryMatchCheck({ report, mediaType }: { report: ClientMatchRe
       )}
       {/* "Nothing flagged" is the whole report's verdict; an empty type tab
           over flags of the other type says only that. */}
+      {/* A source that could not be read was never judged, so the green
+          verdict waits until every source answered (a failed read is never
+          shown as a clean result). */}
       {report && flags.length === 0 && (view.flags.length === 0 ? (
-        <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-success)" }}>{t("adminManage.library.match.clean")}</p>
+        unread.length > 0 ? (
+          <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-fg-muted)" }}>{t("adminManage.library.match.cleanPartial")}</p>
+        ) : (
+          <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-success)" }}>{t("adminManage.library.match.clean")}</p>
+        )
       ) : (
         <p style={{ fontSize: 12.5, margin: 0, padding: "0 16px 14px", color: "var(--ds-fg-muted)" }}>{t("adminManage.library.match.noneOfType")}</p>
       ))}

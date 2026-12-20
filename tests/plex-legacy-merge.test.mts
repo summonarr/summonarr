@@ -11,9 +11,9 @@ process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 const { mergeResolvedLegacyItems } = await import("../src/lib/plex-legacy-resolve.ts");
 type Resolved = Parameters<typeof mergeResolvedLegacyItems>[0][number];
 
-const data = (ratingKey: string) => ({
+const data = (ratingKey: string, addedAt: Date | null = null) => ({
   filePath: `/tv/${ratingKey}`, ratingKey, title: "Show", year: null, overview: null,
-  contentRating: null, addedAt: null,
+  contentRating: null, addedAt,
 });
 const a: Resolved = { tmdbId: 7, ratingKey: "9", data: data("9") };
 const b: Resolved = { tmdbId: 7, ratingKey: "10", data: data("10") };
@@ -24,7 +24,31 @@ test("the stored legacy copy does not depend on resolver arrival order", () => {
   mergeResolvedLegacyItems([a, b], one);
   mergeResolvedLegacyItems([b, a], two);
   assert.deepEqual(one.get(7), two.get(7));
-  // numeric-aware: "9" sorts before "10", so it owns the row and "10" rides along.
-  assert.equal(one.get(7).ratingKey, "9");
-  assert.deepEqual(one.get(7).duplicateRatingKeys, ["10"]);
+  // prefersPlexCopy: both undated, so the greater ratingKey (numerically, "10"
+  // over "9") owns the row and "9" rides along.
+  assert.equal(one.get(7).ratingKey, "10");
+  assert.deepEqual(one.get(7).duplicateRatingKeys, ["9"]);
+});
+
+test("the stored legacy copy is the newest one, as for a modern-agent title", () => {
+  const old: Resolved = { tmdbId: 7, ratingKey: "9", data: data("9", new Date("2019-01-01T00:00:00Z")) };
+  const fresh: Resolved = { tmdbId: 7, ratingKey: "50210", data: data("50210", new Date("2026-12-10T00:00:00Z")) };
+  const undated: Resolved = { tmdbId: 7, ratingKey: "99999", data: data("99999") };
+  for (const order of [[old, fresh, undated], [undated, fresh, old], [fresh, old, undated]]) {
+    const items = new Map();
+    mergeResolvedLegacyItems(order, items);
+    const row = items.get(7);
+    assert.equal(row.ratingKey, "50210");
+    assert.equal(row.filePath, "/tv/50210");
+    assert.deepEqual(row.addedAt, new Date("2026-12-10T00:00:00Z"));
+    assert.deepEqual([...row.duplicateRatingKeys].sort(), ["9", "99999"]);
+  }
+});
+
+test("a modern-agent row still wins over every legacy copy", () => {
+  const modern = { ...data("5", new Date("2010-01-01T00:00:00Z")), filePath: "/tv/modern" };
+  const items = new Map<number, Record<string, unknown>>([[7, modern]]);
+  mergeResolvedLegacyItems([{ tmdbId: 7, ratingKey: "50210", data: data("50210", new Date("2026-12-10T00:00:00Z")) }], items as Map<number, never>);
+  assert.equal(items.get(7)?.ratingKey, "5");
+  assert.deepEqual(items.get(7)?.duplicateRatingKeys, ["50210"]);
 });

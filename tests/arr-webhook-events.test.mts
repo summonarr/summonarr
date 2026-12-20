@@ -11,10 +11,12 @@ process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects"
 
 // Jellyfin servers as RFC1918 literals, so the SSRF stack needs no DNS.
 const asked: string[] = [];
+const askedParents: Array<string | null> = [];
 let holdingHosts = new Set<string>();
 globalThis.fetch = (async (input: RequestInfo | URL) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   asked.push(url.host);
+  askedParents.push(url.searchParams.get("ParentId"));
   const items = holdingHosts.has(url.host) ? [{ Id: "i1", Name: "Show", Type: "Series", ProviderIds: { Tmdb: "1399" } }] : [];
   return new Response(JSON.stringify({ Items: items }), { status: 200, headers: { "content-type": "application/json" } });
 }) as typeof fetch;
@@ -32,6 +34,7 @@ const { visibleAvailabilityChecks, manualInteractionMarkerKey } = await import("
 beforeEach(() => {
   settings.clear();
   asked.length = 0;
+  askedParents.length = 0;
   holdingHosts = new Set();
 });
 
@@ -80,6 +83,16 @@ test("restrictedOnly is false with no server at all, and false once an unrestric
   const { checkJellyfin, restrictedOnly } = await visibleAvailabilityChecks(1399, "tv");
   assert.ok(checkJellyfin);
   assert.deepEqual(restrictedOnly, { plex: false, jellyfin: false });
+});
+
+test("the probe asks only the server's saved library selection", async () => {
+  jellyfin("", "10.0.0.1:8096");
+  settings.set("jellyfinLibraries", "lib-movies");
+  holdingHosts = new Set(["10.0.0.1:8096"]);
+  const { checkJellyfin } = await visibleAvailabilityChecks(1399, "tv");
+  assert.ok(checkJellyfin);
+  assert.equal(await checkJellyfin(), true);
+  assert.deepEqual(askedParents, ["lib-movies"]);
 });
 
 test("the manual-interaction marker names the service, the firing instance and the stable id", () => {

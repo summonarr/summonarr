@@ -24,6 +24,7 @@ export {
   hasPlexItemByTmdbId,
   listPlexMatchEntries,
   plexLibraryRatingKeys,
+  prefersPlexCopy,
   refreshPlexSection,
   withDuplicateRatingKeys,
   type PlexLegacyGuidRef,

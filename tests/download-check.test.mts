@@ -108,7 +108,7 @@ shadowPrismaModel(prisma, "setting", {
   },
 });
 
-let requestRow: { status: string } | null = null;
+let requestRow: { status: string; requestedBy?: string } | null = null;
 // Request ids whose pendingNotifyAt-clear updateMany returns count 0 — i.e. the
 // row was deleted mid-check. runDownloadCheck must abort before notifying.
 const deletedRowIds = new Set<string>();
@@ -118,17 +118,22 @@ const deletedRowIds = new Set<string>();
 // count 0 here; an id-only predicate would read 1 and DM a second time.
 const consumedRowIds = new Set<string>();
 // Per-id overrides for the multi-target sweep tests; unset ids fall back to requestRow.
-const requestRowById = new Map<string, { status: string } | null>();
+const requestRowById = new Map<string, { status: string; requestedBy?: string } | null>();
 let throwForRequestId: string | null = null;
 const requestUpdates: Array<Record<string, unknown>> = [];
 const requestUpdateIds: string[] = [];
 const requestUpdateWheres: Array<Record<string, unknown>> = [];
+// When set, the row's owner as the pendingNotifyAt clear sees it (a merge that
+// landed after the status re-read).
+let ownerAtClear: string | null = null;
 shadowPrismaModel(prisma, "mediaRequest", {
   findUnique: async (args: { where: { id: string } }) => {
     if (throwForRequestId !== null && args.where.id === throwForRequestId) {
       throw new Error("simulated transient DB failure");
     }
-    return requestRowById.has(args.where.id) ? requestRowById.get(args.where.id)! : requestRow;
+    const row = requestRowById.has(args.where.id) ? requestRowById.get(args.where.id)! : requestRow;
+    // A real row always has an owner; fixtures that name none belong to user-1.
+    return row ? { requestedBy: "user-1", ...row } : null;
   },
   update: async (args: { where: { id: string }; data: Record<string, unknown> }) => {
     order.push("clear");
@@ -139,12 +144,14 @@ shadowPrismaModel(prisma, "mediaRequest", {
   // runDownloadCheck clears pendingNotifyAt via updateMany (not update) so a
   // request deleted mid-check no-ops instead of throwing P2025. A deleted row
   // returns count 0 (see deletedRowIds), which must ABORT before the notify.
-  updateMany: async (args: { where: { id: string; pendingNotifyAt?: { not: null } }; data: Record<string, unknown> }) => {
+  updateMany: async (args: { where: { id: string; requestedBy?: string; pendingNotifyAt?: { not: null } }; data: Record<string, unknown> }) => {
     order.push("clear");
     requestUpdates.push(args.data);
     requestUpdateIds.push(args.where.id);
     requestUpdateWheres.push(args.where);
     if (deletedRowIds.has(args.where.id)) return { count: 0 };
+    // Models the owner predicate: a request that changed hands since the read.
+    if (args.where.requestedBy !== undefined && ownerAtClear !== null && args.where.requestedBy !== ownerAtClear) return { count: 0 };
     // Models the `pendingNotifyAt: { not: null }` CAS: an already-consumed row
     // matches only when the predicate is absent (the id-only shape the fix removed).
     if (args.where.pendingNotifyAt !== undefined && consumedRowIds.has(args.where.id)) return { count: 0 };
@@ -155,11 +162,16 @@ shadowPrismaModel(prisma, "mediaRequest", {
 
 let requesterDeactivatedAt: Date | null = null;
 let requesterDiscordId: string | null = null;
+// Accounts hard-deleted (a Discord shadow merged away): their reads answer null.
+const goneUserIds = new Set<string>();
+const userReads: string[] = [];
 shadowPrismaModel(prisma, "user", {
   // Serves BOTH readers: runDownloadCheck selects deactivatedAt, discord-notify's
   // notifyUser selects discordId + the notifyOn* prefs. Dispatch on the select so
   // one stub can answer both.
-  findUnique: async (args: { select?: Record<string, boolean> }) => {
+  findUnique: async (args: { where?: { id?: string }; select?: Record<string, boolean> }) => {
+    if (args.where?.id) userReads.push(args.where.id);
+    if (args.where?.id && goneUserIds.has(args.where.id)) return null;
     // discord-notify's notifyUser ALSO selects deactivatedAt now (guardrail 33 at the
     // single-user chokepoint), so key the narrow reply on "no discordId asked for".
     if (args.select?.deactivatedAt && !args.select?.discordId) return { deactivatedAt: requesterDeactivatedAt };
@@ -222,6 +234,9 @@ beforeEach(() => {
   deletedRowIds.clear();
   consumedRowIds.clear();
   throwForRequestId = null;
+  ownerAtClear = null;
+  goneUserIds.clear();
+  userReads.length = 0;
   requestRow = { status: "APPROVED" };
   requesterDeactivatedAt = null;
   requesterDiscordId = DID;
@@ -344,7 +359,7 @@ test("the pendingNotifyAt clear carries a `{ not: null }` CAS predicate, not jus
 
   await runDownloadCheck(target());
 
-  assert.deepEqual(requestUpdateWheres, [{ id: target().requestId, status: "APPROVED", pendingNotifyAt: { not: null } }],
+  assert.deepEqual(requestUpdateWheres, [{ id: target().requestId, status: "APPROVED", requestedBy: "user-1", pendingNotifyAt: { not: null } }],
     "an id-only predicate reads count 1 for a row whose backstop was already consumed, so every " +
     "overlapping job (rollback + re-approve inside 90s, or a job racing the sync sweep) DMs again");
 });
@@ -376,6 +391,31 @@ test("two overlapping jobs for ONE row DM exactly once — the second consume re
 });
 
 // ── guardrail 33 ────────────────────────────────────────────────────────────
+
+test("a request merged to another account since it was queued DMs its CURRENT owner, not the captured one", async () => {
+  setSettings(DISCORD_CFG);
+  // Queued for a Discord shadow account; a /link moved the request to the web
+  // account and deleted the shadow row inside the 90 s window.
+  requestRow = { status: "APPROVED", requestedBy: "web-1" };
+  goneUserIds.add("shadow-1");
+
+  await runDownloadCheck(target({ requestedBy: "shadow-1" }));
+
+  assert.equal(discordPosts().length, 1, "the now-linked owner gets the notice");
+  assert.ok(!userReads.includes("shadow-1"), "the deleted shadow account is never read");
+  assert.equal(requestUpdateWheres[0].requestedBy, "web-1", "the clear is scoped to the owner just read");
+});
+
+test("an owner change between the re-read and the clear leaves the backstop armed for the sweep — no DM", async () => {
+  setSettings(DISCORD_CFG);
+  requestRow = { status: "APPROVED", requestedBy: "shadow-1" };
+  ownerAtClear = "web-1";
+
+  await runDownloadCheck(target({ requestedBy: "shadow-1" }));
+
+  assert.equal(discordPosts().length, 0);
+  assert.ok(!consumedRowIds.has("req-1"), "pendingNotifyAt is not consumed");
+});
 
 test("guardrail 33: a deactivated requester CONSUMES the backstop — cleared, but no DM", async () => {
   setSettings(DISCORD_CFG);

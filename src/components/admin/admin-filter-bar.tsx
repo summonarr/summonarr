@@ -29,6 +29,8 @@ const SORT_OPTIONS = [
 ];
 
 interface AdminFilterBarProps {
+  // Title groups per status under the current type filter, and across every
+  // status — what each tab lists, not request rows.
   statusCounts: Record<string, number>;
   totalAll: number;
   currentStatus: string;

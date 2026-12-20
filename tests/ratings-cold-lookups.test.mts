@@ -106,8 +106,13 @@ shadowPrismaModel(prisma, "setting", {
 // GET /api/ratings reads the title's release year for its cache TTL bucket.
 // The batch route reads it for every title in one query; `coreYears` is what TMDB data is stored.
 const coreYears = new Map<number, string>();
+let coreReadFails = false;
 shadowPrismaModel(prisma, "tmdbMediaCore", {
-  findUnique: async () => null,
+  findUnique: async (args: { where: { tmdbId_mediaType: { tmdbId: number } } }) => {
+    if (coreReadFails) throw new Error("core read down");
+    const id = args.where.tmdbId_mediaType.tmdbId;
+    return coreYears.has(id) ? { releaseYear: coreYears.get(id)! } : null;
+  },
   findMany: async (args: { where: { tmdbId: { in: number[] } } }) =>
     args.where.tmdbId.in.flatMap((id) => (coreYears.has(id) ? [{ tmdbId: id, mediaType: "MOVIE", releaseYear: coreYears.get(id)! }] : [])),
 });
@@ -288,6 +293,31 @@ test("the body's releaseDate never picks a shared ratings row's lifetime: the st
   assert.equal(days(41_001), 3, "a claimed 1990 date does not move a new release into the 30-day bucket");
   assert.equal(days(41_002), 30, "the stored year decides for a known title");
   assert.equal(days(41_003), 3, "an unverified date gets the shortest bucket");
+});
+
+test("GET /api/ratings caches a title it can't date in the shortest bucket: no core row, a failed read, or an unusable year", async () => {
+  const token = await mintSession();
+  const DAY = 24 * 60 * 60 * 1000;
+  const days = (id: number) => {
+    const row = [...cacheRows.values()].find((r) => r.key.startsWith("omdb:") && r.key.includes(String(id)));
+    assert.ok(row, `an OMDb row was cached for ${id}`);
+    return Math.round((row.expiresAt.getTime() - row.cachedAt.getTime()) / DAY);
+  };
+  coreYears.set(42_002, "1990");
+  coreYears.set(42_004, "n/a");
+  assert.equal((await getRating(token, 42_001)).status, 200);
+  assert.equal((await getRating(token, 42_002)).status, 200);
+  assert.equal((await getRating(token, 42_004)).status, 200);
+  coreReadFails = true;
+  try {
+    assert.equal((await getRating(token, 42_003)).status, 200);
+  } finally {
+    coreReadFails = false;
+  }
+  assert.equal(days(42_001), 3, "no core row yet (a fresh release) is not pinned for 30 days");
+  assert.equal(days(42_002), 30, "a stored back-catalog year still gets the long bucket");
+  assert.equal(days(42_003), 3, "a failed read gets the shortest bucket");
+  assert.equal(days(42_004), 3, "an unusable year gets the shortest bucket");
 });
 
 test("GET /api/ratings spends the same budget: once the batch route has used it up, a cold title is answered from the cache only", async () => {

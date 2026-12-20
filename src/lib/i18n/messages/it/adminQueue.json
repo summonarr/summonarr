@@ -44,6 +44,7 @@
   "adminQueue.list.outcomeUnknown_one": "Radarr/Sonarr non ha risposto all'invio di {titles}. Resta approvata: controlla che sia stata aggiunta.",
   "adminQueue.list.outcomeUnknown_other": "Radarr/Sonarr non ha risposto all'invio di {count} richieste ({titles}). Restano approvate: controlla che siano state aggiunte.",
   "adminQueue.actions.profilesFailed": "Impossibile caricare i profili di qualità",
+  "adminQueue.actions.profileGroupChanged": "Nel frattempo qualcun altro ha richiesto questo titolo, quindi ora si approva in gruppo. Non è stato approvato nulla: approvale insieme con il profilo predefinito.",
   "adminQueue.actions.saveReplyFailed": "Impossibile salvare la risposta",
   "adminQueue.actions.saveReplyPartial": "Risposta salvata su {saved} richieste di {total}: salva di nuovo per le altre",
   "adminQueue.actions.profilesLoading": "Caricamento dei profili di qualità…",

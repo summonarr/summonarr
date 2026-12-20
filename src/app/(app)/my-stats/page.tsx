@@ -69,6 +69,7 @@ export default async function MyStatsPage() {
       userHeatmap: stats.userHeatmap,
       platformBreakdown: stats.platformBreakdown,
       deviceList: stats.deviceList,
+      deviceTotal: stats.deviceTotal,
       topMedia: stats.topMedia.map((m) => ({
         title: m.title,
         tmdbId: m.tmdbId,

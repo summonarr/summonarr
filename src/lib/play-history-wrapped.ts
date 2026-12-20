@@ -129,7 +129,8 @@ async function computeWrapped(ids: string[], year: number, zone: string): Promis
       ...binds,
     ),
     // Every pick here breaks its ties (the earliest day, month, hour or play;
-    // the lowest title key), so the answer is the same on every read.
+    // the lowest title key; the first platform or device name), so the answer
+    // is the same on every read.
     dow: () => prisma.$queryRawUnsafe<{ dow: number; c: number }[]>(
       `SELECT EXTRACT(DOW FROM ${local})::int AS dow, COUNT(*)::int AS c
        FROM "PlayHistory" WHERE ${scope} AND watched GROUP BY dow ORDER BY c DESC, dow ASC LIMIT 1`,
@@ -149,12 +150,12 @@ async function computeWrapped(ids: string[], year: number, zone: string): Promis
       // A blank value (some clients send "") is no answer — it must not win the
       // top slot over a real name.
       `SELECT "platform" AS v, COUNT(*)::int AS c FROM "PlayHistory" WHERE ${scope} AND watched AND NULLIF(btrim("platform"), '') IS NOT NULL
-       GROUP BY v ORDER BY c DESC LIMIT 1`,
+       GROUP BY v ORDER BY c DESC, v ASC LIMIT 1`,
       ...binds,
     ),
     device: () => prisma.$queryRawUnsafe<{ v: string; c: number }[]>(
       `SELECT "device" AS v, COUNT(*)::int AS c FROM "PlayHistory" WHERE ${scope} AND watched AND NULLIF(btrim("device"), '') IS NOT NULL
-       GROUP BY v ORDER BY c DESC LIMIT 1`,
+       GROUP BY v ORDER BY c DESC, v ASC LIMIT 1`,
       ...binds,
     ),
   });

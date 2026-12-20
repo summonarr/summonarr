@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "Réenregistre les commandes slash auprès de Discord. À lancer après avoir modifié l'ID du serveur ou le jeton du bot.",
   "settings.form.discord.syncedUsers_one": "{count} utilisateur synchronisé",
   "settings.form.discord.syncedUsers_other": "{count} utilisateurs synchronisés",
+  "settings.form.discord.syncRolesFailed_one": "{synced} synchronisés, mais {count} changement de rôle a échoué — vérifiez la permission Gérer les rôles du bot et que son rôle est au-dessus de ceux qu'il gère",
+  "settings.form.discord.syncRolesFailed_other": "{synced} synchronisés, mais {count} changements de rôle ont échoué — vérifiez la permission Gérer les rôles du bot et que son rôle est au-dessus de ceux qu'il gère",
   "settings.form.discord.syncRoles": "Synchroniser les rôles Discord",
   "settings.form.discord.syncRolesHelp": "Attribue les rôles Lié, Plex et Jellyfin à tous les utilisateurs ayant déjà lié leur compte Discord. Lancez-le une fois après avoir configuré les ID de rôles pour mettre à jour les utilisateurs existants.",
   "settings.form.discord.saveFirst": "Enregistrez d'abord vos modifications — l'enregistrement des commandes et la synchronisation des rôles utilisent les paramètres enregistrés.",

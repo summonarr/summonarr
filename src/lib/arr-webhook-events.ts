@@ -14,7 +14,8 @@ import { getPlexConfig } from "./plex-config";
 import { getJellyfinConfig } from "./jellyfin-config";
 import { hasPlexItemByTmdbId } from "./plex";
 import { hasJellyfinItemByTmdbId } from "./jellyfin";
-import type { MediaServerService } from "./media-instances";
+import { jellyfinSettingKey, plexSettingKey, type MediaServerService } from "./media-instances";
+import { parseLibrarySelection } from "./library-resync";
 
 const SERVICE_NAME: Record<ArrService, "Radarr" | "Sonarr"> = { radarr: "Radarr", sonarr: "Sonarr" };
 
@@ -132,16 +133,16 @@ export async function visibleAvailabilityChecks(
   const [plex, jellyfin] = await Promise.all([
     probeTargets("plex", async (slug) => {
       const { url, token } = await getPlexConfig(slug);
-      return url && token ? { url, secret: token } : null;
+      return url && token ? { url, secret: token, libraries: await librarySelection(plexSettingKey(slug, "Libraries")) } : null;
     }),
     probeTargets("jellyfin", async (slug) => {
       const { url, apiKey } = await getJellyfinConfig(slug);
-      return url && apiKey ? { url, secret: apiKey } : null;
+      return url && apiKey ? { url, secret: apiKey, libraries: await librarySelection(jellyfinSettingKey(slug, "Libraries")) } : null;
     }),
   ]);
   return {
-    checkPlex: anyHolds(plex.targets, (t) => hasPlexItemByTmdbId(t.url, t.secret, tmdbId, kind)),
-    checkJellyfin: anyHolds(jellyfin.targets, (t) => hasJellyfinItemByTmdbId(t.url, t.secret, tmdbId, kind)),
+    checkPlex: anyHolds(plex.targets, (t) => hasPlexItemByTmdbId(t.url, t.secret, tmdbId, kind, undefined, t.libraries)),
+    checkJellyfin: anyHolds(jellyfin.targets, (t) => hasJellyfinItemByTmdbId(t.url, t.secret, tmdbId, kind, t.libraries)),
     restrictedOnly: {
       plex: plex.targets.length === 0 && plex.restrictedConfigured,
       jellyfin: jellyfin.targets.length === 0 && jellyfin.restrictedConfigured,
@@ -149,7 +150,17 @@ export async function visibleAvailabilityChecks(
   };
 }
 
-type ProbeTarget = { url: string; secret: string };
+// `libraries` is the server's saved library selection (undefined = every
+// library): the probe asks only the libraries the sync stores, so a title
+// imported into one the admin left out never reads as available.
+type ProbeTarget = { url: string; secret: string; libraries: Set<string> | undefined };
+
+// One server's saved selection, read with findUnique like the rest of the
+// poll's config (guardrail 35).
+async function librarySelection(key: string): Promise<Set<string> | undefined> {
+  const row = await prisma.setting.findUnique({ where: { key }, select: { value: true } });
+  return parseLibrarySelection(row?.value);
+}
 
 // The configured, unrestricted servers of one type, in registry order (the
 // default first), and whether a configured RESTRICTED one exists (never

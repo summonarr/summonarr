@@ -277,10 +277,10 @@ export const adminArrPaths: OpenApiPaths = {
     post: {
       tags: ["Admin – Arr"],
       summary: "Clear an instance's whole blocklist (ADMIN)",
-      description: "The arr's own ClearBlocklist command. Audited ARR_BLOCKLIST_CHANGE with the `count` the admin confirmed (the list it names is gone afterwards).",
+      description: "The arr's own ClearBlocklist command. Audited ARR_BLOCKLIST_CHANGE with `count` (the blocklist size the arr reported just before the clear, null when that read failed) and `confirmedCount` (the body's `count`, null when missing or malformed).",
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["service"], properties: {
         service: ARR_SERVICE, instance: { type: "string" },
-        count: { type: "integer", minimum: 0, description: "Size of the list the admin confirmed clearing — recorded in the ARR_BLOCKLIST_CHANGE audit; missing or malformed is recorded as null. When sent and the arr's current size is readable and differs, nothing is cleared (409)" },
+        count: { type: "integer", minimum: 0, description: "Size of the list the admin confirmed clearing — recorded as `confirmedCount` in the ARR_BLOCKLIST_CHANGE audit; missing or malformed is recorded as null. When sent and the arr's current size is readable and differs, nothing is cleared (409)" },
       } } } } },
       responses: {
         ...ARR_ERRORS,

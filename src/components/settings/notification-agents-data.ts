@@ -98,8 +98,11 @@ export function bodyFrom(d: Draft): Record<string, unknown> {
   }
   const body: Record<string, unknown> = { name: d.name.trim(), enabled: d.enabled, events: d.events, config };
   if (!d.id) body.kind = d.kind;
+  // A blank secret keeps the saved one, and so does whitespace: the server
+  // reads a whitespace-only secret as a CLEAR, which is the explicit
+  // `clearSecret` action's job, never a stray space's.
   if (d.clearSecret) body.secret = null;
-  else if (d.secret) body.secret = d.secret;
+  else if (d.secret.trim()) body.secret = d.secret;
   return body;
 }
 

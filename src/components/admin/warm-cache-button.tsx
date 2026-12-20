@@ -37,12 +37,18 @@ const WarmCounts = v.object({
   failed: v.optional(v.number()),
 });
 
+function tmdbUnconfiguredAnswer(data: unknown): boolean {
+  return !!data && typeof data === "object" && (data as { tmdbUnconfigured?: unknown }).tmdbUnconfigured === true;
+}
+
 function warmOutcome(answer: { status: number; data: unknown }, t: Translator): { status: Status; text: string } {
   if (isNoAnswer(answer)) return { status: "pending", text: t("adminManage.library.fill.warmNoAnswer") };
   const error = jobAnswerError(answer);
   if (answer.status < 200 || answer.status >= 300 || error) {
     return { status: "error", text: error ?? t("adminManage.users.error.requestFailed", { status: answer.status }) };
   }
+  // A 200 with `tmdbUnconfigured` warmed nothing: there is no TMDB token to fetch with.
+  if (tmdbUnconfiguredAnswer(answer.data)) return { status: "error", text: t("adminManage.library.fill.tmdbUnconfigured") };
   const read = check(WarmCounts, answer.data);
   const counts: { fetched?: number; skipped?: number; failed?: number } = read.ok ? read.value : {};
   const { fetched = 0, skipped = 0, failed = 0 } = counts;

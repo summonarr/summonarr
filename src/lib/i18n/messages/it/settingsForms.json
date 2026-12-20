@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "Registra di nuovo i comandi slash su Discord. Eseguilo dopo aver cambiato l'ID del server o il token del bot.",
   "settings.form.discord.syncedUsers_one": "{count} utente sincronizzato",
   "settings.form.discord.syncedUsers_other": "{count} utenti sincronizzati",
+  "settings.form.discord.syncRolesFailed_one": "{synced} sincronizzati, ma {count} modifica di ruolo non è riuscita — controlla il permesso Gestire i ruoli del bot e che il suo ruolo sia sopra quelli che gestisce",
+  "settings.form.discord.syncRolesFailed_other": "{synced} sincronizzati, ma {count} modifiche di ruolo non sono riuscite — controlla il permesso Gestire i ruoli del bot e che il suo ruolo sia sopra quelli che gestisce",
   "settings.form.discord.syncRoles": "Sincronizza ruoli Discord",
   "settings.form.discord.syncRolesHelp": "Assegna i ruoli Collegato, Plex e Jellyfin a tutti gli utenti che hanno già collegato il proprio account Discord. Eseguilo una volta dopo aver configurato gli ID dei ruoli per aggiornare gli utenti esistenti.",
   "settings.form.discord.saveFirst": "Salva prima le modifiche — la registrazione dei comandi e la sincronizzazione dei ruoli usano le impostazioni salvate.",

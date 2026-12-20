@@ -44,6 +44,7 @@
   "adminQueue.list.outcomeUnknown_one": "Radarr/Sonarr hat beim Senden von {titles} nicht geantwortet. Die Anfrage bleibt genehmigt: Prüfe, ob sie hinzugefügt wurde.",
   "adminQueue.list.outcomeUnknown_other": "Radarr/Sonarr hat beim Senden von {count} Anfragen nicht geantwortet ({titles}). Sie bleiben genehmigt: Prüfe, ob sie hinzugefügt wurden.",
   "adminQueue.actions.profilesFailed": "Qualitätsprofile konnten nicht geladen werden",
+  "adminQueue.actions.profileGroupChanged": "Inzwischen hat jemand anderes diesen Titel angefragt, daher wird er jetzt als Gruppe genehmigt. Es wurde nichts genehmigt: Genehmigen Sie sie gemeinsam mit dem Standardprofil.",
   "adminQueue.actions.saveReplyFailed": "Antwort konnte nicht gespeichert werden",
   "adminQueue.actions.saveReplyPartial": "Antwort bei {saved} von {total} Anfragen gespeichert – für die übrigen erneut speichern",
   "adminQueue.actions.profilesLoading": "Qualitätsprofile werden geladen…",

@@ -140,10 +140,11 @@ test("PlayHistory is indexed on [title, mediaType] for the Activity page's title
   const ph = model("PlayHistory");
   assert.ok(
     ph.indexes.some((ix) => ix.cols.length === 2 && ix.cols[0] === "title" && ix.cols[1] === "mediaType"),
-    `the DISTINCT ON ("title", "mediaType") lookup has no index to use: ${JSON.stringify(ph.indexes)}`,
+    `the per-pair ("title", "mediaType") lookup has no index to use: ${JSON.stringify(ph.indexes)}`,
   );
   const page = readFileSync(new URL("../src/lib/activity-title-resolve-data.ts", import.meta.url), "utf8");
-  assert.match(page, /SELECT DISTINCT ON \("title", "mediaType"\)/, "the lookup the index serves");
+  assert.match(page, /"title" = \$\{d\.title\} AND "mediaType" = /, "each pair's branch filters on the indexed columns");
+  assert.match(page, /SELECT DISTINCT ON \("pair", "mediaType"\)/, "the lookup the index serves");
 });
 
 // ── guardrail 28: play history outlives the account that made it ────────────

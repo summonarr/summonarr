@@ -220,3 +220,15 @@ test("ratingFilter: only a source the window applies (imdb, rt, rta) with a numb
     assert.equal(hasActiveFilters(parse(`ratingFilter=${encodeURIComponent(junk)}`)), false, junk);
   }
 });
+
+test("a link with both rating thresholds keeps only the ratingFilter, so the query and the bar agree", () => {
+  const both = parse("minRating=8&ratingFilter=imdb:6");
+  assert.equal(both.ratingFilter, "imdb:6");
+  assert.equal(both.minRating, undefined, "no TMDB minimum the select and chip don't show");
+  assert.equal(discoverFiltersOf(both).minRating, undefined, "TMDB is not asked for it either");
+  // A ratingFilter the window can't apply is not set, so the TMDB minimum stands.
+  const junk = parse("minRating=8&ratingFilter=mc:60");
+  assert.equal(junk.ratingFilter, undefined);
+  assert.equal(junk.minRating, "8");
+  assert.equal(parse("minRating=7").minRating, "7");
+});

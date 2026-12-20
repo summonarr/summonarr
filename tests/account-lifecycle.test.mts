@@ -53,6 +53,7 @@ const {
   purgeUserDataInTx,
   LastAdminError,
   NotDeactivatedError,
+  TargetGoneError,
   isPurgedRow,
   purgedEmailFor,
   lockTargetInTx,
@@ -381,11 +382,11 @@ test("purge REFUSES an account that is still active — nothing is written", asy
   assert.deepEqual(opNames(), ["user.findUnique"]);
 });
 
-test("purge on a missing row throws rather than scrubbing something else", async () => {
+test("purge on a missing row throws TargetGoneError (a 404, not 'disable first') rather than scrubbing something else", async () => {
   userState = null;
   await assert.rejects(
     () => purgeUserDataInTx(purgeTx, ID, NOW),
-    (err: unknown) => err instanceof NotDeactivatedError,
+    (err: unknown) => err instanceof TargetGoneError,
   );
   assert.deepEqual(opNames(), ["user.findUnique"]);
 });

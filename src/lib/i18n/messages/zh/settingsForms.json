@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "向 Discord 重新注册斜杠命令。更改 Guild ID 或 Bot Token 后请运行此操作。",
   "settings.form.discord.syncedUsers_one": "已同步 {count} 位用户",
   "settings.form.discord.syncedUsers_other": "已同步 {count} 位用户",
+  "settings.form.discord.syncRolesFailed_one": "已同步 {synced} 位，但有 {count} 项角色更改失败 — 请检查机器人的“管理角色”权限，并确认其角色位于所管理角色之上",
+  "settings.form.discord.syncRolesFailed_other": "已同步 {synced} 位，但有 {count} 项角色更改失败 — 请检查机器人的“管理角色”权限，并确认其角色位于所管理角色之上",
   "settings.form.discord.syncRoles": "同步 Discord 角色",
   "settings.form.discord.syncRolesHelp": "为所有已关联 Discord 账户的用户分配关联、Plex 和 Jellyfin 角色。配置角色 ID 后运行一次，为现有用户补充分配。",
   "settings.form.discord.saveFirst": "请先保存更改——注册命令和同步角色使用的是已保存的设置。",

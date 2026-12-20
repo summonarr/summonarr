@@ -3333,7 +3333,7 @@ test("backstop: an overdue row with nothing on disk goes through runDownloadChec
     (c) => (c.where as { id?: unknown } | undefined)?.id === "r-stuck",
   );
   assert.ok(consume, "the backstop must clear pendingNotifyAt via updateMany, not a blind update by id");
-  assert.deepEqual(consume.where, { id: "r-stuck", status: "APPROVED", pendingNotifyAt: { not: null } },
+  assert.deepEqual(consume.where, { id: "r-stuck", status: "APPROVED", requestedBy: "u-1", pendingNotifyAt: { not: null } },
     "a CAS consume: an overlapping 90s job for the same row must not also DM");
   assert.equal(requests.get("r-stuck")!.pendingNotifyAt, null);
 });

@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "Re-registers slash commands with Discord. Run this after changing Guild ID or Bot Token.",
   "settings.form.discord.syncedUsers_one": "Synced {count} user",
   "settings.form.discord.syncedUsers_other": "Synced {count} users",
+  "settings.form.discord.syncRolesFailed_one": "Synced {synced}, but {count} role change failed — check the bot's Manage Roles permission and that its role sits above the roles it manages",
+  "settings.form.discord.syncRolesFailed_other": "Synced {synced}, but {count} role changes failed — check the bot's Manage Roles permission and that its role sits above the roles it manages",
   "settings.form.discord.syncRoles": "Sync Discord Roles",
   "settings.form.discord.syncRolesHelp": "Assigns the Linked, Plex, and Jellyfin roles to all users who have already linked their Discord account. Run this once after configuring role IDs to backfill existing users.",
   "settings.form.discord.saveFirst": "Save your changes first — Register Commands and Sync Roles use the saved settings.",

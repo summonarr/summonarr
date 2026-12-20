@@ -302,6 +302,23 @@ test("QuickConnect exchange POSTs /Users/AuthenticateWithQuickConnect with a {Se
 
 // ── hasJellyfinItemByTmdbId ─────────────────────────────────────────────────
 
+test("availability probe asks only the server's selected libraries, each scoped by ParentId", async () => {
+  const B = nextBase();
+  // The title sits only in the library the admin left out.
+  respond = (url) => okJson({
+    Items: new URL(url).searchParams.get("ParentId") === "lib-excluded" ? [{ Id: "m1", ProviderIds: { Tmdb: "550" } }] : [],
+    TotalRecordCount: 1,
+  });
+  const start = sent.length;
+  assert.equal(await hasJellyfinItemByTmdbId(B, "k", 550, "movie", new Set(["lib-a", "lib-b"])), false);
+  assert.deepEqual(sent.slice(start).map((r) => new URL(r.url).searchParams.get("ParentId")), ["lib-a", "lib-b"]);
+  assert.equal(await hasJellyfinItemByTmdbId(B, "k", 550, "movie", new Set(["lib-a", "lib-excluded"])), true);
+  // An empty selection means every library: one unscoped read.
+  const before = sent.length;
+  assert.equal(await hasJellyfinItemByTmdbId(B, "k", 550, "movie", new Set()), false);
+  assert.equal(new URL(sent[before].url).searchParams.get("ParentId"), null);
+});
+
 test("availability probe fetches recent additions of the mapped type and matches ProviderIds CLIENT-side", async () => {
   // Jellyfin never implemented the Emby-style AnyProviderIdEquals filter this
   // probe used to send (jellyfin/jellyfin#1990; ASP.NET drops the unknown

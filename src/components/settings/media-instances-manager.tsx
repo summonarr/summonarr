@@ -8,7 +8,7 @@ import { CheckCircle, XCircle, Loader2, Trash2, RefreshCw } from "@/components/i
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { librariesPath, parseLibraryItems, type LibraryItem } from "@/lib/client/library-items";
-import { parseLibrarySelection, reconcileLibrarySelection } from "@/lib/client/library-selection";
+import { librarySelectionToSave, parseLibrarySelection, reconcileLibrarySelection, staleLibraryIds } from "@/lib/client/library-selection";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
@@ -16,6 +16,7 @@ import type { SaveStatus } from "./forms/shared";
 import {
   draftsProblem,
   instancesPayload,
+  libraryPickerCanLoad,
   newDraft,
   readInstancesGet,
   readSaveAnswer,
@@ -61,8 +62,8 @@ function InstanceLibraryPicker({
   const t = useT();
   const [items, setItems] = useState<LibraryItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Saved keys the last load found missing from the server.
-  const [stale, setStale] = useState(0);
+  // Saved keys the last load dropped (an all-stale selection).
+  const [dropped, setDropped] = useState(0);
   const action = useAsyncAction();
   const loading = action.busy("load");
   // The selection as it stands when a load answers (it can be edited meanwhile).
@@ -70,6 +71,13 @@ function InstanceLibraryPicker({
   useEffect(() => { latestValue.current = value; }, [value]);
 
   const selected = new Set(parseLibrarySelection(value));
+  // Saved keys the loaded list doesn't have, beside ticked ones it does
+  // (`kept`). They have no checkbox and stay in the selection
+  // (librarySelectionToSave): the Plex sync guard holds a recreated library's
+  // type only while its old key stays saved. Only an ALL-stale selection is
+  // dropped (it would filter the sync to nothing).
+  const listed = items ? items.map((i) => i.id) : null;
+  const kept = listed && reconcileLibrarySelection(selected, listed).length > 0 ? staleLibraryIds(selected, listed).length : 0;
 
   async function load() {
     setError(null);
@@ -85,21 +93,19 @@ function InstanceLibraryPicker({
       return;
     }
     setItems(listed);
-    // A saved key the server no longer lists (a deleted library) has no
-    // checkbox, so it could never be unticked, yet it kept counting and was
-    // saved again — and a selection of only such keys syncs nothing. Drop
-    // them from the draft, which then asks to be saved.
+    // An all-stale selection becomes "" (every library) in the draft, which
+    // then asks to be saved; a mixed one is left exactly as saved.
     const current = parseLibrarySelection(latestValue.current);
-    const kept = reconcileLibrarySelection(current, listed.map((i) => i.id));
-    setStale(current.length - kept.length);
-    if (kept.length !== current.length) onChange(kept.join(","));
+    const next = librarySelectionToSave(current, listed.map((i) => i.id));
+    setDropped(current.length - next.length);
+    if (next.length !== current.length) onChange(next.join(","));
   }
 
   function toggle(key: string) {
     const next = new Set(selected);
     if (next.has(key)) next.delete(key);
     else next.add(key);
-    onChange(Array.from(next).join(","));
+    onChange(librarySelectionToSave(next, listed ?? []).join(","));
   }
 
   return (
@@ -132,7 +138,8 @@ function InstanceLibraryPicker({
           ))}
         </div>
       )}
-      {stale > 0 && <p className="text-xs text-amber-400">{t("settings.media.staleLibraries", { count: stale })}</p>}
+      {dropped > 0 && <p className="text-xs text-amber-400">{t("settings.media.staleLibraries", { count: dropped })}</p>}
+      {kept > 0 && <p className="text-xs text-amber-400">{t("settings.media.staleLibrariesKept", { count: kept })}</p>}
       {selected.size === 0 ? (
         <p className="text-xs text-zinc-500">{t("settings.media.nothingSelected")}</p>
       ) : (
@@ -148,6 +155,7 @@ function InstanceCard({
   service,
   draft: d,
   test,
+  savedUrl,
   confirmingRemove,
   onUpdate,
   onAskRemove,
@@ -157,6 +165,8 @@ function InstanceCard({
   service: MediaServerService;
   draft: Draft;
   test: TestResult | undefined;
+  // The address this card was loaded with; undefined for a new card.
+  savedUrl: string | undefined;
   confirmingRemove: boolean;
   onUpdate: (patch: Partial<Draft>) => void;
   onAskRemove: () => void;
@@ -166,6 +176,7 @@ function InstanceCard({
   const t = useT();
   const tokenLabel = service === "plex" ? t("settings.media.adminToken") : t("settings.media.apiKey");
   const field = (name: string) => `${service}-${d.id}-${name}`;
+  const pickerCanLoad = libraryPickerCanLoad(d, savedUrl);
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-4 space-y-3">
       <div className="lg:grid lg:grid-cols-2 lg:gap-4 space-y-3 lg:space-y-0">
@@ -295,12 +306,16 @@ function InstanceCard({
           server-scoped `items` list with no reset-on-slug-change effect, so
           a card whose slug is retyped must not keep the old server's
           section keys — ticking one would write a key that doesn't exist on
-          that server, and its scoped full-sync then wipes its library. */}
+          that server, and its scoped full-sync then wipes its library.
+
+          The list is read from the STORED address and token, so a retyped
+          (unsaved) address or token turns the picker off ("save first") and
+          remounts it, dropping a list read from the old server. */}
       <InstanceLibraryPicker
-        key={`${service}-${d.slug}`}
+        key={`${service}-${d.slug}-${pickerCanLoad ? "saved" : "edited"}`}
         service={service}
         slug={d.slug}
-        canLoad={!d.isNew && d.hasToken}
+        canLoad={pickerCanLoad}
         value={d.libraries}
         onChange={(v) => onUpdate({ libraries: v })}
       />
@@ -435,6 +450,9 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
   // server copy, so while this is set it asks before discarding them.
   const [dirty, setDirty] = useState(false);
   const [confirmRefresh, setConfirmRefresh] = useState(false);
+  // Each loaded card's saved address, by draft id: the library picker reads
+  // from it, so it is offered only while the card still shows it.
+  const [savedUrls, setSavedUrls] = useState<Record<number, string>>({});
   // The server's version of the list these drafts were loaded from, sent back
   // as `baseVersion` so a save over a list changed elsewhere (another tab or
   // admin) is refused instead of removing the servers it added — with their
@@ -453,7 +471,9 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
   // What a load's or a save's answer does to the editor: the server's list
   // replaces every draft and every per-edit flag resets, in one place.
   const applyServerState = useCallback((named: InstanceView[], nextVersion: string | undefined, testResults: Record<string, TestResult>) => {
-    setDrafts(named.map((v) => toDraft(v, service)));
+    const next = named.map((v) => toDraft(v, service));
+    setDrafts(next);
+    setSavedUrls(Object.fromEntries(next.map((d) => [d.id, d.url])));
     setVersion(nextVersion);
     setConfirmRemove(null);
     setDirty(false);
@@ -574,6 +594,7 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
           service={service}
           draft={d}
           test={tests[d.slug]}
+          savedUrl={savedUrls[d.id]}
           confirmingRemove={confirmRemove === d.id}
           onUpdate={(patch) => update(d.id, patch)}
           onAskRemove={() => setConfirmRemove(d.id)}

@@ -44,6 +44,7 @@
   "adminQueue.list.outcomeUnknown_one": "Radarr/Sonarr didn't answer when {titles} was sent. It stays approved: check that it was added.",
   "adminQueue.list.outcomeUnknown_other": "Radarr/Sonarr didn't answer when {count} requests were sent ({titles}). They stay approved: check that they were added.",
   "adminQueue.actions.profilesFailed": "Couldn't load quality profiles",
+  "adminQueue.actions.profileGroupChanged": "Someone else requested this title meanwhile, so it is approved as a group now. Nothing was approved: approve them together with the default profile.",
   "adminQueue.actions.saveReplyFailed": "Failed to save reply",
   "adminQueue.actions.saveReplyPartial": "Reply saved on {saved} of {total} requests — save again for the rest",
   "adminQueue.actions.profilesLoading": "Loading quality profiles…",

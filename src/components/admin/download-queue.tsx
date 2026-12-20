@@ -52,7 +52,7 @@ import { Input } from "@/components/ui/input";
 import { StyledSelect } from "@/components/ui/styled-select";
 import { Switch } from "@/components/ui/switch";
 import { EmptyState, FilterBar, StatCard } from "@/components/ui/design";
-import { CheckCircle2, CircleDashed, List, Loader2, RefreshCcw, RefreshCw, X } from "@/components/icons";
+import { AlertTriangle, CheckCircle2, CircleDashed, List, Loader2, RefreshCcw, RefreshCw, X } from "@/components/icons";
 import { arrInstanceLabel } from "@/components/admin/open-in-arr";
 import { ArrHealthPanel } from "@/components/admin/arr-health-panel";
 import { QueueImportDialog } from "@/components/admin/queue-import-dialog";
@@ -487,6 +487,17 @@ function QueueEmpty({ report, filters }: { report: QueueReport; filters: Filters
   }
   if (report.items.length > 0) {
     return <EmptyState icon={CircleDashed} title={t("adminManage.queue.empty.filteredTitle")} description={t("adminManage.queue.empty.filteredDescription")} />;
+  }
+  // An instance whose queue could not be read is absent, not empty: the green
+  // "nothing is downloading" state is only for a report every instance answered.
+  if (report.errors.length > 0) {
+    const failed = new Set(report.errors.map((e) => `${e.service}:${e.instance}`));
+    const noneRead = report.instances.every((i) => failed.has(`${i.service}:${i.slug}`));
+    return noneRead ? (
+      <EmptyState icon={AlertTriangle} title={t("adminManage.queue.empty.unreadTitle")} description={t("adminManage.queue.empty.unreadDescription")} />
+    ) : (
+      <EmptyState icon={CircleDashed} title={t("adminManage.queue.empty.partialTitle")} description={t("adminManage.queue.empty.partialDescription")} />
+    );
   }
   return <EmptyState icon={CheckCircle2} title={t("adminManage.queue.empty.title")} description={t("adminManage.queue.empty.description")} />;
 }

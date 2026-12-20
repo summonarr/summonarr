@@ -66,6 +66,11 @@ export function parseBrowseFilters(
   // too, so the select and the chip never show a filter that isn't applied.
   if (out.minVoteCount && !/^\d{1,9}$/.test(out.minVoteCount)) out.minVoteCount = undefined;
   if (out.ratingFilter && !isRatingFilter(out.ratingFilter)) out.ratingFilter = undefined;
+  // One rating threshold at a time, as a pick in the select makes them
+  // (ratingDelta): with both in a link the select and the chip show the
+  // ratingFilter, so a TMDB minimum beside it would cut the results with
+  // nothing on screen to say why.
+  if (out.ratingFilter) out.minRating = undefined;
   if (mediaType) for (const key of NOT_APPLICABLE[mediaType]) out[key] = undefined;
   return out;
 }

@@ -246,6 +246,8 @@
   "settings.media.selected_other": "已选择 {count} 个——只同步这些媒体库。",
   "settings.media.staleLibraries_one": "{count} 个已保存的媒体库已不在此服务器上——将在下次保存时移除。",
   "settings.media.staleLibraries_other": "{count} 个已保存的媒体库已不在此服务器上——将在下次保存时移除。",
+  "settings.media.staleLibrariesKept_one": "{count} 个已保存的媒体库已不在此服务器上。它会被保留，以免以新 ID 重建的媒体库被视为已移除——请勾选其新条目。",
+  "settings.media.staleLibrariesKept_other": "{count} 个已保存的媒体库已不在此服务器上。它们会被保留，以免以新 ID 重建的媒体库被视为已移除——请勾选其新条目。",
   "settings.media.invalidSlug": "无效的标识“{slug}”——请使用以字母开头的小写字母/数字。",
   "settings.media.reservedSlug": "无法将“{slug}”用作新服务器的标识：其设置会覆盖主服务器的设置。请换一个标识。",
   "settings.media.serverUrl": "{label} 服务器 URL",

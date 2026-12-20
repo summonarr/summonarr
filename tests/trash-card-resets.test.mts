@@ -51,3 +51,19 @@ test("the cards' long actions all run through the one state machine", () => {
     assert.doesNotMatch(read(f), /\/api\/settings/, `${f} sends no hand-rolled settings PATCH`);
   }
 });
+
+test("the spec status read applies only the newest read's answer, so an older reload never overwrites a newer one", () => {
+  const src = readFileSync(new URL("spec-section.tsx", DIR), "utf8");
+  const hook = src.slice(src.indexOf("export function useSpecStatus("), src.indexOf("return { specs, loaded, loadError, reload };"));
+  const load = hook.slice(hook.indexOf("const load = useCallback("));
+  // Every read takes a number before it fetches…
+  assert.match(load, /^const load = useCallback\(async \(signal\?: AbortSignal\) => \{\s*const mine = \+\+latestRead\.current;\s*const res = await fetchJson\(/);
+  // …and a superseded one writes nothing.
+  const guard = load.indexOf("if (mine !== latestRead.current) return;");
+  assert.ok(guard !== -1, "a superseded read is dropped");
+  for (const write of ["setSpecs(", "setLoadError(", "setLoaded("]) {
+    assert.ok(guard < load.indexOf(write), `${write} only after the newest-read check`);
+  }
+  // Reloads go through the same load (no second unguarded reader).
+  assert.match(hook, /const reload = useCallback\(\(\) => load\(\), \[load\]\);/);
+});

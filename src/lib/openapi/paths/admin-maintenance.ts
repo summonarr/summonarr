@@ -51,7 +51,10 @@ const BACKUP_IMPORT_SUMMARY = {
 const LIBRARY_WARM_RESULT = {
   type: "object",
   required: Object.keys(LIBRARY_PREWARM_COUNTS),
-  properties: LIBRARY_PREWARM_COUNTS,
+  properties: {
+    ...LIBRARY_PREWARM_COUNTS,
+    tmdbUnconfigured: { type: "boolean", description: "Present (true) only when no TMDB credentials are configured: the warm did nothing and every count is 0" },
+  },
 } satisfies OpenApiSchema;
 
 // What the MDBList prewarm answers (prewarmMdblistCache, src/lib/mdblist-prewarm.ts)

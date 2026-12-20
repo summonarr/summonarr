@@ -35,14 +35,22 @@ export function parseLibrarySelection(value: string | null | undefined): Set<str
  * scoped delete at the wrong server. Pure.
  */
 export function resyncTarget(rawBody: Record<string, unknown>): { recentOnly: boolean; instance: MediaInstanceKey } | null {
-  const instance: MediaInstanceKey = typeof rawBody.instance === "string" ? rawBody.instance : DEFAULT_MEDIA_INSTANCE;
+  // Only an ABSENT `instance` means the default; null, a number or an object is
+  // as malformed as a bad slug string.
+  if (rawBody.instance !== undefined && typeof rawBody.instance !== "string") return null;
+  const instance: MediaInstanceKey = rawBody.instance ?? DEFAULT_MEDIA_INSTANCE;
   if (instance !== DEFAULT_MEDIA_INSTANCE && !isValidMediaInstanceSlug(instance)) return null;
   return { recentOnly: rawBody.full !== true, instance };
 }
 
-/** The background-job key of one Resync (library-sync-jobs.ts): same server + mode ⇒ same job. */
+/**
+ * The background-job key of one Resync (library-sync-jobs.ts): same server + mode ⇒ same job.
+ * Keyed on the RESOLVED server, so an absent `instance` and "" (both the
+ * default) join one job; a malformed body (answered 400 by the job) keys apart.
+ */
 export function resyncJobKey(service: "plex" | "jellyfin", rawBody: Record<string, unknown>): string {
-  return `${service}\u0000${JSON.stringify([rawBody.instance ?? null, rawBody.full === true])}`;
+  const target = resyncTarget(rawBody);
+  return `${service}\u0000${JSON.stringify([target ? target.instance : null, rawBody.full === true])}`;
 }
 
 // A Resync that lost its lock stops at a phase boundary (guardrail 41). The

@@ -229,6 +229,14 @@ test("resyncTarget: only `full: true` is a full replace, and a malformed slug is
   assert.equal(resyncTarget({ instance: "Not A Slug!" }), null);
   assert.equal(resyncJobKey("plex", { full: true, instance: "remote" }), resyncJobKey("plex", { instance: "remote", full: true, async: true }));
   assert.notEqual(resyncJobKey("plex", { full: true }), resyncJobKey("jellyfin", { full: true }));
+  // A non-string instance is malformed too: coerced to "" it would run a full
+  // replace of the DEFAULT server for a body that named some other one.
+  for (const instance of [null, 0, false, {}, ["remote"]]) {
+    assert.equal(resyncTarget({ full: true, instance }), null, `instance ${JSON.stringify(instance)}`);
+  }
+  // An absent instance and "" are the same default-server Resync: one job.
+  assert.equal(resyncJobKey("plex", { full: true }), resyncJobKey("plex", { full: true, instance: "" }));
+  assert.notEqual(resyncJobKey("plex", { full: true }), resyncJobKey("plex", { full: true, instance: null }));
 });
 
 test("ownsEpisodeCache: a Resync owns the shared episode cache only as the sole registered server", () => {

@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "Registriert die Slash-Befehle erneut bei Discord. Führen Sie dies nach dem Ändern von Guild-ID oder Bot-Token aus.",
   "settings.form.discord.syncedUsers_one": "{count} Benutzer synchronisiert",
   "settings.form.discord.syncedUsers_other": "{count} Benutzer synchronisiert",
+  "settings.form.discord.syncRolesFailed_one": "{synced} synchronisiert, aber {count} Rollenänderung ist fehlgeschlagen – prüfe die Berechtigung „Rollen verwalten“ des Bots und ob seine Rolle über den verwalteten Rollen steht",
+  "settings.form.discord.syncRolesFailed_other": "{synced} synchronisiert, aber {count} Rollenänderungen sind fehlgeschlagen – prüfe die Berechtigung „Rollen verwalten“ des Bots und ob seine Rolle über den verwalteten Rollen steht",
   "settings.form.discord.syncRoles": "Discord-Rollen synchronisieren",
   "settings.form.discord.syncRolesHelp": "Weist allen Benutzern, die ihr Discord-Konto bereits verknüpft haben, die Rollen „Verknüpft“, Plex und Jellyfin zu. Führen Sie dies einmal nach dem Konfigurieren der Rollen-IDs aus, um bestehende Benutzer nachzutragen.",
   "settings.form.discord.saveFirst": "Speichern Sie zuerst Ihre Änderungen – Befehle registrieren und Rollen synchronisieren verwenden die gespeicherten Einstellungen.",

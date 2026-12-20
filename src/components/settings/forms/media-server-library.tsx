@@ -7,7 +7,13 @@ import { CheckCircle, XCircle, Loader2 } from "@/components/icons";
 import { SaveStatusMessage } from "./save-status";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson } from "@/lib/client/fetch-json";
-import { parseLibrarySelection, reconcileLibrarySelection } from "@/lib/client/library-selection";
+import {
+  librarySelectionToSave,
+  parseLibrarySelection,
+  reconcileLibrarySelection,
+  sameLibrarySelection,
+  staleLibraryIds,
+} from "@/lib/client/library-selection";
 import { librariesPath, parseLibraryItems, type LibraryItem, type LibraryService } from "@/lib/client/library-items";
 import { runLibraryImport, type LibraryImportOutcome } from "@/lib/client/library-import";
 import { useAsyncAction } from "@/hooks/use-async-action";
@@ -285,19 +291,24 @@ export function LibraryPicker({ service, initialSelected, items, loadStatus, err
   const t = useT();
   const server = SERVER_NAME[service];
   const [selected, setSelected] = useState<Set<string>>(() => new Set(parseLibrarySelection(initialSelected)));
-  // The ticked ids this server still lists. An id from a deleted library or an
-  // earlier server has no checkbox, so it is neither shown nor saved (an
-  // all-stale list would otherwise filter the sync down to nothing). Only read
-  // once the list loaded: Save and the hint render only then.
-  const effective = reconcileLibrarySelection(selected, items.map((i) => i.id));
+  const listed = items.map((i) => i.id);
+  // The ticked ids this server still lists: the boxes, and the "none selected"
+  // hint. Only read once the list loaded: Save and the hints render only then.
+  const effective = reconcileLibrarySelection(selected, listed);
+  // A saved id the server no longer lists has no checkbox. It is saved again
+  // beside the ticked ones (librarySelectionToSave): the Plex sync guard holds
+  // a recreated library's type only while its old key stays saved. Only an
+  // all-stale list is dropped, to "" (every library).
+  const stale = staleLibraryIds(selected, listed);
+  const toSave = librarySelectionToSave(selected, listed);
   // `saveMessage` is the route's own reason (a 429 cooldown), shown in place of
   // the bare "Failed to save". A box ticked while a save is in flight keeps
   // Save locked (the save sent the boxes as they were) and the answer doesn't
   // call it saved.
   const { status: saveStatus, message: saveMessage, save, edited } = useSettingsSave();
-  // Nothing to save while the ticked, still-listed ids equal what is stored
-  // (a stored list holding stale ids differs, so it can still be cleaned).
-  const dirty = effective.join(",") !== initialSelected;
+  // Something to save only once a box was changed: the stored list read by the
+  // same rule is compared, so stale ids alone never enable Save.
+  const dirty = !sameLibrarySelection(toSave, librarySelectionToSave(parseLibrarySelection(initialSelected), listed));
 
   function toggle(id: string) {
     edited();
@@ -310,13 +321,13 @@ export function LibraryPicker({ service, initialSelected, items, loadStatus, err
   }
 
   async function handleSave() {
-    // "" (nothing ticked, or only stale ids) is sent too: it means every library.
-    const value = effective.join(",");
-    const listed = items.map((i) => i.id);
+    // "" (nothing ticked) is sent too: it means every library.
+    const value = toSave.join(",");
     const result = await save({ [service === "plex" ? "plexLibraries" : "jellyfinLibraries"]: value });
     if (result.ok) {
-      // Forget the stale ids (keeping any box ticked since the click).
-      setSelected((prev) => new Set(reconcileLibrarySelection(prev, listed)));
+      // Mirror what was stored (an all-stale list became ""), keeping any box
+      // ticked since the click.
+      setSelected((prev) => new Set(librarySelectionToSave(prev, listed)));
       onSaved(value);
     }
   }
@@ -358,6 +369,13 @@ export function LibraryPicker({ service, initialSelected, items, loadStatus, err
                 </label>
               ))}
             </div>
+          )}
+          {stale.length > 0 && (
+            <p className="text-xs text-amber-400">
+              {effective.length > 0
+                ? t("settings.media.staleLibrariesKept", { count: stale.length })
+                : t("settings.media.staleLibraries", { count: stale.length })}
+            </p>
           )}
           {effective.length === 0 && items.length > 0 && (
             <p className="text-xs text-zinc-500">{t("settings.form.library.noneSelected")}</p>

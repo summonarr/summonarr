@@ -509,16 +509,24 @@ async function fetchWatchlist(client: TraktUserClient, signal?: AbortSignal): Pr
   return items;
 }
 
+// A history or ratings listing replaces every stored row, so an answer that is
+// not a list is a FAILED read — thrown, so the user's run fails and nothing is
+// replaced or stamped — never an empty history.
+function traktListBody(body: unknown, path: string): unknown[] {
+  if (!Array.isArray(body)) throw new Error(`Trakt ${path} did not answer a list`);
+  return body;
+}
+
 async function fetchWatchedHistory(client: TraktUserClient): Promise<TraktWatchedRow[]> {
   const rows: TraktWatchedRow[] = [];
   const movies = await client.get("/sync/watched/movies");
-  for (const e of Array.isArray(movies.body) ? movies.body : []) {
+  for (const e of traktListBody(movies.body, "/sync/watched/movies")) {
     const row = parseTraktWatchedEntry(e, "MOVIE");
     if (row) rows.push(row);
   }
   // noseasons: per-show plays and last_watched_at without every episode.
   const shows = await client.get("/sync/watched/shows?extended=noseasons");
-  for (const e of Array.isArray(shows.body) ? shows.body : []) {
+  for (const e of traktListBody(shows.body, "/sync/watched/shows")) {
     const row = parseTraktWatchedEntry(e, "TV");
     if (row) rows.push(row);
   }
@@ -531,7 +539,7 @@ async function fetchRatings(client: TraktUserClient): Promise<TraktRatingRow[]> 
   const rows: TraktRatingRow[] = [];
   for (const [path, mediaType] of [["/sync/ratings/movies", "MOVIE"], ["/sync/ratings/shows", "TV"]] as const) {
     const { body } = await client.get(path);
-    for (const e of Array.isArray(body) ? body : []) {
+    for (const e of traktListBody(body, path)) {
       const row = parseTraktRatingEntry(e, mediaType);
       if (row) rows.push(row);
     }
@@ -743,7 +751,7 @@ export async function pollTraktDeviceAuth(userId: string, cfg: TraktOAuthConfig)
     let result: TraktPollResult;
     try {
       const profile = await fetchTraktProfile(cfg.clientId, tokens.accessToken);
-      result = await storeTraktConnection(userId, tokens, profile);
+      result = await storeTraktConnection(cfg, userId, tokens, profile);
     } catch (err) {
       // The code is spent but nothing was stored: hand the grant back.
       revokeTraktToken(cfg, tokens.accessToken, userId);
@@ -771,6 +779,7 @@ async function fetchTraktProfile(clientId: string, accessToken: string): Promise
 }
 
 async function storeTraktConnection(
+  cfg: TraktOAuthConfig,
   userId: string,
   tokens: TraktTokenSet,
   profile: { uuid: string; username: string },
@@ -795,7 +804,13 @@ async function storeTraktConnection(
       where: { provider_providerAccountId: { provider: "trakt", providerAccountId: profile.uuid } },
       select: { userId: true },
     });
-    if (owner && owner.userId !== userId) return false;
+    if (owner && owner.userId !== userId) return null;
+    // The grants this connect replaces — another Trakt account's row deleted
+    // below, or this account's row overwritten by the upsert — read under the
+    // lock, so each is revoked at Trakt after the commit like a disconnect's.
+    // Dropped unrevoked, the old grant stayed live at Trakt with nothing here
+    // holding it.
+    const replaced = await tx.account.findMany({ where: { userId, provider: "trakt" }, select: { access_token: true } });
     // A reconnect with a DIFFERENT Trakt account replaces the old one. The
     // imported history is dropped either way and re-imported by the next sync,
     // so it can only ever describe the account now connected.
@@ -832,9 +847,13 @@ async function storeTraktConnection(
       // Keep the user's toggles across a reconnect; reset the sync bookkeeping.
       update: { username: profile.username, historyActivityAt: null, historyImportedAt: null, syncedAt: null, status: null },
     });
-    return true;
+    return replaced;
   });
-  return connected ? { state: "connected", username: profile.username } : { state: "conflict" };
+  if (!connected) return { state: "conflict" };
+  for (const a of connected) {
+    if (a.access_token && a.access_token !== tokens.accessToken) revokeTraktToken(cfg, a.access_token, userId);
+  }
+  return { state: "connected", username: profile.username };
 }
 
 // ── disconnecting ───────────────────────────────────────────────────────────

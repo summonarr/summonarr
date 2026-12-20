@@ -157,3 +157,17 @@ test("Sync now runs as a background job: a skip, no answer or a gateway 502 is n
   assert.match(button, /isAlive: \(\) => !signal\.aborted,/);
   assert.doesNotMatch(button, /fetchJson\(withBasePath\("\/api\/sync"\)/, "the button holds one request open past a proxy's limit again");
 });
+
+test("a profile picked after the row became a group is refused with a reason, and a group closes the picker", () => {
+  const src = readFileSync(new URL("../src/components/admin/request-actions.tsx", import.meta.url), "utf8");
+  const update = src.slice(src.indexOf("async function updateStatus("), src.indexOf("// Search and Re-push"));
+  // Refused before anything is sent: the batch route has no profile override.
+  const refuse = update.indexOf("if (override && groupIds) {");
+  assert.ok(refuse !== -1, "an override with a group is refused");
+  assert.match(update.slice(refuse), /^if \(override && groupIds\) \{\s*setArrError\(t\("adminQueue\.actions\.profileGroupChanged"\)\);\s*return false;\s*\}/);
+  assert.ok(refuse < update.indexOf("action.run("), "before the PATCH");
+  assert.match(src, /if \(forms\.pickerOpen && allowProfilePick\) \{\s*return \(\s*<ProfilePicker/);
+  for (const loc of Object.keys(CATALOGS)) {
+    assert.ok((CATALOGS as Record<string, Record<string, string>>)[loc]["adminQueue.actions.profileGroupChanged"], loc);
+  }
+});

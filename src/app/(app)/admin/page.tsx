@@ -298,8 +298,18 @@ export default async function AdminPage({
       take: PAGE_SIZE,
     });
 
-  const [statusCounts, userCount, distinctGroups, requestedGroups] = await Promise.all([
+  const [statusCounts, tabCountRows, userCount, distinctGroups, requestedGroups] = await Promise.all([
     prisma.mediaRequest.groupBy({ by: ["status"], _count: { status: true } }),
+    // The status tabs count what each tab would list: title groups under the
+    // current type filter (the stat cards above keep the all-types request
+    // totals). The empty grouping set is the All tab — a title with requests
+    // in two statuses counts once there.
+    prisma.$queryRaw<{ status: RequestStatus | null; count: bigint }[]>(Prisma.sql`
+      SELECT "status", COUNT(DISTINCT ("tmdbId", "mediaType")) AS count
+      FROM "MediaRequest"
+      WHERE TRUE ${typeCond}
+      GROUP BY GROUPING SETS (("status"), ())
+    `),
     // Accounts that can sign in — the same figure /admin/stats reports.
     prisma.user.count({ where: { deactivatedAt: null } }),
     prisma.$queryRaw<[{ count: bigint }]>(Prisma.sql`
@@ -360,8 +370,12 @@ export default async function AdminPage({
     { key: "users",    label: t("adminQueue.page.statUsers"), value: userCount },
   ];
 
-  const statusCountsMap: Record<string, number> = {};
-  for (const s of statusCounts) statusCountsMap[s.status] = s._count.status;
+  const tabCounts: Record<string, number> = {};
+  let tabTotal = 0;
+  for (const row of tabCountRows) {
+    if (row.status === null) tabTotal = Number(row.count);
+    else tabCounts[row.status] = Number(row.count);
+  }
 
   const groupOrder = pagedGroups.map((g) => `${g.tmdbId}:${g.mediaType}`);
 
@@ -406,8 +420,8 @@ export default async function AdminPage({
       </div>
 
       <AdminFilterBar
-        statusCounts={statusCountsMap}
-        totalAll={totalAll}
+        statusCounts={tabCounts}
+        totalAll={tabTotal}
         currentStatus={statusFilter ?? ""}
         currentType={typeFilter ?? ""}
         currentSort={sort}

@@ -9,6 +9,7 @@ import { SECRET_MASK_SENTINEL } from "../src/lib/secret-mask.ts";
 import {
   draftsProblem,
   instancesPayload,
+  libraryPickerCanLoad,
   newDraft,
   readInstancesGet,
   readSaveAnswer,
@@ -99,4 +100,27 @@ test("the manager keys its cards and pending Remove by the draft id, and locks w
   // The save and load outcomes are live regions.
   assert.match(src, /\{status === "ok" && <p role="status"/);
   assert.match(src, /\{status === "error" && <p role="alert"/);
+});
+
+test("a card lists libraries only while its address and token are the saved ones", () => {
+  const saved = toDraft(plexView, "plex");
+  assert.equal(libraryPickerCanLoad(saved, "http://p:32400"), true);
+  // A retyped, unsaved address would list the OLD server's libraries.
+  assert.equal(libraryPickerCanLoad({ ...saved, url: "http://other:32400" }, "http://p:32400"), false);
+  assert.equal(libraryPickerCanLoad({ ...saved, url: " http://p:32400 " }, "http://p:32400"), true);
+  // So would a newly typed token, read against the stored one.
+  assert.equal(libraryPickerCanLoad({ ...saved, token: "new-token" }, "http://p:32400"), false);
+  assert.equal(libraryPickerCanLoad(saved, undefined), false);
+  assert.equal(libraryPickerCanLoad({ ...saved, hasToken: false }, "http://p:32400"), false);
+  assert.equal(libraryPickerCanLoad(newDraft(), undefined), false);
+});
+
+test("the manager gates the picker on the saved address and remounts it when that changes", () => {
+  const src = readFileSync(new URL("../src/components/settings/media-instances-manager.tsx", import.meta.url), "utf8");
+  assert.match(src, /setSavedUrls\(Object\.fromEntries\(next\.map\(\(d\) => \[d\.id, d\.url\]\)\)\);/);
+  assert.match(src, /savedUrl=\{savedUrls\[d\.id\]\}/);
+  assert.match(src, /const pickerCanLoad = libraryPickerCanLoad\(d, savedUrl\);/);
+  assert.match(src, /key=\{`\$\{service\}-\$\{d\.slug\}-\$\{pickerCanLoad \? "saved" : "edited"\}`\}/);
+  assert.match(src, /canLoad=\{pickerCanLoad\}/);
+  assert.doesNotMatch(src, /canLoad=\{!d\.isNew && d\.hasToken\}/);
 });

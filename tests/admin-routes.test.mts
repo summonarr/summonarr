@@ -1062,6 +1062,18 @@ test("purge REFUSES an account that is still enabled — disable first, then pur
   assert.equal(auditAttempts.length, 0);
 });
 
+test("purge of an account hard-deleted after the route's read answers 404, not 'disable before purging'", async () => {
+  const admin = await mintSession("ADMIN");
+  const targetId = seedDisabledUser("USER");
+  // A Discord merge deletes the shadow row between the first read and the tx.
+  onTxLock = (sql) => { if (sql === USER_ROLE_LOCK_SQL) usersById.delete(targetId); };
+  const res = await userPurge(req(`http://localhost:3000/api/admin/users/${targetId}/purge`, { method: "POST", headers: admin.header }), ctxFor(targetId));
+  assert.equal(res.status, 404);
+  assert.equal(txOps.filter((o) => o.op === "user.updateMany").length, 0, "nothing is scrubbed");
+  await flush();
+  assert.equal(auditRows.length, 0);
+});
+
 test("purge of a disabled account scrubs it, keeps the row, and audits USER_PURGE", async () => {
   const admin = await mintSession("ADMIN");
   const targetId = seedDisabledUser("USER");

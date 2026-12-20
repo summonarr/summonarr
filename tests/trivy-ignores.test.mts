@@ -71,3 +71,19 @@ test("every Trivy step in the publish workflow reads the generated ignore file",
     assert.match(job, /run: node scripts\/trivy-ignores\.mts "\$RUNNER_TEMP\/trivyignore"/);
   }
 });
+
+test("every Trivy step in the weekly scan workflow reads the generated ignore file", () => {
+  const wf = readFileSync(join(ROOT, ".github/workflows/trivy.yml"), "utf8");
+  const steps = wf.split(/\n\s+- name: /).filter((s) => /uses:\s+aquasecurity\/trivy-action@/.test(s));
+  assert.equal(steps.length, 2);
+  for (const step of steps) {
+    assert.match(step, /\n\s+trivyignores: \$\{\{ runner\.temp \}\}\/trivyignore(\n|$)/);
+  }
+  const jobs = wf.split(/\n  (?=[a-z-]+:\n)/).filter((j) => /aquasecurity\/trivy-action@/.test(j));
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    const gen = job.indexOf('run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"');
+    assert.ok(gen > 0, "the job writes the ignore file");
+    assert.ok(gen < job.indexOf("aquasecurity/trivy-action@"), "before the scan runs");
+  }
+});

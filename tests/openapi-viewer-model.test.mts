@@ -78,3 +78,14 @@ test("a single quote in the sample command is escaped", () => {
   const cmd = m.curlCommand({ ...base, path: "/it's" , op: op({}) });
   assert.ok(cmd.includes("'\\''"), cmd);
 });
+
+test("a cookie-authed write carries the page's Origin so the proxy's CSRF check passes; reads and public ops do not", () => {
+  const post = m.curlCommand({ ...base, method: "post", op: op({}) });
+  assert.match(post, /-H 'Origin: https:\/\/x'/);
+  const del = m.curlCommand({ ...base, method: "delete", op: op({}) });
+  assert.match(del, /-H 'Origin: https:\/\/x'/);
+  const get = m.curlCommand({ ...base, method: "get", op: op({}) });
+  assert.doesNotMatch(get, /Origin:/);
+  const publicPost = m.curlCommand({ ...base, method: "post", security: [], op: op({}) });
+  assert.doesNotMatch(publicPost, /Origin:/);
+});

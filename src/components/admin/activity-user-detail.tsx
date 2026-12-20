@@ -63,7 +63,10 @@ export interface UserDetailData {
   userHeatmap: { dow: number; hour: number; count: number }[];
   platformBreakdown: { platform: string; count: number }[];
   resolutionBreakdown: { resolution: string; count: number }[];
+  // The top devices (capped by the query); deviceTotal counts every distinct
+  // one, so the "N known" label stays true past the cap.
   deviceList: { device: string; count: number }[];
+  deviceTotal?: number;
   transcodeRatio: { method: string; count: number }[];
   topMedia: {
     title: string;
@@ -172,7 +175,7 @@ export function UserDetailView({ data: s }: { data: UserDetailData }) {
         <ActivityCard>
           <SectionHeader
             label={t("adminActivity.user.devices")}
-            sub={t("adminActivity.user.known", { count: s.deviceList.length })}
+            sub={t("adminActivity.user.known", { count: s.deviceTotal ?? s.deviceList.length })}
           />
           <HorizontalBars
             items={s.deviceList.slice(0, 6).map((d) => ({ label: d.device, count: d.count }))}

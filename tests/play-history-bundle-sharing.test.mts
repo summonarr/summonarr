@@ -35,7 +35,7 @@ shadowPrismaModel(prisma, "playHistory", {
 shadowPrismaClientMethod(prisma, "$queryRawUnsafe", async (sql: string) => {
   const flat = sql.replace(/\s+/g, " ");
   raw.push(flat);
-  if (flat.includes("AS avg_secs")) return held([{ plays: 7n, hours: 12.34, avg_secs: 1800.4 }]);
+  if (flat.includes("AS avg_secs")) return held([{ plays: 7n, hours: 12.34, avg_secs: 1800.4, devices: 15n }]);
   if (flat.includes("AS avg_pct")) return held([{ plays: 5n, viewers: 3n, avg_pct: 61.6 }]);
   if (flat.includes("AS movie_titles")) {
     return held([{ plays: 9, hours: 20.04, titles: 6, movie_titles: 2, movie_hours: 4, shows: 4, episodes: 7, tv_hours: 16, total: 12 }]);
@@ -73,12 +73,15 @@ test("per-person bundle: plays, hours and the session mean come from one stateme
   assert.equal(stats.totalPlays, 7);
   assert.equal(stats.totalWatchTimeHours, 12.3);
   assert.equal(stats.avgSessionDuration, 1800);
+  // The device list stops at its top 6; the "N known" total is its own count.
+  assert.equal(stats.deviceTotal, 15);
 
   const summary = raw.filter((s) => s.includes("AS avg_secs"));
   assert.equal(summary.length, 1);
   assert.match(summary[0], /COUNT\(\*\) FILTER \(WHERE "watched" = true\)::bigint AS plays/);
   assert.match(summary[0], /AVG\(NULLIF\("playDuration", 0\)\)::float8 AS avg_secs/);
   assert.match(summary[0], /AS hours/);
+  assert.match(summary[0], /COUNT\(DISTINCT "device"\) FILTER \(WHERE "watched" = true\)::bigint AS devices/);
   assert.doesNotMatch(summary[0], /"startedAt"/, "the scalars cover all of the id set's history");
   assert.equal(raw.length, 9, "nine raw statements");
   assert.deepEqual(delegate, ["findMany"], "the recent plays; the plays total no longer has its own count");

@@ -7,7 +7,7 @@ import { invalidateUserSession } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { Permission } from "@/lib/permissions";
-import { purgeUserDataInTx, NotDeactivatedError, isPurgedRow, assertTargetNotAdminInTx, TargetBecameAdminError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
+import { purgeUserDataInTx, NotDeactivatedError, isPurgedRow, assertTargetNotAdminInTx, TargetBecameAdminError, TargetGoneError, TargetOutranksCallerError, targetRefusal } from "@/lib/account-lifecycle";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { BATCH_TX_TIMEOUT } from "@/lib/batch-write";
 
@@ -95,6 +95,11 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (
     }
     if (err instanceof TargetOutranksCallerError) {
       return NextResponse.json({ error: t("apiAdmin.users.cannotManageBeyondOwn") }, { status: 403 });
+    }
+    if (err instanceof TargetGoneError) {
+      // Hard-deleted between our read and the tx (a Discord merge removes a
+      // shadow account): there is nothing left to disable or purge.
+      return NextResponse.json({ error: t("apiAdmin.common.notFound") }, { status: 404 });
     }
     if (err instanceof NotDeactivatedError) {
       // Re-activated between our read and the tx.

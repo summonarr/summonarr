@@ -107,6 +107,13 @@ function useRequestMutations({ requestId, currentStatus, groupPendingIds }: Pick
     override?: QualityOverride,
   ): Promise<boolean> {
     if (!begin()) return false;
+    // A profile is a single-request choice: the group route has no override, so
+    // a pick made after another requester joined would be approved with the
+    // default profile. Refuse it and say why; nothing is sent.
+    if (override && groupIds) {
+      setArrError(t("adminQueue.actions.profileGroupChanged"));
+      return false;
+    }
     setOptimisticStatus(newStatus);
     const fields = {
       status: newStatus,
@@ -491,7 +498,8 @@ function PendingActions({
     );
   }
 
-  if (forms.pickerOpen) {
+  // Only while a profile can be picked: a group that formed meanwhile closes it.
+  if (forms.pickerOpen && allowProfilePick) {
     return (
       <ProfilePicker
         profiles={forms.profiles}

@@ -308,11 +308,14 @@ export function IssueFixMatchButton({
     if (!selected) return;
     setPlexState({ status: "fetching" });
     setPlexPick(null);
-    // Same server the candidates (and their ratingKey) must come from as the
-    // POST that applies them; the default is left out of the query.
+    // The server the picker names; before file-info has answered, the caller's
+    // hint (resolveInstance's first choice), never the default by accident. The
+    // answer echoes the server it read, and the apply goes back to THAT one. The
+    // default is left out of the query.
+    const readInstance = plexInstance ?? serverInstance;
     const res = await reads.run("candidates", (signal) =>
       fetchFixMatchCandidates(
-        { server: "plex", tmdbId, mediaType, correctTmdbId: selected.id, serverInstance: plexInstance ?? undefined },
+        { server: "plex", tmdbId, mediaType, correctTmdbId: selected.id, serverInstance: readInstance || undefined },
         signal,
       ));
     // Closed, unmounted or superseded: nothing to show.
@@ -351,7 +354,10 @@ export function IssueFixMatchButton({
     if (!selected) return;
     const setState = side === "plex" ? setPlexState : setJellyfinState;
     const abort = side === "plex" ? plexAbort : jellyfinAbort;
-    const instance = side === "plex" ? plexInstance : jellyfinInstance;
+    // A Plex fix goes to the server its candidate list was read from — a
+    // ratingKey and its candidates are server-local, and a late file-info answer
+    // can re-seed the picker after the read.
+    const instance = side === "plex" ? (plexCandidates?.serverInstance ?? plexInstance) : jellyfinInstance;
     setState({ status: "applying" });
     if (side === "plex") setPhase("confirm");
     // A side's earlier poll (a retry after an error) never outlives its controller.
@@ -564,7 +570,7 @@ export function IssueFixMatchButton({
               <PlexCandidatesList
                 candidates={plexCandidates}
                 selectedId={selected.id}
-                instanceLabel={plexInstanceLabel}
+                instanceLabel={instanceLabelOf("plex", plexCandidates.serverInstance)}
                 pick={plexPick}
                 applying={plexState.status === "applying"}
                 onPick={setPlexPick}

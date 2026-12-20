@@ -1183,6 +1183,22 @@ test("terminatePlexSession hits the exact terminate URL with an encoded reason a
 
 // ── hasPlexItemByTmdbId ─────────────────────────────────────────────────────
 
+test("hasPlexItemByTmdbId asks only the server's selected sections (no selection = every section)", async () => {
+  const S = "http://plex-has-sel.test:32400";
+  // Every section holds the title; only the selection decides which are asked.
+  respond = () => okJson({ MediaContainer: { totalSize: 1 } });
+  const sections = [
+    { key: "1", title: "Movies", type: "movie" as const },
+    { key: "2", title: "4K", type: "movie" as const },
+  ];
+  const start = fetchCalls.length;
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set(["9"])), false, "an excluded section's copy is not 'available'");
+  assert.equal(fetchCalls.length, start, "no unselected section is asked");
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set(["2"])), true);
+  assert.match(fetchCalls[start].raw, /\/library\/sections\/2\/all\?/);
+  assert.equal(await hasPlexItemByTmdbId(S, "t", 550, "movie", sections, new Set()), true);
+});
+
 test("hasPlexItemByTmdbId queries only matching-type sections with a guid filter and a one-item container; trailing slash normalized", async () => {
   const S = "http://plex-has1.test:32400/"; // trailing slash — item URL must use the stripped base
   respond = () => okJson({ MediaContainer: { totalSize: 1 } });

@@ -65,7 +65,7 @@ test("a Jellyfin item with the same id and slug never resolves a Plex session", 
 });
 
 test("a title-only match feeds the display but is never backfilled, and keeps the session's type", async () => {
-  titleRows = [{ title: "Fargo", tmdbId: 60622, mediaType: "TV" }];
+  titleRows = [{ pair: 0, title: "Fargo", tmdbId: 60622, mediaType: "TV" }];
   const [s] = await resolveActiveSessionTmdb([session({ sourceItemId: null })]);
   assert.equal(s.effectiveTmdbId, 60622);
   assert.equal(s.effectiveMediaType, "TV");
@@ -136,4 +136,37 @@ test("a known play year picks the library's same-named title of that year; an un
   // A type-less play's year still narrows the typed library rows.
   const typeless = collectUnmappedPairs([{ title: "Dune", tmdbId: null, mediaType: null, year: "1984" }]);
   assert.deepEqual((await resolveTitlesToTmdb(typeless, { libraryFallback: true }))["MOVIE:Dune"], { tmdbId: 841, mediaType: "MOVIE" });
+});
+
+test("a play-history row one pair's year admits never answers another pair of the same title", async () => {
+  const { collectUnmappedPairs, lookupTitleResolution } = await import("../src/lib/activity-title-resolve.ts");
+  const pairs = collectUnmappedPairs([
+    { title: "Dune", tmdbId: null, mediaType: "MOVIE", year: "1984" },
+    { title: "Dune", tmdbId: null, mediaType: null, year: "2021" },
+  ]);
+  assert.deepEqual(pairs, [{ title: "Dune", mediaType: "MOVIE", year: "1984" }, { title: "Dune", mediaType: null, year: "2021" }]);
+  // Only the type-less pair's branch (year 2021) admits the newest MOVIE play;
+  // the typed 1984 pair's branch admits an older one.
+  titleRows = [
+    { pair: 0, title: "Dune", tmdbId: 841, mediaType: "MOVIE" },
+    { pair: 1, title: "Dune", tmdbId: 438631, mediaType: "MOVIE" },
+  ];
+  const map = await resolveTitlesToTmdb(pairs, { libraryFallback: false });
+  assert.equal(lookupTitleResolution(map, "Dune", "MOVIE")?.tmdbId, 841, "the 1984 plays keep their own year's title");
+  assert.equal(lookupTitleResolution(map, "Dune", null)?.tmdbId, 438631, "the type-less 2021 plays get theirs");
+  const sql = raw.find((r) => r.sql.includes('"PlayHistory"'))!.sql;
+  assert.match(sql, /SELECT DISTINCT ON \("pair", "mediaType"\)/, "one answer per pair, never per title");
+  assert.match(sql, / UNION ALL /, "each pair is its own branch");
+});
+
+test("a type-less pair prefers a type-less play, then MOVIE, then TV", async () => {
+  titleRows = [
+    { pair: 0, title: "Fargo", tmdbId: 60622, mediaType: "TV" },
+    { pair: 0, title: "Fargo", tmdbId: 275, mediaType: "MOVIE" },
+  ];
+  const map = await resolveTitlesToTmdb([{ title: "Fargo", mediaType: null }], { libraryFallback: false });
+  assert.deepEqual(map[":Fargo"], { tmdbId: 275, mediaType: "MOVIE" });
+  titleRows.push({ pair: 0, title: "Fargo", tmdbId: 9, mediaType: null });
+  const again = await resolveTitlesToTmdb([{ title: "Fargo", mediaType: null }], { libraryFallback: false });
+  assert.deepEqual(again[":Fargo"], { tmdbId: 9, mediaType: null });
 });

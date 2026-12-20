@@ -44,6 +44,7 @@
   "adminQueue.list.outcomeUnknown_one": "发送 {titles} 时 Radarr/Sonarr 没有响应。该请求仍为已批准：请检查是否已添加。",
   "adminQueue.list.outcomeUnknown_other": "发送 {count} 个请求时 Radarr/Sonarr 没有响应（{titles}）。它们仍为已批准：请检查是否已添加。",
   "adminQueue.actions.profilesFailed": "无法加载质量配置",
+  "adminQueue.actions.profileGroupChanged": "在此期间有其他人也请求了此标题，现在需要一并批准。尚未批准任何请求：请使用默认配置一并批准。",
   "adminQueue.actions.saveReplyFailed": "保存回复失败",
   "adminQueue.actions.saveReplyPartial": "已为 {total} 个请求中的 {saved} 个保存回复，请再次保存其余请求",
   "adminQueue.actions.profilesLoading": "正在加载质量配置…",

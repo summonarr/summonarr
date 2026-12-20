@@ -398,7 +398,10 @@ function SyncUsersButton() {
       return;
     }
     if (result.data?.ok === false) {
-      setNotice(t("adminManage.serverUsers.syncErrors", { count: result.data.errors ?? 0 }));
+      // A degraded run with no counted policy errors stopped before it reached
+      // every user (a lost lock): "0 could not be applied" would read as done.
+      const errors = result.data.errors ?? 0;
+      setNotice(errors > 0 ? t("adminManage.serverUsers.syncErrors", { count: errors }) : t("adminManage.serverUsers.syncStopped"));
     }
     router.refresh();
   }

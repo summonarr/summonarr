@@ -279,6 +279,8 @@ let appCreateConflictOnce = false;
 // When set, trashApplication.upsert throws for this spec id (a DB blip while
 // recording one apply).
 let appUpsertThrowsFor: string | null = null;
+// When set, trashApplication.findMany throws it (the store failing mid-run).
+let appFindManyThrows: Error | null = null;
 
 type AppWhereUnique = { trashSpecId_arrInstance: { trashSpecId: string; arrInstance: string } };
 shadowPrismaModel(prisma, "trashApplication", {
@@ -288,6 +290,7 @@ shadowPrismaModel(prisma, "trashApplication", {
       include?: { trashSpec?: boolean };
     } = {},
   ) => {
+    if (appFindManyThrows) throw appFindManyThrows;
     const w = args.where ?? {};
     return appRows
       .filter((a) => w.enabled === undefined || a.enabled === w.enabled)
@@ -540,6 +543,7 @@ beforeEach(() => {
   warns.length = 0;
   errors.length = 0;
   failSpecFindManyForService = null;
+  appFindManyThrows = null;
   specSeq = 0;
   appSeq = 0;
   appCreateConflictOnce = false;
@@ -2578,9 +2582,13 @@ test("a per-service refresh throw is contained: the other service still refreshe
   const result = await runTrashSync();
   assert.deepEqual(result.refreshed.map((r) => r.service), ["SONARR"]);
   assert.ok(
-    result.errors.some((e) => /^RADARR refresh: trashSpec store exploded for RADARR/.test(e)),
+    result.errors.some((e) => /^RADARR refresh: could not read or save the catalog \(see the server log\)$/.test(e)),
     `expected a namespaced RADARR refresh error, got: ${JSON.stringify(result.errors)}`,
   );
+  // The store's own text (which can name the database host or a query) goes
+  // to the log only — never into errors[], the audit row or the Run-now answer.
+  assert.equal(result.errors.some((e) => e.includes("store exploded")), false);
+  assert.ok(errors.some((e) => e.includes("trashSpec store exploded for RADARR")), "the full failure is logged");
   // Stamping here would hold the failed service off for the cadence window.
   assert.equal(settings.has("trashLastRefreshAt"), false);
 
@@ -2589,6 +2597,21 @@ test("a per-service refresh throw is contained: the other service still refreshe
   const retry = await runTrashSync();
   assert.deepEqual(retry.refreshed.map((r) => r.service), ["RADARR", "SONARR"]);
   assert.ok(settings.has("trashLastRefreshAt"));
+});
+
+test("an instance's thrown apply puts no store text in errors[]: it is logged, and a missing schema keeps its hint", async () => {
+  settings.set("trashGuidesEnabled", "true");
+  settings.set("trashLastRefreshAt", new Date().toISOString()); // apply only
+  configureRadarr();
+  appFindManyThrows = prismaError("P1001", "Invalid `prisma.trashApplication.findMany()` invocation: Can't reach database server at `postgres:5432`");
+  const result = await runTrashSync();
+  assert.ok(result.errors.includes("RADARR apply: the apply stopped (see the server log)"), JSON.stringify(result.errors));
+  assert.equal(result.errors.some((e) => e.includes("postgres:5432") || e.includes("findMany")), false);
+  assert.ok(errors.some((e) => e.includes("postgres:5432")), "the full failure is logged");
+
+  appFindManyThrows = prismaError("P2021", "The table `public.TrashApplication` does not exist in the current database.");
+  const schema = await runTrashSync();
+  assert.ok(schema.errors.some((e) => /^RADARR apply: .*prisma db push/.test(e)), JSON.stringify(schema.errors));
 });
 
 test("a shared-tree fetch failure fails BOTH services' refresh with namespaced errors and skips the last-refresh stamp", async () => {

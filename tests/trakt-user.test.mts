@@ -497,7 +497,7 @@ test("device flow: reconnecting a DIFFERENT Trakt account drops the old account'
   mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
   addUser("u1");
   addUser("u2");
-  connect("u1", { providerAccountId: "uuid-OLD" });
+  connect("u1", { providerAccountId: "uuid-OLD", access_token: "acc-old" });
   connect("u2");
   watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "old-watched", plays: 1, lastWatchedAt: new Date() });
   ratings.push({ userId: "u1", tmdbId: 2, mediaType: "MOVIE", title: "old-rated", rating: 2, ratedAt: new Date() });
@@ -506,15 +506,39 @@ test("device flow: reconnecting a DIFFERENT Trakt account drops the old account'
     if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
     if (c.path === "/oauth/device/token") return json({ access_token: "acc-new", refresh_token: "ref-new", expires_in: 86_400 });
     if (c.path === "/users/settings") return json({ user: { username: "newacct", ids: { uuid: "uuid-NEW" } } });
+    if (c.path === "/oauth/revoke") return json({});
     throw new Error(`unexpected ${c.path}`);
   };
   await trakt.startTraktDeviceAuth("u1", CFG);
   mock.timers.tick(1_000);
   assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "newacct" });
   assert.deepEqual(accounts.filter((a) => a.userId === "u1").map((a) => a.providerAccountId), ["uuid-NEW"]);
+  // The old account's grant is handed back at Trakt, not left live with
+  // nothing here holding it; the new one is not.
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["acc-old"]);
   assert.equal(watched.filter((w) => w.userId === "u1").length, 0);
   assert.deepEqual(ratings.filter((r) => r.userId === "u1"), [], "the old account's ratings would keep vetoing For You seeds");
   assert.deepEqual(ratings.map((r) => r.title), ["u2-rated"], "another user's ratings are untouched");
+});
+
+test("device flow: reconnecting the SAME Trakt account revokes the grant its tokens overwrite", async () => {
+  mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+  addUser("u1");
+  connect("u1", { providerAccountId: "uuid-neo", access_token: "acc-before" });
+  respond = (c) => {
+    if (c.path === "/oauth/device/code") return json({ device_code: "D", user_code: "U", expires_in: 600, interval: 1 });
+    if (c.path === "/oauth/device/token") return json({ access_token: "acc-after", refresh_token: "ref-after", expires_in: 86_400 });
+    if (c.path === "/users/settings") return json({ user: { username: "neo", ids: { uuid: "uuid-neo" } } });
+    if (c.path === "/oauth/revoke") return json({});
+    throw new Error(`unexpected ${c.path}`);
+  };
+  await trakt.startTraktDeviceAuth("u1", CFG);
+  mock.timers.tick(1_000);
+  assert.deepEqual(await trakt.pollTraktDeviceAuth("u1", CFG), { state: "connected", username: "neo" });
+  assert.deepEqual(accounts.map((a) => a.access_token), ["acc-after"]);
+  for (let i = 0; i < 50 && !calls.some((c) => c.path === "/oauth/revoke"); i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls.filter((c) => c.path === "/oauth/revoke").map((c) => c.body!.token), ["acc-before"]);
 });
 
 test("device flow: a refusal on trakt.tv (418) reads denied and ends the pending grant", async () => {
@@ -776,6 +800,42 @@ test("sync: the watchlist is read newest-first per type and each title meets the
   assert.equal(result.alreadyHandled, 2);
   assert.equal(result.requested, 0);
   assert.ok(calls.every((c) => c.apiKey === "client-id"), "every call names the Trakt app");
+});
+
+test("sync: a history or ratings answer that is not a list fails the user's run — the stored rows and the stamp stay", async () => {
+  for (const broken of ["/sync/watched/movies", "/sync/watched/shows?extended=noseasons", "/sync/ratings/movies", "/sync/ratings/shows"]) {
+    mock.timers.reset();
+    mock.timers.enable({ apis: ["Date"], now: new Date("2026-10-08T12:00:00Z") });
+    users = [];
+    accounts = [];
+    conns = [];
+    watched = [];
+    ratings = [];
+    settings.clear();
+    invalidateFeatureFlagCache();
+    configure();
+    settings.set(FLAG_AUTO, "false");
+    settings.set(FLAG_FOR_YOU, "true");
+    addUser("u1");
+    const oldStamp = new Date("2026-10-01T00:00:00.000Z");
+    connect("u1", {}, { historyActivityAt: oldStamp });
+    watched.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "kept", plays: 1, lastWatchedAt: new Date() });
+    ratings.push({ userId: "u1", tmdbId: 1, mediaType: "MOVIE", title: "kept", rating: 9, ratedAt: new Date() });
+    respond = (c) => {
+      if (c.path === "/sync/last_activities") {
+        return json({ movies: { watched_at: "2026-10-08T10:00:00.000Z", rated_at: "2026-10-08T10:00:00.000Z" }, episodes: { watched_at: "2026-01-01T00:00:00.000Z" }, shows: { rated_at: "2026-01-01T00:00:00.000Z" } });
+      }
+      if (c.path === broken) return json({ error: "not a list" });
+      if (c.path.startsWith("/sync/watched/") || c.path.startsWith("/sync/ratings/")) return json([]);
+      throw new Error(`unexpected ${c.path}`);
+    };
+    const result = await trakt.syncTraktUsers();
+    assert.equal(result.errors, 1, `${broken}: the user's run failed`);
+    assert.equal(result.historyImported, 0, broken);
+    assert.deepEqual(watched.map((w) => w.title), ["kept"], `${broken}: history not wiped`);
+    assert.deepEqual(ratings.map((r) => r.title), ["kept"], `${broken}: ratings not wiped`);
+    assert.equal(conns[0].historyActivityAt!.getTime(), oldStamp.getTime(), `${broken}: stamp not advanced`);
+  }
 });
 
 test("sync: history is imported on a moved stamp, skipped on an unchanged one, and spaced by TRAKT_HISTORY_MIN_INTERVAL_MS", async () => {

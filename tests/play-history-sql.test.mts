@@ -477,6 +477,9 @@ test("getWrappedForServerUsers: a blank platform/device never wins, and the year
   assert.ok(plat && dev);
   assert.match(plat.sql, /NULLIF\(btrim\("platform"\), ''\) IS NOT NULL/, excerpt(plat.sql));
   assert.match(dev.sql, /NULLIF\(btrim\("device"\), ''\) IS NOT NULL/, excerpt(dev.sql));
+  // A tie between two names resolves the same way on every read.
+  assert.match(plat.sql, /ORDER BY c DESC, v ASC LIMIT 1/, excerpt(plat.sql));
+  assert.match(dev.sql, /ORDER BY c DESC, v ASC LIMIT 1/, excerpt(dev.sql));
   for (const q of queries) {
     assert.ok(
       q.sql.includes(

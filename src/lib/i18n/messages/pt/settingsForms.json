@@ -381,6 +381,8 @@
   "settings.form.discord.registerHelp": "Registra novamente os comandos de barra no Discord. Execute após alterar o ID da guilda ou o token do bot.",
   "settings.form.discord.syncedUsers_one": "{count} usuário sincronizado",
   "settings.form.discord.syncedUsers_other": "{count} usuários sincronizados",
+  "settings.form.discord.syncRolesFailed_one": "{synced} sincronizados, mas {count} alteração de cargo falhou — verifique a permissão Gerenciar cargos do bot e se o cargo dele está acima dos cargos que gerencia",
+  "settings.form.discord.syncRolesFailed_other": "{synced} sincronizados, mas {count} alterações de cargo falharam — verifique a permissão Gerenciar cargos do bot e se o cargo dele está acima dos cargos que gerencia",
   "settings.form.discord.syncRoles": "Sincronizar cargos do Discord",
   "settings.form.discord.syncRolesHelp": "Atribui os cargos de vinculados, Plex e Jellyfin a todos os usuários que já vincularam a conta do Discord. Execute uma vez após configurar os IDs de cargos para atualizar os usuários existentes.",
   "settings.form.discord.saveFirst": "Salve suas alterações primeiro — registrar comandos e sincronizar cargos usam as configurações salvas.",

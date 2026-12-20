@@ -323,8 +323,9 @@ test("the library warm documents prewarmLibraryCache's counts, and its job poll 
   const sig = /export async function prewarmLibraryCache\([^)]*\): Promise<\{([^}]*)\}>/.exec(libSource("tmdb-prewarm.ts"))?.[1] ?? "";
   const fields = [...sig.matchAll(/(\w+): number/g)].map((m) => m[1]).sort();
   assert.ok(fields.length >= 5, sig);
-  assert.deepEqual(keysOf(post), fields);
-  assert.match(routeSource("/admin/library-warm"), /return NextResponse\.json\(result\);/);
+  // Plus the route's own flag for a warm that had no TMDB credentials.
+  assert.deepEqual(keysOf(post), [...fields, "tmdbUnconfigured"].sort());
+  assert.match(routeSource("/admin/library-warm"), /return NextResponse\.json\(tmdbAuth\(\) \? result : \{ \.\.\.result, tmdbUnconfigured: true \}\);/);
   assert.deepEqual(await responseSchema("/admin/library-warm", "get", "200"), post);
 });
 

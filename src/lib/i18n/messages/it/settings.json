@@ -246,6 +246,8 @@
   "settings.media.selected_other": "{count} selezionate — vengono sincronizzate solo queste.",
   "settings.media.staleLibraries_one": "{count} libreria salvata non è più su questo server — verrà rimossa al prossimo salvataggio.",
   "settings.media.staleLibraries_other": "{count} librerie salvate non sono più su questo server — verranno rimosse al prossimo salvataggio.",
+  "settings.media.staleLibrariesKept_one": "{count} libreria salvata non è più su questo server. Viene mantenuta perché una libreria ricreata con un altro id non risulti rimossa: seleziona la sua nuova voce.",
+  "settings.media.staleLibrariesKept_other": "{count} librerie salvate non sono più su questo server. Vengono mantenute perché una libreria ricreata con un altro id non risulti rimossa: seleziona la sua nuova voce.",
   "settings.media.invalidSlug": "Slug non valido \"{slug}\" — usa lettere minuscole/cifre, iniziando con una lettera.",
   "settings.media.reservedSlug": "Lo slug \"{slug}\" non può essere usato per un nuovo server: le sue impostazioni sovrascriverebbero quelle del server principale. Scegli un altro slug.",
   "settings.media.serverUrl": "URL del server {label}",

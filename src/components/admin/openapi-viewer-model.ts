@@ -227,7 +227,8 @@ const shellQuoteBody = (text: string) => text.replace(/'/g, "'\\''");
  * real session cookie name (getSessionCookieName(), passed down by the page): it
  * follows AUTH_URL, which the browser's own protocol only approximates. The
  * command stays on the cookie transport — a web session token is refused as a
- * Bearer (guardrail 6h).
+ * Bearer (guardrail 6h). A write on that transport also carries the page's
+ * own Origin, which the proxy's CSRF check requires.
  *
  * Only the REQUIRED query parameters go in, each with a value the command can
  * run with: an empty `limit=` or `page=` is refused or changes the answer. A
@@ -253,7 +254,14 @@ export function curlCommand(args: {
     .join("&");
   const url = `${origin}${serverUrl}${resolvedPath}${query ? `?${query}` : ""}`;
   const lines = [`curl -X ${method.toUpperCase()} '${shellQuoteBody(url)}'`];
-  if (security.length > 0) lines.push(`  --cookie '${cookieName}=YOUR_SESSION_TOKEN'`);
+  if (security.length > 0) {
+    lines.push(`  --cookie '${cookieName}=YOUR_SESSION_TOKEN'`);
+    // A mutating /api request on the cookie transport passes the proxy's CSRF
+    // check only with a trusted Origin; curl sends none, so the command would
+    // be answered 403 "missing origin". The page's own origin is trusted.
+    const verb = method.toUpperCase();
+    if (verb !== "GET" && verb !== "HEAD") lines.push(`  -H 'Origin: ${shellQuoteBody(origin)}'`);
+  }
   const body = firstContent(op.requestBody?.content);
   if (body) {
     lines.push(`  -H 'Content-Type: ${body.type}'`);

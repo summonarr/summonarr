@@ -4,7 +4,7 @@ import { emitNotificationEvent } from "@/lib/notify-agents";
 import { notifyAdminsDeletionVoteThreshold } from "@/lib/email";
 import { notifyAdminsDeletionVoteThresholdPush } from "@/lib/push";
 import { isTmdbIdInRange, parseTmdbIdParam } from "@/lib/tmdb-id";
-import { OUTBOX_ALL_CHANNELS, OUTBOX_VOTE_THRESHOLD_KIND, queueVoteAlert, settleOutbox, voteAlertSubject } from "@/lib/outbox";
+import { OUTBOX_ALL_CHANNELS, OUTBOX_VOTE_THRESHOLD_KIND, outboxKey, queueVoteAlert, settleOutbox, voteAlertSubject } from "@/lib/outbox";
 import {
   DELETION_VOTE_THRESHOLD_KEY,
   deletionVoteMarkerKey,
@@ -202,12 +202,23 @@ export async function alertIfVoteThresholdReached(media: {
   if (recount < threshold) {
     // The race wiped the votes, so give the claim back. Left in place, the key
     // would block the alert when the title genuinely reaches the threshold
-    // again. Best-effort: the vote is already saved, and the drain drops a
-    // queued alert whose title is no longer over the threshold.
-    await prisma.setting
-      .deleteMany({ where: { key: { in: [claimKey] } } })
+    // again. The marker and the queued row are keyed by the title alone, so
+    // the release is decided under the title's lock on a fresh count: a voter
+    // that re-crossed the threshold since the recount has claimed (or kept)
+    // the marker and owes the row, and both stay. Best-effort: the vote is
+    // already saved, and the drain drops a queued alert whose title is no
+    // longer over the threshold.
+    await prisma
+      .$transaction(async (tx) => {
+        await lockVoteTitleInTx(tx, tmdbId, mediaType);
+        const lockedRecount = await tx.deletionVote.count({ where: { tmdbId, mediaType } });
+        if (lockedRecount >= threshold) return;
+        await tx.setting.deleteMany({ where: { key: { in: [claimKey] } } });
+        await tx.outbox.deleteMany({
+          where: { dedupeKey: { in: [outboxKey(OUTBOX_VOTE_THRESHOLD_KIND, subject, OUTBOX_ALL_CHANNELS)] } },
+        });
+      })
       .catch((err) => console.warn("[votes] releasing threshold claim failed:", err));
-    await settleOutbox(OUTBOX_VOTE_THRESHOLD_KIND, OUTBOX_ALL_CHANNELS, [subject]);
     return;
   }
   const data = { ...queued, voteCount: recount };

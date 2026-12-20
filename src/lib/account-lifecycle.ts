@@ -276,8 +276,9 @@ export async function markLegacyPurgedAccounts(): Promise<void> {
 // personal data in place and severs every identity link, leaving the user's
 // requests / votes / issues attached to a de-identified "Deleted user" row.
 //
-// Runs INSIDE the caller's $transaction. Throws NotDeactivatedError when the
-// account is still active: purge is deliberately a two-step operation (disable,
+// Runs INSIDE the caller's $transaction. Throws TargetGoneError when the row no
+// longer exists (hard-deleted since the route's read, e.g. a Discord shadow
+// account merged away), and NotDeactivatedError when the account is still active: purge is deliberately a two-step operation (disable,
 // then purge) so an admin can never destroy a live user's data in one click, and
 // that precondition is what makes a last-admin CAS unnecessary here — a disabled
 // row is already out of the active-admin count.
@@ -294,7 +295,7 @@ export async function purgeUserDataInTx(
     where: { id },
     select: { deactivatedAt: true, purgedAt: true, email: true, plexUserId: true },
   });
-  if (!row) throw new NotDeactivatedError();
+  if (!row) throw new TargetGoneError();
   if (row.purgedAt) return; // idempotent — already scrubbed
   if (!row.deactivatedAt) throw new NotDeactivatedError();
 

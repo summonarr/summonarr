@@ -849,3 +849,18 @@ test("a serialization failure on the UPDATE is a 409 carrying the live count, no
   assert.equal((await res.json()).affectedRows, 7);
   assert.equal(txCommits, 0);
 });
+
+test("library-warm with no TMDB credentials says so: its all-zero counts must not read as a warm cache", async () => {
+  const saved = process.env.TMDB_READ_TOKEN;
+  delete process.env.TMDB_READ_TOKEN;
+  try {
+    const lib = WARMS.find((w) => w.name === "library-warm")!;
+    const res = await callWarm(lib, await mintSession());
+    assert.equal(res.status, 200);
+    const body = await res.json() as { fetched: number; tmdbUnconfigured?: boolean };
+    assert.equal(body.fetched, 0);
+    assert.equal(body.tmdbUnconfigured, true);
+  } finally {
+    if (saved !== undefined) process.env.TMDB_READ_TOKEN = saved;
+  }
+});

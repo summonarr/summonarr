@@ -923,12 +923,12 @@ test("the gate stays quiet below the threshold, and the winner's recount suppres
   // Winner whose RECOUNT dropped below threshold (a "now available" wipe raced
   // the claim): claim key created, but no alert for a title whose votes were wiped.
   ops.length = 0;
-  voteCounts = [5, 5, 4];
+  voteCounts = [5, 5, 4, 4];
   const b = await mintSession();
   const raced = await post(b.token, voteBody(b.userId));
   assert.equal(raced.status, 201);
   assert.equal(opsOf("setting.upsert").length, 1, "the claim itself was won");
-  assert.equal(opsOf("deletionVote.count").length, 3, "the recount ran");
+  assert.equal(opsOf("deletionVote.count").length, 4, "the recount ran, and the release counted again under the lock");
   assert.equal(afterTasks.length, 0, "a recount below threshold must not alert");
   assert.equal(outboxRows.has(VOTE_ALERT_KEY), false, "the alert the claim queued is taken back with the claim");
   assert.deepEqual(
@@ -936,6 +936,32 @@ test("the gate stays quiet below the threshold, and the winner's recount suppres
     [["deletionVoteNotified:603:MOVIE"]],
     "the claim is given back so a real re-crossing alerts",
   );
+});
+
+test("a claim released after a dropped recount takes the title's lock and leaves a newer claimer's marker and queued alert alone", async () => {
+  settings.set("deletionVoteThreshold", "3");
+  // count, locked count, the unlocked recount (an un-vote re-armed meanwhile),
+  // then the release's count under the lock: another voter re-crossed.
+  voteCounts = [3, 3, 2, 3];
+  let locks = 0;
+  onLock = () => {
+    locks++;
+    // The second lock is the release's: before it, the newer voter took the
+    // lock, found no marker and claimed the title again.
+    if (locks === 2) {
+      settings.set("deletionVoteNotified:603:MOVIE", "at:3");
+      outboxRows.set(VOTE_ALERT_KEY, { kind: "vote.threshold", channel: "all", userId: null, payload: { title: "newer" } });
+    }
+  };
+  const { userId, token } = await mintSession();
+  assert.equal((await post(token, voteBody(userId))).status, 201);
+  assert.equal(afterTasks.length, 0, "the dropped recount sends nothing itself");
+  assert.equal(txCalls, 2, "the release is its own transaction");
+  assert.equal(locks, 2, "the release takes the title's lock");
+  assert.equal(settings.get("deletionVoteNotified:603:MOVIE"), "at:3", "the newer claim's marker stands");
+  assert.ok(outboxRows.has(VOTE_ALERT_KEY), "the newer claim's queued alert is still owed");
+  assert.equal(opsOf("setting.deleteMany").length, 0);
+  assert.equal(opsOf("outbox.deleteMany").length, 0);
 });
 
 // ── DELETE /api/votes/[tmdbId] (un-vote) ────────────────────────────────────

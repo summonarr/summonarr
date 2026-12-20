@@ -559,7 +559,7 @@ export default async function AdminIssuesPage({
                           {" · "}
                           <span style={{ color: "var(--ds-fg-muted)" }}>
                             {count > 1
-                              ? `${reporterNames.slice(0, 2).join(", ")}${count > 2 ? t("adminQueue.issues.more", { count: count - 2 }) : ""}`
+                              ? `${reporterNames.slice(0, 2).join(", ")}${reporterNames.length > 2 ? t("adminQueue.issues.more", { count: reporterNames.length - 2 }) : ""}`
                               : t("adminQueue.issues.by", { name: nameOrEmail(issue.user) })}
                           </span>
                           {" · "}

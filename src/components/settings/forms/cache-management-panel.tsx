@@ -156,6 +156,11 @@ async function warmSource(t: Translator, source: CacheSourceDef, isAlive: () => 
     if (isNoAnswer(answer)) return { ok: "pending" };
     const error = jobAnswerError(answer);
     if (answer.status >= 200 && answer.status < 300 && error === null) {
+      // A 200 with `tmdbUnconfigured` warmed nothing: there is no TMDB token to fetch with.
+      const d = answer.data;
+      if (d && typeof d === "object" && (d as { tmdbUnconfigured?: unknown }).tmdbUnconfigured === true) {
+        return { ok: false, reason: t("adminManage.library.fill.tmdbUnconfigured"), reached: true, status: answer.status };
+      }
       return { ok: true, text: summarizeWarm(t, readCounts(answer.data)) };
     }
     return { ok: false, reason: error ?? "", reached: true, status: answer.status };

@@ -259,3 +259,13 @@ test("Pick release holds the list's live refresh like the title manager, and an 
   const empty = between(page, "{rows.length === 0 ? (", "<AdminRequestList");
   assert.match(empty, /<LiveRefresh on=\{\["request:new", "request:updated", "request:deleted"\]\} \/>/);
 });
+
+test("/admin's status tabs count title groups under the type filter, as the list pages them", () => {
+  const src = read("src/app/(app)/admin/page.tsx");
+  assert.match(
+    src,
+    /SELECT "status", COUNT\(DISTINCT \("tmdbId", "mediaType"\)\) AS count\s+FROM "MediaRequest"\s+WHERE TRUE \$\{typeCond\}\s+GROUP BY GROUPING SETS \(\("status"\), \(\)\)/,
+  );
+  assert.match(src, /statusCounts=\{tabCounts\}\s+totalAll=\{tabTotal\}/);
+  assert.doesNotMatch(src, /statusCounts=\{statusCountsMap\}/, "not the all-types request-row counts");
+});
