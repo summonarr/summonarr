@@ -284,10 +284,16 @@ async function retryRequest(pc: PatchContext): Promise<NextResponse> {
 
   const missing = await writeAdminNote(pc, "retry");
   if (missing) return missing;
+  // Decline of APPROVED is allowed: re-read immediately before the arr add so
+  // a decline that landed after the first check is not pushed.
+  const current = await loadRequest(id);
+  if (!current || current.status !== "APPROVED") {
+    return NextResponse.json({ error: t("apiUser.requests.retryInvalidStatus") }, { status: 400 });
+  }
   let arrError: string | null = null;
   let pushedTvdbId: number | null = null;
   try {
-    pushedTvdbId = await addRequestToArr(existing);
+    pushedTvdbId = await addRequestToArr(current);
   } catch (err) {
     console.error("[arr] Retry push failed:", arrErrorMessage(err));
     arrError = arrErrorMessageForClient(err, t);
@@ -295,8 +301,8 @@ async function retryRequest(pc: PatchContext): Promise<NextResponse> {
   // Outside the try: Sonarr has already accepted the series, so a DB hiccup
   // here must not be reported as an ARR push failure.
   if (pushedTvdbId !== null) await stampTvdbId(id, pushedTvdbId);
-  const current = await rereadAfterArr(pc);
-  return NextResponse.json({ ...current, adminNote: noteAfterArr(pc, current), arrError });
+  const after = await rereadAfterArr(pc);
+  return NextResponse.json({ ...after, adminNote: noteAfterArr(pc, after), arrError });
 }
 
 async function editNote(pc: PatchContext): Promise<NextResponse> {

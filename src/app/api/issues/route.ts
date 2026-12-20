@@ -28,9 +28,15 @@ function afterCursor(raw: string | null): Prisma.IssueWhereInput {
 // decode (guardrail 25), and a full page carries the next cursor in
 // `X-Next-Cursor` (a client may equally build it from the last item).
 export const GET = withAuth(async (req, _ctx, session) => {
+  const t = translatorForRequest(req);
   // Issue visibility is bitmask-authoritative: a demoted ISSUE_ADMIN (role kept but
   // MANAGE_ISSUES cleared) is scoped to their own issues. ADMIN passes via the superbit.
   const canManageIssues = hasPermission(session.user.permissions, Permission.MANAGE_ISSUES);
+  // Reporting off hides the list from everyone but issue managers, who still
+  // wind existing threads down (the messages route's rule).
+  if (!canManageIssues && !(await isFeatureEnabled("feature.page.issues"))) {
+    return NextResponse.json({ error: t("apiUser.issues.disabled") }, { status: 403 });
+  }
   const cursorWhere = afterCursor(req.nextUrl.searchParams.get("cursor"));
   const where: Prisma.IssueWhereInput = canManageIssues ? cursorWhere : { reportedBy: session.user.id, ...cursorWhere };
 

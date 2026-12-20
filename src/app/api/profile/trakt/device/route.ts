@@ -13,6 +13,9 @@ import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { requireStepUp } from "@/lib/step-up-auth";
 import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
+import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
+import { secondFactorRequiredResponse } from "@/lib/mfa/step-up";
+import { prisma } from "@/lib/prisma";
 
 // Start connecting the caller's Trakt account (device-code flow, guardrail 34c).
 // Answers the short code to enter at trakt.tv/activate; the device code itself
@@ -50,6 +53,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
   let stepUpPassed = false;
+  let factorProved = false;
   try {
     const denied = await requireStepUp({
       req,
@@ -66,11 +70,16 @@ export const POST = withAuth(async (req, _ctx, session) => {
     // An account with an active second factor also presents a fresh one, after
     // the password and before Trakt is asked for a code (step-up-second-factor.ts).
     const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "trakt-connect" });
-    if (factorDenied) return factorDenied;
+    if (factorDenied instanceof NextResponse) return factorDenied;
+    factorProved = factorDenied.proved;
     stepUpPassed = true;
   } finally {
     if (!stepUpPassed) refundHit(limitKey, hitAt);
   }
+  const gained = await prisma.$transaction(async (tx) =>
+    passwordOnlyFactorGainedInTx(tx, session.user.id, factorProved),
+  );
+  if (gained) return secondFactorRequiredResponse(t, gained);
   try {
     return NextResponse.json(await startTraktDeviceAuth(session.user.id, cfg));
   } catch (err) {

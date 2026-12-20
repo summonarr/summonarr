@@ -37,7 +37,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
 
 const { NextRequest } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
-const { shadowPrismaModel } = await import("./_helpers.mts");
+const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { hashPassword } = await import("../src/lib/password-hash.ts");
@@ -108,6 +108,9 @@ shadowPrismaModel(prisma, "setting", {
     args.where.key.in.filter((k) => SETTINGS[k] !== undefined).map((k) => ({ key: k, value: SETTINGS[k] })),
 });
 shadowPrismaModel(prisma, "auditLog", { create: async (args: { data: unknown }) => args.data });
+shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) =>
+  Array.isArray(arg) ? Promise.all(arg) : (arg as (tx: unknown) => Promise<unknown>)(prisma));
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 1);
 
 const { POST: startTrakt } = await import("../src/app/api/profile/trakt/device/route.ts");
 

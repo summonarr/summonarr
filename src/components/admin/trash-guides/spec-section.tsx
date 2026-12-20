@@ -109,8 +109,8 @@ export function useSpecStatus(service: TrashService, variant: string, enabled = 
     } else {
       setSpecs([]);
       setLoadError(
-        res.kind === "http" ? res.error || `HTTP ${res.status}`
-          : res.kind === "invalid" ? `HTTP ${res.status}`
+        res.kind === "http" ? res.error || tRef.current("trash.spec.error.httpStatus", { status: res.status })
+          : res.kind === "invalid" ? tRef.current("trash.spec.error.httpStatus", { status: res.status })
             : tRef.current("trash.spec.error.network"),
       );
     }

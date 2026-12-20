@@ -87,7 +87,7 @@ export function useQueueData({
     let next: { report: QueueReport } | { error: string };
     try {
       const res = await timedFetch(queueUrl());
-      next = res.ok ? queueAnswer(await res.json().catch(() => null), t("adminManage.queue.error.load")) : { error: await readApiError(res, t("adminManage.queue.error.load")) };
+      next = res.ok && !res.redirected ? queueAnswer(await res.json().catch(() => null), t("adminManage.queue.error.load")) : { error: await readApiError(res, t("adminManage.queue.error.load")) };
     } catch {
       next = { error: t("adminManage.queue.error.loadNetwork") };
     }

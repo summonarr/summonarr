@@ -92,7 +92,7 @@ export function RequestThread({
       let truncated: boolean;
       try {
         const res = await timedFetch(withBasePath(`/api/requests/${requestId}/comments`), { signal });
-        if (!res.ok) throw new Error(`status ${res.status}`);
+        if (!res.ok || res.redirected) throw new Error(`status ${res.status}`);
         data = await res.json();
         truncated = res.headers.get(TRUNCATED_HEADER) === "true";
       } catch {
@@ -141,7 +141,7 @@ export function RequestThread({
     try {
       const url = withBasePath(`/api/requests/${requestId}/comments?before=${encodeURIComponent(threadCursorOf(oldest))}`);
       const res = await timedFetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`status ${res.status}`);
+      if (!res.ok || res.redirected) throw new Error(`status ${res.status}`);
       const page = readComments(await res.json());
       stickRef.current = false;
       setComments((prev) => prependOlder(prev, page));

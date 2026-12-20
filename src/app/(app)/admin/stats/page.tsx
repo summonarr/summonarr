@@ -9,6 +9,7 @@ import { getLocale, getTranslator } from "@/lib/i18n/server";
 import type { Translator } from "@/lib/i18n/translate";
 import { ISSUE_TYPE_LABEL_KEY, REQUEST_STATUS_LABEL_KEY } from "@/lib/status-labels";
 import { nameOrEmail } from "@/lib/display-name";
+import { first, type PageSearchParams } from "@/lib/search-params";
 import {
   PENDING_AGE_ALERT_DAYS,
   PENDING_AGE_WARN_DAYS,
@@ -135,13 +136,13 @@ function AccentLink({ href, inline = false, children }: { href: string; inline?:
 export default async function StatsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ range?: string }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   await requireFeature("feature.admin.stats");
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.ADMIN)) redirect("/");
 
-  const { range: rangeParam } = await searchParams;
+  const rangeParam = first((await searchParams).range);
   const range = parseStatsRange(rangeParam);
   const now = new Date();
   const since = statsRangeSince(range, now);

@@ -331,6 +331,9 @@ const txObj = {
   discordLinkToken: discordLinkTokenModel,
   discordMergeCode: discordMergeCodeModel,
   mediaServerUser: mediaServerUserModel,
+  userTotp: { findUnique: async () => null },
+  webAuthnCredential: { findMany: async () => [] },
+  mfaRecoveryCode: { count: async () => 0 },
   // The advisory locks the deactivate tx takes, in order; `onTxLock` lands a
   // concurrent write while this request "waits" for one.
   $executeRawUnsafe: async (sql: string) => {

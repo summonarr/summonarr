@@ -55,7 +55,7 @@ const TABLE = readFileSync(new URL("../src/components/settings/cron-job-table.ts
 const EN = JSON.parse(readFileSync(new URL("../src/lib/i18n/messages/en/settings.json", import.meta.url), "utf8")) as Record<string, string>;
 
 test("the cron table decides through manualRunOutcome and leaves a skipped row's run fields alone", () => {
-  assert.match(TABLE, /const outcome = manualRunOutcome\(res\.status, res\.headers, data\);/);
+  assert.match(TABLE, /const outcome = res\.redirected \? "error" : manualRunOutcome\(res\.status, res\.headers, data\);/);
   // The skip branch returns before setJobs, so lastRun / lastStatus / runsLastHour
   // stay as the server rendered them.
   const skip = TABLE.slice(TABLE.indexOf('if (outcome === "skipped")'), TABLE.indexOf("setSkipNote(null);"));
@@ -89,9 +89,9 @@ test("a manual run's row shows when it was sent, through the one row update", ()
 // job: it may still be running, and the server records how it ends (37a).
 test("a gateway answer that is not the route's JSON, or no answer at all, is not recorded as a failed run", () => {
   const trigger = TABLE.slice(TABLE.indexOf("async function handleTriggerJob("), TABLE.indexOf("return (\n"));
-  const gateway = trigger.indexOf("if (isGatewayStatus(res.status) && parsed === null) {");
+  const gateway = trigger.indexOf("if (!res.redirected && isGatewayStatus(res.status) && parsed === null) {");
   assert.ok(gateway > 0, "the gateway branch");
-  assert.ok(gateway < trigger.indexOf("manualRunOutcome("), "decided before the verdict");
+  assert.ok(gateway < trigger.indexOf("const outcome ="), "decided before the verdict");
   const gatewayBranch = trigger.slice(gateway, trigger.indexOf("}", gateway));
   assert.match(gatewayBranch, /setSkipNote\(t\("settings\.cron\.noAnswer"\)\);\s*return;/);
   const caught = trigger.slice(trigger.indexOf("} catch {"), trigger.indexOf("} finally {"));

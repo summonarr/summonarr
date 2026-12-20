@@ -109,6 +109,14 @@ test("a 2xx whose body fails the schema is invalid: the path in detail, the fall
   assert.deepEqual(r.body, { items: [{ id: 1 }, { id: "2" }] });
 });
 
+test("a followed redirect is no answer: an auth proxy's sign-in page is not the route's 2xx", async () => {
+  const redirected = new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  Object.defineProperty(redirected, "redirected", { value: true });
+  const r = failure(await withStubs(async () => redirected, () => fetchJson("/api/x", { fallbackError: "Failed" })));
+  assert.equal(r.kind, "network");
+  assert.equal(r.status, 0);
+});
+
 test("a 2xx that is not JSON is invalid even with no schema — a proxy's sign-in page is not an answer", async () => {
   const r = failure(await withStubs(async () => new Response("<html>Sign in</html>", { status: 200 }), () =>
     fetchJson("/api/x", { fallbackError: "Failed" })));

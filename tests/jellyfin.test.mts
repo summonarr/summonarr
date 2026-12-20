@@ -772,6 +772,15 @@ test("paging: short twice with a MOVED count rejects (the instance keeps its sto
   assert.equal(warns.filter((w) => w.includes("reports 10000 item(s) but serves 9999")).length, 1);
   await getJellyfinTmdbIds(B2, "k", "MOVIE");
   assert.equal(warns.filter((w) => w.includes("serves 9999")).length, 1, "an unchanged shortfall is not restated (guardrail 7b)");
+
+  // A page cut before the end drops the whole tail: reject, never replace.
+  const B3 = nextBase();
+  respond = (url) => {
+    const start = Number(new URL(url).searchParams.get("StartIndex"));
+    const Items = Array.from({ length: Math.max(0, Math.min(5000, 5_000 - start)) }, (_, i) => ({ Id: `c${start + i}`, ProviderIds: { Tmdb: String(start + i + 1) } }));
+    return okJson({ Items, TotalRecordCount: 10_000 });
+  };
+  await assert.rejects(() => getJellyfinTmdbIds(B3, "k", "MOVIE"), /listing came back short: 5000 of 10000/);
 });
 
 test("paging: a response with NO TotalRecordCount walks pages until a short one, instead of stopping after the first", async () => {
@@ -2194,6 +2203,29 @@ test("getJellyfinEpisodeIds: keeps each episode's Id, season (specials included)
     { seasonNumber: 0, episodeNumber: 4, episodeNumberEnd: null, itemId: "s0" },
     { seasonNumber: 2, episodeNumber: 5, episodeNumberEnd: null, itemId: "e5" },
   ]);
+});
+
+test("getJellyfinEpisodeIds: a listing that serves fewer episodes than it counted is refused", async () => {
+  const B = nextBase();
+  respond = () => okJson({
+    Items: [
+      { Id: "e1", ParentIndexNumber: 1, IndexNumber: 1 },
+      { Id: "e2", ParentIndexNumber: 1, IndexNumber: 2 },
+    ],
+    TotalRecordCount: 20,
+  });
+  await assert.rejects(() => getJellyfinEpisodeIds(B, "k", "series 1"), /episode listing came back short: 2 of 20/);
+});
+
+test("getJellyfinPlayedSince: a full read that serves fewer items than it counted is refused", async () => {
+  const B = nextBase();
+  respond = () => okJson({
+    Items: [
+      { Type: "Movie", Id: "m-new", UserData: { PlayCount: 1, LastPlayedDate: "2025-06-01T00:00:00.0000000Z" } },
+    ],
+    TotalRecordCount: 20,
+  });
+  await assert.rejects(() => getJellyfinPlayedSince(B, "k", "u"), /played list came back short: 1 of 20/);
 });
 
 // ── payload checks, resolution, paging limits ───────────────────────────────

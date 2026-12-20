@@ -24,6 +24,10 @@ const pushStamps: string[] = [];
 (globalThis as unknown as { prisma: unknown }).prisma = {
   mediaRequest: {
     findMany: async () => rows,
+    findUnique: async (args: { where: { id: string } }) => {
+      const row = rows.find((r) => r.id === args.where.id);
+      return row ? { status: "APPROVED" } : null;
+    },
     update: async (args: { where: { id: string } }) => { pushStamps.push(args.where.id); return {}; },
     updateMany: async () => ({ count: 0 }),
     updateManyAndReturn: async () => [],

@@ -31,8 +31,14 @@ for (const [file, keys] of [
   });
 }
 
+test("src/app/(app)/admin/issues/page.tsx reads its query through PageSearchParams and first()", () => {
+  const src = read("src/app/(app)/admin/issues/page.tsx");
+  assert.match(src, /searchParams: Promise<PageSearchParams>/);
+  assert.match(src, /first\(sp\.selected\)/);
+  assert.match(src, /first\(sp\.filter\)/);
+});
+
 const PAGES: Array<{ file: string; raws: string[] }> = [
-  { file: "src/app/(app)/admin/issues/page.tsx", raws: ["selectedRaw"] },
   { file: "src/app/(app)/admin/activity/users/page.tsx", raws: ["searchRaw"] },
 ];
 

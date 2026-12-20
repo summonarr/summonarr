@@ -69,6 +69,8 @@ async function sendExecute(plan: CleanupPlan, blacklist: boolean): Promise<Execu
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cleanupExecuteBody(plan, blacklist)),
     }, LONG_RUN_TIMEOUT_MS);
+    // A followed redirect is a page in front of the app: the delete never ran.
+    if (res.redirected) return { kind: "unknown", messageKey: "adminManage.cleanup.error.deleteNetwork" };
     return readExecuteAnswer(res.status, await res.json().catch(() => NOT_JSON));
   } catch {
     // No answer at all: the same unknown outcome as a gateway's.

@@ -80,8 +80,8 @@ function useStarterPack() {
     // whatever list was already on screen rather than blanking it.
     const diagnostic = check(LOAD_FAILURE_BODY, res.body);
     const schemaDiagnostic = diagnostic.ok ? diagnostic.value.schemaDiagnostic : undefined;
-    const reason = res.kind === "http" ? res.error || `HTTP ${res.status}`
-      : res.kind === "invalid" ? `HTTP ${res.status}`
+    const reason = res.kind === "http" ? res.error || tRef.current("trash.spec.error.httpStatus", { status: res.status })
+      : res.kind === "invalid" ? tRef.current("trash.spec.error.httpStatus", { status: res.status })
         : tRef.current("trash.spec.error.network");
     setLoadError({ errors: [reason], ...(schemaDiagnostic ? { schemaDiagnostic } : {}) });
   }, [action]);

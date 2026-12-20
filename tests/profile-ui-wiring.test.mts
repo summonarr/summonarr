@@ -27,7 +27,7 @@ test("step-up prompts: a failure that is not a password refusal clears the passw
   assert.match(post, /setStepUpError\(null\);\s*setError\(res\.kind === "invalid"/);
   const prefs = read("components/profile/notification-prefs.tsx");
   const send = prefs.slice(prefs.indexOf("async function sendVerification("), prefs.indexOf("async function clearNotificationEmail("));
-  assert.match(send, /if \(!res\.ok\) \{[^}]*?setStepUpError\(null\);[^}]*?setEmailError\(/);
+  assert.match(send, /if \(!res\.ok \|\| res\.redirected\) \{[^}]*?setStepUpError\(null\);[^}]*?setEmailError\(/);
   assert.match(send, /catch \{\s*setStepUpError\(null\);\s*setEmailError\(/);
 });
 
@@ -47,6 +47,7 @@ test("change password: the current password is always sent, and a success always
 test("sign-out: the request is bounded and the redirect runs whatever it answered", () => {
   const src = read("components/auth/sign-out.ts");
   assert.match(src, /await timedFetch\(withBasePath\("\/api\/auth\/sign-out"\), \{ method: "POST", credentials: "include" \}, SIGN_OUT_TIMEOUT_MS\);/);
+  assert.match(src, /if \(!res\.ok \|\| res\.redirected\)/);
   assert.doesNotMatch(src, /[^a-zA-Z]fetch\(/);
   const tryEnd = src.indexOf("} catch (err) {");
   const after = src.slice(tryEnd);

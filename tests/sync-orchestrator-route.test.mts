@@ -617,6 +617,9 @@ const fakePrisma = {
   // here OUTSIDE any transaction, then swap them across inside one. Unstubbed,
   // these calls reach the real Prisma client and block forever on a DB that does
   // not exist in this harness — the route simply never resolves.
+  tVEpisodeCache: {
+    count: async () => 0,
+  },
   tVEpisodeCacheStaging: {
     createMany: async (args: { data: unknown[] }) => {
       episodeStagingLoads.push(args.data.length);

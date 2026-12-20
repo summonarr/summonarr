@@ -323,6 +323,10 @@ export async function repushStranded(approved: ApprovedRow[], flags: SyncFlags, 
     try {
       // Push to the request's own instance — a 4K/named request re-pushed to the
       // default instance would land at the wrong quality.
+      // Decline of APPROVED is allowed: re-read immediately before the arr add
+      // so a decline that landed after the snapshot is not pushed.
+      const live = await prisma.mediaRequest.findUnique({ where: { id: req.id }, select: { status: true } });
+      if (live?.status !== "APPROVED") return;
       if (req.mediaType === "MOVIE") {
         await addMovieToRadarr(req.tmdbId, req.arrInstance, req.qualityProfileId ?? undefined, req.requestedBy);
         await prisma.mediaRequest.update({ where: { id: req.id }, data: { lastArrPushAt: pushedAt } });

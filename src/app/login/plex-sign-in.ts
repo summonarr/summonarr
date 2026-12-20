@@ -80,7 +80,7 @@ async function createPin(clientId: string, meta: PlexDeviceMeta, t: Translator):
     credentials: "include",
     body: JSON.stringify({ clientId, platform: meta.platform, device: meta.device, model: meta.model }),
   });
-  if (!res.ok) {
+  if (!res.ok || res.redirected) {
     // The body is not read: release it so the timeout timer stops.
     void res.body?.cancel().catch(() => {});
     return { error: rateLimitMessage(res, t) ?? t("auth.login.error.plexStart") };

@@ -32,6 +32,7 @@ import {
   plexSettingKey,
   type MediaInstanceKey,
 } from "@/lib/media-instances";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 const LIBRARY_REFRESH_THRESHOLD = 5 * 24 * 60 * 60 * 1000;
 
@@ -377,12 +378,16 @@ function TypeTab({
 export default async function LibraryDiffPage({
   searchParams,
 }: {
-  searchParams: Promise<{ type?: string; server?: string; tmdbId?: string; mediaType?: string }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.ADMIN)) redirect("/");
 
-  const { type, server: highlightServer, tmdbId: highlightTmdbIdStr, mediaType: highlightMediaType } = await searchParams;
+  const sp = await searchParams;
+  const type = first(sp.type);
+  const highlightServer = first(sp.server);
+  const highlightTmdbIdStr = first(sp.tmdbId);
+  const highlightMediaType = first(sp.mediaType);
   const [t, locale] = await Promise.all([getTranslator(), getLocale()]);
   const activeType = type === "movie" ? "MOVIE" : type === "tv" ? "TV" : null;
   const highlightTmdbId = highlightTmdbIdStr ? parseInt(highlightTmdbIdStr, 10) : null;

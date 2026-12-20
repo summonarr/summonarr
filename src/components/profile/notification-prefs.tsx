@@ -153,7 +153,7 @@ function usePrefsAutosave(initialPrefs: NotificationPrefValues, t: Translator) {
     const rollBack = () => setPrefs((cur) => revertFailed(cur, savedPrefsRef.current, delta, pendingRef.current));
     try {
       const res = await timedFetch(withBasePath("/api/profile/notifications"), jsonInit("PATCH", delta));
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         rollBack();
         setSaveError(rateLimitMessage(res, t) ?? (await readApiError(res, t("profile.error.saveFailed"))));
         return;
@@ -248,7 +248,7 @@ function JellyfinEmailField({
         setEmailSavingState("idle");
         return;
       }
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         // Not a password refusal: an earlier "Incorrect password." must not
         // stay in the prompt beside this error.
         setStepUpError(null);
@@ -283,7 +283,7 @@ function JellyfinEmailField({
         withBasePath("/api/profile/notifications"),
         jsonInit("PATCH", withStepUpPassword({ notificationEmail: null }, confirmPassword)),
       );
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         const data: unknown = await res.clone().json().catch(() => null);
         const need = stepUpNeedOf(res.status, data);
         if (need) {

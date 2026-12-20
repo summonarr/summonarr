@@ -60,7 +60,7 @@ export function AutoRequestPrefs({
             body: JSON.stringify({ plexWatchlist: next }),
             signal,
           });
-          if (res.ok) return null;
+          if (res.ok && !res.redirected) return null;
           return rateLimitMessage(res, t) ?? (await readApiError(res, t("profile.error.saveFailed")));
         } catch {
           return t("profile.error.network");

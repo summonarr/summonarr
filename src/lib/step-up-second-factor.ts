@@ -1,7 +1,7 @@
 import "server-only";
 import { NextResponse, type NextRequest } from "next/server";
 import type { SummonarrSession } from "@/lib/api-auth";
-import { mfaSecondFactorStepUp } from "@/lib/mfa/step-up";
+import { mfaSecondFactorStepUp, type SecondFactorProof } from "@/lib/mfa/step-up";
 
 // The second half of the step-up for a route that PLANTS something which
 // outlives the account's sessions — a Discord link, a Trakt connection
@@ -22,16 +22,18 @@ import { mfaSecondFactorStepUp } from "@/lib/mfa/step-up";
 // account, which can't enrol — passes with no proof and its responses are
 // unchanged. A failed factor lookup throws (500); it never reads as "no 2FA".
 //
-// Returns null when the caller passed, otherwise the response to send.
+// Returns the proof when the caller passed, otherwise the response to send.
+// `proved` is false when the account had no factor at the unlocked read; the
+// write that follows must re-check under lock 4610 (`passwordOnlyFactorGainedInTx`).
 export async function requireStepUpSecondFactor(opts: {
   req: NextRequest;
   session: SummonarrSession;
   secondFactor: unknown;
   // Names the action in a lockout's audit row (mfa/lockout.ts).
   context: "discord-link" | "discord-merge" | "trakt-connect";
-}): Promise<NextResponse | null> {
+}): Promise<NextResponse | SecondFactorProof> {
   const { session } = opts;
-  const proof = await mfaSecondFactorStepUp(
+  return mfaSecondFactorStepUp(
     opts.req,
     session,
     { id: session.user.id, name: session.user.name ?? null, email: session.user.email ?? "" },
@@ -39,5 +41,4 @@ export async function requireStepUpSecondFactor(opts: {
     undefined,
     { context: opts.context },
   );
-  return proof instanceof NextResponse ? proof : null;
 }

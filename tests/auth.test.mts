@@ -510,10 +510,33 @@ const models = {
       return { id: auditRows.length, ...args.data };
     },
   },
+  userTotp: {
+    findUnique: async () => {
+      dbOp("userTotp.findUnique");
+      return totpEnabled ? { enabledAt: new Date() } : null;
+    },
+  },
+  webAuthnCredential: {
+    findMany: async () => {
+      dbOp("webAuthnCredential.findMany");
+      return [];
+    },
+  },
+  mfaRecoveryCode: {
+    count: async () => {
+      dbOp("mfaRecoveryCode.count");
+      return 0;
+    },
+  },
 };
+let totpEnabled = false;
 
 const txFacade = {
   ...models,
+  $executeRaw: async (..._args: unknown[]) => {
+    dbOp("$executeRaw");
+    return 0; // MFA advisory lock — a no-op in a single-process harness
+  },
   $executeRawUnsafe: async (..._args: unknown[]) => {
     dbOp("$executeRawUnsafe");
     return 0; // advisory lock — a no-op in a single-process harness
@@ -621,6 +644,7 @@ const {
   signInAndMintSession,
   AccountDeactivatedError,
   PasswordChangedDuringSignInError,
+  MfaEnabledDuringSignInError,
   revokeSessionById,
   revokeAllUserSessions,
   PROVIDER_REBIND_REQUIRED,
@@ -739,6 +763,7 @@ beforeEach(() => {
   dbCalls.length = 0;
   dbLocked = false;
   failTransactions = false;
+  totpEnabled = false;
   fetchCalls.length = 0;
   respond = () => {
     throw new Error("unexpected fetch — script a responder for this test");
@@ -2206,6 +2231,17 @@ test("mint (credentials): a password change landing between the verify and the m
   await assert.rejects(signInAndMintSession({ user: user2, providerId: "credentials" }), PasswordChangedDuringSignInError);
 });
 
+test("mint (credentials): two-factor enabled between the password step and the mint refuses a password-only session", async () => {
+  seedUser({ id: "u-mfa-race", email: "mfa-race@example.com", passwordHash: PASSWORD_HASH });
+  const user = await authorizeWithCredentials({ email: "mfa-race@example.com", password: PASSWORD }, makeReq(chromeUa("mfa-race")));
+  assert.ok(user, "the password verified");
+  totpEnabled = true;
+  const before = authSessions.size;
+  await assert.rejects(signInAndMintSession({ user, providerId: "credentials" }), MfaEnabledDuringSignInError);
+  assert.equal(authSessions.size, before, "no session row may survive the factor enable");
+  totpEnabled = false;
+});
+
 test("mint (credentials): an unchanged password mints inside the locked re-check; SSO mints never take it", async () => {
   seedUser({ id: "u-steady", email: "steady@example.com", passwordHash: PASSWORD_HASH });
   const user = await authorizeWithCredentials({ email: "steady@example.com", password: PASSWORD }, makeReq(chromeUa("steady")));
@@ -2973,7 +3009,7 @@ test("mint: ONE user read serves the disabled check, the permissions claim and m
   assert.equal(result.user.mediaServer, "plex", "credentials carry the stored column");
   assert.equal((await verifySessionJwt(result.token))?.permissions, PRESETS.USER.toString());
   assert.equal(dbCalls.filter((c) => c === "user.findUnique").length, 1, "one read of the user row");
-  assert.equal(dbCalls.includes("$transaction"), false, "a sign-in after setup never waits on the setup lock");
+  assert.equal(dbCalls.includes("$executeRawUnsafe"), false, "a sign-in after setup never waits on the setup lock");
 });
 
 test("best-effort sign-in writes that fail are logged under [auth], and the sign-in carries on", async () => {

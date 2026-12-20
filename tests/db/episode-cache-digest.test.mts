@@ -146,9 +146,9 @@ test("duplicates across servers compare as the earliest arrival the swap stores"
   assert.equal(await replaceEpisodeCacheForSource("plex", twoServers), "unchanged");
 });
 
-test("an empty set skips against an empty table and clears a full one", async () => {
+test("an empty set skips against an empty table and is held while the cache still holds rows", async () => {
   assert.equal(await replaceEpisodeCacheForSource("plex", []), "unchanged");
   await replaceEpisodeCacheForSource("plex", rows());
-  assert.equal(await replaceEpisodeCacheForSource("plex", []), "replaced");
-  assert.equal((await stored("plex")).length, 0);
+  assert.equal(await replaceEpisodeCacheForSource("plex", []), "unchanged");
+  assert.equal((await stored("plex")).length, rows().length);
 });

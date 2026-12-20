@@ -51,6 +51,7 @@ test("only a 2xx that says ok: true is saved — a proxy's 200 page is not", asy
     () => json({}),
     () => json({ ok: "true" }),
     () => json([{ ok: true }]),
+    () => Object.defineProperty(json({ ok: true }), "redirected", { value: true }),
   ]) {
     const { result } = await withFetch(async () => answer(), () => patchSettings({ siteTitle: "Home" }));
     assert.equal(result.ok, false);
@@ -59,6 +60,7 @@ test("only a 2xx that says ok: true is saved — a proxy's 200 page is not", asy
   }
   assert.equal(settingsPatchSucceeded({ ok: true }, { ok: true }), true);
   assert.equal(settingsPatchSucceeded({ ok: false }, { ok: true }), false, "an error status never saves");
+  assert.equal(settingsPatchSucceeded({ ok: true, redirected: true }, { ok: true }), false, "a followed redirect never saves");
   assert.equal(settingsPatchSucceeded({ ok: true }, null), false);
 });
 

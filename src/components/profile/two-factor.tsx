@@ -61,7 +61,7 @@ async function call(
     return { ok: false, error: t("auth.login.error.network") };
   }
   const parsed: unknown = await res.json().catch(() => null);
-  if (!res.ok) return { ok: false, error: refusal(res, parsed, t("profile.mfa.error.requestFailed", { status: res.status })) };
+  if (!res.ok || res.redirected) return { ok: false, error: refusal(res, parsed, t("profile.mfa.error.requestFailed", { status: res.status })) };
   const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   return { ok: true, data };
 }

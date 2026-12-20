@@ -130,7 +130,7 @@ export function ApiKeySettingForm({
       });
       const data: unknown = await res.json().catch(() => null);
       const d = data && typeof data === "object" ? (data as { ok?: unknown; message?: unknown }) : {};
-      ok = d.ok === true;
+      ok = !res.redirected && d.ok === true;
       text = ok
         ? (typeof d.message === "string" && d.message ? d.message : t("settings.form.common.connected"))
         : apiErrorText(data, t("settings.form.common.testFailed"));

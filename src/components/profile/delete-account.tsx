@@ -73,7 +73,7 @@ export function DeleteAccount({
                 }
               : {}),
           });
-          if (!res.ok) {
+          if (!res.ok || res.redirected) {
             // A passwordless web session whose sign-in is too old answers 401
             // { error: "session-too-old", message }: the sentence is what shows.
             const data: unknown = await res.json().catch(() => null);

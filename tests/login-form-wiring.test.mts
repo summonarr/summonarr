@@ -22,6 +22,7 @@ const SRC = read("login-form.tsx");
 const QC_SRC = read("use-quick-connect.ts");
 const PLEX_SRC = read("plex-sign-in.ts");
 const MFA_SRC = read("mfa-step.tsx");
+const SIGN_IN_SRC = read("sign-in-request.ts");
 
 // The source of one top-level function (or hook / component) by name, up to the
 // next top-level declaration. Fails loudly rather than handing a test an empty
@@ -157,6 +158,13 @@ test("Plex sign-in: an answer that arrives after the tab was left is dropped", (
   );
   // A click on the Plex tab itself is a fresh panel too, as for Jellyfin.
   assert.match(SRC, /provider === "plex" && <PlexPanel key=\{panelGeneration\} /);
+});
+
+test("sign-in: a followed redirect is not a minted session", () => {
+  assert.match(SIGN_IN_SRC, /if \(res\.redirected\) \{/);
+  assert.match(SIGN_IN_SRC, /return \{ ok: false, offline: true \};/);
+  assert.match(PLEX_SRC, /if \(!res\.ok \|\| res\.redirected\)/);
+  assert.match(QC_SRC, /if \(poll\.redirected\)/);
 });
 
 test("Second factor: the passkey button is busy for the whole ceremony, and missing options say so", () => {

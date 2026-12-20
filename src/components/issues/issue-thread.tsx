@@ -163,7 +163,7 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
         const res = await timedFetch(withBasePath(`/api/issues/${encodeURIComponent(issueId)}/messages`), {
           signal: lifeRef.current?.signal,
         });
-        if (!res.ok) {
+        if (!res.ok || res.redirected) {
           const error = await readApiError(res, "");
           if (seq !== loadSeqRef.current) return;
           // A silent refresh failure keeps a healthy thread intact; one that
@@ -221,7 +221,7 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
     try {
       const url = withBasePath(`/api/issues/${encodeURIComponent(issueId)}/messages?before=${encodeURIComponent(threadCursorOf(oldest))}`);
       const res = await timedFetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`status ${res.status}`);
+      if (!res.ok || res.redirected) throw new Error(`status ${res.status}`);
       const parsed = check(ThreadSchema, await res.json());
       if (!parsed.ok) throw new Error(parsed.error);
       stickRef.current = false;

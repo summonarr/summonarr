@@ -75,7 +75,7 @@ export function ChangePassword({ secondFactor }: ChangePasswordProps) {
             signal,
           });
           const data: unknown = await res.json().catch(() => null);
-          if (!res.ok) {
+          if (!res.ok || res.redirected) {
             return { kind: "error", message: stepUp.refusalMessage(res, data, !!body.secondFactor, t("profile.password.error.failed")) };
           }
           // Every 2xx carries `requiresRelogin`: the change revoked this session too.

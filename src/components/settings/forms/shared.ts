@@ -28,8 +28,8 @@ export interface SettingsPatchResult {
  * every answer it gives, so a 2xx without it never came from the route — a
  * reverse proxy's sign-in page, say — and is not "Saved".
  */
-export function settingsPatchSucceeded(res: { ok: boolean }, data: unknown): boolean {
-  return res.ok && typeof data === "object" && data !== null && (data as { ok?: unknown }).ok === true;
+export function settingsPatchSucceeded(res: { ok: boolean; redirected?: boolean }, data: unknown): boolean {
+  return res.ok && !res.redirected && typeof data === "object" && data !== null && (data as { ok?: unknown }).ok === true;
 }
 
 export async function patchSettings(body: Record<string, unknown>): Promise<SettingsPatchResult> {

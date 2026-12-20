@@ -25,6 +25,7 @@
   "settings.cron.skippedNoReason": "已跳过，未运行任何任务",
   "settings.cron.degraded": "已完成，但有失败",
   "settings.cron.noAnswer": "无响应——任务可能仍在运行。请稍后再查看。",
+  "settings.cron.httpStatus": "请求失败（{status}）",
   "settings.cron.interval.hourly": "每小时",
   "settings.cron.interval.daily": "每天",
   "settings.cron.interval.weekly": "每周",

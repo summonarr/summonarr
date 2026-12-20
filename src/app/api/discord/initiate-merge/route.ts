@@ -7,6 +7,8 @@ import { readJsonCapped } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { isNativeSessionForStepUp, requireStepUp } from "@/lib/step-up-auth";
 import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
+import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
+import { secondFactorRequiredResponse } from "@/lib/mfa/step-up";
 import { generateDiscordMergeCode } from "@/lib/discord-merge-code";
 import { isFeatureEnabled } from "@/lib/features";
 import { maintenanceGuard } from "@/lib/maintenance";
@@ -100,6 +102,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiUser.discord.merge.waitFifteen") }, { status: 429 });
   }
   let stepUpPassed = false;
+  let factorProved = true;
   try {
     if (!(await isNativeSessionForStepUp(session, req))) {
       const denied = await requireStepUp({
@@ -119,7 +122,8 @@ export const POST = withAuth(async (req, _ctx, session) => {
       // (step-up-second-factor.ts). Inside the web-only branch: the native
       // exemption above covers both halves, for the same reason.
       const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: parsed.secondFactor, context: "discord-merge" });
-      if (factorDenied) return factorDenied;
+      if (factorDenied instanceof NextResponse) return factorDenied;
+      factorProved = factorDenied.proved;
     }
     stepUpPassed = true;
   } finally {
@@ -141,11 +145,17 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const { code, codeMac } = generateDiscordMergeCode(session.user.id, discordId);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-  await prisma.discordMergeCode.upsert({
-    where: { userId: session.user.id },
-    update: { discordId, code: codeMac, expiresAt },
-    create: { userId: session.user.id, discordId, code: codeMac, expiresAt },
+  const gained = await prisma.$transaction(async (tx) => {
+    const gainedFactor = await passwordOnlyFactorGainedInTx(tx, session.user.id, factorProved);
+    if (gainedFactor) return gainedFactor;
+    await tx.discordMergeCode.upsert({
+      where: { userId: session.user.id },
+      update: { discordId, code: codeMac, expiresAt },
+      create: { userId: session.user.id, discordId, code: codeMac, expiresAt },
+    });
+    return null;
   });
+  if (gained) return secondFactorRequiredResponse(t, gained);
 
   // Note: do NOT return a pendingCount for the stub user here. Returning it pre-confirmation lets
   // any authenticated caller probe arbitrary Discord snowflakes for shadow-account activity counts

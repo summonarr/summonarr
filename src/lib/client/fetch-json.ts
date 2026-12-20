@@ -212,6 +212,12 @@ export async function fetchJson(
     try {
       const res = await Promise.race([fetch(url, { ...opts.init, signal: controller.signal }), stopped]);
       status = res.status;
+      // A followed redirect is a page in front of the app (an auth proxy's
+      // sign-in), never the route's answer — even when that page is 2xx.
+      if (res.redirected) {
+        await Promise.race([res.text(), stopped]).catch(() => {});
+        return failure("network", 0, "the answer was redirected");
+      }
       parsed = parseBody(await Promise.race([res.text(), stopped]));
     } catch (err) {
       if (cause === "aborted") return failure("aborted", 0, "aborted", null, "");

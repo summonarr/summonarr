@@ -19,6 +19,7 @@ import { getWatchGradeSummaries } from "@/lib/watch-grade-data";
 import { getTranslator } from "@/lib/i18n/server";
 import { commentLinkToLocate, queueCommentPage } from "@/lib/request-comment-deep-link";
 import { parsePageNumber } from "@/lib/pagination";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 export const dynamic = "force-dynamic";
 
@@ -235,16 +236,20 @@ function buildQueueRows(
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ page?: string; status?: string; sort?: string; type?: string; comments?: string | string[] }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_REQUESTS)) redirect("/");
   // A MANAGE_REQUESTS delegate is no admin: the maintenance wall applies here too.
   await enforceMaintenance(session);
 
-  const { page: pageParam, status: statusParam, sort: sortParam, type: typeParam, comments: commentsRaw } = await searchParams;
+  const sp = await searchParams;
+  const pageParam = first(sp.page);
+  const statusParam = first(sp.status);
+  const sortParam = first(sp.sort);
+  const typeParam = first(sp.type);
   // ?comments=<requestId> (from a comment notification) opens that request's thread.
-  const openCommentsId = Array.isArray(commentsRaw) ? commentsRaw[0] : commentsRaw;
+  const openCommentsId = first(sp.comments);
   // The page the URL asks for, bounded so an oversized ?page= can't drive the
   // page query's `skip` past Prisma's limit. It is clamped to the last real page
   // once the group count is known (below) — approving the last items on page 2
@@ -266,7 +271,7 @@ export default async function AdminPage({
   // commentLinkToLocate), go to the page that holds its title under the current
   // filter, with an explicit page (even 1) so a live refresh of that URL never
   // relocates the admin. The param rides along to open the thread.
-  const locateId = commentLinkToLocate(pageParam, commentsRaw);
+  const locateId = commentLinkToLocate(pageParam, openCommentsId);
   if (locateId) {
     const target = await queueCommentPage(where, groupOrderBy, locateId, PAGE_SIZE);
     if (target !== null) {

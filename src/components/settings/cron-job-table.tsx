@@ -84,11 +84,12 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
     const setSkipNote = (message: string | null) => setSkipNotes((prev) => withMessage(prev, name, message));
     try {
       const res = await timedFetch(withBasePath(endpoint), { method: "POST" }, LONG_RUN_TIMEOUT_MS);
-      const parsed: unknown = await res.json().catch(() => null);
+      // A followed redirect is a page in front of the app: the job never ran.
+      const parsed: unknown = res.redirected ? null : await res.json().catch(() => null);
       // A proxy's own 502/503/504 page (not the route's JSON) means the proxy
       // gave up waiting, not that the job failed: it may still be running, and
       // the server will record how it ends (guardrail 37a).
-      if (isGatewayStatus(res.status) && parsed === null) {
+      if (!res.redirected && isGatewayStatus(res.status) && parsed === null) {
         setSkipNote(t("settings.cron.noAnswer"));
         return;
       }
@@ -96,7 +97,7 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
       // Real failures come back as a non-2xx status (e.g. upcoming's 502) or
       // as an `error` field on a 200 (a partly failed sync); a skip carries
       // X-Cron-Skipped (see manualRunOutcome).
-      const outcome = manualRunOutcome(res.status, res.headers, data);
+      const outcome = res.redirected ? "error" : manualRunOutcome(res.status, res.headers, data);
       if (outcome === "skipped") {
         // The server recorded nothing, so neither does the table.
         setSkipNote(
@@ -115,7 +116,7 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
             ? data.error
             : res.ok && res.headers.get(CRON_DEGRADED_HEADER) !== null
               ? t("settings.cron.degraded")
-              : `HTTP ${res.status}`,
+              : t("settings.cron.httpStatus", { status: res.status }),
       );
       markRun(name, succeeded ? "ok" : "error", typeof data.durationMs === "number" ? data.durationMs : null, startedAt);
     } catch {

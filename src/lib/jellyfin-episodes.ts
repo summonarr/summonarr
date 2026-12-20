@@ -233,8 +233,9 @@ export async function getJellyfinEpisodeIds(
   seriesId: string,
   signal?: AbortSignal,
 ): Promise<JellyfinEpisodeId[]> {
-  const out: JellyfinEpisodeId[] = [];
-  await walkJellyfinSequential(
+  // Keyed by item Id so a completeness re-read merges instead of duplicating.
+  const byId = new Map<string, JellyfinEpisodeId>();
+  await walkEpisodesWhole(
     episodesQuery(baseUrl, ["ParentId", seriesId], "ParentIndexNumber,IndexNumber,IndexNumberEnd", "SortName"),
     apiKey,
     (raw) => {
@@ -245,11 +246,10 @@ export async function getJellyfinEpisodeIds(
         const end = Number.isInteger(ep.IndexNumberEnd) && (ep.IndexNumberEnd as number) > (ep.IndexNumber as number)
           ? (ep.IndexNumberEnd as number)
           : null;
-        out.push({ seasonNumber: ep.ParentIndexNumber as number, episodeNumber: ep.IndexNumber as number, episodeNumberEnd: end, itemId: ep.Id });
+        byId.set(ep.Id, { seasonNumber: ep.ParentIndexNumber as number, episodeNumber: ep.IndexNumber as number, episodeNumberEnd: end, itemId: ep.Id });
       }
     },
-    undefined,
     signal,
   );
-  return out;
+  return Array.from(byId.values());
 }

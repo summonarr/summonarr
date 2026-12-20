@@ -88,7 +88,7 @@ export function SyncSettingsCard({ initialSettings, lastRefreshAt = null, onAfte
       sync.fail(t("trash.spec.error.network"));
       return;
     }
-    const outcome = syncOutcome(answer.status, answer.body, t("trash.banner.stoppedEarly"));
+    const outcome = syncOutcome(answer.status, answer.body, t("trash.banner.stoppedEarly"), t("trash.spec.error.httpStatus", { status: answer.status }));
     // The route's reason says which skip (guardrail 6: the cron envelope).
     if (outcome.kind === "skipped") {
       sync.skip(outcome.reason, outcome.reason === "disabled" ? 6000 : 3000);

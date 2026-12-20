@@ -6,6 +6,7 @@ import { enabledArrInstances } from "@/lib/arr-admin";
 import { getTranslator } from "@/lib/i18n/server";
 import { PageHeader } from "@/components/ui/design";
 import { ArrSystem } from "@/components/admin/arr-system";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 export const dynamic = "force-dynamic";
 
@@ -17,12 +18,12 @@ export async function generateMetadata(): Promise<Metadata> {
   return { title: t("adminArr.system.title") };
 }
 
-export default async function ArrSystemPage({ searchParams }: { searchParams: Promise<{ tab?: string | string[] }> }) {
+export default async function ArrSystemPage({ searchParams }: { searchParams: Promise<PageSearchParams> }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.ADMIN)) redirect("/");
   const t = await getTranslator();
   const configured = (await enabledArrInstances()).length > 0;
-  const raw = (await searchParams).tab;
+  const raw = first((await searchParams).tab);
   const tab = raw === "providers" || raw === "storage" ? raw : "tasks";
   return (
     <div className="ds-page-enter">

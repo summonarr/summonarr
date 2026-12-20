@@ -40,7 +40,7 @@ function pendingNotificationEmailWhere(userId: string) {
 }
 
 // The ONE list of foothold deletes. Both forms below are built from it, so a
-// table added here is cleared by the password change (array form) AND by every
+// table added here is cleared by the password change AND by every
 // sign-out-everywhere / admin revoke / 2FA reset (interactive form).
 //
 // The push delete runs under the per-user registration lock (4620,

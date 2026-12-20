@@ -88,7 +88,7 @@ async function fetchPasskeyChallenge(t: Translate, failedMessage: (status: numbe
     // Nothing was sent yet, so there is no half-applied change to warn about.
     return { error: t("auth.login.error.network") };
   }
-  if (!res.ok) {
+  if (!res.ok || res.redirected) {
     return { error: rateLimitMessage(res, t) ?? (typeof data.error === "string" ? data.error : failedMessage(res.status)) };
   }
   return { publicKey: requestOptionsOf(data.publicKey), challengeToken: data.challengeToken };

@@ -94,8 +94,6 @@ let callbackTxCount = 0;
 
 // A delete marker the array-form $transaction receives as one of its elements.
 type Marker = { marker: string; args: unknown };
-const isMarker = (v: unknown, name: string): v is Marker =>
-  typeof v === "object" && v !== null && (v as Marker).marker === name;
 
 // ── in-memory tables ────────────────────────────────────────────────────────
 type DbUser = {
@@ -186,7 +184,12 @@ function makeClient(client: "db" | "tx") {
 }
 
 const db = makeClient("db");
-const txObj = makeClient("tx");
+const txObj = {
+  ...makeClient("tx"),
+  userTotp: { findUnique: async () => null },
+  webAuthnCredential: { findMany: async () => [] },
+  mfaRecoveryCode: { count: async () => 0 },
+};
 for (const model of ["user", "authSession", "pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"] as const) {
   shadowPrismaModel(prisma, model, db[model]);
 }
@@ -445,13 +448,13 @@ test("a password change deletes the pending notification-email verification in t
   const s = await mintSession({ provider: "credentials", passwordHash: CURRENT_PW_HASH });
   const res = await changePassword(s, { currentPassword: CURRENT_PW, newPassword: NEW_PW });
   assert.equal(res.status, 200);
-  assert.equal(txArrays.length, 1, "one array-form transaction");
-  const stmts = txArrays[0];
-  const verification = stmts.find((x) => isMarker(x, "verificationToken.deleteMany"));
-  assert.ok(verification, "the verification delete is a statement of the password transaction");
-  assert.deepEqual(verification.args, { where: { identifier: { startsWith: verifyIdentifierPrefixFor(s.userId) } } });
-  assert.ok(stmts.some((x) => isMarker(x, "authSession.deleteMany")), "beside the AuthSession delete");
-  assert.ok(stmts.some((x) => isMarker(x, "user.update")), "beside the cutoff stamp");
+  assert.equal(callbackTxCount, 1, "one interactive transaction");
+  const inTx = opsOf("verificationToken.deleteMany", "tx");
+  assert.equal(inTx.length, 1, "the verification delete runs on the transaction's client");
+  assert.deepEqual(inTx[0].args, { where: { identifier: { startsWith: verifyIdentifierPrefixFor(s.userId) } } });
+  assert.equal(opsOf("authSession.deleteMany", "tx").length, 1, "beside the AuthSession delete");
+  assert.equal(opsOf("user.update", "tx").length, 1, "beside the cutoff stamp");
+  assert.equal(opsOf("verificationToken.deleteMany", "db").length, 0, "never outside the transaction");
 });
 
 // ═══ 2. planting one needs a step-up (web) ══════════════════════════════════

@@ -294,7 +294,7 @@ test("every route that plants a link asks for a fresh second factor right after 
     const src = readFileSync(route, "utf-8");
     assert.match(
       src,
-      /if \(denied\) return denied;\n(?:\s*\/\/[^\n]*\n)*\s*const factorDenied = await requireStepUpSecondFactor\(\{ req, session, secondFactor: \w+\.secondFactor, context: "[a-z-]+" \}\);\n\s*if \(factorDenied\) return factorDenied;/,
+      /if \(denied\) return denied;\n(?:\s*\/\/[^\n]*\n)*\s*const factorDenied = await requireStepUpSecondFactor\(\{ req, session, secondFactor: \w+\.secondFactor, context: "[a-z-]+" \}\);\n\s*if \(factorDenied instanceof NextResponse\) return factorDenied;/,
       `${route}: the second factor follows the password with nothing between`,
     );
   }

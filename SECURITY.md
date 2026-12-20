@@ -14,7 +14,7 @@ We aim to acknowledge reports within **3 business days** and to triage within **
 
 ## Supported versions
 
-Summonarr is in early development. Security fixes ship on the `main` branch and the next tagged release. **Older releases are not backported** — upgrade to the latest tag to receive a fix.
+Summonarr is a stable release. Security fixes ship on the `main` branch and the next tagged release. **Older releases are not backported** — upgrade to the latest tag to receive a fix.
 
 | Version | Supported |
 |---------|-----------|

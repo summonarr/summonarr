@@ -25,6 +25,7 @@
   "settings.cron.skippedNoReason": "Omitido, no se ejecutó nada",
   "settings.cron.degraded": "Terminó con errores",
   "settings.cron.noAnswer": "Sin respuesta: puede que la tarea siga en ejecución. Vuelve a comprobarlo más tarde.",
+  "settings.cron.httpStatus": "La solicitud falló ({status})",
   "settings.cron.interval.hourly": "cada hora",
   "settings.cron.interval.daily": "diario",
   "settings.cron.interval.weekly": "semanal",

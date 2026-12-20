@@ -6,7 +6,8 @@ import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { readJsonCappedOr } from "@/lib/body-size";
 import { isNativeSessionForStepUp, requireStepUp, verifyStepUpPassword } from "@/lib/step-up-auth";
-import { mfaSecondFactorStepUp } from "@/lib/mfa/step-up";
+import { mfaSecondFactorStepUp, secondFactorRequiredResponse } from "@/lib/mfa/step-up";
+import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { deactivateUserInTx, LastAdminError, lockUserRolesInTx } from "@/lib/account-lifecycle";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -40,13 +41,14 @@ type DeleteTarget = { name: string | null; email: string; passwordHash: string |
 // Step-up for a local-credentials account: this signs the user out everywhere
 // and only an admin can undo it, so the current password in the body confirms
 // it's the account owner and not a ride-along on a hijacked or borrowed
-// session. Null = passed.
+// session. `{ recheckMfa }` = passed; `recheckMfa` is true when the password
+// alone was accepted because the account had no factor at the unlocked read.
 async function passwordStepUp(
   req: NextRequest,
   session: SummonarrSession,
   target: DeleteTarget & { passwordHash: string },
   t: Translator,
-): Promise<NextResponse | null> {
+): Promise<NextResponse | { recheckMfa: boolean }> {
   const id = session.user.id;
   const parsed = await readJsonCappedOr<{ password?: unknown; secondFactor?: unknown }>(req, 16384, {});
   if (parsed instanceof NextResponse) return parsed;
@@ -76,7 +78,7 @@ async function passwordStepUp(
   // this is a wire contract like 6g's native exemption. It leaves the relay
   // path open — a relay can choose a native sign-in — until the app shows its
   // StepUpSheet on `secondFactorRequired` here and the exemption is removed.
-  if (await isNativeSessionForStepUp(session, req)) return null;
+  if (await isNativeSessionForStepUp(session, req)) return { recheckMfa: false };
   const proof = await mfaSecondFactorStepUp(
     req,
     session,
@@ -85,7 +87,7 @@ async function passwordStepUp(
     undefined,
     { context: "account-delete" },
   );
-  return proof instanceof NextResponse ? proof : null;
+  return proof instanceof NextResponse ? proof : { recheckMfa: !proof.proved };
 }
 
 // Step-up for an account with no local password (Plex, Jellyfin, OIDC): the
@@ -93,9 +95,13 @@ async function passwordStepUp(
 // stolen session must not be able to lock the owner out of their account.
 // A NATIVE session is exempt, as above: the shipped iOS app's in-app deletion
 // has no prompt, and its sign-in may be months old. Null = passed.
-async function recentSignInStepUp(req: NextRequest, session: SummonarrSession, t: Translator): Promise<NextResponse | null> {
-  if (await isNativeSessionForStepUp(session, req)) return null;
-  return requireStepUp({
+async function recentSignInStepUp(
+  req: NextRequest,
+  session: SummonarrSession,
+  t: Translator,
+): Promise<NextResponse | { recheckMfa: boolean }> {
+  if (await isNativeSessionForStepUp(session, req)) return { recheckMfa: false };
+  const denied = await requireStepUp({
     req,
     session,
     confirmPassword: undefined,
@@ -106,6 +112,7 @@ async function recentSignInStepUp(req: NextRequest, session: SummonarrSession, t
     },
     t,
   });
+  return denied ?? { recheckMfa: false };
 }
 
 // Disables the caller's own account and answers the role this call disabled,
@@ -119,9 +126,19 @@ async function recentSignInStepUp(req: NextRequest, session: SummonarrSession, t
 // with none. So the role is re-read inside the transaction, where the CAS can
 // see it, and under lock 42 FIRST: a promotion or an admin-side disable holds
 // that lock while it commits, so an unlocked read could still miss either one.
-async function disableOwnAccount(id: string, now: Date): Promise<string | null> {
-  return prisma.$transaction(async (tx): Promise<string | null> => {
+async function disableOwnAccount(
+  id: string,
+  now: Date,
+  recheckMfa: boolean,
+): Promise<string | null | { gainedFactor: import("@/lib/mfa/mfa-store").MfaState }> {
+  return prisma.$transaction(async (tx) => {
     await lockUserRolesInTx(tx);
+    // Lock 42 first, then 4610 — the enrollment order never asks for 42 after
+    // 4610. A first factor enabled after a password-only step-up refuses here.
+    if (recheckMfa) {
+      const gained = await passwordOnlyFactorGainedInTx(tx, id, false);
+      if (gained) return { gainedFactor: gained };
+    }
     const fresh = await tx.user.findUnique({ where: { id }, select: { role: true, deactivatedAt: true } });
     // Guardrail 33: re-running the deactivate on an already-disabled ADMIN excludes
     // its own row from the active-admin count and throws LastAdminError spuriously,
@@ -150,14 +167,18 @@ export const DELETE = withAuth(async (req, _ctx, session) => {
     return tooManyRequests(15 * 60, t("apiAuth.common.tooManyAttemptsWait15"));
   }
   const passwordHash = target.passwordHash;
-  const denied = passwordHash !== null
+  const stepUp = passwordHash !== null
     ? await passwordStepUp(req, session, { ...target, passwordHash }, t)
     : await recentSignInStepUp(req, session, t);
-  if (denied) return denied;
+  if (stepUp instanceof NextResponse) return stepUp;
 
   let disabledRole: string | null;
   try {
-    disabledRole = await disableOwnAccount(id, new Date());
+    const outcome = await disableOwnAccount(id, new Date(), stepUp.recheckMfa);
+    if (outcome && typeof outcome === "object" && "gainedFactor" in outcome) {
+      return secondFactorRequiredResponse(t, outcome.gainedFactor);
+    }
+    disabledRole = outcome;
   } catch (err) {
     if (err instanceof LastAdminError) {
       return NextResponse.json({ error: t("apiAuth.profile.lastAdmin") }, { status: 400 });

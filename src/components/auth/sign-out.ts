@@ -14,7 +14,7 @@ const SIGN_OUT_TIMEOUT_MS = 10_000;
 export async function signOutAndRedirect(callbackUrl = "/login"): Promise<void> {
   try {
     const res = await timedFetch(withBasePath("/api/auth/sign-out"), { method: "POST", credentials: "include" }, SIGN_OUT_TIMEOUT_MS);
-    if (!res.ok) console.warn(`[sign-out] sign-out answered ${res.status}; the session may still be active`);
+    if (!res.ok || res.redirected) console.warn(`[sign-out] sign-out answered ${res.status}; the session may still be active`);
   } catch (err) {
     console.warn("[sign-out] sign-out request failed", err);
   }

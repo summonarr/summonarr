@@ -372,7 +372,7 @@ function DiscordActionButton({ endpoint, label, busyLabel, help, blocked, succee
     try {
       const res = await timedFetch(withBasePath(endpoint), { method: "POST" }, LONG_RUN_TIMEOUT_MS);
       const data = readActionAnswer(await res.json().catch(() => null));
-      if (res.ok && succeeded(data)) {
+      if (res.ok && !res.redirected && succeeded(data)) {
         setStatus("ok");
         setMessage(okMessage(data));
         later(() => setStatus("idle"), 6000);

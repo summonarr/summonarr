@@ -168,6 +168,22 @@ export async function lockEpisodeCacheInTx(tx: Pick<LibraryTxClient, "$executeRa
 // stored row holds (the season view's TMDB warm wrote it; the sync has none), so
 // an episode that survives the rewrite keeps it. Staged rows start with every
 // metadata column null, so the UPDATE only ever copies stored values in.
+async function emptyEpisodeReplaceHeld(source: "plex" | "jellyfin"): Promise<boolean> {
+  const cacheRows = await prisma.tVEpisodeCache.count({ where: { source } });
+  if (cacheRows > 0) {
+    console.warn(`[episode-cache] ${source} returned no episodes while the cache holds some — left untouched.`);
+    return true;
+  }
+  const tvRows = source === "plex"
+    ? await prisma.plexLibraryItem.count({ where: { mediaType: "TV" } })
+    : await prisma.jellyfinLibraryItem.count({ where: { mediaType: "TV" } });
+  if (tvRows > 0) {
+    console.warn(`[episode-cache] ${source} returned no episodes while TV library rows exist — left untouched.`);
+    return true;
+  }
+  return false;
+}
+
 async function swapStagedEpisodes(source: "plex" | "jellyfin", runId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await lockEpisodeCacheInTx(tx, source);
@@ -245,6 +261,10 @@ export async function replaceEpisodeCacheForSource(
     .catch((err) => warnOnChange("episode-cache:staging-sweep", String(err), `[episode-cache] staging sweep failed: ${String(err)}`));
 
   const toWrite = earliestAddedPerEpisode(rows);
+  // An empty successful fetch is not proof the library holds no episodes (a
+  // scan in progress, a recreated library). Hold the replace while the cache
+  // or the source's TV library still has rows, as /api/sync/tv-episodes does.
+  if (toWrite.length === 0 && (await emptyEpisodeReplaceHeld(source))) return "unchanged";
   if (await episodeCacheUnchanged(source, toWrite)) return "unchanged";
 
   try {
@@ -310,13 +330,6 @@ export function recentEpisodeDeleteBatches(
   return batches;
 }
 
-/** The earlier of two arrival dates; an unknown (null) one never wins over a known one. */
-function earliestAdded(a: Date | null | undefined, b: Date | null | undefined): Date | null {
-  if (a == null) return b ?? null;
-  if (b == null) return a;
-  return b < a ? b : a;
-}
-
 /**
  * The recent-only episode write (guardrail 13): insert-only within the window,
  * so an empty list writes nothing. Otherwise the delete is scoped to the exact
@@ -344,48 +357,51 @@ export async function mergeRecentEpisodesForSource(
   // same episode gets the same addedAt whichever sync wrote it.
   const fresh = earliestAddedPerEpisode([...episodes]).map(syncColumns);
   const deleteBatches = recentEpisodeDeleteBatches(fresh);
-  await prisma.$transaction(async (tx) => {
-    await lockEpisodeCacheInTx(tx, source);
-    const storedByKey = new Map<string, StoredEpisodeCarry>();
-    for (const scopes of deleteBatches) {
-      const stored: StoredEpisodeCarry[] = await tx.tVEpisodeCache.findMany({
-        where: { source, OR: scopes },
-        select: {
-          tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true,
-          episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true,
-        },
-      });
-      for (const row of stored) storedByKey.set(`${row.tmdbId}:${row.seasonNumber}:${row.episodeNumber}`, row);
-    }
-    for (const scopes of deleteBatches) {
-      await tx.tVEpisodeCache.deleteMany({ where: { source, OR: scopes } });
-    }
-    await batchCreateMany(tx.tVEpisodeCache, fresh.map((e) => {
-      const prior = storedByKey.get(`${e.tmdbId}:${e.seasonNumber}:${e.episodeNumber}`);
-      if (!prior) return { source, ...e };
-      return {
-        source,
-        ...e,
-        addedAt: earliestAdded(prior.addedAt, e.addedAt),
-        episodeName: prior.episodeName,
-        airDate: prior.airDate,
-        stillPath: prior.stillPath,
-        runtime: prior.runtime,
-        overview: prior.overview,
-      };
-    }));
-  }, { timeout: BATCH_TX_TIMEOUT });
+  const runId = randomUUID();
+
+  await prisma.tVEpisodeCacheStaging
+    .deleteMany({ where: { createdAt: { lt: new Date(Date.now() - EPISODE_STAGING_SWEEP_MS) } } })
+    .catch((err) => warnOnChange("episode-cache:staging-sweep", String(err), `[episode-cache] staging sweep failed: ${String(err)}`));
+
+  try {
+    // Stage OUTSIDE the transaction, like the whole-source replace: a window
+    // the size of a library used to push every row over the wire with the 30s
+    // transaction open.
+    await batchCreateMany(
+      prisma.tVEpisodeCacheStaging,
+      fresh.map((r) => ({ ...r, runId, source })),
+    );
+
+    await prisma.$transaction(async (tx) => {
+      await lockEpisodeCacheInTx(tx, source);
+      // Carry metadata and the earliest addedAt from the stored row, under the
+      // lock and before the scoped delete — the replace path's rule.
+      await tx.$executeRaw`
+        UPDATE "TVEpisodeCacheStaging" AS s
+        SET "episodeName" = c."episodeName", "airDate" = c."airDate", "stillPath" = c."stillPath",
+            "runtime" = c."runtime", "overview" = c."overview",
+            "addedAt" = CASE
+              WHEN c."addedAt" IS NULL THEN s."addedAt"
+              WHEN s."addedAt" IS NULL THEN c."addedAt"
+              WHEN c."addedAt" < s."addedAt" THEN c."addedAt"
+              ELSE s."addedAt"
+            END
+        FROM "TVEpisodeCache" AS c
+        WHERE s."runId" = ${runId} AND c."source" = s."source" AND c."tmdbId" = s."tmdbId"
+          AND c."seasonNumber" = s."seasonNumber" AND c."episodeNumber" = s."episodeNumber"
+      `;
+      for (const scopes of deleteBatches) {
+        await tx.tVEpisodeCache.deleteMany({ where: { source, OR: scopes } });
+      }
+      await tx.$executeRaw`
+        INSERT INTO "TVEpisodeCache" ("source", "tmdbId", "seasonNumber", "episodeNumber", "episodeName", "airDate", "stillPath", "runtime", "overview", "addedAt")
+        SELECT "source", "tmdbId", "seasonNumber", "episodeNumber", "episodeName", "airDate", "stillPath", "runtime", "overview", "addedAt"
+        FROM "TVEpisodeCacheStaging" WHERE "runId" = ${runId}
+      `;
+    }, { timeout: BATCH_TX_TIMEOUT });
+  } finally {
+    await prisma.tVEpisodeCacheStaging.deleteMany({ where: { runId } }).catch((err) =>
+      warnOnChange("episode-cache:staging-cleanup", String(err), `[episode-cache] staging cleanup failed: ${String(err)}`));
+  }
 }
 
-/** What a recent-only re-insert keeps from the stored row it replaces. */
-interface StoredEpisodeCarry {
-  tmdbId: number;
-  seasonNumber: number;
-  episodeNumber: number;
-  addedAt: Date | null;
-  episodeName: string | null;
-  airDate: string | null;
-  stillPath: string | null;
-  runtime: number | null;
-  overview: string | null;
-}

@@ -213,23 +213,46 @@ export async function getJellyfinPlayedSince(
 ): Promise<JellyfinPlayedItem[]> {
   if (opts.signal?.aborted) return [];
   const query = userItemsQuery(baseUrl, userId, "Movie,Episode", "IsPlayed", NEWEST_PLAY_FIRST);
-  const out: JellyfinPlayedItem[] = [];
   const bound = opts.since?.getTime();
-  await walkJellyfinSequential(query, apiKey, (batch) => {
-    for (const raw of batch) {
-      const item = parseJellyfinPlayedItem(raw);
-      if (!item) continue;
-      if (bound !== undefined) {
-        // Undated: cannot be placed in the window. Skip on an incremental run;
-        // never treat as "older than bound" or a leading null ends the walk.
-        if (item.lastPlayedAt === null) continue;
-        if (item.lastPlayedAt.getTime() < bound) return STOP_PAGING;
+  const read = async () => {
+    const out: JellyfinPlayedItem[] = [];
+    let records = 0;
+    let stoppedOnBound = false;
+    const total = await walkJellyfinSequential(query, apiKey, (batch) => {
+      records += batch.length;
+      for (const raw of batch) {
+        const item = parseJellyfinPlayedItem(raw);
+        if (!item) continue;
+        if (bound !== undefined) {
+          // Undated: cannot be placed in the window. Skip on an incremental run;
+          // never treat as "older than bound" or a leading null ends the walk.
+          if (item.lastPlayedAt === null) continue;
+          if (item.lastPlayedAt.getTime() < bound) {
+            stoppedOnBound = true;
+            return STOP_PAGING;
+          }
+        }
+        out.push(item);
       }
-      out.push(item);
-    }
-    return opts.signal?.aborted === true ? STOP_PAGING : undefined;
-  });
-  return out;
+      return opts.signal?.aborted === true ? STOP_PAGING : undefined;
+    });
+    return { out, records, total, stoppedOnBound };
+  };
+  const complete = (r: { records: number; total: number | null; stoppedOnBound: boolean }) =>
+    opts.signal?.aborted === true || r.stoppedOnBound || r.total === null || r.records >= r.total;
+  const first = await read();
+  if (complete(first)) return first.out;
+  const second = await read();
+  if (complete(second) || second.total === null) return second.out;
+  if (second.total !== first.total) {
+    throw new Error("Jellyfin played list changed while it was read");
+  }
+  // A cut listing (a page that ended early) must not advance watch sync's
+  // read point. A miscount-sized same-count gap is read as served.
+  if (second.records === 0 || second.total - second.records > Math.ceil(second.total * 0.01)) {
+    throw new Error(`Jellyfin played list came back short: ${second.records} of ${second.total}`);
+  }
+  return second.out;
 }
 
 // ── Watch sync resume positions (watch-sync.ts, guardrail 19e) ───────────────

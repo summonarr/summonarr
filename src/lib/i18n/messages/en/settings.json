@@ -25,6 +25,7 @@
   "settings.cron.skippedNoReason": "Skipped, nothing ran",
   "settings.cron.degraded": "Finished with failures",
   "settings.cron.noAnswer": "No answer — the job may still be running. Check back later.",
+  "settings.cron.httpStatus": "Request failed ({status})",
   "settings.cron.interval.hourly": "hourly",
   "settings.cron.interval.daily": "daily",
   "settings.cron.interval.weekly": "weekly",
