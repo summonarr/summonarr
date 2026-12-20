@@ -41,19 +41,21 @@ export function usePushNotifications() {
       return;
     }
 
+    // Blocked at load: nothing to register or read, but the listeners below
+    // still attach, so unblocking in the browser's settings is followed
+    // without a reload.
     if (Notification.permission === "denied") {
       setState("denied");
-      return;
+    } else {
+      navigator.serviceWorker
+        .register(withBasePath("/sw.js"), { scope: withBasePath("/") })
+        .then((reg) => reg.pushManager.getSubscription())
+        .then((sub) => {
+          if (sub) void resyncSubscription(sub);
+          setState(sub ? "subscribed" : "unsubscribed");
+        })
+        .catch(() => setState("unsubscribed"));
     }
-
-    navigator.serviceWorker
-      .register(withBasePath("/sw.js"), { scope: withBasePath("/") })
-      .then((reg) => reg.pushManager.getSubscription())
-      .then((sub) => {
-        if (sub) void resyncSubscription(sub);
-        setState(sub ? "subscribed" : "unsubscribed");
-      })
-      .catch(() => setState("unsubscribed"));
 
     const onChanged = () => {
       navigator.serviceWorker

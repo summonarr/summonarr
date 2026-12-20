@@ -125,8 +125,8 @@ test("structural: the match check's empty states and the watch sync page's first
   const read = (f: string) => readFileSync(new URL(`../src/components/admin/${f}`, import.meta.url), "utf8");
   const match = read("library-match-check.tsx");
   // "Nothing flagged" is the whole report's verdict, not an empty type tab's.
-  assert.match(match, /report && flags\.length === 0 && \(view\.flags\.length === 0 \?/);
-  assert.match(match, /adminManage\.library\.match\.noneOfType/);
+  assert.match(match, /report && flags\.length === 0 && \(\(\) => \{\n\s*const verdict = matchEmptyVerdict\(view\.flags\.length,/);
+  assert.match(match, /noneOfType: "adminManage\.library\.match\.noneOfType"/);
   // A kind with no flags left reads as "all": no empty list under the chips.
   assert.match(match, /const activeKind = activeMatchKind\(kind, byKind\);/);
   assert.match(match, /const pressed = activeKind === value;/);

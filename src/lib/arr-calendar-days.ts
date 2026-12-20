@@ -151,14 +151,26 @@ export function parseCalendarView(
   return { week: parseWeekParam(params.week), filter, type, instance, unmonitored: params.unmonitored === "1" };
 }
 
-/** The view as a query string ("" for the defaults), for history.replaceState. */
+/**
+ * The calendar's OWN query keys, each set or null (= at its default, remove
+ * it), for withQuery: every other param and the #fragment stay (guardrail 10).
+ */
+export function calendarViewKeys(v: CalendarView): Record<"week" | "filter" | "type" | "instance" | "unmonitored", string | null> {
+  return {
+    week: v.week ?? null,
+    filter: v.filter !== "all" ? v.filter : null,
+    type: v.type !== "all" ? v.type : null,
+    instance: v.instance !== "all" ? v.instance : null,
+    unmonitored: v.unmonitored ? "1" : null,
+  };
+}
+
+/** The view alone as a query string ("" for the defaults). */
 export function calendarViewQuery(v: CalendarView): string {
   const q = new URLSearchParams();
-  if (v.week) q.set("week", v.week);
-  if (v.filter !== "all") q.set("filter", v.filter);
-  if (v.type !== "all") q.set("type", v.type);
-  if (v.instance !== "all") q.set("instance", v.instance);
-  if (v.unmonitored) q.set("unmonitored", "1");
+  for (const [key, value] of Object.entries(calendarViewKeys(v))) {
+    if (value !== null) q.set(key, value);
+  }
   return q.toString();
 }
 

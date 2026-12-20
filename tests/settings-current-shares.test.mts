@@ -132,3 +132,13 @@ test("no number when no server answers, and none configured", async () => {
   respond = () => new Response("down", { status: 503 });
   assert.equal(await countCurrentShares(), null);
 });
+
+test("a Jellyfin server whose user list is unreadable did not answer: it adds nothing, never 0", async () => {
+  jellyfinServer("", "http://10.1.0.10:8096", "k");
+  respond = () => json({});
+  assert.equal(await countCurrentShares(), null, "the only server: no number, not '0'");
+  settings.set("jellyfinInstances", JSON.stringify([{ slug: "den", name: "Den" }]));
+  jellyfinServer("den", "http://10.1.0.11:8096", "k2");
+  respond = ({ url }) => json(url.hostname === "10.1.0.11" ? [{}, {}] : { Items: "corrupt" });
+  assert.equal(await countCurrentShares(), 2, "only the server that answered counts");
+});

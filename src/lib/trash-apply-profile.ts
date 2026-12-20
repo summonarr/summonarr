@@ -65,25 +65,79 @@ function currentFormatScores(profile: RemoteProfile | undefined): Map<number, nu
 // At most this many warning lines per profile; the rest are counted.
 const MAX_PROFILE_WARNINGS = 10;
 
-// The CF-Groups applied and enabled on this instance, their stored payloads
-// validated. A group lists the profiles it belongs to in
-// quality_profiles.include (profile name → profile trash_id); its custom
-// formats score in those profiles though the profile's own formatItems never
-// names them (TRaSH's "Unwanted Formats": BR-DISK, LQ, 3D, …).
-async function readAppliedGroups(service: TrashService, arrInstance: string): Promise<TrashCustomFormatGroup[]> {
+// The CF-Groups applied on this instance, their stored payloads validated:
+// `applied` the enabled ones, `paused` the ones the admin stopped managing. A
+// group lists the profiles it belongs to in quality_profiles.include (profile
+// name → profile trash_id); its custom formats score in those profiles though
+// the profile's own formatItems never names them (TRaSH's "Unwanted Formats":
+// BR-DISK, LQ, 3D, …).
+interface InstanceGroups {
+  applied: TrashCustomFormatGroup[];
+  paused: TrashCustomFormatGroup[];
+}
+
+async function readAppliedGroups(service: TrashService, arrInstance: string): Promise<InstanceGroups> {
   const applications = await prisma.trashApplication.findMany({
     where: {
       arrInstance,
-      enabled: true,
       appliedAt: { not: null },
       trashSpec: { service, kind: "CUSTOM_FORMAT_GROUP" },
     },
     include: { trashSpec: true },
   });
-  const out: TrashCustomFormatGroup[] = [];
+  const out: InstanceGroups = { applied: [], paused: [] };
   for (const a of applications) {
     const payload = storedPayload(a.trashSpec, isCustomFormatGroupPayload);
-    if (payload) out.push(payload);
+    if (payload) (a.enabled ? out.applied : out.paused).push(payload);
+  }
+  return out;
+}
+
+// The custom formats Summonarr manages on this instance (an enabled
+// application with a stored remote id): trash_id, the stored id and the name
+// that re-checks it against the live list.
+interface ManagedCf {
+  trashId: string;
+  remoteId: number;
+  name: string;
+}
+
+async function readManagedCfs(service: TrashService, arrInstance: string): Promise<ManagedCf[]> {
+  const applications = await prisma.trashApplication.findMany({
+    where: {
+      arrInstance,
+      enabled: true,
+      remoteId: { not: null },
+      trashSpec: { service, kind: "CUSTOM_FORMAT" },
+    },
+    include: { trashSpec: true },
+  });
+  const out: ManagedCf[] = [];
+  for (const a of applications) {
+    if (a.remoteId != null) out.push({ trashId: a.trashSpec.trashId, remoteId: a.remoteId, name: a.trashSpec.name });
+  }
+  return out;
+}
+
+// The live ids of custom formats Summonarr manages on this instance that this
+// profile's TRaSH set no longer scores (dropped from the profile upstream, or
+// a member of a group that is no longer applied): their old TRaSH score is
+// reset to 0 rather than kept for ever. A member of a PAUSED group keeps its
+// score, like a paused custom format (resolveCfMapping's `disabled`), and an
+// admin's own CF (no application) is never touched.
+function retiredRemoteIds(
+  managedCfs: readonly ManagedCf[],
+  referenced: ReadonlySet<string>,
+  keepAsIs: ReadonlySet<string>,
+  remoteCfs: readonly RemoteCf[],
+): Set<number> {
+  const out = new Set<number>();
+  if (managedCfs.length === 0) return out;
+  const live = indexRemote(remoteCfs);
+  for (const m of managedCfs) {
+    if (referenced.has(m.trashId) || keepAsIs.has(m.trashId)) continue;
+    const liveId = resolveRemoteId(m.remoteId, m.name, live.nameById, live.idByName);
+    if (liveId != null && live.nameById.has(liveId)) out.add(liveId);
   }
   return out;
 }
@@ -267,7 +321,8 @@ function cfScore(spec: TrashSpec | undefined, scoreSet: string): number {
 
 // One formatItems entry per remote CF (the arr reads a missing one as unset).
 // Only the CFs this profile's TRaSH set manages (scoreByTrashId) take a TRaSH
-// score; every other CF keeps the score the profile holds on the arr now
+// score; a CF Summonarr manages that the set no longer scores (`retired`) is
+// reset to 0; every other CF keeps the score the profile holds on the arr now
 // (`currentScores`, 0 for a new profile), so an admin's own CF scores survive
 // each sync. One reverse index over the managed trash_ids, built once the
 // mapping is final, so each remote CF is a single lookup however many the arr
@@ -278,6 +333,7 @@ function buildFormatItems(
   appliedByTrashId: Map<string, number>,
   scoreByTrashId: Map<string, number>,
   currentScores: Map<number, number>,
+  retired: ReadonlySet<number>,
 ): RemoteFormatItem[] {
   const trashIdByRemoteId = new Map<number, string>();
   for (const [tid, rid] of appliedByTrashId) {
@@ -286,7 +342,8 @@ function buildFormatItems(
   return remoteCfs.map((cf) => {
     const trashId = trashIdByRemoteId.get(cf.id);
     const managed = trashId === undefined ? undefined : scoreByTrashId.get(trashId);
-    return { format: cf.id, name: cf.name, score: managed ?? currentScores.get(cf.id) ?? 0 };
+    const kept = retired.has(cf.id) ? 0 : currentScores.get(cf.id);
+    return { format: cf.id, name: cf.name, score: managed ?? kept ?? 0 };
   });
 }
 
@@ -326,8 +383,10 @@ function assembleProfileBody(
 // What one profile body is built from beyond the profile itself.
 interface ProfileContext {
   remotes: ProfileBuildRemotes;
-  // The applied CF-Groups on this instance (readAppliedGroups).
-  groups: readonly TrashCustomFormatGroup[];
+  // The applied and paused CF-Groups on this instance (readAppliedGroups).
+  groups: InstanceGroups;
+  // The custom formats Summonarr manages on this instance (readManagedCfs).
+  managedCfs: readonly ManagedCf[];
   // The scores the profile being written holds on the arr now.
   currentScores: Map<number, number>;
 }
@@ -342,7 +401,7 @@ async function buildProfileBody(
 ): Promise<{ body: Record<string, unknown>; warnings: string[] }> {
   const { remotes } = ctx;
   const own = new Set<string>(Object.values(profile.formatItems ?? {}));
-  const fromGroups = groupTrashIdsFor(profile.trash_id, ctx.groups);
+  const fromGroups = groupTrashIdsFor(profile.trash_id, ctx.groups.applied);
   const referenced = new Set<string>([...own, ...fromGroups]);
   const mapping = await resolveCfMapping(service, toArrInstance(variant), referenced, remotes.remoteCfs);
   // The CF list read above is valid only while the dependency cascade created
@@ -373,7 +432,13 @@ async function buildProfileBody(
   const body = assembleProfileBody(remotes.schema, profile, {
     items,
     cutoff: idByName.get(profile.cutoff ?? ""),
-    formatItems: buildFormatItems(remotes.remoteCfs, mapping.appliedByTrashId, scoreByTrashId, ctx.currentScores),
+    formatItems: buildFormatItems(
+      remotes.remoteCfs,
+      mapping.appliedByTrashId,
+      scoreByTrashId,
+      ctx.currentScores,
+      retiredRemoteIds(ctx.managedCfs, referenced, groupTrashIdsFor(profile.trash_id, ctx.groups.paused), remotes.remoteCfs),
+    ),
     language: resolveLanguage(profile.language, remotes.remoteLanguages),
   });
   return { body, warnings: profileWarnings(cascade.failed, notInCatalog) };
@@ -389,7 +454,8 @@ async function applyOneProfile(
   spec: ProfileSpec,
   remoteProfiles: ReturnType<typeof indexRemote<RemoteProfile>>,
   shared: ProfileBuildRemotes | undefined,
-  groups: readonly TrashCustomFormatGroup[],
+  groups: InstanceGroups,
+  managedCfs: readonly ManagedCf[],
   opts: ApplyOptions,
 ): Promise<ApplyOutcome | null> {
   const profile = storedPayload(spec, isQualityProfilePayload);
@@ -398,7 +464,7 @@ async function applyOneProfile(
     const remotes = shared ?? await readProfileRemotes(cfg);
     const remoteId = resolveRemoteId(spec.applications[0]?.remoteId, profile.name, remoteProfiles.nameById, remoteProfiles.idByName);
     const currentScores = currentFormatScores(remoteId ? remoteProfiles.byId.get(remoteId) : undefined);
-    const { body, warnings } = await buildProfileBody(cfg, service, profile, variant, { remotes, groups, currentScores }, opts);
+    const { body, warnings } = await buildProfileBody(cfg, service, profile, variant, { remotes, groups, managedCfs, currentScores }, opts);
     // Never write a profile whose custom-format cascade was cut short.
     if (opts.signal?.aborted) return null;
     return {
@@ -442,11 +508,12 @@ export async function applyQualityProfiles(
   // Best-effort — on failure each spec reads its own, and records its own error.
   const shared = await readProfileRemotes(cfg).catch(() => undefined);
   const groups = await readAppliedGroups(service, arrInstance);
+  const managedCfs = await readManagedCfs(service, arrInstance);
 
   const entries: Array<{ spec: ProfileSpec; outcome: ApplyOutcome }> = [];
   for (const spec of specs) {
     if (opts.signal?.aborted) break;
-    const outcome = await applyOneProfile(cfg, service, variant, spec, remoteProfiles, shared, groups, opts);
+    const outcome = await applyOneProfile(cfg, service, variant, spec, remoteProfiles, shared, groups, managedCfs, opts);
     if (outcome === null) break;
     entries.push({ spec, outcome });
   }

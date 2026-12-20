@@ -65,3 +65,16 @@ test("the page filters every list, and counts its cards, through those rules", a
   assert.match(page, /schema: MissingEpisodesAnswer,/, "an expanded series' episodes are checked, not cast");
   assert.doesNotMatch(page, /split\(":"\)\[0\] as Service/, "a list key's service comes from serviceOf");
 });
+
+test("an empty list after a failed instance is never the green all-clear", () => {
+  assert.equal(rules.emptyListState(0, 0), "clean");
+  assert.equal(rules.emptyListState(0, 1), "unread", "an instance that failed was never checked");
+  assert.equal(rules.emptyListState(4, 1), "filtered");
+  assert.equal(rules.emptyListState(4, 0), "filtered");
+});
+
+test("the Missing page picks its empty state from the report's errors", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/components/admin/missing-report.tsx", import.meta.url), "utf8");
+  assert.match(src, /emptyListState\(report\.items\.length, report\.errors\.length\)/);
+});

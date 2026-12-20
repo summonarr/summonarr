@@ -16,6 +16,7 @@ import {
   type AccountMediaIdentity,
 } from "@/lib/my-watch-history";
 import { TRACKING_STAMP_KEYS, latestDate, parseStampDate } from "@/lib/never-watched";
+import { instanceCoverageStampKey } from "@/lib/never-watched-data";
 import {
   emptyWatchGradeSummary,
   gradeUser,
@@ -411,26 +412,36 @@ function serverKey(source: string, serverInstance: string): string {
 }
 
 // When recording of each server can be trusted from: the later of its earliest
-// recorded play and the last time tracking (globally, or for that source) was
-// switched back on — the same clamp never-watched's per-server coverage applies
-// (14d). A play while a switch was off was never recorded, so a request
-// fulfilled in a tracking gap must stay unscored rather than read as unwatched.
-// A server with no recorded play has no entry; a source with none stays null
-// (nobody has watched anything there yet). One grouped read for every server.
+// recorded play, the last time tracking (globally, or for that source) was
+// switched back on, and the last time its slug was pointed at a different
+// server (the instance coverage stamp — a re-address, a re-registration, a
+// changed MachineId/ServerId, a restore) — the same clamp never-watched's
+// per-server coverage applies (14d). A play while a switch was off was never
+// recorded, so a request fulfilled in a tracking gap must stay unscored rather
+// than read as unwatched; plays before a slug's stamp were another server's.
+// A server with no recorded play has no entry, and neither does a slug re-pointed
+// with no play recorded since its stamp (the server now under it has recorded
+// nothing yet). A source with none stays null (nobody has watched anything
+// there yet). One grouped read for every server, then one settings read.
 async function loadHistoryStart(sources: MediaSource[]): Promise<HistoryStart> {
   const out: HistoryStart = { byServer: new Map(), bySource: new Map() };
   if (sources.length === 0) return out;
-  const [starts, stampRows] = await Promise.all([
-    prisma.playHistory.groupBy({
-      by: ["source", "serverInstance"],
-      where: { source: { in: sources } },
-      _min: { startedAt: true },
-    }),
-    prisma.setting.findMany({
-      where: { key: { in: Object.values(TRACKING_STAMP_KEYS) } },
-      select: { key: true, value: true },
-    }),
-  ]);
+  const starts = await prisma.playHistory.groupBy({
+    by: ["source", "serverInstance"],
+    where: { source: { in: sources } },
+    _min: { startedAt: true },
+    _max: { startedAt: true },
+  });
+  const instanceKey = (source: string, serverInstance: string) =>
+    instanceCoverageStampKey(source as MediaSource, serverInstance);
+  const stampRows = await prisma.setting.findMany({
+    where: {
+      key: {
+        in: [...new Set([...Object.values(TRACKING_STAMP_KEYS), ...starts.map((r) => instanceKey(r.source, r.serverInstance))])],
+      },
+    },
+    select: { key: true, value: true },
+  });
   const stamps = new Map(stampRows.map((r) => [r.key, r.value]));
   const stamp = (key: string) => parseStampDate(stamps.get(key));
   const globalSince = stamp(TRACKING_STAMP_KEYS.playHistoryEnabled);
@@ -443,7 +454,10 @@ async function loadHistoryStart(sources: MediaSource[]): Promise<HistoryStart> {
     const source = row.source as MediaSource;
     const first = row._min.startedAt ?? null;
     if (!first || !out.bySource.has(source)) continue;
-    const start = latestDate(first, globalSince, sourceSince[source])!;
+    const instanceSince = stamp(instanceKey(source, row.serverInstance));
+    const last = row._max.startedAt ?? null;
+    if (instanceSince && (!last || last.getTime() < instanceSince.getTime())) continue;
+    const start = latestDate(first, globalSince, sourceSince[source], instanceSince)!;
     out.byServer.set(serverKey(source, row.serverInstance), start);
     const prior = out.bySource.get(source) ?? null;
     if (!prior || start < prior) out.bySource.set(source, start);

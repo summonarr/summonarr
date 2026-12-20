@@ -1130,16 +1130,79 @@ test("Jellyfin → Plex: an item the server refuses (403) is isolated and counte
   assert.equal(r.pairs[0].toPlex?.failed, 1);
 });
 
-test("Jellyfin → Plex: a refusal of EVERY item is the account's: the direction errors and no attempt is counted", async () => {
+test("Jellyfin → Plex: a refusal the account check shares is the account's: the direction errors and no attempt is counted", async () => {
   pairs = [pair("toPlex")];
   plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
   jfPlayed = JF_PLAYED;
-  respond = (url, method, token) => (url.origin === PLEX && /^\/library\/metadata\/[\d,]+$/.test(url.pathname)
+  respond = (url, method, token) => (url.origin === PLEX && (/^\/library\/metadata\/[\d,]+$/.test(url.pathname) || url.pathname === "/library/onDeck")
     ? new Response("", { status: 401 }) : defaultRespond(url, method, token));
   const r = await runWatchSync();
   assert.ok(r.pairs[0].toPlex?.error);
   assert.deepEqual(scrobbled, []);
   assert.ok(plexLedger.rows.every((m) => m.status === "pending" && m.attempts === 0));
+});
+
+test("Jellyfin → Plex: every item refused while the account itself reads fine is per item: each counts an attempt, so the queue ages past them", async () => {
+  pairs = [pair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfPlayed = JF_PLAYED;
+  respond = (url, method, token) => (url.origin === PLEX && /^\/library\/metadata\/[\d,]+$/.test(url.pathname)
+    ? new Response("", { status: 403 }) : defaultRespond(url, method, token));
+  const r = await runWatchSync();
+  assert.deepEqual(scrobbled, []);
+  assert.ok(plexLedger.rows.length > 0);
+  assert.ok(plexLedger.rows.every((m) => m.status === "failed" && m.attempts === 1), "each refused key counts an attempt");
+  assert.equal(r.pairs[0].toPlex?.error, undefined, "no pair-level error");
+});
+
+test("Plex view-count isolation: refused keys in every quarter of a 500-key batch are isolated and the rest is read", async () => {
+  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
+  const bad = new Set(["1010", "1140", "1260", "1390"]);
+  const refusal = () => Object.assign(new Error("Plex metadata read failed: 403"), { noRetry: true });
+  let probes = 0;
+  const out = await readPlexViewCountsIsolating(
+    keys,
+    undefined,
+    async (group) => {
+      if (group.some((k) => bad.has(k))) throw refusal();
+      return new Map(group.map((k) => [k, 0]));
+    },
+    async () => { probes++; return []; },
+  );
+  assert.equal(probes, 1, "one account check");
+  assert.deepEqual([...out.refused.keys()].sort(), [...bad].sort());
+  assert.equal(out.read.size, 496, "every other key is read");
+});
+
+test("Plex view-count isolation: a dense refusal past the read budget settles the front of the batch first and never throws", async () => {
+  const { readPlexViewCountsIsolating, WATCH_SYNC_ISOLATE_MAX_READS } = await import("../src/lib/watch-sync-data.ts");
+  const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
+  const bad = new Set(keys.filter((_, i) => i % 7 === 0));
+  let reads = 0;
+  const out = await readPlexViewCountsIsolating(
+    keys,
+    undefined,
+    async (group) => {
+      reads++;
+      if (group.some((k) => bad.has(k))) throw Object.assign(new Error("403"), { noRetry: true });
+      return new Map(group.map((k) => [k, 1]));
+    },
+    async () => [],
+  );
+  assert.ok(reads <= WATCH_SYNC_ISOLATE_MAX_READS + 1);
+  assert.ok(out.refused.size > 0, "refused keys are counted, so they age out");
+  assert.ok(out.refused.has("1000"), "the front of the batch is settled first");
+  for (const k of out.refused.keys()) assert.ok(bad.has(k), "only a truly refused key is charged");
+});
+
+test("Plex view-count isolation: an account check that is refused rethrows the batch's refusal; a transient one throws its own error", async () => {
+  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const first = Object.assign(new Error("401"), { noRetry: true });
+  const readAll = async () => { throw first; };
+  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw Object.assign(new Error("401 probe"), { noRetry: true }); }), (e) => e === first);
+  const transient = new Error("503");
+  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw transient; }), (e) => e === transient);
 });
 
 test("a recent play whose title the source library can't name yet HOLDS the read point and is planned once it can", async () => {

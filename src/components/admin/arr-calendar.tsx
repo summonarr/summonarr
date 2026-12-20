@@ -42,6 +42,7 @@ import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
+import { withQuery } from "@/lib/client/url-query";
 import { check } from "@/lib/validate";
 import { posterUrl } from "@/lib/tmdb-types";
 import { ARR_ERROR_KIND_KEYS, isArrErrorKind } from "@/lib/arr-error-kind";
@@ -53,7 +54,7 @@ import {
   calendarBodyState,
   calendarDays,
   calendarRowCount,
-  calendarViewQuery,
+  calendarViewKeys,
   entriesInWindow,
   failedInView,
   finaleOf,
@@ -251,8 +252,9 @@ export function ArrCalendar({ instances, today, initialView }: { instances: Inst
   useEffect(() => {
     if (start === null) return;
     const week = start === weekStart(todayMs, firstDay) ? null : localDayKey(start);
-    const qs = calendarViewQuery({ week, filter: statusFilter, type: typeFilter, instance: instanceFilter, unmonitored });
-    window.history.replaceState(null, "", qs ? `?${qs}` : window.location.pathname);
+    // Only the calendar's own keys change; any other param and the #fragment stay.
+    const own = calendarViewKeys({ week, filter: statusFilter, type: typeFilter, instance: instanceFilter, unmonitored });
+    window.history.replaceState(null, "", withQuery(window.location, own));
   }, [start, firstDay, todayMs, statusFilter, typeFilter, instanceFilter, unmonitored]);
 
   async function search(cell: CalendarCell) {

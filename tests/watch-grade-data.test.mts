@@ -385,12 +385,13 @@ shadowPrismaModel(prisma, "mediaRequest", {
 });
 
 shadowPrismaModel(prisma, "playHistory", {
-  // Two grouped reads, as SQL GROUP BY: the earliest play per (source, server
-  // instance), and which identities have any play at all.
+  // Two grouped reads, as SQL GROUP BY: the earliest and latest play per
+  // (source, server instance), and which identities have any play at all.
   groupBy: async (args: {
     by: string[];
     where: { source?: { in: string[] }; mediaServerUserId?: { in: string[] } };
     _min?: { startedAt: true };
+    _max?: { startedAt: true };
   }) => {
     if (args.by.length === 1 && args.by[0] === "mediaServerUserId") {
       ops.push({ op: "playHistory.groupBy.identities", args });
@@ -403,13 +404,21 @@ shadowPrismaModel(prisma, "playHistory", {
     ops.push({ op: "playHistory.groupBy", args });
     assert.deepEqual(args.by, ["source", "serverInstance"]);
     assert.deepEqual(args._min, { startedAt: true });
-    const groups = new Map<string, { source: string; serverInstance: string; _min: { startedAt: Date | null } }>();
+    assert.deepEqual(args._max, { startedAt: true });
+    const groups = new Map<
+      string,
+      { source: string; serverInstance: string; _min: { startedAt: Date | null }; _max: { startedAt: Date | null } }
+    >();
     for (const p of plays) {
       if (!args.where.source!.in.includes(p.source)) continue;
       const key = `${p.source}|${p.serverInstance}`;
       const g = groups.get(key);
-      if (!g) groups.set(key, { source: p.source, serverInstance: p.serverInstance, _min: { startedAt: p.startedAt } });
-      else if (p.startedAt < g._min.startedAt!) g._min.startedAt = p.startedAt;
+      if (!g) {
+        groups.set(key, { source: p.source, serverInstance: p.serverInstance, _min: { startedAt: p.startedAt }, _max: { startedAt: p.startedAt } });
+      } else {
+        if (p.startedAt < g._min.startedAt!) g._min.startedAt = p.startedAt;
+        if (p.startedAt > g._max.startedAt!) g._max.startedAt = p.startedAt;
+      }
     }
     return [...groups.values()];
   },
@@ -731,6 +740,50 @@ test("coverage is per SERVER: a login only on a recently registered Plex server 
   assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
   // One grouped read for every server, never a read per identity or source.
   assert.equal(opsOf("playHistory.groupBy").length, 1);
+});
+
+test("coverage per server: a slug re-pointed at a different server starts at its coverage stamp, never the old server's first play (14d)", async () => {
+  // The slug "remote" held another server's plays for a year; it was re-pointed
+  // 50 days ago (the instance coverage stamp), and the new server's user has
+  // played there since.
+  historySince("jellyfin", 400, "remote");
+  user("u", { jellyfinUserId: "j-u" });
+  msu("m-new", { source: "jellyfin", serverInstance: "remote", sourceUserId: "j-u", userId: "u" });
+  play("m-new", { tmdbId: 7, mediaType: "MOVIE" }, 20);
+  const beforeRepoint = [request("u", 200), request("u", 100), request("u", 70)];
+  const after = request("u", 35);
+
+  // Without a stamp the slug's year-old first play is its start.
+  let g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of beforeRepoint) assert.equal(g.verdicts.find((v) => v.requestId === r.id)!.scoring, "scored");
+
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:remote": daysAgo(50).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  for (const r of beforeRepoint) {
+    assert.equal(g.verdicts.find((v) => v.requestId === r.id)!.scoring, "untracked", `${r.id} predates the re-point`);
+  }
+  assert.equal(g.verdicts.find((v) => v.requestId === after.id)!.scoring, "scored");
+
+  // Another slug's stamp holds nothing back.
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:other": daysAgo(50).toISOString() });
+  g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  assert.equal(g.verdicts.find((v) => v.requestId === beforeRepoint[0].id)!.scoring, "scored");
+});
+
+test("coverage per server: a re-pointed slug with no play since its stamp has no start, like a new one", async () => {
+  // The "remote" Jellyfin slug was re-pointed 50 days ago and nothing has been recorded on it since.
+  historySince("jellyfin", 400, "remote");
+  setSettings({ ...TRACKING_ON, "playHistoryTrackedSince:jellyfin:remote": daysAgo(50).toISOString() });
+  user("u", { jellyfinUserId: "j-u" });
+  msu("m-new", { source: "jellyfin", serverInstance: "remote", sourceUserId: "j-u", userId: "u" });
+  const old = request("u", 200);
+  const sinceStamp = request("u", 40); // after the stamp, past the 30-day grace
+  const g = (await computeWatchGrades(["u"])).grades.get("u")!;
+  // No server of the source holds a start: never the old server's year-old
+  // first play, never a window opened at the stamp.
+  assert.equal(g.verdicts.find((v) => v.requestId === old.id)!.scoring, "untracked");
+  assert.equal(g.verdicts.find((v) => v.requestId === sinceStamp.id)!.scoring, "untracked");
+  assert.equal(g.summary.graded, 0);
 });
 
 test("coverage per server: within a source, the EARLIEST of the servers the user plays on; the tracking clamp still applies", async () => {

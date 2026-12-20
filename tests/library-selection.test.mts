@@ -9,6 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  librarySelectionDirty,
   librarySelectionToSave,
   parseLibrarySelection,
   reconcileLibrarySelection,
@@ -61,6 +62,24 @@ test("only an all-stale selection is dropped, to every library", () => {
   assert.deepEqual(librarySelectionToSave(["1", "1", "9"], ["1"]), ["1", "9"]);
 });
 
+test("an all-stale stored selection can be saved, clearing it to every library", () => {
+  // Library 2 was deleted: the sync filters strictly on "2" and matches nothing.
+  assert.equal(librarySelectionDirty(["2"], "2", ["1", "3"]), true);
+  assert.deepEqual(librarySelectionToSave(["2"], ["1", "3"]), []);
+  // Several stale ids, every one gone.
+  assert.equal(librarySelectionDirty(["2", "4"], "2,4", ["1", "3"]), true);
+});
+
+test("stale ids beside a listed one never enable Save on their own", () => {
+  assert.equal(librarySelectionDirty(["1", "2"], "1,2", ["1", "3"]), false);
+  assert.equal(librarySelectionDirty(["2", "1"], "1,2", ["1", "3"]), false);
+  assert.equal(librarySelectionDirty([], "", ["1", "3"]), false);
+  assert.equal(librarySelectionDirty(["1"], "1", ["1", "3"]), false);
+  // A ticked box is a change.
+  assert.equal(librarySelectionDirty(["1", "2", "3"], "1,2", ["1", "3"]), true);
+  assert.equal(librarySelectionDirty(["3"], "", ["1", "3"]), true);
+});
+
 test("a selection compares as a set", () => {
   assert.ok(sameLibrarySelection(["1", "2"], ["2", "1"]));
   assert.ok(!sameLibrarySelection(["1", "2"], ["1"]));
@@ -73,10 +92,7 @@ test("the default picker saves through librarySelectionToSave, and stale ids alo
   assert.match(src, /const toSave = librarySelectionToSave\(selected, listed\);/);
   assert.match(src, /const value = toSave\.join\(","\);/);
   assert.match(src, /await save\(\{ \[service === "plex" \? "plexLibraries" : "jellyfinLibraries"\]: value \}\)/);
-  assert.match(
-    src,
-    /const dirty = !sameLibrarySelection\(toSave, librarySelectionToSave\(parseLibrarySelection\(initialSelected\), listed\)\);/,
-  );
+  assert.match(src, /const dirty = librarySelectionDirty\(selected, initialSelected, listed\);/);
   assert.doesNotMatch(src, /effective\.join\(","\)/);
   assert.match(src, /\{effective\.length === 0 && /, `the "none selected" hint`);
   assert.doesNotMatch(src, /Array\.from\(selected\)/);

@@ -121,7 +121,10 @@ export function WatchlistGrid({
             withBasePath(`/api/watchlist?tmdbId=${it.tmdbId}&mediaType=${it.mediaType}`),
             { method: "DELETE", signal },
           );
-          return res.ok ? { ok: true as const } : { ok: false as const, limited: rateLimitMessage(res, t) };
+          // The route never redirects: a 2xx that came through one is a page
+          // in front of the app (an auth proxy's sign-in), and nothing was removed.
+          if (res.ok && !res.redirected) return { ok: true as const };
+          return { ok: false as const, limited: res.ok ? null : rateLimitMessage(res, t) };
         } catch {
           return { ok: false as const, limited: null };
         }

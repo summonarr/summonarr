@@ -1830,7 +1830,7 @@ test("all users: the Jellyfin 10.9 QueryResult {Items} wrapper parses too; zero 
   await assert.rejects(() => getJellyfinAllUsers(B, "k"), /Jellyfin users: 401/);
 });
 
-test("user count handles the plain array, the {Items} wrapper, a malformed wrapper (0), and throws on non-2xx", async () => {
+test("user count handles the plain array, the {Items} wrapper, a malformed wrapper (null), and throws on non-2xx", async () => {
   const B = nextBase();
   respond = () => okJson([{ Id: "a" }, { Id: "b" }, { Id: "c" }]);
   assert.equal(await getJellyfinUserCount(B, "k"), 3);
@@ -1841,7 +1841,10 @@ test("user count handles the plain array, the {Items} wrapper, a malformed wrapp
   assert.equal(await getJellyfinUserCount(B, "k"), 1);
 
   respond = () => okJson({ Items: "corrupt" });
-  assert.equal(await getJellyfinUserCount(B, "k"), 0);
+  assert.equal(await getJellyfinUserCount(B, "k"), null);
+
+  respond = () => okJson([]);
+  assert.equal(await getJellyfinUserCount(B, "k"), 0, "an empty list is a real 0");
 
   respond = () => okJson({}, 500);
   await assert.rejects(() => getJellyfinUserCount(B, "k"), /Jellyfin users: 500/);
@@ -2360,7 +2363,7 @@ test("users: an answer that is neither a list nor a QueryResult is a failed fetc
   await assert.rejects(() => getJellyfinAllUsers(B, "k"), /unexpected response shape/);
   respond = () => okJson({ Items: "corrupt" });
   await assert.rejects(() => getJellyfinAllUsers(B, "k"), /unexpected response shape/);
-  assert.equal(await getJellyfinUserCount(B, "k"), 0, "the count still reads an unreadable list as 0");
+  assert.equal(await getJellyfinUserCount(B, "k"), null, "an unreadable list is no count, never 0 users");
 });
 
 test("getJellyfinUserStates: a reply without Items is a failed read, never 'every item is gone'", async () => {

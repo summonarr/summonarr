@@ -34,6 +34,7 @@ import { parsePlexResources } from "@/lib/plex-resources";
 import { expirePlexMembershipCache } from "@/lib/plex-membership";
 import { DEFAULT_MEDIA_INSTANCE, jellyfinSettingKey, plexSettingKey } from "@/lib/media-instances";
 import { addressMayReachAnotherServer, resetInstanceCoverageInTx } from "@/lib/instance-coverage-reset";
+import { isWatchLinkId } from "@/lib/watch-links";
 import { sameServerUrl } from "@/lib/server-url";
 import { lockJellyfinUrlInTx, settleJellyfinAddressChangeInTx, type JellyfinAddressProbe } from "@/lib/jellyfin-identity";
 import { probeJellyfinAddressChanges, stampMediaServerIdentities } from "@/lib/media-server-identity";
@@ -364,10 +365,10 @@ async function settleDefaultJellyfinAddressInTx(
 
 // The default Plex server's address changed: the machine ids at the old and new
 // address, read BEFORE the transaction (network). The old side is read live
-// and falls back to the stamped MachineId only when that read fails: only the
-// sync writes the stamp (35b), so after a move it still names the server the
-// slug left, and an A→B→A move before the next sync would compare it with the
-// live id at A and miss the reset. No token is sent, so the stored owner token never reaches
+// and falls back to the stamped MachineId only when that read fails: a live
+// read names the server actually at the old address, which a stamp written
+// before the last sync (or dropped by a save that couldn't read the new id)
+// may not. No token is sent, so the stored owner token never reaches
 // the new address. Unknown ids read as null (the safe side: a reset).
 type PlexAddressProbe = { from: string; before: string | null; after: string | null };
 
@@ -396,7 +397,11 @@ async function probeDefaultPlexAddress(
 // now reach another machine (decided by machine id, never the address string)
 // resets the default slug's never-watched coverage (guardrail 14d). The probe is
 // trusted only while its old address is still the stored one; otherwise the
-// ids are unknown and the reset is taken (the safe side).
+// ids are unknown and the reset is taken (the safe side). A reset also re-points
+// the MachineId stamp, as the Jellyfin settle re-stamps its ServerId: the new
+// machine's id when the probe read one, else no stamp. Left naming the old
+// machine, the next sync's stamper would read the change again and reset the
+// coverage a second time, dropping what was gathered since the save.
 async function settleDefaultPlexAddressInTx(
   tx: PrismaTxClient,
   nextUrl: string | undefined,
@@ -409,6 +414,12 @@ async function settleDefaultPlexAddressInTx(
   const after = trusted ? probe.after : null;
   if (!addressMayReachAnotherServer(storedUrl, nextUrl.trim(), before, after)) return false;
   await resetInstanceCoverageInTx(tx, "plex", DEFAULT_MEDIA_INSTANCE);
+  const idKey = plexSettingKey(DEFAULT_MEDIA_INSTANCE, "MachineId");
+  if (isWatchLinkId(after)) {
+    await tx.setting.upsert({ where: { key: idKey }, create: { key: idKey, value: after }, update: { value: after } });
+  } else {
+    await tx.setting.deleteMany({ where: { key: idKey } });
+  }
   return true;
 }
 

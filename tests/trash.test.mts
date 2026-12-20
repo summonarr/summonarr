@@ -1935,6 +1935,78 @@ test("a profile keeps the arr's own score for every custom format its TRaSH set 
   ]);
 });
 
+test("a custom format Summonarr manages that the profile's TRaSH set no longer scores is reset to 0, never left at its old score", async () => {
+  configureRadarr();
+  const dv = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dv", name: "DV",
+    payload: { trash_id: "cf-dv", name: "DV", trash_scores: { default: 1500 } },
+  });
+  seedApp(dv.id, "", { remoteId: 21, appliedAt: new Date() });
+  // Dropped from the profile upstream (or from a group no longer applied), but
+  // still applied on the instance: its old TRaSH score must not stay.
+  const dropped = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dropped", name: "Dropped",
+    payload: { trash_id: "cf-dropped", name: "Dropped", trash_scores: { default: -10000 } },
+  });
+  seedApp(dropped.id, "", { remoteId: 25, appliedAt: new Date() });
+  // A member of a group the admin PAUSED for this profile: kept as it is.
+  const held = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-held", name: "Held",
+    payload: { trash_id: "cf-held", name: "Held", trash_scores: { default: -500 } },
+  });
+  seedApp(held.id, "", { remoteId: 26, appliedAt: new Date() });
+  const pausedGroup = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT_GROUP", trashId: "grp-held", name: "Held group",
+    payload: { trash_id: "grp-held", name: "Held group", custom_formats: [{ trash_id: "cf-held" }], quality_profiles: { include: { P: "qp-1" } } },
+  });
+  seedApp(pausedGroup.id, "", { enabled: false, appliedAt: new Date() });
+  // A custom format whose own application the admin paused: kept as it is.
+  const paused = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-paused", name: "Paused",
+    payload: { trash_id: "cf-paused", name: "Paused", trash_scores: { default: -700 } },
+  });
+  seedApp(paused.id, "", { enabled: false, remoteId: 27, appliedAt: new Date() });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "P",
+    payload: { trash_id: "qp-1", name: "P", items: [], formatItems: { DV: "cf-dv" } },
+  });
+  seedApp(qp.id, "", { remoteId: 12, appliedAt: new Date() });
+  respond = router({
+    ...profileRoutes({
+      schemaItems: [],
+      cfs: [
+        { id: 21, name: "DV" },
+        { id: 22, name: "Mine" },
+        { id: 25, name: "Dropped" },
+        { id: 26, name: "Held" },
+        { id: 27, name: "Paused" },
+      ],
+    }),
+    [`GET ${RADARR}/api/v3/qualityprofile`]: () => json([{
+      id: 12, name: "P",
+      formatItems: [
+        { format: 21, name: "DV", score: 1500 },
+        { format: 22, name: "Mine", score: 40 },
+        { format: 25, name: "Dropped", score: -10000 },
+        { format: 26, name: "Held", score: -500 },
+        { format: 27, name: "Paused", score: -700 },
+      ],
+    }]),
+    [`PUT ${RADARR}/api/v3/qualityprofile/12`]: () => json({ id: 12 }),
+  });
+
+  const results = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(results[0].ok, true);
+  const put = fetchCalls.find((c) => callKey(c) === `PUT ${RADARR}/api/v3/qualityprofile/12`)!;
+  assert.deepEqual((JSON.parse(put.body!) as { formatItems: unknown }).formatItems, [
+    { format: 21, name: "DV", score: 1500 },
+    { format: 22, name: "Mine", score: 40 },        // the admin's own CF: kept
+    { format: 25, name: "Dropped", score: 0 },      // no longer scored by TRaSH: reset
+    { format: 26, name: "Held", score: -500 },      // paused group's member: kept
+    { format: 27, name: "Paused", score: -700 },    // paused custom format: kept
+  ]);
+});
+
 // ── applyCustomFormatGroups ─────────────────────────────────────────────────
 
 test("a group cascades its member CFs through one apply batch and records only the group result", async () => {

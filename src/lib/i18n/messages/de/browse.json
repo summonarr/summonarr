@@ -131,6 +131,8 @@
   "browse.forYou.rebuild.partial_other": "{updated} von {count} Regalen neu aufgebaut, {failed} fehlgeschlagen",
   "browse.forYou.rebuild.historyCut_one": "{updated} von {count} Regal neu aufgebaut; ein Teil des Wiedergabeverlaufs wird beim nächsten Lauf geladen",
   "browse.forYou.rebuild.historyCut_other": "{updated} von {count} Regalen neu aufgebaut; ein Teil des Wiedergabeverlaufs wird beim nächsten Lauf geladen",
+  "browse.forYou.rebuild.problem_one": "{updated} von {count} Regal neu aufgebaut, aber der Lauf hat ein Problem gemeldet",
+  "browse.forYou.rebuild.problem_other": "{updated} von {count} Regalen neu aufgebaut, aber der Lauf hat ein Problem gemeldet",
   "browse.forYou.rebuild.label": "Vorschläge neu aufbauen",
   "browse.forYou.rebuild.wait": "{seconds} s warten",
   "browse.forYou.rebuild.title": "Empfehlungen jetzt neu berechnen. Baut die Regale aller aktiven Benutzer neu auf, nicht nur Ihres, und kann bei einem kalten Graphen einige Minuten dauern.",

@@ -136,3 +136,32 @@ test("fix-match registry: the full-queue refusal speaks the starter's language, 
   assert.match(refusal(es), /^Ya hay demasiadas correcciones/);
   _resetFixMatchJobsForTests();
 });
+
+test("backup restore warnings: each fixed warning and the duplicate count reach the client translated", async () => {
+  const msgs = await import("../src/lib/backup-messages.ts");
+  const { importResultResponse } = await import("../src/lib/backup-routes.ts");
+  const fixed = [msgs.NO_FINGERPRINT_WARNING, msgs.TEK_MISMATCH_WARNING, msgs.SESSIONS_KEPT_WARNING, msgs.SIGNED_OUT_WARNING];
+  for (const w of fixed) {
+    assert.equal(msgs.localizeBackupWarnings([w], 0, en), w, `English must round-trip: ${w}`);
+    const out = msgs.localizeBackupWarnings([w], 0, es);
+    assert.ok(out && out !== w, `no translation for: ${w}`);
+  }
+  assert.equal(msgs.localizeBackupWarnings([], 0, es), null);
+  const dup = msgs.duplicateRowsSkippedWarning(3);
+  assert.match(msgs.localizeBackupWarnings([dup], 3, es) ?? "", /^Se omitieron 3 filas duplicadas/);
+  assert.match(msgs.localizeBackupWarnings([dup], 3, en) ?? "", /^3 duplicate rows in the backup were skipped/);
+
+  const summary = { total: 4, executed: 4, skipped: 0, errors: 0, conflictSkippedByTable: { User: 3 }, conflictSkippedTotal: 3 };
+  const warnings = [msgs.TEK_MISMATCH_WARNING, msgs.SIGNED_OUT_WARNING, dup];
+  const res = importResultResponse(
+    { ok: true, status: 200, summary, warning: warnings.join(" "), warnings },
+    es,
+    { chunked: false },
+  );
+  const body = (await res.json()) as { warning?: string };
+  assert.equal(
+    body.warning,
+    [es("apiAdmin.backup.lib.warnTekMismatch"), es("apiAdmin.backup.lib.warnSignedOut"), es("apiAdmin.backup.lib.warnDuplicatesSkipped", { count: 3 })].join(" "),
+  );
+  assert.doesNotMatch(body.warning ?? "", /Every account was signed out/);
+});

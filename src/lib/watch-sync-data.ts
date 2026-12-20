@@ -773,8 +773,15 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
     // The account's OWN played state: already watched → "already", no scrobble.
     // An item the server refuses to show this user is isolated rather than
     // failing the whole batch (readPlexViewCountsIsolating).
+    // The account check is the user's own On Deck: a read every account that
+    // can see the server is allowed.
     const asUser = token;
-    states = await readPlexViewCountsIsolating(batch.map((m) => m.id), signal, (keys) => getPlexViewCounts(cfg.url, asUser, keys, signal));
+    states = await readPlexViewCountsIsolating(
+      batch.map((m) => m.id),
+      signal,
+      (keys) => getPlexViewCounts(cfg.url, asUser, keys, signal),
+      () => getPlexInProgress(cfg.url, asUser),
+    );
   } catch (err) {
     fail(err);
     return 0;
@@ -808,9 +815,7 @@ export interface IsolatedViewCounts {
   refused: Map<string, string>;
 }
 
-// Reads past the first two levels of the split before giving up on finding any
-// readable group, and at most this many reads in all.
-const ISOLATE_SYSTEMIC_PROBE_READS = 6;
+// At most this many reads to isolate refused keys in one batch.
 export const WATCH_SYNC_ISOLATE_MAX_READS = 64;
 
 function isPermanentRefusal(err: unknown): boolean {
@@ -820,17 +825,23 @@ function isPermanentRefusal(err: unknown): boolean {
 /**
  * One Plex batch's view counts as the user. A permanent refusal for the whole
  * list (a 401/403 for one item the user can't see — Plex answers the comma list
- * with one status) is bisected so the refused key(s) are isolated and the rest
- * are read: one bad item must not stop every item queued behind it. A refusal
- * no group escapes (nothing readable within the first two split levels, or at
- * all) is the account's, not an item's: it throws, and no attempt is counted.
- * A transient error throws as before. Keys left unsplit at the read budget are
- * neither read nor refused (next run). An aborted signal returns what was read.
+ * with one status) is first checked against the ACCOUNT with one read the user
+ * is always allowed (`probeAccount`): refused there too, the refusal is the
+ * account's — it throws, and no attempt is counted. Otherwise it is per item,
+ * whatever share of the batch it hits: the batch is bisected depth-first, so
+ * each refused key is isolated (and counts an attempt, so it ages out through
+ * WATCH_SYNC_MAX_ATTEMPTS) and the readable groups beside it are read — one bad
+ * item, or a dense run of them, never stops every item queued behind it. Keys
+ * left unread at the read budget are neither read nor refused (next run): the
+ * depth-first order settles the front of the batch first, so each run moves the
+ * queue on. A transient error throws as before. An aborted signal returns what
+ * was read.
  */
 export async function readPlexViewCountsIsolating(
   keys: readonly string[],
   signal: AbortSignal | undefined,
   read: (keys: readonly string[]) => Promise<Map<string, number>>,
+  probeAccount: () => Promise<unknown>,
 ): Promise<IsolatedViewCounts> {
   const out: IsolatedViewCounts = { counts: new Map(), read: new Set(), refused: new Map() };
   const take = (group: readonly string[], counts: Map<string, number>) => {
@@ -841,31 +852,35 @@ export async function readPlexViewCountsIsolating(
     take(keys, await read(keys));
     return out;
   } catch (err) {
-    if (!isPermanentRefusal(err) || keys.length <= 1) throw err;
+    if (!isPermanentRefusal(err) || keys.length === 0) throw err;
     const firstError = err;
-    const queue: string[][] = [];
-    const split = (group: readonly string[]) => {
-      const mid = Math.ceil(group.length / 2);
-      queue.push(group.slice(0, mid), group.slice(mid));
+    try {
+      await probeAccount();
+    } catch (probeErr) {
+      throw isPermanentRefusal(probeErr) ? firstError : probeErr;
+    }
+    // Depth-first: the left half of a refused group is settled before its right.
+    const stack: Array<readonly string[]> = [];
+    const refuse = (group: readonly string[], e: unknown) => {
+      if (group.length === 1) out.refused.set(group[0], safeWatchSyncError(e));
+      else {
+        const mid = Math.ceil(group.length / 2);
+        stack.push(group.slice(mid), group.slice(0, mid));
+      }
     };
-    split(keys);
+    refuse(keys, firstError);
     let reads = 0;
-    let answered = false;
-    while (queue.length > 0 && reads < WATCH_SYNC_ISOLATE_MAX_READS) {
+    while (stack.length > 0 && reads < WATCH_SYNC_ISOLATE_MAX_READS) {
       if (signal?.aborted) return out;
-      if (!answered && reads >= ISOLATE_SYSTEMIC_PROBE_READS) throw firstError;
-      const group = queue.shift()!;
+      const group = stack.pop()!;
       reads++;
       try {
         take(group, await read(group));
-        answered = true;
       } catch (e) {
         if (!isPermanentRefusal(e)) throw e;
-        if (group.length === 1) out.refused.set(group[0], safeWatchSyncError(e));
-        else split(group);
+        refuse(group, e);
       }
     }
-    if (!answered) throw firstError;
     return out;
   }
 }

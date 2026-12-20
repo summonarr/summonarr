@@ -52,3 +52,16 @@ export function sameLibrarySelection(a: readonly string[], b: readonly string[])
   const right = new Set(b);
   return left.size === right.size && [...left].every((id) => right.has(id));
 }
+
+/**
+ * Whether a picker has something to save: what it would save differs from the
+ * stored ids AS STORED. A mixed list keeps its stale ids on save, so those alone
+ * never enable Save. An ALL-stale stored list saves as [] ("every library"),
+ * which IS a change: the sync reads the stored ids as a strict filter and
+ * matches nothing, so Save must clear it. Comparing against the stored list
+ * read through `librarySelectionToSave` would collapse it to [] too and lock
+ * Save for good.
+ */
+export function librarySelectionDirty(selected: Iterable<string>, stored: string, available: Iterable<string>): boolean {
+  return !sameLibrarySelection(librarySelectionToSave(selected, available), parseLibrarySelection(stored));
+}

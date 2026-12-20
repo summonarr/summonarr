@@ -707,6 +707,21 @@ test("?execute=true is required — any other value stays a dry run", async () =
   }
 });
 
+test("backfill re-judges watched against the credits start when a marker lies within the runtime (the live judge's and the boot clamp's rule)", async () => {
+  const t = await mintSession();
+  await callBackfill(t);
+  await callBackfill(t, "?execute=true", JSON.stringify({ confirmAffectedRows: 7 }));
+  const credits = /CASE WHEN "creditsStartMs" > 0 AND "creditsStartMs" <= duration::bigint \* 1000 THEN "creditsStartMs"::float \/ 1000 ELSE duration::float END/;
+  const count = rawQueries.find((q) => q.includes("total_rows"))!;
+  const sample = rawQueries.find((q) => q.includes("watched_new"))!;
+  const update = opsOf("$executeRawUnsafe").map((o) => String(o.args)).find((q) => q.startsWith("UPDATE"))!;
+  for (const [name, sql] of [["count", count], ["sample", sample], ["update", update]] as const) {
+    assert.ok(sql, `${name} ran`);
+    assert.match(sql, credits, `${name} judges against the credits-aware runtime`);
+    assert.doesNotMatch(sql, /\/ duration::float \* 100/, `${name} never judges against the bare runtime`);
+  }
+});
+
 // ── backfill-playtime: the confirmation gate fails closed ────────────────────
 
 test("execute WITHOUT a confirmation count is 409 and writes nothing", async () => {

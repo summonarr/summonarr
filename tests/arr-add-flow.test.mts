@@ -272,6 +272,21 @@ test("duplicate: a MONITORED series with an unmonitored regular season is re-mon
   ]);
 });
 
+test("duplicate: the re-monitor never switches off an admin's monitored Specials", async () => {
+  addAnswers = [sonarrAlreadyAdded()];
+  existingSeries = {
+    id: 12, tvdbId: 121361, tmdbId: 1399, monitored: true, title: "Game of Thrones",
+    seasons: [{ seasonNumber: 0, monitored: true }, { seasonNumber: 1, monitored: true }, { seasonNumber: 2, monitored: false }],
+  };
+  await addSeriesToSonarr(1399);
+  const put = calls.find((c) => c.method === "PUT");
+  assert.deepEqual(bodyOf(put!).seasons, [
+    { seasonNumber: 0, monitored: true },
+    { seasonNumber: 1, monitored: true },
+    { seasonNumber: 2, monitored: true },
+  ]);
+});
+
 test("duplicate: a monitored series whose regular seasons are all monitored is left as it is", async () => {
   addAnswers = [sonarrAlreadyAdded()];
   existingSeries = {

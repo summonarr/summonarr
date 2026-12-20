@@ -8,6 +8,7 @@
 // the route adds.
 import { ArrResponseError, arrErrorMessage, arrFetch, arrFetchNoContent, getArrCfg, type ArrCfg } from "./arr";
 import { ArrInstanceError, configuredArrCfg, enabledArrInstances, postArrCommand } from "./arr-admin";
+import { asRecord, unusableAnswer } from "./arr-client";
 import { settleArrInstances } from "./arr-instance-fanout";
 import type { ArrErrorKind } from "./arr-error-kind";
 import { pagedReadEnded, PROJECTION_SCAN_FACTOR } from "./arr-parse";
@@ -112,13 +113,19 @@ export async function readQueueListing(cfg: ArrCfg, service: QueueService, signa
       break;
     }
     pages = page;
-    const batch = Array.isArray(res?.records) ? res.records : [];
+    // A page that isn't a paging resource is unusable, never the end of the
+    // list: read as empty it would end the walk and call the queue empty and
+    // complete (the monitor would clear its attention state, and a removal
+    // would answer "already gone" for a download still queued).
+    const body = asRecord(res);
+    if (!body || !Array.isArray(body.records)) throw unusableAnswer(service === "radarr" ? "Radarr" : "Sonarr", "queue page");
+    const batch: unknown[] = body.records;
     // At most a page's worth per page (an honest arr never sends more), appended
     // one by one: a spread push of a hostile page past ~125k records throws
     // RangeError, and an uncapped page would let one answer outgrow the page cap.
     for (const r of batch.slice(0, PAGE_SIZE)) records.push(r);
-    total = typeof res?.totalRecords === "number" && Number.isFinite(res.totalRecords) ? res.totalRecords : null;
-    if (pagedReadEnded(page, PAGE_SIZE, batch.length, res?.totalRecords)) {
+    total = typeof body.totalRecords === "number" && Number.isFinite(body.totalRecords) ? body.totalRecords : null;
+    if (pagedReadEnded(page, PAGE_SIZE, batch.length, body.totalRecords)) {
       ended = true;
       break;
     }

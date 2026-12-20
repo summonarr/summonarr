@@ -6,7 +6,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { logAudit, auditContext } from "@/lib/audit";
 import { getClientIp } from "@/lib/rate-limit";
-import { localizeBackupMessage } from "@/lib/backup-messages";
+import { localizeBackupMessage, localizeBackupWarnings } from "@/lib/backup-messages";
 import { backupPasswordStatus, MIN_BACKUP_PASSWORD_LEN } from "@/lib/backup-password";
 import { setupClosedInTx, setupRestoreDisabled, type BackupImportResult } from "@/lib/backup-import";
 import { lockSetupInTx } from "@/lib/setup-lock";
@@ -45,11 +45,13 @@ export function importResultResponse(
     }
     return NextResponse.json({ error: localizeBackupMessage(result.error, t), ...done }, { status: result.status });
   }
+  // Each warning is translated on its own: the joined English can't be looked up.
+  const warning = localizeBackupWarnings(result.warnings, result.summary.conflictSkippedTotal, t);
   return NextResponse.json({
     ok: true,
     ...done,
     summary: result.summary,
-    ...(result.warning ? { warning: result.warning } : {}),
+    ...(warning ? { warning } : {}),
   });
 }
 

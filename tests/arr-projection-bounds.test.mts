@@ -905,6 +905,18 @@ test("readQueueListing says when the page ceiling, not the list's end, stopped i
   assert.deepEqual([listing.records.length, listing.total, listing.truncated, listing.stopped, listing.pages], [queueData.MAX_PAGES * queueData.PAGE_SIZE, HOSTILE_PAGE, true, false, queueData.MAX_PAGES]);
 });
 
+test("a queue page that isn't a paging resource is the instance's error, never an empty complete queue", async () => {
+  for (const notAPage of [{}, null, { message: "upstream error page" }, [1, 2, 3]]) {
+    answers.clear();
+    answers.set(`${RADARR}/api/v3/queue`, () => notAPage);
+    served = [];
+    await assert.rejects(
+      queueData.readQueueListing({ url: RADARR, apiKey: "radarr-key" }, "radarr"),
+      /Radarr sent an unusable queue page answer/,
+    );
+  }
+});
+
 // A PagingResource with no totalRecords (a non-conforming arr): full pages
 // are read on until a short one, never "a total of 0 — done after page 1".
 function untotalledPages(pages: number, pageSize: number) {

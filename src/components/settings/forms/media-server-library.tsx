@@ -8,10 +8,10 @@ import { SaveStatusMessage } from "./save-status";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson } from "@/lib/client/fetch-json";
 import {
+  librarySelectionDirty,
   librarySelectionToSave,
   parseLibrarySelection,
   reconcileLibrarySelection,
-  sameLibrarySelection,
   staleLibraryIds,
 } from "@/lib/client/library-selection";
 import { librariesPath, parseLibraryItems, type LibraryItem, type LibraryService } from "@/lib/client/library-items";
@@ -306,9 +306,10 @@ export function LibraryPicker({ service, initialSelected, items, loadStatus, err
   // Save locked (the save sent the boxes as they were) and the answer doesn't
   // call it saved.
   const { status: saveStatus, message: saveMessage, save, edited } = useSettingsSave();
-  // Something to save only once a box was changed: the stored list read by the
-  // same rule is compared, so stale ids alone never enable Save.
-  const dirty = !sameLibrarySelection(toSave, librarySelectionToSave(parseLibrarySelection(initialSelected), listed));
+  // Something to save once a box was changed, or when every stored id is stale
+  // (saving clears it to "" — every library). Stale ids beside a listed one are
+  // saved again, so they alone never enable Save.
+  const dirty = librarySelectionDirty(selected, initialSelected, listed);
 
   function toggle(id: string) {
     edited();

@@ -391,7 +391,7 @@ const SonarrLookupSeries = v.object({
 });
 type SonarrAddRow = { raw: ArrRecord; tvdbId: number; seasons: ArrRecord[]; released: boolean };
 
-// Every season monitored except specials — the add's and the re-monitor's rule.
+// Every season monitored except specials — the fresh add's rule.
 // null when the list holds something that isn't a season.
 function monitorRegularSeasons(seasons: readonly unknown[]): ArrRecord[] | null {
   const out: ArrRecord[] = [];
@@ -399,6 +399,20 @@ function monitorRegularSeasons(seasons: readonly unknown[]): ArrRecord[] | null 
     const s = asRecord(x);
     if (!s) return null;
     out.push({ ...s, monitored: typeof s.seasonNumber === "number" && s.seasonNumber > 0 });
+  }
+  return out;
+}
+
+// The duplicate remediation's rule: every regular season monitored, and nothing
+// that IS monitored switched off. An admin who monitors Specials on an existing
+// series keeps them — a user's request only ever raises monitoring.
+// null when the list holds something that isn't a season.
+function raiseRegularSeasons(seasons: readonly unknown[]): ArrRecord[] | null {
+  const out: ArrRecord[] = [];
+  for (const x of seasons) {
+    const s = asRecord(x);
+    if (!s) return null;
+    out.push({ ...s, monitored: s.monitored === true || (typeof s.seasonNumber === "number" && s.seasonNumber > 0) });
   }
   return out;
 }
@@ -442,14 +456,14 @@ async function lookupSeriesForAdd(cfg: ArrCfgFull, tmdbId: number): Promise<Sona
 }
 
 // Sonarr twin of the Radarr duplicate remediation: an existing UNMONITORED entry
-// (the series, or any regular season of it) is never auto-grabbed, so re-monitor (regular seasons only, matching the add)
+// (the series, or any regular season of it) is never auto-grabbed, so re-monitor its regular seasons (never switching a monitored season off)
 // + search, degrading to warn-and-skip on any failure.
 async function remediateExistingSeries(cfg: ArrCfgFull, variant: ArrVariant, tvdbId: number, released: boolean): Promise<void> {
   try {
     const row = await findSonarrSeries(cfg, tvdbId);
     const id = posInt(row?.id);
     if (!row || id === null) return;
-    const seasons = monitorRegularSeasons(Array.isArray(row.seasons) ? row.seasons : []);
+    const seasons = raiseRegularSeasons(Array.isArray(row.seasons) ? row.seasons : []);
     if (!seasons) throw new Error("Sonarr sent an unusable season list");
     // A monitored series can still hold unmonitored regular seasons (added with
     // "latest season" / "future only"): Sonarr never grabs those, and completion

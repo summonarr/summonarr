@@ -45,6 +45,7 @@ import { CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, Loader2, Refresh
 import type { MissingSeries } from "@/lib/arr-missing";
 import {
   applyFilters,
+  emptyListState,
   MissingEpisodesAnswer,
   modeOf,
   serviceOf,
@@ -507,7 +508,8 @@ export function MissingReport({
   } else {
     // Something is listed, but the filters (title, instance, or hiding the
     // unmonitored titles) leave none of it on screen.
-    const filtered = report.items.length > 0;
+    // Nothing listed because an instance failed is not an all-clear.
+    const emptyState = emptyListState(report.items.length, report.errors.length);
     body = (
       <div className="flex flex-col gap-4">
         <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))" }}>
@@ -534,8 +536,10 @@ export function MissingReport({
         <MissingBulkBar mode={mode} selection={selection} visibleCount={visibleCount} loadingHere={loadingHere} onCancel={cancelBulk} />
 
         {visibleCount === 0 ? (
-          filtered ? (
+          emptyState === "filtered" ? (
             <EmptyState icon={CircleDashed} title={t("adminManage.missing.empty.filteredTitle")} description={t("adminManage.missing.empty.filteredDescription")} />
+          ) : emptyState === "unread" ? (
+            <EmptyState icon={CircleDashed} title={t("adminManage.missing.empty.unreadTitle")} description={t("adminManage.missing.empty.unreadDescription")} />
           ) : mode === "cutoff" ? (
             <EmptyState icon={CheckCircle2} title={t("adminManage.missing.cutoff.empty.title")} description={t("adminManage.missing.cutoff.empty.description")} />
           ) : (

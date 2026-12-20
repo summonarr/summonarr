@@ -29,6 +29,13 @@ import { clearArrSnapshots } from "@/lib/arr-snapshot";
 import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
 import { lockSetupInTx } from "@/lib/setup-lock";
 import { readBodyBytesCapped } from "@/lib/body-size";
+import {
+  NO_FINGERPRINT_WARNING,
+  SESSIONS_KEPT_WARNING,
+  SIGNED_OUT_WARNING,
+  TEK_MISMATCH_WARNING,
+  duplicateRowsSkippedWarning,
+} from "@/lib/backup-messages";
 
 // Verbose INSERT-per-row encoding inflates row data 3–5×. The validated
 // statements are spooled to a temp file (never held in memory), so this cap
@@ -551,7 +558,9 @@ export type BackupImportSummary = {
 };
 
 export type BackupImportResult =
-  | { ok: true; status: 200; summary: BackupImportSummary; warning: string | null }
+  // `warnings` are the separate English sentences (backup-messages.ts), which
+  // the routes translate; `warning` is them joined, for logs and tests.
+  | { ok: true; status: 200; summary: BackupImportSummary; warning: string | null; warnings: readonly string[] }
   | { ok: false; status: number; error: string; errors?: string[]; summary?: BackupImportSummary };
 
 export type BackupImportMode = "setup" | "admin";
@@ -843,9 +852,7 @@ function fingerprintVerdict(parsed: ParsedDump): BackupFailure | { warnings: str
     };
   }
   if (!received) {
-    warnings.push(
-      `This backup has no schema fingerprint (it was created by an older version). Proceeding, but if the schema has drifted the restore will roll back partway through.`,
-    );
+    warnings.push(NO_FINGERPRINT_WARNING);
   }
   // Encrypted secrets (API keys, OAuth tokens, SMTP password) are AES-encrypted with
   // TOKEN_ENCRYPTION_KEY. Restoring onto a server with a DIFFERENT key leaves them as
@@ -853,9 +860,7 @@ function fingerprintVerdict(parsed: ParsedDump): BackupFailure | { warnings: str
   // and the operator can re-enter the secrets afterward).
   const currentTekFingerprint = tokenEncryptionKeyFingerprint();
   if (parsed.tekFingerprint && currentTekFingerprint && parsed.tekFingerprint !== currentTekFingerprint) {
-    warnings.push(
-      `This backup's encrypted secrets (API keys, tokens, SMTP password, two-factor authenticator secrets) were encrypted with a different TOKEN_ENCRYPTION_KEY than this server uses — they will restore but won't be decryptable. Re-enter them in Settings after the restore.`,
-    );
+    warnings.push(TEK_MISMATCH_WARNING);
   }
   return { warnings };
 }
@@ -1097,15 +1102,9 @@ async function runBackupImport(
 
   await afterCommittedRestore();
 
-  warnings.push(
-    keepSessionsOpt
-      ? "Sessions from the backup were KEPT. They work only if this server uses the same NEXTAUTH_SECRET as the old one; otherwise every account must sign in again. A session that was signed out or revoked after the backup was taken works again."
-      : "Every account was signed out by the restore (sessions in the backup are never brought back). Sign in again.",
-  );
+  warnings.push(keepSessionsOpt ? SESSIONS_KEPT_WARNING : SIGNED_OUT_WARNING);
   if (restored.conflictSkippedTotal > 0) {
-    warnings.push(
-      `${restored.conflictSkippedTotal} duplicate row(s) in the backup were skipped on restore (the dump contained internal duplicates, e.g. from an older export). The restore is otherwise complete.`,
-    );
+    warnings.push(duplicateRowsSkippedWarning(restored.conflictSkippedTotal));
   }
 
   return {
@@ -1120,5 +1119,6 @@ async function runBackupImport(
       conflictSkippedTotal: restored.conflictSkippedTotal,
     },
     warning: warnings.length ? warnings.join(" ") : null,
+    warnings,
   };
 }

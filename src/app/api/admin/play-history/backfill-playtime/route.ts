@@ -83,10 +83,16 @@ export const POST = withAdmin(async (req, _ctx, session) => {
 const WALL_CLOCK = `EXTRACT(EPOCH FROM ("stoppedAt" - "startedAt"))::int`;
 // The clamped playDuration — what the UPDATE writes and what the dry run previews.
 const CLAMPED_PLAY = `LEAST("playDuration", ${WALL_CLOCK})`;
-// The clamped play as a percentage of the runtime. Callers guard duration > 0
-// with a CASE: AND operands have no guaranteed evaluation order in Postgres, so
-// an AND guard would not stop a float division by zero.
-const CLAMPED_PCT = `(${CLAMPED_PLAY}::float / duration::float * 100)`;
+// The runtime a play is judged against: the credits start when a marker lies
+// within the runtime, else the runtime — the live judge's rule (judgePlay) and
+// the boot clamp's (docker-entrypoint.sh), so a re-judged row never disagrees
+// with either. Both branches are > 0 whenever duration > 0.
+const EFFECTIVE_DURATION = `(CASE WHEN "creditsStartMs" > 0 AND "creditsStartMs" <= duration::bigint * 1000
+              THEN "creditsStartMs"::float / 1000 ELSE duration::float END)`;
+// The clamped play as a percentage of the effective runtime. Callers guard
+// duration > 0 with a CASE: AND operands have no guaranteed evaluation order in
+// Postgres, so an AND guard would not stop a float division by zero.
+const CLAMPED_PCT = `(${CLAMPED_PLAY}::float / ${EFFECTIVE_DURATION} * 100)`;
 // The rows that need clamping. ONE definition for the dry-run count, its sample
 // and the UPDATE: the confirm gate compares the operator's echoed count with the
 // live count, which only means something while both read the same rows (they

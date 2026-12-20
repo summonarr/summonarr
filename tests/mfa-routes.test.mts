@@ -158,6 +158,9 @@ shadowPrismaModel(prisma, "user", {
   findMany: async () => [],
   count: async () => users.length,
 });
+// A test can land a concurrent write the moment a TOTP step is claimed — inside
+// the factor verifier, after the route's unlocked password check.
+let onTotpClaim: (() => void) | null = null;
 shadowPrismaModel(prisma, "userTotp", {
   findUnique: async ({ where }: { where: Where }) => totps.find((t) => matches(t, where)) ?? null,
   create: async ({ data }: { data: Row }) => {
@@ -166,6 +169,11 @@ shadowPrismaModel(prisma, "userTotp", {
     return row;
   },
   updateMany: async ({ where, data }: { where: Where; data: Row }) => {
+    if ("lastUsedStep" in data && onTotpClaim) {
+      const hook = onTotpClaim;
+      onTotpClaim = null;
+      hook();
+    }
     const hit = totps.filter((t) => matches(t, where));
     for (const t of hit) Object.assign(t, data, { updatedAt: new Date(Date.now() + ++seq) });
     return { count: hit.length };
@@ -747,6 +755,30 @@ test("a password change between the two steps kills the challenge", async () => 
   assert.equal(res.status, 401);
   assert.equal((await res.json()).mfaExpired, true);
   assert.equal(sessionWrites, 0);
+});
+
+test("a password change that lands while the second factor is verified refuses the mint under the row lock (guardrail 6i)", async () => {
+  const u = await seedUser();
+  const key = seedTotp(u.id as string);
+  const ch = await challengeFor(u);
+  // The route's unlocked fingerprint check has passed; the change commits
+  // while the TOTP step is being claimed.
+  const changed = await hashPassword("a-brand-new-password");
+  let fired = false;
+  onTotpClaim = () => {
+    u.passwordHash = changed;
+    fired = true;
+  };
+  try {
+    const res = await mfa({ mfaToken: ch.mfaToken, method: "totp", code: currentCode(key) });
+    assert.ok(fired, "the change landed inside the factor verifier");
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).mfaExpired, true);
+    assert.equal(sessionWrites, 0, "no AuthSession row survives the change");
+    assert.equal(setCookies(res).filter((c) => c.startsWith(`${COOKIE}=`)).length, 0);
+  } finally {
+    onTotpClaim = null;
+  }
 });
 
 test("an account disabled between the two steps is refused at the mint chokepoint (guardrail 33)", async () => {

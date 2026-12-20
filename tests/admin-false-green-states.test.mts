@@ -32,11 +32,11 @@ test("Download Queue: unread instances are checked before the green empty state"
 
 test("Library match check: the green verdict is gated on every source having been read", () => {
   const src = read("components/admin/library-match-check.tsx");
-  const cleanAt = src.indexOf('t("adminManage.library.match.clean")');
-  assert.ok(cleanAt > 0);
-  const before = src.slice(src.lastIndexOf("view.flags.length === 0", cleanAt), cleanAt);
-  assert.match(before, /unread\.length > 0 \?/, "unread sources pick the neutral line first");
-  assert.match(before, /adminManage\.library\.match\.cleanPartial/);
+  // The verdict comes from matchEmptyVerdict (tests/library-match-check-fixes.test.mts
+  // pins its order: unread sources, then truncated flags, before "clean").
+  assert.match(src, /matchEmptyVerdict\(view\.flags\.length, unread\.length, report\.truncated\)/);
+  assert.match(src, /cleanPartial: "adminManage\.library\.match\.cleanPartial"/);
+  assert.match(src, /verdict === "clean" \? "var\(--ds-success\)" : "var\(--ds-fg-muted\)"/);
 });
 
 test("Users → Sync: a degraded run with no counted errors says it stopped", () => {

@@ -20,6 +20,7 @@ import {
   AreaChart,
   Avatar,
   DetailHeader,
+  bucketLabel,
   Empty,
   HorizontalBars,
   HourHeatmap,
@@ -158,7 +159,7 @@ export function UserDetailView({ data: s }: { data: UserDetailData }) {
             label={t("adminActivity.title.platforms")}
             sub={t("adminActivity.title.unique", { count: s.platformBreakdown.length })}
           />
-          <HorizontalBars items={s.platformBreakdown.slice(0, 6).map((p) => ({ label: p.platform, count: p.count }))} />
+          <HorizontalBars items={s.platformBreakdown.slice(0, 6).map((p) => ({ label: bucketLabel(p.platform, t), count: p.count }))} />
         </ActivityCard>
         <ActivityCard>
           <SectionHeader label={t("adminActivity.title.streamType")} sub={t("adminActivity.title.playMethodMix")} />
@@ -167,7 +168,7 @@ export function UserDetailView({ data: s }: { data: UserDetailData }) {
         <ActivityCard>
           <SectionHeader label={t("adminActivity.title.resolutions")} />
           <HorizontalBars
-            items={s.resolutionBreakdown.map((r) => ({ label: r.resolution, count: r.count }))}
+            items={s.resolutionBreakdown.map((r) => ({ label: bucketLabel(r.resolution, t), count: r.count }))}
             color="var(--ds-chart-2)"
             labelWidth={70}
           />

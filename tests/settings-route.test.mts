@@ -2003,12 +2003,14 @@ test("PATCH: moving the default Plex URL to ANOTHER machine (or an unread one) r
       const stamp = settings.get(KEY);
       assert.ok(stamp && Date.parse(stamp) >= before, "plays recorded so far were the old machine's");
       assert.equal(reportCache.value, null, "the cached report is dropped");
+      assert.equal(settings.get("plexMachineId"), "machine-other", "the stamp names the new machine");
 
       // A new address that can't be identified may be another machine.
       settings.delete(KEY);
       respond = plexRespond({}, []);
       assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.13:32400" }, admin.header)).status, 200);
       assert.ok(settings.has(KEY), "an unread machine resets too");
+      assert.equal(settings.has("plexMachineId"), false, "an unread new machine leaves no stamp, so the stamper's first write resets nothing");
     });
   } finally {
     restorePlexFetch();
@@ -2029,12 +2031,13 @@ test("PATCH: the default Plex URL moved A→B→A before the next sync resets co
       respond = plexRespond({ "192.168.1.10": "machine-x", "192.168.1.20": "machine-y" }, []);
       assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.20:32400" }, admin.header)).status, 200);
       assert.ok(settings.has(KEY), "A→B: another machine");
+      assert.equal(settings.get("plexMachineId"), "machine-y", "the reset re-points the stamp, so the next sync's stamper sees no change");
       assert.deepEqual(upstreamEvidenceDeletes, [{ source: "plex", serverInstance: "" }], "the old machine's upstream evidence goes with its coverage");
       assert.deepEqual(upstreamStatusDeletes, ["upstreamWatch:status:plex:"]);
       settings.delete(KEY);
       assert.equal((await patchLater({ plexServerUrl: "http://192.168.1.10:32400" }, admin.header)).status, 200);
       assert.ok(settings.has(KEY), "B→A: the slug left machine-y");
-      assert.equal(settings.get("plexMachineId"), "machine-x", "the save never writes the stamp (35b)");
+      assert.equal(settings.get("plexMachineId"), "machine-x", "B→A re-points the stamp back");
 
       // An unreadable old address falls back to the stamp.
       settings.delete(KEY);

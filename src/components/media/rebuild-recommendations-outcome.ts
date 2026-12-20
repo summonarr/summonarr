@@ -63,6 +63,19 @@ export function rebuildOutcome(res: FetchJsonResult<unknown>, t: Translate): Reb
       refresh: true,
     };
   }
+  // Every shelf rebuilt, but something else went wrong: a server or server
+  // user whose history could not be read, a history import that threw, or a
+  // run that lost its lock. Still not a user failure, so never "0 failed"; the
+  // server's own words ride in the detail.
+  if (ok && data.error && !data.graphFailed && (data.usersFailed ?? 0) === 0) {
+    return {
+      text: t("browse.forYou.rebuild.problem", { updated: data.usersUpdated ?? 0, count: data.usersEligible ?? 0 }),
+      type: "warning",
+      detail: data.error,
+      cooldown: 60,
+      refresh: true,
+    };
+  }
   if (ok && data.error && !data.graphFailed) {
     return {
       text: t("browse.forYou.rebuild.partial", {
