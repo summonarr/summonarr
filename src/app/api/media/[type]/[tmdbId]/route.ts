@@ -19,6 +19,7 @@ import { getShow4kVisibility } from "@/lib/four-k-visibility";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { getVisibleServerInstances } from "@/lib/media-visibility";
+import { LIVE_REQUEST_WHERE } from "@/lib/request-availability";
 import { getFeatureFlags } from "@/lib/features";
 import { getBadgeVisibility } from "@/lib/badge-visibility";
 import { loadWatchLinks } from "@/lib/watch-links-data";
@@ -57,7 +58,7 @@ async function viewerTitleFlags(userId: string, tmdbId: number, mediaType: "MOVI
     prisma.deletionVote.findFirst({ where: { ...title, userId }, select: { id: true } }),
     show4k
       ? prisma.mediaRequest.findFirst({
-          where: { ...title, requestedBy: userId, arrInstance: "4k", status: { not: "DECLINED" } },
+          where: { ...title, requestedBy: userId, arrInstance: "4k", ...LIVE_REQUEST_WHERE },
           select: { id: true },
         })
       : Promise.resolve(null),

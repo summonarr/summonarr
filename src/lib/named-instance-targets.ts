@@ -21,6 +21,7 @@
 // however many named instances exist. Each reads the whole slug set at once with `arrInstance: { in: [...] }`, which both
 // tables index (`@@id([tmdbId, arrInstance])`). These run on the two busiest pages.
 
+import { LIVE_REQUEST_WHERE } from "@/lib/request-availability";
 import { prisma } from "./prisma";
 import { getSyncableArrInstances } from "./arr-instance-registry";
 import { FOURK_ARR_INSTANCE, DEFAULT_ARR_INSTANCE } from "./arr-instances";
@@ -74,7 +75,7 @@ export async function resolveNamedInstanceTargets(params: {
         mediaType,
         requestedBy: userId,
         arrInstance: { in: slugs },
-        status: { not: "DECLINED" },
+        ...LIVE_REQUEST_WHERE,
       },
       select: { arrInstance: true },
     }),

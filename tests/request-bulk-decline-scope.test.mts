@@ -19,14 +19,20 @@ const { shadowPrismaModel } = await import("./_helpers.mts");
 const { classifyItems } = await import("../src/lib/request-bulk.ts");
 const { invalidateBlacklistCache } = await import("../src/lib/blacklist.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
+const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
 const { permanentDeclineBlocks } = await import("../src/lib/request-availability.ts");
 
-type Row = { id: string; tmdbId: number; mediaType: string; arrInstance: string; status: string; permanentlyDeclined: boolean };
+type Row = { id: string; tmdbId: number; mediaType: string; arrInstance: string; status: string; permanentlyDeclined: boolean; cleanedUpAt?: Date | null };
 let rows: Row[] = [];
+let flagRows: Array<{ key: string; value: string }> = [];
+let plexRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string }> = [];
 
 beforeEach(() => {
   rows = [];
+  flagRows = [];
+  plexRows = [];
   invalidateBlacklistCache();
+  invalidateFeatureFlagCache();
 });
 
 const pick = (row: Row, select?: Record<string, boolean>) =>
@@ -41,7 +47,11 @@ shadowPrismaModel(prisma, "mediaRequest", {
       .map((r) => pick(r, select)),
 });
 shadowPrismaModel(prisma, "blacklistItem", { findMany: async () => [] });
-for (const model of ["plexLibraryItem", "jellyfinLibraryItem", "radarrAvailableItem", "sonarrAvailableItem"]) {
+shadowPrismaModel(prisma, "setting", { findMany: async () => flagRows });
+shadowPrismaModel(prisma, "plexLibraryItem", {
+  findMany: async ({ where }: { where: { serverInstance: { in: string[] } } }) => plexRows.filter((r) => where.serverInstance.in.includes(r.serverInstance)),
+});
+for (const model of ["jellyfinLibraryItem", "radarrAvailableItem", "sonarrAvailableItem"]) {
   shadowPrismaModel(prisma, model, { findMany: async () => [] });
 }
 
@@ -62,8 +72,8 @@ const NO_SERVERS = { plex: [], jellyfin: [] };
 const declinedOn = (arrInstance: string, id = `d-${arrInstance}`): Row =>
   ({ id, tmdbId: 550, mediaType: "MOVIE", arrInstance, status: "DECLINED", permanentlyDeclined: true });
 
-async function verdict(slug: string) {
-  const out = await classifyItems(ctx, [ITEM], routingTo(slug), NO_SERVERS);
+async function verdict(slug: string, visible = NO_SERVERS as { plex: string[]; jellyfin: string[] }) {
+  const out = await classifyItems(ctx, [ITEM], routingTo(slug), visible);
   return out.skipped[0]?.result ?? (out.staleDeclinedIdByKey.size ? "replacing" : "create");
 }
 
@@ -101,4 +111,21 @@ test("bulk: an ordinary decline here is replaced unless a decline elsewhere refu
   assert.equal(await verdict(""), "replacing");
   rows = [stale, declinedOn("anime")];
   assert.equal(await verdict(""), "skipped-declined");
+});
+
+test("bulk: the target's own request for a title an admin removed is replaced; one still available is not", async () => {
+  const mine: Row = { id: "mine", tmdbId: 550, mediaType: "MOVIE", arrInstance: "", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: new Date() };
+  rows = [mine];
+  assert.equal(await verdict(""), "replacing");
+  rows = [{ ...mine, cleanedUpAt: null }];
+  assert.equal(await verdict(""), "already-requested");
+});
+
+test("bulk: a switched-off Plex integration's leftover rows never answer already-available", async () => {
+  plexRows = [{ tmdbId: 550, mediaType: "MOVIE", serverInstance: "" }];
+  const visible = { plex: [""], jellyfin: [] };
+  assert.equal(await verdict("", visible), "already-available");
+  flagRows = [{ key: "feature.integration.plex", value: "false" }];
+  invalidateFeatureFlagCache();
+  assert.equal(await verdict("", visible), "create");
 });

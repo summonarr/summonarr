@@ -2,7 +2,8 @@ import { prisma } from "@/lib/prisma";
 import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { tmdbAuth } from "@/lib/tmdb-auth";
 import { effectivePermissions, parseMediaServerGrants } from "@/lib/permissions";
-import { getMediaInstanceAccessLists, visibleInstancesFor, type VisibleServerInstances } from "@/lib/media-visibility";
+import { getMediaInstanceAccessLists, visibleInstancesFor, withoutDisabledIntegrations, type VisibleServerInstances } from "@/lib/media-visibility";
+import { LIVE_REQUEST_WHERE } from "@/lib/request-availability";
 import { check, v } from "@/lib/validate";
 import { arrIntegrationsOn } from "@/lib/arr-availability";
 import type { TmdbResult } from "./types";
@@ -41,18 +42,19 @@ export async function attachAvailability(
     tmdbId: r.id,
     mediaType: r.mediaType === "movie" ? ("MOVIE" as const) : ("TV" as const),
   }));
-  // A switched-off integration's stale cache badges nothing (arrIntegrationsOn).
-  const on = await arrIntegrationsOn();
+  // A switched-off integration's stale rows badge nothing (arrIntegrationsOn,
+  // withoutDisabledIntegrations).
+  const [on, shown] = await Promise.all([arrIntegrationsOn(), withoutDisabledIntegrations(visible)]);
   const movieIds = on.radarr ? results.filter((r) => r.mediaType === "movie").map((r) => r.id) : [];
   const tvIds    = on.sonarr ? results.filter((r) => r.mediaType === "tv").map((r) => r.id) : [];
 
   const [plexRows, jfRows, requestRows, radarrRows, sonarrRows] = await Promise.all([
     // Library rows are scoped to the servers the searching user may see — a restricted
     // server they hold no grant for must not badge a result "available" in the embed.
-    prisma.plexLibraryItem.findMany({ where: { OR: orClause, serverInstance: { in: visible.plex } }, select: { tmdbId: true, mediaType: true } }),
-    prisma.jellyfinLibraryItem.findMany({ where: { OR: orClause, serverInstance: { in: visible.jellyfin } }, select: { tmdbId: true, mediaType: true } }),
+    prisma.plexLibraryItem.findMany({ where: { OR: orClause, serverInstance: { in: shown.plex } }, select: { tmdbId: true, mediaType: true } }),
+    prisma.jellyfinLibraryItem.findMany({ where: { OR: orClause, serverInstance: { in: shown.jellyfin } }, select: { tmdbId: true, mediaType: true } }),
     prisma.mediaRequest.findMany({
-      where: { status: { not: "DECLINED" }, OR: orClause },
+      where: { ...LIVE_REQUEST_WHERE, OR: orClause },
       select: { tmdbId: true, mediaType: true },
       distinct: ["tmdbId", "mediaType"],
     }),

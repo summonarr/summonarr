@@ -352,6 +352,7 @@ shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   if (Array.isArray(arg)) return Promise.all(arg);
   return (arg as (tx: unknown) => Promise<unknown>)({
     mediaRequest: mediaRequestModel,
+    requestComment: { findMany: async () => [] },
     account: (prisma as unknown as { account: unknown }).account,
     $queryRaw: txQueryRaw,
   });
@@ -666,6 +667,22 @@ test("cron: files new watchlist titles; the ledger stops every re-request on the
   assert.equal(second.requested, 0);
   assert.equal(second.alreadyHandled, 2);
   assert.equal(opsOf("mediaRequest.create").length, 0, "a filed title is never re-filed");
+});
+
+test("a title an admin removed: the cron never files it again on its own, but adding it to the Summonarr watchlist does", async () => {
+  settings.set(FLAG, "true");
+  const u = addUser();
+  plexTokens.set(u.id, "tok-a");
+  respond = plexWatchlistResponder({ "tok-a": [{ ratingKey: "a", type: "movie", tmdb: 603 }] });
+  existingRequest = { id: "req-removed", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: new Date() };
+  const run = await inScope(() => plexWatchlist.syncPlexWatchlists());
+  assert.equal(run.requested, 0);
+  assert.equal(opsOf("mediaRequest.create").length, 0, "nobody asked for it back");
+  assert.equal(ledger.get(lkey(u.id, 603, "MOVIE"))?.outcome, "already-requested");
+
+  const res = await addToWatchlist(u, 603, "MOVIE");
+  assert.equal((await res.json()).autoRequest.outcome, "requested");
+  assert.equal(opsOf("mediaRequest.create").length, 1);
 });
 
 test("trakt cron: files new Trakt watchlist titles through the chokepoint as trakt-watchlist — and the SHARED ledger never re-files a title the Plex cron already filed", async () => {

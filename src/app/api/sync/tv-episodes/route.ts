@@ -10,7 +10,7 @@ import { plexLibraryRow } from "@/lib/library-rows";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { getJellyfinTVEpisodes } from "@/lib/jellyfin";
 import { getJellyfinConfig } from "@/lib/jellyfin-config";
-import { earliestAddedPerEpisode, replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache";
+import { earliestAddedPerEpisode, emptyEpisodeReplaceHeld, replaceEpisodeCacheForSource, type EpisodeCacheRow } from "@/lib/episode-cache";
 import { unconfiguredNamedServerHoldsRows } from "@/lib/episode-cache-hold";
 import { parseLibrarySelection } from "@/lib/library-resync";
 import { getCronActor } from "@/lib/cron-auth";
@@ -172,12 +172,8 @@ async function rebuildEpisodeSource(
   // count it once, as the cache stores it.
   const rows = earliestAddedPerEpisode(episodes);
   try {
-    // An empty answer from servers that all replied is not proof the library is
-    // empty (a scan in progress, a recreated library): a whole-namespace swap
-    // of nothing would wipe every stored episode. Hold it, as the library sync
-    // does for a short Plex answer; a deliberate removal is the admin Resync.
-    if (rows.length === 0 && (await prisma.tVEpisodeCache.count({ where: { source } })) > 0) {
-      console.warn(`[sync/tv-episodes] ${service} returned no episodes while the cache holds some — left untouched.`);
+    // Asked here as well as in the replace below, to report the hold as one.
+    if (rows.length === 0 && (await emptyEpisodeReplaceHeld(source))) {
       errors.push(`${service}: no episodes returned; cache kept`);
       return "skipped";
     }

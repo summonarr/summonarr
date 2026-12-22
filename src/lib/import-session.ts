@@ -211,7 +211,8 @@ async function writeChunk(s: Session, data: Uint8Array): Promise<true | "no-sess
   try {
     const handle = await fs.open(s.filePath, s.receivedChunks === 0 ? "w" : "a");
     try {
-      await handle.write(data);
+      // appendFile, not write: write() may store only part of the chunk.
+      await handle.appendFile(data);
     } finally {
       await handle.close();
     }

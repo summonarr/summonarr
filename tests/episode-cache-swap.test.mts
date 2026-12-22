@@ -19,8 +19,8 @@
 //     one source cannot blend their rows (reachable: the orchestrator holds lock
 //     2000, the admin Resync routes do not);
 //   - the runId's staged rows are dropped even when the swap throws;
-//   - an empty row set is held while the cache or the source's TV library still
-//     has rows; an empty set against an empty table is a no-op;
+//   - an empty row set is held while the source's TV library still has rows, and
+//     clears the cache once it has none; against an empty table it is a no-op;
 //   - an UNCHANGED set is not rewritten: when the table's own digest (computed
 //     by Postgres) matches this call's rows, nothing is staged or swapped, and
 //     every doubt (no answer, a different count or digest, a failed query) means
@@ -300,23 +300,24 @@ test("the sweep runs BEFORE anything is staged", async () => {
   assert.ok(sweepIdx < loadIdx, "sweeping after staging would delete nothing useful");
 });
 
-test("an empty episode set is held while the cache still holds rows", async () => {
-  reset();
-  stored = { rows: 5, digest: "0".repeat(32) };
-  assert.equal(await replaceEpisodeCacheForSource("plex", []), "unchanged");
-
-  assert.equal(opsOf("staging.createMany").length, 0, "nothing to stage");
-  assert.equal(
-    opsOf("tx.tVEpisodeCache.deleteMany").length, 0,
-    "an empty answer must not wipe stored episodes",
-  );
+test("an empty episode set clears the stored episodes once the source has no TV library left", async () => {
+  // The last TV library was removed: its rows are gone, and nothing else would
+  // ever drop its episodes.
+  for (const source of ["plex", "jellyfin"] as const) {
+    reset();
+    stored = { rows: 5, digest: "0".repeat(32) };
+    libraryTvRows = 0;
+    assert.equal(await replaceEpisodeCacheForSource(source, []), "replaced");
+    assert.deepEqual(opsOf("tx.tVEpisodeCache.deleteMany").map((c) => (c.args as DeleteManyArgs).where), [{ source }]);
+  }
 });
 
 test("an empty episode set is held while TV library rows exist", async () => {
   reset();
-  stored = { rows: 0, digest: null };
+  stored = { rows: 5, digest: "0".repeat(32) };
   libraryTvRows = 3;
   assert.equal(await replaceEpisodeCacheForSource("jellyfin", []), "unchanged");
+  assert.equal(opsOf("staging.createMany").length, 0, "nothing to stage");
   assert.equal(opsOf("tx.tVEpisodeCache.deleteMany").length, 0);
 });
 

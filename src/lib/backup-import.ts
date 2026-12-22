@@ -138,7 +138,9 @@ class StatementSpool {
     const buf = Buffer.concat(this.parts);
     this.parts = [];
     this.pendingBytes = 0;
-    await this.fh.write(buf);
+    // appendFile, not write: a single write() may store fewer bytes than it was
+    // given (a nearly full disk) and only reports the count.
+    await this.fh.appendFile(buf);
   }
 
   async *read(): AsyncGenerator<string> {
@@ -171,6 +173,7 @@ class StatementSpool {
       pendingBytes = rest.length;
       need = rest.length >= 4 ? 4 + rest.readUInt32BE(0) : 4;
     }
+    if (pendingBytes > 0) throw new Error("the restore's temporary file ends inside a statement");
   }
 
   async dispose(): Promise<void> {
@@ -946,6 +949,11 @@ async function restoreInTransaction(
         counts.conflictSkippedByTable[table] = (counts.conflictSkippedByTable[table] ?? 0) + 1;
         counts.conflictSkippedTotal++;
       }
+    }
+    // Statements lost between validation and here would commit as a smaller
+    // database that looks like a successful restore. Throwing rolls it back.
+    if (counts.executed !== spool.count) {
+      throw new Error(`the restore read back ${counts.executed} of ${spool.count} statements`);
     }
     // The restored PlayHistory lacks every play since the backup was taken,
     // so no server's never-watched coverage may reach back over that gap

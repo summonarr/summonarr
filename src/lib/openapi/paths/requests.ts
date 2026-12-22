@@ -568,7 +568,7 @@ export const requestsPaths: OpenApiPaths = {
                       properties: {
                         slug: { type: "string" },
                         name: { type: "string" },
-                        requested: { type: "boolean", description: "The caller already has a live (non-DECLINED) request on this instance" },
+                        requested: { type: "boolean", description: "The caller already has a live request on this instance: not DECLINED, and not for a title an admin has since removed" },
                         available: { type: "boolean", description: "The title is already on this instance" },
                       },
                     },

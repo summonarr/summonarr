@@ -1659,6 +1659,10 @@ model TrashApplication {
   is4k        Boolean  @default(false)
   enabled     Boolean   @default(true)
   remoteId    Int?
+  // The name the resource was last pushed under. It tells a spec TRaSH renamed
+  // upstream (the live row still has this name: rename it) from a stored id the
+  // instance has since given to something else. Null until the next apply.
+  remoteName  String?
   appliedAt   DateTime?
   lastError   String?
   // Set whenever lastError is written. Together with errorCount this lets the diagnostic endpoint

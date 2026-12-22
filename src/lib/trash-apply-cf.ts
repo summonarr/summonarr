@@ -78,7 +78,7 @@ type RemoteIndex = ReturnType<typeof indexRemote<RemoteCf>>;
 
 async function applyOneCustomFormat(
   cfg: ArrCfg,
-  spec: { payload: unknown; applications: Array<{ remoteId: number | null }> },
+  spec: { payload: unknown; applications: Array<{ remoteId: number | null; remoteName: string | null }> },
   remote: RemoteIndex,
 ): Promise<ApplyOutcome> {
   const payload = storedPayload(spec, isCustomFormatPayload);
@@ -92,9 +92,11 @@ async function applyOneCustomFormat(
     // PUT if remoteId is known (update existing); POST only for truly new CFs to avoid duplicate creation.
     // upsertRemote transparently recovers if the resource was deleted in the Arr UI between
     // Summonarr's last apply and now (PUT → 404 → POST).
-    const remoteId = resolveRemoteId(spec.applications[0]?.remoteId, payload.name, remote.nameById, remote.idByName);
-    if (remoteId && remoteMatches(remote.byId.get(remoteId), body)) return { ok: true, remoteId };
-    return { ok: true, ...(await upsertRemote(cfg, "/api/v3/customformat", remoteId, body)) };
+    const applied = spec.applications[0];
+    const remoteId = resolveRemoteId(applied?.remoteId, payload.name, remote.nameById, remote.idByName, applied?.remoteName);
+    const remoteName = payload.name;
+    if (remoteId && remoteMatches(remote.byId.get(remoteId), body)) return { ok: true, remoteId, remoteName };
+    return { ok: true, remoteName, ...(await upsertRemote(cfg, "/api/v3/customformat", remoteId, body)) };
   } catch (err) {
     return { ok: false, error: formatArrError(err) };
   }

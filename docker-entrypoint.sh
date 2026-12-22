@@ -38,6 +38,18 @@ fi
 ENCODED_PASSWORD=$(node -e "process.stdout.write(encodeURIComponent(process.env.POSTGRES_PASSWORD))")
 export DATABASE_URL="postgresql://summonarr:${ENCODED_PASSWORD}@postgres:5432/summonarr"
 
+# Calls to this container itself (the cron jobs, the readiness probes, the
+# Plex-triggered sync) carry CRON_SECRET and must never leave it. With
+# NODE_USE_ENV_PROXY and a proxy variable set, node would send them to that
+# proxy, so loopback always goes direct. The lowercase name wins where both are
+# set, so both get the merged list. A lone "*" already bypasses everything, and
+# stops meaning that once anything follows it.
+_no_proxy="${no_proxy-${NO_PROXY-}}"
+if [ "$_no_proxy" != "*" ]; then
+  _no_proxy="${_no_proxy:+${_no_proxy},}localhost,127.0.0.1"
+fi
+export NO_PROXY="$_no_proxy" no_proxy="$_no_proxy"
+
 # Digits-only, no leading zero, or the supplied default. The interval knobs are
 # free-form env vars (SYNC_INTERVAL, RATINGS_SYNC_INTERVAL, CRON_RETRY_INTERVAL,
 # SUMMONARR_DB_WAIT_SECONDS, …); a typo like "1h" or "3600s" makes $(( ))

@@ -227,7 +227,9 @@ async function fileRequest(opts: {
     return refused("discord-link-required", t("apiUser.common.discordLinkRequired"));
   }
 
-  const result = await createMediaRequest(session, ctx, { tmdbId, mediaType, note: AUTO_REQUEST_NOTES[source] }, t);
+  const result = await createMediaRequest(
+    session, ctx, { tmdbId, mediaType, note: AUTO_REQUEST_NOTES[source] }, t, { keepRemoved: source !== "watchlist" },
+  );
   if (!result.ok) return refused(result.reason, result.error);
   if (result.kind === "already-available") return refused("already-available", t("apiUser.autoRequest.alreadyAvailable"));
   return {

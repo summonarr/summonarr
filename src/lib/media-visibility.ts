@@ -8,6 +8,7 @@ import {
   type MediaInstanceAccess,
   type MediaServerGrants,
 } from "@/lib/permissions";
+import { getFeatureFlags } from "@/lib/features";
 import { getMediaInstances } from "@/lib/media-instance-registry";
 import type { SummonarrSession } from "@/lib/api-auth";
 
@@ -82,6 +83,19 @@ export async function getMediaInstanceAccessLists(): Promise<{
     plex,
     jellyfin,
     anyRestricted: plex.some((i) => i.restricted) || jellyfin.some((i) => i.restricted),
+  };
+}
+
+/**
+ * `visible` without the servers of a switched-off Plex or Jellyfin integration.
+ * Its library rows outlive the switch, never refreshed again, so they must not
+ * say a title is here: the title may be long gone, and nobody could request it.
+ */
+export async function withoutDisabledIntegrations(visible: VisibleServerInstances): Promise<VisibleServerInstances> {
+  const flags = await getFeatureFlags();
+  return {
+    plex: flags["feature.integration.plex"] ? visible.plex : [],
+    jellyfin: flags["feature.integration.jellyfin"] ? visible.jellyfin : [],
   };
 }
 

@@ -301,6 +301,12 @@ let updateManyImpl: (args: { where: Record<string, unknown>; data: Record<string
   async () => ({ count: 1 });
 let listRows: Array<Record<string, unknown>> = [];
 let statusGroups: Array<{ status: string; _count: { status: number } }> = [];
+// What a request must still be for a re-request to replace it: an ordinary
+// decline, or an AVAILABLE one whose title an admin removed (guardrail 14b).
+const REPLACEABLE = {
+  permanentlyDeclined: false,
+  OR: [{ status: "DECLINED" }, { status: "AVAILABLE", cleanedUpAt: { not: null } }],
+};
 const mediaRequestModel = {
   findFirst: async (args: { where: Record<string, unknown> }) => {
     rec("mediaRequest.findFirst", args);
@@ -441,14 +447,16 @@ let plexHas = false;
 let jellyfinHas = false;
 let radarrHas = false; // the instance's *arr-available cache holds the title
 shadowPrismaModel(prisma, "plexLibraryItem", {
-  findFirst: async (args: unknown) => {
+  findFirst: async (args: { where: { serverInstance?: { in: string[] } } }) => {
     rec("plexLibraryItem.findFirst", args);
+    if (args.where.serverInstance?.in.length === 0) return null;
     return plexHas ? { tmdbId: 603, mediaType: "MOVIE" } : null;
   },
 });
 shadowPrismaModel(prisma, "jellyfinLibraryItem", {
-  findFirst: async (args: unknown) => {
+  findFirst: async (args: { where: { serverInstance?: { in: string[] } } }) => {
     rec("jellyfinLibraryItem.findFirst", args);
+    if (args.where.serverInstance?.in.length === 0) return null;
     return jellyfinHas ? { tmdbId: 603, mediaType: "MOVIE" } : null;
   },
 });
@@ -1007,6 +1015,23 @@ test("a title already in a library short-circuits with 200 { alreadyAvailable } 
   assert.equal(afterTasks.length, 0);
 });
 
+test("a switched-off Plex or Jellyfin integration's leftover rows never answer already available", async () => {
+  plexHas = true;
+  jellyfinHas = true;
+  settings.set("feature.integration.plex", "false");
+  const a = await mintSession();
+  assert.equal((await post(a.token, requestBody(a.userId))).status, 200, "Jellyfin is still on and holds it");
+  const plexScope = (opsOf("plexLibraryItem.findFirst").at(-1)?.args as { where: { serverInstance: unknown } } | undefined)?.where.serverInstance;
+  assert.deepEqual(plexScope, { in: [] });
+
+  invalidateFeatureFlagCache();
+  settings.set("feature.integration.jellyfin", "false");
+  ops.length = 0;
+  const b = await mintSession();
+  assert.equal((await post(b.token, requestBody(b.userId))).status, 201);
+  assert.deepEqual((opsOf("jellyfinLibraryItem.findFirst").at(-1)?.args as { where: { serverInstance: unknown } }).where.serverInstance, { in: [] });
+});
+
 test("a permanent decline on another non-4K instance refuses the title with the same 403", async () => {
   const a = await mintSession();
   otherInstanceBan = { id: "req-banned-anime", arrInstance: "anime" };
@@ -1071,10 +1096,23 @@ test("duplicates: PENDING → 409; permanently declined → 403; a plain DECLINE
   // re-approve or fresh permanent ban survives (deleteMany, never delete).
   assert.deepEqual((opsOf("mediaRequest.deleteMany")[0].args as { where: unknown }).where, {
     id: "req-declined",
-    status: "DECLINED",
-    permanentlyDeclined: false,
+    ...REPLACEABLE,
   });
   assert.equal(opsOf("mediaRequest.create").length, 1);
+});
+
+test("the owner of a request whose title an admin removed can request it again; one still available stays a 409", async () => {
+  const a = await mintSession();
+  existingRow = { id: "req-here", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: null };
+  assert.equal((await post(a.token, requestBody(a.userId))).status, 409);
+
+  ops.length = 0;
+  const b = await mintSession();
+  existingRow = { id: "req-removed", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: new Date("2026-10-01T00:00:00Z") };
+  assert.equal((await post(b.token, requestBody(b.userId))).status, 201);
+  assert.deepEqual((opsOf("mediaRequest.deleteMany")[0].args as { where: unknown }).where, { id: "req-removed", ...REPLACEABLE });
+  const [created] = opsOf("mediaRequest.create");
+  assert.equal((created.args as { data: { status?: string } }).data.status ?? "PENDING", "PENDING", "an admin decides again");
 });
 
 test("a re-request keeps the declined row's comment thread: read before the delete, written onto the new row, announced to nobody", async () => {
@@ -1097,7 +1135,7 @@ test("a re-request keeps the declined row's comment thread: read before the dele
     ["requestComment.findMany", "mediaRequest.deleteMany", "mediaRequest.create", "requestComment.createMany"],
   );
   const read = opsOf("requestComment.findMany")[0].args as { where: unknown; take: number };
-  assert.deepEqual(read.where, { requestId: "req-declined", request: { status: "DECLINED", permanentlyDeclined: false } });
+  assert.deepEqual(read.where, { requestId: "req-declined", request: REPLACEABLE });
   // The SAME comments, moved: ids, authors, bodies, fromAdmin and createdAt kept, oldest first.
   assert.deepEqual((opsOf("requestComment.createMany")[0].args as { data: unknown[] }).data, [
     { ...staleThread[0], requestId: newId },

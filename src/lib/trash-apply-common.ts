@@ -122,6 +122,11 @@ export function isRecord(v: unknown): v is Record<string, unknown> {
 // sits under a new id (a PUT 404 → POST then collides on the unique name).
 //   - live row at the stored id has our name   → stored id
 //   - some live row has our name               → that id
+//   - live row at the stored id has the name we last pushed (`lastPushedName`)
+//                                              → stored id: TRaSH renamed the spec
+//                                                upstream, so the PUT renames it.
+//                                                A POST would leave the old one
+//                                                behind, still scored
 //   - live row at the stored id has another name → null (POST; never overwrite it)
 //   - stored id absent from the live list      → stored id (PUT → 404 → POST recreate)
 export function resolveRemoteId(
@@ -129,10 +134,12 @@ export function resolveRemoteId(
   name: string,
   remoteNameById: Map<number, string>,
   remoteByName: Map<string, number>,
+  lastPushedName?: string | null,
 ): number | null {
   if (storedId && remoteNameById.get(storedId) === name) return storedId;
   const byName = remoteByName.get(name);
   if (byName) return byName;
+  if (storedId && lastPushedName && remoteNameById.get(storedId) === lastPushedName) return storedId;
   if (storedId && remoteNameById.has(storedId)) return null;
   return storedId || null;
 }
@@ -226,7 +233,8 @@ function arrBodyMessage(body: string): string | null {
 // ── TrashApplication bookkeeping ─────────────────────────────────────────────
 
 export type ApplyOutcome =
-  | { ok: true; remoteId?: number; recreated?: boolean; warnings?: string[] }
+  // `remoteName`: the name the resource now carries on the instance.
+  | { ok: true; remoteId?: number; remoteName?: string; recreated?: boolean; warnings?: string[] }
   | { ok: false; error: string };
 
 export function toApplyResult(spec: SpecIdentity, outcome: ApplyOutcome): ApplyResult {
@@ -252,12 +260,16 @@ export async function recordApply(
   outcome: ApplyOutcome,
   arrInstance: string,
 ): Promise<ApplyResult> {
-  if (outcome.ok) await recordSuccess(spec.id, arrInstance, outcome.remoteId);
+  if (outcome.ok) await recordSuccess(spec.id, arrInstance, outcome);
   else await recordFailure(spec.id, arrInstance, outcome.error);
   return toApplyResult(spec, outcome);
 }
 
-async function recordSuccess(trashSpecId: string, arrInstance: string, remoteId: number | undefined): Promise<void> {
+async function recordSuccess(
+  trashSpecId: string,
+  arrInstance: string,
+  { remoteId, remoteName }: { remoteId?: number; remoteName?: string },
+): Promise<void> {
   // `enabled` is deliberately NOT in the shared payload. It belongs on CREATE — a
   // brand-new application starts enabled — but writing it on UPDATE silently reverts
   // an admin's explicit disable: the cron only applies `enabled: true` rows, but a
@@ -270,6 +282,7 @@ async function recordSuccess(trashSpecId: string, arrInstance: string, remoteId:
     lastErrorAt: null,
     errorCount: 0,
     ...(remoteId != null ? { remoteId } : {}),
+    ...(remoteName !== undefined ? { remoteName } : {}),
   };
   await prisma.trashApplication.upsert({
     where: { trashSpecId_arrInstance: { trashSpecId, arrInstance } },

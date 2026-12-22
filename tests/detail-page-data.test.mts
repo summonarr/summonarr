@@ -34,7 +34,7 @@ type Where = Record<string, unknown>;
 let settings: Record<string, string> = {};
 let requests: Array<{
   tmdbId: number; mediaType: string; requestedBy: string; arrInstance: string; status: string;
-  permanentlyDeclined?: boolean; filedBy?: string | null;
+  permanentlyDeclined?: boolean; cleanedUpAt?: Date | null; filedBy?: string | null;
 }> = [];
 let plexRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string }> = [];
 let jellyfinRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string; communityRating: number | null }> = [];
@@ -162,6 +162,15 @@ test("a DECLINED request counts for nothing, and another viewer's request is not
   requests = [request("", "DECLINED"), request("4k", "DECLINED"), { ...request(""), requestedBy: "u_2" }];
   const state = await loadDetailPageState(USER, MOVIE, "MOVIE");
   assert.deepEqual([state.requested, state.requestedAny, state.requested4k], [false, false, false]);
+});
+
+test("the viewer's request for a title an admin removed no longer reads as requested, so the button is offered", async () => {
+  const mine = { ...request("", "AVAILABLE"), cleanedUpAt: null as Date | null };
+  requests = [mine];
+  assert.equal((await loadDetailPageState(USER, MOVIE, "MOVIE")).requested, true);
+  requests = [{ ...mine, cleanedUpAt: new Date() }];
+  const state = await loadDetailPageState(USER, MOVIE, "MOVIE");
+  assert.deepEqual([state.requested, state.requestedAny], [false, false]);
 });
 
 // ── the 4K gate ─────────────────────────────────────────────────────────────

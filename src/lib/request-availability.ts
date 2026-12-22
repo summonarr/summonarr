@@ -18,6 +18,20 @@ export function permanentDeclineScopeWhere(targetSlug: string): Prisma.MediaRequ
   return targetSlug === FOURK_ARR_INSTANCE ? {} : { arrInstance: { not: FOURK_ARR_INSTANCE } };
 }
 
+// A request whose title an admin then deliberately removed (guardrail 14b): it
+// stays AVAILABLE, stamped `cleanedUpAt`, for good. It is a finished one, not a
+// live one: its owner may request the title again.
+export function isRemovedRequest(r: { status: string; cleanedUpAt: Date | null }): boolean {
+  return r.status === "AVAILABLE" && r.cleanedUpAt !== null;
+}
+
+// The requests that still stand, as a `where` fragment: what every "requested"
+// flag shows and what refuses a second request — not declined, not removed.
+export const LIVE_REQUEST_WHERE = {
+  status: { not: "DECLINED" },
+  NOT: { status: "AVAILABLE", cleanedUpAt: { not: null } },
+} satisfies Prisma.MediaRequestWhereInput;
+
 // Build one `tmdbId IN […]` clause per media type. Postgres can answer this
 // from the (tmdbId, mediaType) index; one OR branch per item could not.
 // Exported for unit tests.
@@ -60,13 +74,13 @@ export async function attachRequestedStatus(items: TmdbMedia[], userId?: string)
   // separately, since each instance has its own requested/pending state.
   const [globalRows, mineRows] = await Promise.all([
     prisma.mediaRequest.findMany({
-      where: { status: { not: "DECLINED" }, arrInstance: "", ...baseWhere },
+      where: { ...LIVE_REQUEST_WHERE, arrInstance: "", ...baseWhere },
       select: { tmdbId: true, mediaType: true },
       distinct: ["tmdbId", "mediaType"],
     }),
     userId
       ? prisma.mediaRequest.findMany({
-          where: { status: { not: "DECLINED" }, requestedBy: userId, arrInstance: "", ...baseWhere },
+          where: { ...LIVE_REQUEST_WHERE, requestedBy: userId, arrInstance: "", ...baseWhere },
           select: { tmdbId: true, mediaType: true },
           distinct: ["tmdbId", "mediaType"],
         })

@@ -30,7 +30,7 @@ import { upcomingCutoffDate } from "./format-release-date";
 // (mirrors applyMdblist's guard in omdb-availability.ts) — the fresh-fetch paths
 // set trailerKey before this runs, and cached rows already carry theirs. Nor may
 // a ratings source with no IMDb id erase the one TMDB's external_ids supplied.
-function assignUnifiedRatings(media: TmdbMedia, data: MdblistRatings): void {
+export function assignUnifiedRatings(media: TmdbMedia, data: MdblistRatings): void {
   const { trailerUrl, imdbId, ...rest } = data;
   Object.assign(media, rest);
   if (imdbId != null || media.imdbId == null) media.imdbId = imdbId;

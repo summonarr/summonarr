@@ -40,6 +40,7 @@
 // 413 surface) is exercised for real on the cheap pre-KDF paths.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { promises as fsp } from "node:fs";
 
 // The cap is env-configurable (default 4 GB); the boundary test below allocates
 // the cap in memory, so pin the suite to the historical 500 MB.
@@ -934,6 +935,42 @@ test("a multi-MB statement replays byte-identical, in order, without re-copying 
   ]);
   // Decrypt, spool write and spool read each copy the dump about once.
   assert.ok(copied < 6 * sql.length, `copied ${copied} bytes for a ${sql.length}-byte dump`);
+});
+
+// Replaces one method of the FileHandle class (what fs.promises.open returns)
+// for the length of `fn`.
+async function withFileHandleMethod(name: "write" | "appendFile", impl: (this: unknown, real: (...a: unknown[]) => Promise<unknown>, data: Uint8Array) => Promise<unknown>, fn: () => Promise<void>): Promise<void> {
+  const probe = await fsp.open(new URL(import.meta.url).pathname, "r");
+  const proto = Object.getPrototypeOf(probe) as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  await probe.close();
+  const real = proto[name];
+  proto[name] = function (this: unknown, data: unknown) { return impl.call(this, real.bind(this), data as Uint8Array); };
+  try {
+    await fn();
+  } finally {
+    proto[name] = real;
+  }
+}
+
+test("a short write to the spool loses nothing: the restore uses the call that writes the whole buffer", async () => {
+  await withFileHandleMethod("write", (real, data) => real(data.subarray(0, Math.ceil(data.length / 2))), async () => {
+    const res = expectSuccess(await runImport([new Uint8Array(HAPPY_ENC)]));
+    assert.equal(res.summary.executed, 4);
+  });
+});
+
+test("a spool that reads back short rolls the restore back instead of committing part of the dump", async () => {
+  // Cut inside the last statement, and lost whole.
+  for (const keep of [(n: number) => n - 1, () => 0]) {
+    errors.length = 0;
+    const rejectionsBefore = txRejections;
+    await withFileHandleMethod("appendFile", (real, data) => real(data.subarray(0, keep(data.length))), async () => {
+      const res = expectFailure(await runImport([new Uint8Array(HAPPY_ENC)]));
+      assert.equal(res.status, 500);
+      assert.match(res.error, /rolled back/);
+    });
+    assert.equal(txRejections, rejectionsBefore + 1);
+  }
 });
 
 // ── the other process memos ─────────────────────────────────────────────────

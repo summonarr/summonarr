@@ -26,7 +26,12 @@ const {
 } = await import("../src/lib/request-comment-carry.ts");
 
 type Comment = { id: string; requestId: string; createdAt: Date; authorId: string; body: string; fromAdmin: boolean };
-type Row = { id: string; status: string; permanentlyDeclined: boolean };
+type Row = { id: string; status: string; permanentlyDeclined: boolean; cleanedUpAt?: Date | null };
+type Cas = { permanentlyDeclined: boolean; OR: Array<{ status: string; cleanedUpAt?: { not: null } }> };
+const REPLACEABLE: Cas = {
+  permanentlyDeclined: false,
+  OR: [{ status: "DECLINED" }, { status: "AVAILABLE", cleanedUpAt: { not: null } }],
+};
 
 // ── in-memory tx: honours the queries the helper writes ─────────────────────
 let rows: Row[] = [];
@@ -48,13 +53,14 @@ async function track<T>(op: string, args: unknown, fn: () => T): Promise<T> {
     inFlight--;
   }
 }
-const matchesCas = (r: Row, w: { status?: string; permanentlyDeclined?: boolean }) =>
-  (w.status === undefined || r.status === w.status) && (w.permanentlyDeclined === undefined || r.permanentlyDeclined === w.permanentlyDeclined);
+const matchesCas = (r: Row, w: Cas) =>
+  r.permanentlyDeclined === w.permanentlyDeclined
+  && w.OR.some((o) => r.status === o.status && (o.cleanedUpAt === undefined || (r.cleanedUpAt ?? null) !== null));
 
 const tx = {
   requestComment: {
     findMany: (args: {
-      where: { requestId: string; request?: { status: string; permanentlyDeclined: boolean } };
+      where: { requestId: string; request?: Cas };
       orderBy: Array<{ createdAt?: "asc" | "desc"; id?: "asc" | "desc" }>;
       take: number;
     }) =>
@@ -70,7 +76,7 @@ const tx = {
         afterRead?.();
         return out;
       }),
-    groupBy: (args: { by: string[]; where: { requestId: { in: string[] }; request: { status: string; permanentlyDeclined: boolean } } }) =>
+    groupBy: (args: { by: string[]; where: { requestId: { in: string[] }; request: Cas } }) =>
       track("requestComment.groupBy", args, () => {
         assert.deepEqual(args.by, ["requestId"]);
         const live = rows.filter((r) => args.where.requestId.in.includes(r.id) && matchesCas(r, args.where.request));
@@ -86,7 +92,7 @@ const tx = {
       }),
   },
   mediaRequest: {
-    deleteMany: (args: { where: { id: string | { in: string[] }; status: string; permanentlyDeclined: boolean } }) =>
+    deleteMany: (args: { where: Cas & { id: string | { in: string[] } } }) =>
       track("mediaRequest.deleteMany", args, () => {
         const ids = typeof args.where.id === "string" ? [args.where.id] : args.where.id.in;
         const doomed = rows.filter((r) => ids.includes(r.id) && matchesCas(r, args.where));
@@ -136,7 +142,7 @@ test("dropStaleDeclined reads the thread, then CAS-deletes; restoreThread moves 
 
   const carried = await dropStaleDeclined(TX, "old");
   assert.deepEqual(ops.map((o) => o.op), ["requestComment.findMany", "mediaRequest.deleteMany"]);
-  assert.deepEqual((ops[1].args as { where: unknown }).where, { id: "old", status: "DECLINED", permanentlyDeclined: false });
+  assert.deepEqual((ops[1].args as { where: unknown }).where, { id: "old", ...REPLACEABLE });
   assert.deepEqual(comments, [], "the delete cascaded the thread");
 
   rows.push({ id: "new", status: "PENDING", permanentlyDeclined: false });
@@ -151,12 +157,20 @@ test("a CAS that no-ops (re-approved or banned since the read) carries nothing a
   for (const row of [
     { id: "old", status: "APPROVED", permanentlyDeclined: false },
     { id: "old", status: "DECLINED", permanentlyDeclined: true },
+    { id: "old", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: null },
   ]) {
     rows = [row];
     comments = thread("old", 2);
     assert.deepEqual(await dropStaleDeclined(TX, "old"), []);
     assert.equal(comments.length, 2, "the surviving row keeps its thread");
   }
+});
+
+test("the request of a title an admin removed is replaced like a decline, and keeps its thread", async () => {
+  rows = [{ id: "old", status: "AVAILABLE", permanentlyDeclined: false, cleanedUpAt: new Date() }];
+  comments = thread("old", 2);
+  assert.deepEqual((await dropStaleDeclined(TX, "old")).map((c) => c.id), ["old-c0000", "old-c0001"]);
+  assert.deepEqual(rows, []);
 });
 
 test("a row that stops matching the CAS between the read and the delete carries nothing (its thread stays put)", async () => {
@@ -194,7 +208,7 @@ test("dropStaleDeclinedMany: threads read one at a time, ONE CAS deleteMany, key
     "requestComment.findMany", "requestComment.findMany", "requestComment.findMany", "requestComment.findMany",
     "mediaRequest.deleteMany",
   ]);
-  assert.deepEqual((ops[4].args as { where: unknown }).where, { id: { in: ["a", "b", "c", "d"] }, status: "DECLINED", permanentlyDeclined: false });
+  assert.deepEqual((ops[4].args as { where: unknown }).where, { id: { in: ["a", "b", "c", "d"] }, ...REPLACEABLE });
   assert.deepEqual([...threads.keys()], ["a", "b"], "only rows the CAS removes have a thread");
   assert.deepEqual(threads.get("a")!.map((c) => c.id), ["a-c0000", "a-c0001"]);
   assert.deepEqual(comments.map((c) => c.requestId), ["c", "c", "c"], "the surviving row keeps its thread");

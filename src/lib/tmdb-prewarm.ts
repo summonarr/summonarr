@@ -8,7 +8,8 @@ import { iterateLibrary, LIBRARY_PAGE_SIZE } from "./library-iterator";
 import type { LibraryItem } from "./library-iterator";
 import { tmdbAuth } from "./tmdb-auth";
 import type { TmdbMedia } from "./tmdb-types";
-import { buildDetailsMedia, type TmdbDetailsBody } from "./tmdb";
+import { assignUnifiedRatings, buildDetailsMedia, type TmdbDetailsBody } from "./tmdb";
+import { readTitleRatingsFromCache } from "./omdb-availability";
 
 const CONCURRENCY = 5;
 const BATCH_DELAY_MS = 250;
@@ -27,20 +28,26 @@ const TMDB_BASE = "https://api.themoviedb.org/3";
 
 // The unified-ratings fields assignUnifiedRatings (tmdb.ts) stores into the
 // :details blob from MDBList/OMDB. They are NOT TMDB data, so this file's
-// rewrite cannot re-derive them and must carry them forward from the previous
-// row — dropping them blanked the admin dashboard's ratings after every
+// rewrite takes them from the providers' cached rows (readTitleRatingsFromCache) or,
+// when no provider holds a row for the title, carries them forward from the
+// previous row — dropping them blanked the admin dashboard's ratings after every
 // boot-time warm and forced a per-title ratings refetch + full blob rewrite on
 // the next detail view (the same drop-on-rewrite class as the cert/trailerKey
 // fixes below). `imdbId` is deliberately NOT in this list (the fresh TMDB
 // response is authoritative for it), and `trailerUrl` is handled separately
-// under assignUnifiedRatings' never-displace-a-trailerKey guard. A carried
-// value persists until the row's own TTL expiry re-runs the full
-// details+ratings fetch — mildly stale ratings beat blank ones.
+// under assignUnifiedRatings' never-displace-a-trailerKey guard.
+//
+// The provider rows come first because this warm rewrites a library title before
+// its row ever expires, so the full details+ratings fetch never runs for one:
+// values copied from row to row alone would never change again.
 const UNIFIED_RATINGS_FIELDS = [
   "imdbRating", "imdbVotes", "rottenTomatoes", "metacritic", "rtAudienceScore",
   "traktRating", "letterboxdRating", "mdblistScore", "malRating",
   "rogerEbertRating", "releasedDigital",
 ] as const;
+
+// The scores among them: `releasedDigital` is a date, `imdbVotes` a count.
+const RATED_FIELDS = UNIFIED_RATINGS_FIELDS.filter((f) => f !== "releasedDigital" && f !== "imdbVotes");
 
 type PrewarmStats = { fetched: number; missing: number; backfilled: number; skipped: number; failed: number };
 
@@ -145,12 +152,14 @@ async function fetchDetailsBody(
 }
 
 // The unified-ratings fields (and the never-displace-a-trailerKey trailerUrl)
-// carried forward from the previous row, which this rewrite cannot re-derive.
-// See UNIFIED_RATINGS_FIELDS.
+// carried forward from the previous row, for a title no ratings provider holds a
+// row for. See UNIFIED_RATINGS_FIELDS. A row whose every score is null ("nobody
+// rates this") is not carried: left undefined, the next detail read asks again.
 function carriedForward(prior: Partial<TmdbMedia> | null, media: TmdbMedia): Record<string, unknown> {
   const carried: Record<string, unknown> = {};
   if (!prior) return carried;
-  for (const f of UNIFIED_RATINGS_FIELDS) {
+  const rated = RATED_FIELDS.some((f) => prior[f] != null);
+  for (const f of rated ? UNIFIED_RATINGS_FIELDS : []) {
     // undefined = never ratings-fetched (keep it undefined so the details
     // lazy-upgrade can still fire); null = authoritative "no rating" — both
     // distinctions must survive the rewrite, so only defined values carry.
@@ -182,7 +191,9 @@ async function fetchAndStore(tmdbId: number, mediaType: "MOVIE" | "TV"): Promise
   // Carry-forward read (stale/expired-in-place rows still serve here; a row the
   // purge already deleted has nothing to carry).
   const prior = (await getCacheStale<Partial<TmdbMedia>>(key)).value;
-  const carried = carriedForward(prior, media);
+  const ratings = await readTitleRatingsFromCache(tmdbId, type);
+  if (ratings.data) assignUnifiedRatings(media, ratings.data);
+  const carried = ratings.known ? {} : carriedForward(prior, media);
   // TMDB's external_ids answer first; `prior` is the fallback because a ratings
   // hit can supply an id TMDB never had.
   media.imdbId = media.imdbId ?? prior?.imdbId ?? null;

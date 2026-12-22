@@ -94,12 +94,13 @@ async function readAppliedGroups(service: TrashService, arrInstance: string): Pr
 }
 
 // The custom formats Summonarr manages on this instance (an enabled
-// application with a stored remote id): trash_id, the stored id and the name
-// that re-checks it against the live list.
+// application with a stored remote id): trash_id, the stored id and the names
+// (the spec's and the last pushed) that re-check it against the live list.
 interface ManagedCf {
   trashId: string;
   remoteId: number;
   name: string;
+  remoteName: string | null;
 }
 
 async function readManagedCfs(service: TrashService, arrInstance: string): Promise<ManagedCf[]> {
@@ -114,7 +115,7 @@ async function readManagedCfs(service: TrashService, arrInstance: string): Promi
   });
   const out: ManagedCf[] = [];
   for (const a of applications) {
-    if (a.remoteId != null) out.push({ trashId: a.trashSpec.trashId, remoteId: a.remoteId, name: a.trashSpec.name });
+    if (a.remoteId != null) out.push({ trashId: a.trashSpec.trashId, remoteId: a.remoteId, name: a.trashSpec.name, remoteName: a.remoteName });
   }
   return out;
 }
@@ -136,7 +137,7 @@ function retiredRemoteIds(
   const live = indexRemote(remoteCfs);
   for (const m of managedCfs) {
     if (referenced.has(m.trashId) || keepAsIs.has(m.trashId)) continue;
-    const liveId = resolveRemoteId(m.remoteId, m.name, live.nameById, live.idByName);
+    const liveId = resolveRemoteId(m.remoteId, m.name, live.nameById, live.idByName, m.remoteName);
     if (liveId != null && live.nameById.has(liveId)) out.add(liveId);
   }
   return out;
@@ -232,7 +233,7 @@ async function resolveCfMapping(
     const trashId = a.trashSpec.trashId;
     mapping.specByTrashId.set(trashId, a.trashSpec);
     if (!a.enabled) mapping.disabled.add(trashId);
-    const liveId = a.remoteId == null ? null : resolveRemoteId(a.remoteId, a.trashSpec.name, live.nameById, live.idByName);
+    const liveId = a.remoteId == null ? null : resolveRemoteId(a.remoteId, a.trashSpec.name, live.nameById, live.idByName, a.remoteName);
     if (liveId != null && live.nameById.has(liveId)) {
       mapping.appliedByTrashId.set(trashId, liveId);
       decided.add(trashId);
@@ -444,7 +445,7 @@ async function buildProfileBody(
   return { body, warnings: profileWarnings(cascade.failed, notInCatalog) };
 }
 
-type ProfileSpec = TrashSpec & { applications: Array<{ remoteId: number | null }> };
+type ProfileSpec = TrashSpec & { applications: Array<{ remoteId: number | null; remoteName: string | null }> };
 
 // One profile's apply; null when the lock's signal stopped it before the write.
 async function applyOneProfile(
@@ -462,13 +463,17 @@ async function applyOneProfile(
   if (!profile) return { ok: false, error: STORED_PAYLOAD_INVALID };
   try {
     const remotes = shared ?? await readProfileRemotes(cfg);
-    const remoteId = resolveRemoteId(spec.applications[0]?.remoteId, profile.name, remoteProfiles.nameById, remoteProfiles.idByName);
+    const applied = spec.applications[0];
+    const remoteId = resolveRemoteId(
+      applied?.remoteId, profile.name, remoteProfiles.nameById, remoteProfiles.idByName, applied?.remoteName,
+    );
     const currentScores = currentFormatScores(remoteId ? remoteProfiles.byId.get(remoteId) : undefined);
     const { body, warnings } = await buildProfileBody(cfg, service, profile, variant, { remotes, groups, managedCfs, currentScores }, opts);
     // Never write a profile whose custom-format cascade was cut short.
     if (opts.signal?.aborted) return null;
     return {
       ok: true,
+      remoteName: profile.name,
       ...(await upsertRemote(cfg, "/api/v3/qualityprofile", remoteId, body)),
       ...(warnings.length > 0 ? { warnings } : {}),
     };

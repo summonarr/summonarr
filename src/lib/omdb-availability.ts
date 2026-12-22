@@ -181,7 +181,7 @@ async function readCachedUnified(
   tmdbId: number,
   mediaType: "movie" | "tv",
   mdbOpts: MdblistCallOptions,
-): Promise<{ cold: boolean; settled: boolean; result: UnifiedRatingsResult }> {
+): Promise<{ known: boolean; cold: boolean; settled: boolean; result: UnifiedRatingsResult }> {
   const [mdbRow, omdbRow] = await Promise.all([
     getCacheStale<MdblistRatings | { _notFound: true }>(mdblistCacheKey(mediaType, tmdbId)),
     getCacheStale<OmdbRatings | { _notFound: true }>(omdbCacheKey(mediaType, tmdbId)),
@@ -209,7 +209,20 @@ async function readCachedUnified(
   const settled = mdbUsable
     ? !mdbRow.isStale
     : mdbRow.value !== null && !mdbRow.isStale && omdb !== null && !omdbRow.isStale;
-  return { cold, settled, result };
+  return { known: mdbRow.value !== null || omdbRow.value !== null, cold, settled, result };
+}
+
+/**
+ * What the providers' own cached rows say about a title now, at any age and
+ * without asking anyone: the merged ratings, or null when the rows hold none.
+ * `known` is false when neither provider has a row at all.
+ */
+export async function readTitleRatingsFromCache(
+  tmdbId: number,
+  mediaType: "movie" | "tv",
+): Promise<{ known: boolean; data: MdblistRatings | null }> {
+  const { known, result } = await readCachedUnified(tmdbId, mediaType, { background: true });
+  return { known, data: result.data ?? null };
 }
 
 // Whether a title with no MDBList row would actually be sent to MDBList now:

@@ -322,6 +322,64 @@ test("a cron URL override may be https: the call speaks TLS instead of refusing 
   }
 });
 
+test("with an outbound proxy configured, a loopback cron call goes direct: the proxy never sees CRON_SECRET", async () => {
+  const block = ENTRY.match(/^_no_proxy=[\s\S]*?^export NO_PROXY=.*$/m);
+  assert.ok(block, "the entrypoint's loopback bypass");
+  // The bypass is exported before anything in the script calls the server.
+  assert.ok(ENTRY.indexOf(block[0]) < ENTRY.indexOf("node --input-type=module"));
+  const merged = (env: Record<string, string>): string => {
+    const r = spawnSync("sh", ["-c", `set -e\n${block[0]}\nprintf '%s|%s' "$NO_PROXY" "$no_proxy"`], {
+      env: { NODE_ENV: "test", PATH: process.env.PATH ?? "", ...env },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const [upper, lower] = r.stdout.split("|");
+    assert.equal(upper, lower, "both spellings agree");
+    return upper;
+  };
+  assert.equal(merged({}), "localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "nas.lan" }), "nas.lan,localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "upper.lan", no_proxy: "lower.lan" }), "lower.lan,localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "*" }), "*", "a lone * still bypasses everything");
+
+  const seen = { app: [] as string[], proxy: [] as string[] };
+  const listen = async (name: "app" | "proxy") => {
+    const server = createHttpServer((req, res) => {
+      seen[name].push(req.headers.authorization ?? "");
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return server;
+  };
+  const app = await listen("app");
+  const proxy = await listen("proxy");
+  try {
+    const fn = shFunction("_cron_sync");
+    const body = heredocs().find((h) => h.tag === "JSEOF" && fn.includes(h.body));
+    assert.ok(body, "_cron_sync's heredoc");
+    const noProxy = merged({});
+    const r = await runNode(body.body, {
+      cwd: REPO,
+      env: {
+        SYNC_CALL_URL: `http://localhost:${(app.address() as AddressInfo).port}/api/sync`,
+        SYNC_CALL_LABEL: "sync",
+        SYNC_CALL_TIMEOUT_MS: "5000",
+        CRON_SECRET: "s3cret",
+        NODE_USE_ENV_PROXY: "1",
+        HTTP_PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        http_proxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        NO_PROXY: noProxy,
+        no_proxy: noProxy,
+      },
+    });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.deepEqual(seen, { app: ["Bearer s3cret"], proxy: [] });
+  } finally {
+    app.close();
+    proxy.close();
+  }
+});
+
 // ── the cron scheduler ───────────────────────────────────────────────────────
 
 // watch-sync runs every 300s too, but one run may last its 20-minute budget, so

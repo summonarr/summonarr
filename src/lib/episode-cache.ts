@@ -162,28 +162,28 @@ export async function lockEpisodeCacheInTx(tx: Pick<LibraryTxClient, "$executeRa
   else await tx.$executeRaw`SELECT pg_advisory_xact_lock(2002, 2)`;
 }
 
+/**
+ * An empty episode set from a source whose TV library still holds rows is not
+ * proof that the episodes are gone (a scan in progress, a recreated library), so
+ * the replace is held. The library rows decide, never the cache's own: once the
+ * source's last TV library is removed its rows go, and the episodes must go too —
+ * nothing else would ever clear them.
+ */
+export async function emptyEpisodeReplaceHeld(source: "plex" | "jellyfin"): Promise<boolean> {
+  const tvRows = source === "plex"
+    ? await prisma.plexLibraryItem.count({ where: { mediaType: "TV" } })
+    : await prisma.jellyfinLibraryItem.count({ where: { mediaType: "TV" } });
+  if (tvRows === 0) return false;
+  console.warn(`[episode-cache] ${source} returned no episodes while its TV library holds titles — left untouched.`);
+  return true;
+}
+
 // The visible swap: one short transaction under the source's lock, deleting the
 // source's rows and copying this run's staged rows in, all server-side. Under
 // the lock, and before the delete, each staged episode takes the metadata its
 // stored row holds (the season view's TMDB warm wrote it; the sync has none), so
 // an episode that survives the rewrite keeps it. Staged rows start with every
 // metadata column null, so the UPDATE only ever copies stored values in.
-async function emptyEpisodeReplaceHeld(source: "plex" | "jellyfin"): Promise<boolean> {
-  const cacheRows = await prisma.tVEpisodeCache.count({ where: { source } });
-  if (cacheRows > 0) {
-    console.warn(`[episode-cache] ${source} returned no episodes while the cache holds some — left untouched.`);
-    return true;
-  }
-  const tvRows = source === "plex"
-    ? await prisma.plexLibraryItem.count({ where: { mediaType: "TV" } })
-    : await prisma.jellyfinLibraryItem.count({ where: { mediaType: "TV" } });
-  if (tvRows > 0) {
-    console.warn(`[episode-cache] ${source} returned no episodes while TV library rows exist — left untouched.`);
-    return true;
-  }
-  return false;
-}
-
 async function swapStagedEpisodes(source: "plex" | "jellyfin", runId: string): Promise<void> {
   await prisma.$transaction(async (tx) => {
     await lockEpisodeCacheInTx(tx, source);
@@ -262,8 +262,7 @@ export async function replaceEpisodeCacheForSource(
 
   const toWrite = earliestAddedPerEpisode(rows);
   // An empty successful fetch is not proof the library holds no episodes (a
-  // scan in progress, a recreated library). Hold the replace while the cache
-  // or the source's TV library still has rows, as /api/sync/tv-episodes does.
+  // scan in progress, a recreated library): see emptyEpisodeReplaceHeld.
   if (toWrite.length === 0 && (await emptyEpisodeReplaceHeld(source))) return "unchanged";
   if (await episodeCacheUnchanged(source, toWrite)) return "unchanged";
 
