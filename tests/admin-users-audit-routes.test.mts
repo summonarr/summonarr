@@ -419,6 +419,22 @@ test("users: an account a delegate creates is marked createdByDelegate; an ADMIN
   assert.equal("createdByDelegate" in (opsOf("user.create")[0].args as object), false, "the default (false) stands for an ADMIN's account");
 });
 
+test("users: an account a delegate creates starts with the delegate's own content cap; an uncapped creator sets none", async () => {
+  const bits = Permission.MANAGE_USERS | Permission.REQUEST | Permission.REQUEST_MOVIE | Permission.REQUEST_TV;
+  const capped = await mintSession({ role: "USER", permissions: bits });
+  sessionUsers.set(`caller-${seq}`, { ...sessionUsers.get(`caller-${seq}`)!, maxContentRating: "PG-13" });
+  assert.equal((await createUser(capped, { email: "kid@example.com", password: "password12345" })).status, 201);
+  assert.equal((opsOf("user.create")[0].args as { maxContentRating?: string }).maxContentRating, "PG-13");
+
+  ops.length = 0;
+  const uncapped = await mintSession({ role: "USER", permissions: bits });
+  assert.equal((await createUser(uncapped, { email: "adult@example.com", password: "password12345" })).status, 201);
+  const admin = await mintSession({ role: "ADMIN" });
+  sessionUsers.set(`caller-${seq}`, { ...sessionUsers.get(`caller-${seq}`)!, maxContentRating: "PG" });
+  assert.equal((await createUser(admin, { email: "any@example.com", password: "password12345" })).status, 201);
+  for (const op of opsOf("user.create")) assert.equal("maxContentRating" in (op.args as object), false);
+});
+
 // ── reserved domains (guardrail 34e) ─────────────────────────────────────────
 //
 // A local account holding `jellyfin-<id>@jellyfin.local` squats that Jellyfin
@@ -1061,6 +1077,18 @@ test("export: a mid-stream read failure still finalizes the audit row as aborted
   const details = JSON.parse((upd[upd.length - 1].args as { data: { details: string } }).data.details);
   assert.equal(details.status, "aborted");
   assert.ok(details.error, "the failure reason should be recorded");
+});
+
+test("export: one cut short after its first page still records how many rows left", async () => {
+  const t = await mintSession();
+  auditRows = Array.from({ length: 1_500 }, (_, i) => audit({ id: `a${String(i).padStart(4, "0")}` }));
+  findManyThrowsAfter = 1; // the second page read throws
+  const res = await exportAudit(t);
+  try { await readAll(res); } catch { /* the stream errors by design */ }
+  const upd = opsOf("auditLog.update");
+  const details = JSON.parse((upd[upd.length - 1].args as { data: { details: string } }).data.details);
+  assert.equal(details.status, "aborted");
+  assert.equal(details.rowCount, 1_000, "the page the reader already got is counted");
 });
 
 test("export: a failed count closes the paper-trail row as failed — it never stays 'started'", async () => {

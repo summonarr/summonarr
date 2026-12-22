@@ -91,7 +91,11 @@ export function needsLateInboxReload(knownBefore: ReadonlySet<string> | null, sh
 export type NotificationStoreStatus = "loading" | "ready" | "error";
 
 interface NotificationStore {
+  // The newest page only. `total` is the server's count of every row (null
+  // until a read reports it), `hasOlder` whether rows older than `items` exist.
   items: NotificationItem[];
+  total: number | null;
+  hasOlder: boolean;
   unread: number;
   status: NotificationStoreStatus;
   // Bumped each time the server confirms a markAllRead. The /notifications
@@ -108,6 +112,8 @@ interface NotificationStore {
 
 const NotificationContext = createContext<NotificationStore>({
   items: [],
+  total: null,
+  hasOlder: false,
   unread: 0,
   // No provider mounted ⇒ nothing will ever load; "ready" keeps a stray
   // consumer from showing a spinner forever.
@@ -126,6 +132,8 @@ const LATE_RELOAD_MS = 3_000;
 
 export function NotificationStoreProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [total, setTotal] = useState<number | null>(null);
+  const [hasOlder, setHasOlder] = useState(false);
   const [unread, setUnread] = useState(0);
   const [status, setStatus] = useState<NotificationStoreStatus>("loading");
   const [readAllGen, setReadAllGen] = useState(0);
@@ -168,6 +176,8 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
     if (id !== seq.current) return null;
     const ids = res.data.items.map((n) => n.id);
     setItems(res.data.items);
+    setTotal(res.data.total ?? null);
+    setHasOlder(res.data.nextCursor != null);
     setUnread(res.data.unreadCount ?? 0);
     shownIds.current = new Set(ids);
     loaded.current = true;
@@ -297,8 +307,8 @@ export function NotificationStoreProvider({ children }: { children: ReactNode })
   }, [markAllReadConfirmed]);
 
   const value = useMemo(
-    () => ({ items, unread, status, readAllGen, reload, markAllRead, markAllReadConfirmed }),
-    [items, unread, status, readAllGen, reload, markAllRead, markAllReadConfirmed],
+    () => ({ items, total, hasOlder, unread, status, readAllGen, reload, markAllRead, markAllReadConfirmed }),
+    [items, total, hasOlder, unread, status, readAllGen, reload, markAllRead, markAllReadConfirmed],
   );
 
   return (

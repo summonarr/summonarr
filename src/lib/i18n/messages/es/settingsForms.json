@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "{count} omitidos",
   "settings.form.cache.warm.purged": "{count} purgados",
   "settings.form.cache.warm.failed": "{count} fallidos",
+  "settings.form.cache.warm.stopped": "detenido antes de terminar: las solicitudes a esta fuente se han agotado o están en pausa; inténtalo más tarde",
   "settings.form.cache.clearFailed": "No se pudo borrar",
   "settings.form.cache.refetchFailed": "No se pudo volver a obtener",
   "settings.form.cache.confirmClear": "¿Borrar {source}?",

@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Altere os filtros para ver o resto da fila.",
   "adminManage.queue.empty.titleFilterTitle": "Nada sendo baixado para este título",
   "adminManage.queue.empty.titleFilterDescription": "O Radarr/Sonarr não tem nenhum download dele na fila agora.",
+  "adminManage.queue.empty.titleUnreadTitle": "Não foi possível verificar os downloads deste título",
+  "adminManage.queue.empty.titleUnreadDescription": "A fila dele não pôde ser lida por completo, então algum download pode estar faltando aqui.",
   "adminManage.queue.col.title": "Título",
   "adminManage.queue.col.instance": "Instância",
   "adminManage.queue.col.status": "Status",

@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "{count} ignorés",
   "settings.form.cache.warm.purged": "{count} purgés",
   "settings.form.cache.warm.failed": "{count} en échec",
+  "settings.form.cache.warm.stopped": "arrêté avant la fin — les requêtes vers cette source sont épuisées ou en pause, réessayez plus tard",
   "settings.form.cache.clearFailed": "Échec de l'effacement",
   "settings.form.cache.refetchFailed": "Échec de la récupération",
   "settings.form.cache.confirmClear": "Effacer {source} ?",

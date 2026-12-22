@@ -82,6 +82,10 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
   // The channel a Delete is in flight for: its open form can't save meanwhile
   // (the PATCH would 404 on a channel that is going away).
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // The channel whose form is open NOW, for an answer that lands after the
+  // admin moved to another form.
+  const openDraftId = useRef<string | null>(null);
+  useEffect(() => { openDraftId.current = draft?.id ?? null; }, [draft]);
   const [formError, setFormError] = useState("");
   // List-level actions (delete) have no form to report into.
   const [actionError, setActionError] = useState("");
@@ -224,7 +228,7 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
     });
     setDeletingId(null);
     if (res.ok || res.kind === "invalid") {
-      if (draft?.id === a.id) closeDraft();
+      if (openDraftId.current === a.id) closeDraft();
       setPendingDraft((d) => (d && d.id === a.id ? null : d));
     } else {
       // A silent failure reads as a UI glitch; say the delete did not happen.
@@ -284,6 +288,7 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
               testResult={testResults[a.id]}
               confirmingDelete={confirmDelete === a.id}
               pendingDraft={pendingDraft?.id === a.id ? pendingDraft : null}
+              formLocked={saving}
               onToggle={(next) => void toggleEnabled(a, next)}
               onTest={() => void test(a)}
               onEdit={() => openDraft(draftFrom(a))}
@@ -326,7 +331,9 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
             <Button type="submit" disabled={saving || (draft.id !== null && draft.id === deletingId)}>
               {saving ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />{t("settings.form.common.saving")}</> : t("settings.form.common.save")}
             </Button>
-            <Button type="button" variant="outline" className="border-zinc-700" onClick={closeDraft}>
+            {/* Locked too: a cancelled form would leave the save's outcome to
+                land on whichever form is open next. */}
+            <Button type="button" variant="outline" className="border-zinc-700" disabled={saving} onClick={closeDraft}>
               {t("settings.form.common.cancel")}
             </Button>
           </div>
@@ -344,6 +351,7 @@ function AgentRow({
   testResult,
   confirmingDelete,
   pendingDraft,
+  formLocked,
   onToggle,
   onTest,
   onEdit,
@@ -358,6 +366,8 @@ function AgentRow({
   testResult: TestResult | undefined;
   confirmingDelete: boolean;
   pendingDraft: Draft | null;
+  /** A save is in flight: nothing may replace the open form until it answers. */
+  formLocked: boolean;
   onToggle: (next: boolean) => void;
   onTest: () => void;
   onEdit: () => void;
@@ -414,7 +424,7 @@ function AgentRow({
           {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
           {t("settings.form.agents.test")}
         </Button>
-        <Button type="button" variant="outline" size="sm" className="border-zinc-700" onClick={onEdit}>
+        <Button type="button" variant="outline" size="sm" className="border-zinc-700" disabled={formLocked} onClick={onEdit}>
           {t("settings.form.agents.edit")}
         </Button>
         <Button
@@ -439,8 +449,9 @@ function AgentRow({
             <button
               type="button"
               onClick={() => onDiscardAndEdit(pendingDraft)}
+              disabled={formLocked}
               autoFocus
-              className="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-xs font-medium text-[var(--ds-on-status)] hover:bg-[var(--ds-danger-hover)] transition-colors"
+              className="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-xs font-medium text-[var(--ds-on-status)] hover:bg-[var(--ds-danger-hover)] transition-colors disabled:opacity-50"
             >
               {t("settings.form.agents.discardAndEdit")}
             </button>

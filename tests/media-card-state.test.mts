@@ -71,11 +71,12 @@ test("Blocked shows beside someone's request but not beside the viewer's own", (
 });
 
 test("the route's answers", () => {
-  assert.deepEqual(readCardRequestAnswer(201, { id: "r" }), { kind: "requested" });
+  assert.deepEqual(readCardRequestAnswer(201, { id: "r", arrInstance: "" }), { kind: "requested", flagCovers: true });
   assert.deepEqual(readCardRequestAnswer(200, { alreadyAvailable: true }), { kind: "available" });
-  assert.deepEqual(readCardRequestAnswer(200, null), { kind: "requested" });
-  assert.deepEqual(readCardRequestAnswer(201, { alreadyAvailable: "yes" }), { kind: "requested" }, "only a real boolean counts");
-  assert.deepEqual(readCardRequestAnswer(409, { error: "dup" }), { kind: "requested" });
+  assert.deepEqual(readCardRequestAnswer(200, null), { kind: "requested", flagCovers: true });
+  assert.deepEqual(readCardRequestAnswer(201, { alreadyAvailable: "yes" }), { kind: "requested", flagCovers: true }, "only a real boolean counts");
+  assert.deepEqual(readCardRequestAnswer(409, { error: "dup" }), { kind: "requested", flagCovers: false }, "a 409 doesn't say which instance the earlier request is on");
+  assert.deepEqual(readCardRequestAnswer(201, { id: "r", arrInstance: "anime" }), { kind: "requested", flagCovers: false }, "auto-routed to a named instance");
   assert.deepEqual(readCardRequestAnswer(403, { error: "Quota reached" }), { kind: "refused", transient: false, message: "Quota reached" });
   assert.deepEqual(readCardRequestAnswer(429, { error: "Slow down" }), { kind: "refused", transient: true, message: "Slow down" });
   assert.deepEqual(readCardRequestAnswer(502, null), { kind: "refused", transient: true, message: null });
@@ -85,7 +86,7 @@ test("the route's answers", () => {
 test("the request posts with the page token and carries the caller's abort", async () => {
   answer = () => json(201, { id: "r" });
   const ctrl = new AbortController();
-  assert.deepEqual(await submitCardRequest({ id: 603, mediaType: "movie" }, "tok", ctrl.signal), { kind: "requested" });
+  assert.deepEqual(await submitCardRequest({ id: 603, mediaType: "movie" }, "tok", ctrl.signal), { kind: "requested", flagCovers: true });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "/api/requests");
   assert.deepEqual(calls[0].body, { tmdbId: 603, mediaType: "MOVIE", _token: "tok" });
@@ -112,12 +113,15 @@ test("no answer is its own outcome", async () => {
 
 test("a fresh server render without the viewer's request clears the card's own Requested", () => {
   // Declined or deleted since: the card offers Request again.
-  assert.equal(requestStateAfterRefresh("requested", false), "idle");
+  assert.equal(requestStateAfterRefresh("requested", false, true), "idle");
   // The server still reports the request: nothing changes.
-  assert.equal(requestStateAfterRefresh("requested", true), "requested");
+  assert.equal(requestStateAfterRefresh("requested", true, true), "requested");
+  // requestedByMe reads the default instance only: it says nothing about a
+  // request filed elsewhere, which would read "Request" again at once.
+  assert.equal(requestStateAfterRefresh("requested", false, false), "requested");
   // Every other state is left alone, an in-flight request included.
   for (const state of ["idle", "confirm", "loading", "available", "error"] as const) {
-    assert.equal(requestStateAfterRefresh(state, false), state);
+    assert.equal(requestStateAfterRefresh(state, false, true), state);
   }
 });
 

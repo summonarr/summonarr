@@ -744,3 +744,31 @@ test("a failed batch falls back to one row at a time, so one bad row costs only 
   coreRejectIds = new Set([71]);
   assert.deepEqual(await prewarmLibraryCache(), { total: 2, fetched: 0, missing: 0, backfilled: 1, skipped: 0, failed: 1 });
 });
+
+// ── the Warm Cache button's number ──────────────────────────────────────────
+
+test("countTitlesToWarm counts exactly what the next run fetches: fresh rows and tombstones are done, whatever their TTL", async () => {
+  const { countTitlesToWarm } = await import("../src/lib/tmdb-prewarm.ts");
+  tables.plex = [1, 2, 3, 4].map((tmdbId) => ({ tmdbId, mediaType: "MOVIE" as const }));
+  tables.jellyfin = [{ tmdbId: 1, mediaType: "MOVIE" }];
+  seedCacheRow("movie:1:details", 20 * HOUR_MS); // a 24 h row the run leaves alone, days short of any fixed threshold
+  seedCacheRow("movie:2:details", 1 * HOUR_MS);  // nearly spent: refetched
+  seedCacheRow("movie:3:details:missing", 20 * HOUR_MS); // TMDB has no such title
+  coreRows.add("1:MOVIE");
+  const items = [...tables.plex, ...tables.jellyfin];
+  assert.equal(await countTitlesToWarm(items), 2, "2 (nearly spent) and 4 (never cached), each once");
+
+  respond = (url) => jsonResponse({ id: Number(url.pathname.split("/").pop()), title: "T", release_date: "1999-01-01" });
+  const run = await prewarmLibraryCache();
+  assert.equal(run.fetched, 2, "the run fetches what was counted");
+  assert.equal(await countTitlesToWarm(items), 0, "and a full warm leaves nothing to warm");
+  assert.equal(await countTitlesToWarm([]), 0);
+});
+
+test("countTitlesToWarm reads a large library in key lists under the bind-parameter limit", async () => {
+  const { countTitlesToWarm } = await import("../src/lib/tmdb-prewarm.ts");
+  const items = Array.from({ length: 20_000 }, (_, i) => ({ tmdbId: i + 1, mediaType: "TV" as const }));
+  assert.equal(await countTitlesToWarm(items), 20_000);
+  assert.ok(cacheFindManyCalls.every((c) => c.keys.length <= 10_000));
+  assert.equal(cacheFindManyCalls.reduce((n, c) => n + c.keys.length, 0), 40_000);
+});

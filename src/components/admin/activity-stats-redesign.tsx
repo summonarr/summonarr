@@ -74,7 +74,9 @@ export type ActivityStatsData = Pick<
   | "bitrateBuckets"
   | "topPlayers"
   | "playsByPlatform"
+  | "platformTotal"
   | "topDevices"
+  | "deviceTotal"
   | "decadeBreakdown"
 >;
 
@@ -801,7 +803,7 @@ function AudienceSection({
             rows: stats.playsByPlatform.slice(0, TOP_N).map((p) => ({ label: p.platform, count: p.count })),
             labelWidth: 100,
           }}
-          sub={t("adminActivity.title.unique", { count: stats.playsByPlatform.length })}
+          sub={t("adminActivity.title.unique", { count: stats.platformTotal })}
         />
         <BreakdownCard
           breakdown={{
@@ -810,7 +812,7 @@ function AudienceSection({
             color: "var(--ds-chart-2)",
             labelWidth: 100,
           }}
-          sub={t("adminActivity.user.known", { count: stats.topDevices.length })}
+          sub={t("adminActivity.user.known", { count: stats.deviceTotal })}
         />
         <ActivityCard>
           <SectionHeader

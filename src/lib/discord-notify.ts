@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { prisma } from "@/lib/prisma";
 import { safeFetchTrusted } from "@/lib/safe-fetch";
 import { isFeatureEnabled } from "@/lib/features";
@@ -10,6 +11,7 @@ import { discordIssueTypeLabelT, mediaLabelT } from "@/lib/notify-i18n";
 import { processSingleton } from "@/lib/process-singleton";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { isDiscordSnowflake } from "@/lib/discord-guild";
+import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
 import { deriveUserSource, JELLYFIN_SYNTHETIC_EMAIL_SUFFIX, type UserSourceInput } from "@/lib/user-source";
 
 // Language rule: a DM is written in the linked user's language (their stored
@@ -573,11 +575,18 @@ async function processDmQueue(): Promise<void> {
   dmQueue.running = false;
 }
 
-// discordId → its DM channel with the bot. Discord answers the same channel for
-// a user every time, so opening it once saves a call (and a rate-limit slot)
+// (bot, discordId) → their DM channel. Discord answers the same channel for the
+// pair every time, so opening it once saves a call (and a rate-limit slot)
 // per DM. Bounded; the oldest entry goes first. Process-wide (guardrail 27a).
 const DM_CHANNEL_CACHE_MAX = 1_000;
 const dmChannels = processSingleton("discord-notify:dmChannels", () => new Map<string, string>());
+
+// A DM channel belongs to ONE bot: after an admin replaces the bot token, the old
+// bot's channels answer the new one 403. The token is hashed so it isn't kept as
+// a map key.
+function dmChannelKey(botToken: string, discordId: string): string {
+  return `${createHash("sha256").update(botToken).digest("hex")}:${discordId}`;
+}
 
 /** Test hook: forget every remembered DM channel. */
 export function forgetDiscordDmChannelsForTests(): void {
@@ -585,7 +594,8 @@ export function forgetDiscordDmChannelsForTests(): void {
 }
 
 async function openDmChannel(botToken: string, discordId: string): Promise<string> {
-  const cached = dmChannels.get(discordId);
+  const cacheKey = dmChannelKey(botToken, discordId);
+  const cached = dmChannels.get(cacheKey);
   if (cached) return cached;
   const dmRes = await discordRequest(`${DISCORD_API}/users/@me/channels`, {
     method: "POST",
@@ -607,7 +617,7 @@ async function openDmChannel(botToken: string, discordId: string): Promise<strin
     const oldest = dmChannels.keys().next().value;
     if (oldest !== undefined) dmChannels.delete(oldest);
   }
-  dmChannels.set(discordId, channelId);
+  dmChannels.set(cacheKey, channelId);
   return channelId;
 }
 
@@ -623,7 +633,7 @@ async function sendDm(botToken: string, discordId: string, embed: Embed): Promis
   });
   if (!msgRes.ok) {
     // A remembered channel the post failed on is opened afresh next time.
-    dmChannels.delete(discordId);
+    dmChannels.delete(dmChannelKey(botToken, discordId));
     const text = await msgRes.text();
     throw new DiscordSendError(`Failed to send DM (${msgRes.status}): ${text}`, msgRes.status);
   }
@@ -775,7 +785,7 @@ export async function notifyUserIssueMessage(
 // back to the role preset (effectivePermissions).
 async function linkedPermissionHolders(
   permission: bigint,
-  where: { notifyOnIssue?: true; notifyOnComment?: true; id?: string | { not: string } },
+  where: { notifyOnIssue?: true; notifyOnComment?: true; id?: string | { not: string } | { notIn: string[] } },
 ): Promise<Array<{ discordId: string }>> {
   const rows = await prisma.user.findMany({
     where: { discordId: { not: null }, deactivatedAt: null, ...where },
@@ -797,20 +807,15 @@ export async function notifyAdminsIssueMessage(
   displayName: string | null,
   // Never posted: this fan-out only reaches the shared channel (see below).
   _body: string,
-  opts: { excludeUserId?: string; fromAdmin?: boolean; restrictToUserId?: string; tmdbId?: number | null; mediaType?: string | null } = {},
+  opts: IssueAdminScope & { fromAdmin?: boolean; tmdbId?: number | null; mediaType?: string | null } = {},
 ): Promise<void> {
   try {
     const cfg = await getConfig();
     if (!cfg) return;
     if (!cfg.channelId) return;
 
-    if (opts.restrictToUserId && opts.restrictToUserId === opts.excludeUserId) return;
-
-    const idFilter = opts.restrictToUserId
-      ? { id: opts.restrictToUserId }
-      : opts.excludeUserId
-        ? { id: { not: opts.excludeUserId } }
-        : {};
+    const idFilter = issueAdminIdFilter(opts);
+    if (!idFilter) return;
 
     const admins = await linkedPermissionHolders(Permission.MANAGE_ISSUES, { notifyOnIssue: true, ...idFilter });
     if (!admins.length) return;
@@ -873,8 +878,9 @@ export async function notifyUserRequestComment(
 // A requester commented: ping the managers in the ADMIN request channel — the
 // same channel as a new-request alert (there is no per-manager DM). Never the
 // shared notification channel every linked user reads: the thread is private to
-// the requester and request managers (guardrail 14e), and the managers' name for
-// the author falls back to the requester's email.
+// the requester and request managers (guardrail 14e). `userName` is a display
+// name or a generic label, never an email: people who are not managers can read
+// the admin channel too.
 export async function notifyAdminsRequestComment(
   title: string,
   userName: string,

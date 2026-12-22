@@ -156,11 +156,15 @@ test(": a season flip holds the switches until its list re-read answered", () =>
   const fn = src("seasons-tab.tsx").split("async function setSeasonMonitored")[1].split("async function setEpisodeMonitored")[0];
   // Every switch waits while any of the tab's actions is out; the re-read runs under the flip's own key.
   assert.match(fn, /const key = `season:\$\{n\}`;/);
-  const reread = fn.indexOf("if (expanded.has(n) && lists[n]) await action.run(key, () => loadEpisodes(n));");
+  const reread = fn.indexOf("if (expandedRef.current.has(n)) await action.run(key, () => loadEpisodes(n));");
   assert.ok(reread > 0, "the re-read is awaited under the flip's key");
   assert.ok(fn.indexOf("markSeen(res.data.title, n)") < fn.indexOf("onTitle(res.data.title)"), "its own season is marked seen first — no second re-read from the effect");
   assert.ok(fn.indexOf("onTitle(res.data.title)") < reread, "the manager has the title before the re-read");
   assert.match(src("seasons-tab.tsx"), /busy=\{action\.anyBusy\}/);
+  // Judged on the seasons open now: one expanded while the flip was out read
+  // its rows before Sonarr changed them, and the click's own `expanded` lacks it.
+  assert.match(src("seasons-tab.tsx"), /useEffect\(\(\) => \{\s*expandedRef\.current = expanded;\s*\}\);/);
+  assert.doesNotMatch(fn, /[^.\w]expanded\.has\(/);
 });
 
 test(": an episode flip re-reads a season whose older read is still in flight", () => {

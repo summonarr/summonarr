@@ -15,7 +15,7 @@ import { parseMediaServerGrants } from "./permissions";
 import { visibleInstancesFor, type VisibleServerInstances } from "./media-visibility";
 import { warnOnChange, forgetWarnOnChange } from "./log-dedup";
 import { greenlitTitleKeys, titleKey, vkey, type SyncFlags, type AvailableRow } from "./sync-orchestrator-shared";
-import { type ArrRefresh, arrInstanceRefreshed, type ArrPresence } from "./sync-orchestrator-arr";
+import { arrAbsenceProven, type ArrRefresh, arrInstanceRefreshed, type ArrPresence } from "./sync-orchestrator-arr";
 import { dropDeregisteredPresence, type LibraryTargets, type LibraryArm } from "./sync-orchestrator-libraries";
 
 // The REGISTERED media servers, read once after the library writes and shared
@@ -378,9 +378,11 @@ export async function revertAvailable(
   // skip the demote. (The global *SyncSucceeded flag is not enough: it reads true after
   // the no-op empty loop of an unconfigured integration, so its empty cache would look
   // like an authoritatively-empty library and mass-demote every arr-backed AVAILABLE
-  // request the moment an admin cleared the arr connection.)
+  // request the moment an admin cleared the arr connection.) A partial Sonarr read
+  // proves no absence either (arrAbsenceProven).
   const goneFromArr = available.filter((req) =>
     arrInstanceRefreshed(req, flags, arr) &&
+    arrAbsenceProven(req, arr) &&
     !(req.mediaType === "MOVIE" ? inRadarrSet : inSonarrSet).has(vkey(req.tmdbId, req.arrInstance)),
   );
   if (goneFromArr.length === 0) return none;

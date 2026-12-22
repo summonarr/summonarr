@@ -511,6 +511,7 @@ export const playHistoryPaths: OpenApiPaths = {
                   },
                   transcodeRatio: playCountRows("method"),
                   playsByPlatform: playCountRows("platform"),
+                  platformTotal: { type: "integer", description: "Distinct named platforms across the window's watched plays (playsByPlatform is its top 10)" },
                   playsByHour: playCountRows("hour", { type: "integer" }),
                   mediaTypeBreakdown: playCountRows("type"),
                   watchTimeByDay: {
@@ -546,6 +547,7 @@ export const playHistoryPaths: OpenApiPaths = {
                   bitrateBuckets: playCountRows("bucket"),
                   transcodeReasons: playCountRows("reason"),
                   topDevices: playCountRows("device"),
+                  deviceTotal: { type: "integer", description: "Distinct named devices across the window's watched plays (topDevices is its top 10)" },
                   topPlayers: playCountRows("player"),
                   sourceSplit: playCountRows("source"),
                   decadeBreakdown: playCountRows("decade"),

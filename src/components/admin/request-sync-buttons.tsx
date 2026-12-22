@@ -14,7 +14,7 @@ import { useT } from "@/components/i18n/i18n-provider";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, type FetchJsonFailure } from "@/lib/client/fetch-json";
 import type { Translator } from "@/lib/i18n/translate";
-import { RoleSyncAnswer, syncJobNote, type SyncNote } from "@/components/admin/sync-summary";
+import { RoleSyncAnswer, roleSyncNote, syncJobNote, type SyncNote } from "@/components/admin/sync-summary";
 import { runReplaceFileJob } from "@/lib/client/replace-file-job";
 
 // A refusal is the route's own reason, else its status; no answer at all is
@@ -103,10 +103,7 @@ export function SyncRolesButton() {
       setNote(failureNote(res, t));
       return;
     }
-    // A 200 can still carry `error`; it never reads "Synced 0 users".
-    setNote(res.data.error
-      ? { text: res.data.error, isError: true }
-      : { text: t("adminQueue.sync.syncedUsers", { count: res.data.synced ?? 0 }), isError: false });
+    setNote(roleSyncNote(res.data, t));
   }
 
   return (

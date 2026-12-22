@@ -57,6 +57,8 @@ export type SettingEffect =
   | "neverWatchedReport"
   | "playHistorySettings"
   | "mdblistPlan"
+  | "mdblistKey"
+  | "omdbKey"
   | "statsTimeZone"
   | "watchGradeSettings"
   | "sessionDurations"
@@ -284,8 +286,8 @@ const BASE_SETTINGS = {
   discordIssueAdminRoleId: { type: TEXT, clearable: true },
   discordInviteUrl: { type: SERVER_URL, clearable: true },
   discordNotifyChannelId: { type: TEXT, clearable: true },
-  omdbApiKey: { type: SECRET, sensitive: true, clearable: true },
-  mdblistApiKey: { type: SECRET, sensitive: true, clearable: true },
+  omdbApiKey: { type: SECRET, sensitive: true, clearable: true, effects: ["omdbKey"] },
+  mdblistApiKey: { type: SECRET, sensitive: true, clearable: true, effects: ["mdblistKey"] },
   // The MDBList plan the budget is kept against (mdblist-plan.ts); anything but
   // "auto" or a known plan would read back as "auto". Memoized 30s in mdblist.ts.
   [MDBLIST_PLAN_SETTING_KEY]: { type: { kind: "mdblistPlan" }, effects: ["mdblistPlan"] },

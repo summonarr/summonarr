@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Download, Upload, Loader2, CheckCircle, XCircle, FileCheck, FileX, FileText, AlertTriangle } from "@/components/icons";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { chunkedUploadErrorMessage, uploadInChunks, type ChunkedUploadProgress } from "@/lib/chunked-upload";
 import { withBasePath } from "@/lib/base-path";
@@ -119,6 +120,7 @@ function useDbImport() {
   const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const focus = useFocusReturn();
   const fileInputRef = useRef<HTMLInputElement>(null);
   // Bumped by every file change: a header check of an older file is dropped.
   const fileSeq = useRef(0);
@@ -216,7 +218,7 @@ function useDbImport() {
   }
 
   return {
-    file, encrypted, sizeBytes, dragging, setDragging, importing, confirming, setConfirming, fileInputRef,
+    file, encrypted, sizeBytes, dragging, setDragging, importing, confirming, setConfirming, focus, fileInputRef,
     progress, result, handleFileChange, handleImport, cancelUpload, clearFile,
   };
 }
@@ -417,9 +419,10 @@ function FileButtons({ imp }: { imp: DbImport }) {
 // shows how far it got.
 function RestoreButton({ imp }: { imp: DbImport }) {
   const t = useT();
-  const { file, encrypted, importing, progress, setConfirming } = imp;
+  const { file, encrypted, importing, progress, setConfirming, focus } = imp;
   return (
     <Button
+      ref={focus.refFor("restore")}
       onClick={() => setConfirming(true)}
       disabled={!file || !encrypted || importing}
     >
@@ -445,9 +448,12 @@ function RestoreButton({ imp }: { imp: DbImport }) {
 // file whose header check passed.
 function ConfirmRestore({ imp }: { imp: DbImport }) {
   const t = useT();
-  const { encrypted, importing, setConfirming, handleImport } = imp;
+  const { encrypted, importing, setConfirming, focus, handleImport } = imp;
+  const promptId = useId();
   return (
     <div
+      role="group"
+      aria-labelledby={promptId}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -458,11 +464,11 @@ function ConfirmRestore({ imp }: { imp: DbImport }) {
         border: "1px solid color-mix(in oklab, var(--ds-danger) 40%, var(--ds-border))",
       }}
     >
-      <span style={{ fontSize: 12.5, color: "var(--ds-fg)" }}>
+      <span id={promptId} style={{ fontSize: 12.5, color: "var(--ds-fg)" }}>
         {t("adminManage.backup.confirm")}
       </span>
       <div className="flex items-center gap-2 flex-wrap">
-        <Button variant="secondary" size="sm" onClick={() => setConfirming(false)}>
+        <Button variant="secondary" size="sm" autoFocus onClick={() => { focus.returnTo("restore"); setConfirming(false); }}>
           {t("adminManage.common.cancel")}
         </Button>
         <Button onClick={() => void handleImport()} disabled={importing || encrypted !== true}>

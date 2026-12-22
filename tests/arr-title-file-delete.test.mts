@@ -77,6 +77,14 @@ test("the delete's own refusal, and a refused start, are 'failed' with their tex
   assert.deepEqual((await run([json({ error: "Those files aren't this title's" }, 400)])).result, { kind: "failed", error: "Those files aren't this title's" });
 });
 
+test("a start that got no answer (the connection dropped, a proxy's own page) is 'still running' — the server may have it", async () => {
+  for (const lost of [new Error("socket hang up"), html(502), html(504)]) {
+    const { result, seen } = await run([lost]);
+    assert.deepEqual(result, { kind: "running" });
+    assert.equal(seen.length, 1, "never sent twice");
+  }
+});
+
 test("the manager closing ends the wait with nothing to show", async () => {
   const ctl = new AbortController();
   ctl.abort();

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -24,6 +25,7 @@ const SNOWFLAKE_PLACEHOLDER = "123456789012345678";
 
 export function DiscordBotForm(props: DiscordBotFormProps) {
   const t = useT();
+  const router = useRouter();
   const [values, setValues] = useState<DiscordValues>(props.values);
   // The last values we know the server has saved, one entry per setting key.
   // It starts as the page-load values and is updated after every successful
@@ -69,6 +71,9 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
     setNoChanges(false);
     const result = await save(changed);
     if (!result.ok) return;
+    // The card's "Connected" badge is drawn by the server page from the stored
+    // settings; this form's own state is kept.
+    router.refresh();
     setSaved((prev) => ({ ...prev, ...changed }));
     if (changed.discordBotToken) {
       // Saved: the field goes back to empty-over-a-saved-token.
@@ -83,6 +88,7 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
     setNoChanges(false);
     const result = await save({ discordBotToken: "" });
     if (!result.ok) return;
+    router.refresh();
     setTokenSaved(false);
     setValues((prev) => ({ ...prev, discordBotToken: "" }));
     setSaved((prev) => ({ ...prev, discordBotToken: "" }));

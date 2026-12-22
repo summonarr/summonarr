@@ -450,13 +450,14 @@ async function scrubAuditTrailInTx(tx: TxClient, id: string, email: string): Pro
   // keyed by the user id, which survives. IP and user agent stay until the
   // ordinary retention scrub. The USER_PURGE row the route writes after this
   // commits is the one record that still names the account, until retention.
+  // A Discord link's rows sit under `discord-link:<id>` and carry the Discord id.
   // Admin single-session revokes written before 2026-10-20 sit under a
   // `session:<sid>` target instead, so they are matched by this account's email;
   // the moderation rows of its requests (`request:<rid>`) name it as the
   // requester. The requests it still owns are matched exactly by their ids (the
   // purge keeps every request, so this read sees all of them); the ones since
   // deleted, by requester id or, on older rows, by the email.
-  await scrubTargetPiiFromAudit(tx, { target: `user:${id}` });
+  await scrubTargetPiiFromAudit(tx, { target: { in: [`user:${id}`, `discord-link:${id}`] } });
   await scrubLegacySessionRevokePii(tx, id, email);
   const owned = await tx.mediaRequest.findMany({ where: { requestedBy: id }, select: { id: true } });
   await scrubOwnedRequestPii(tx, owned.map((r) => r.id));

@@ -456,5 +456,5 @@
   "settings.playHistory.timeZone": "Zeitzone der Statistiken",
   "settings.playHistory.timeZoneHelp": "Die Zeitzone, in der die Aktivitätsstatistiken, Heatmaps und der Kalender, Meine Statistiken und der Jahresrückblick Stunden und Tage zählen: ein IANA-Name wie America/New_York oder Europe/Berlin. Leer lassen, um die Zeitzone des Servers zu verwenden ({zone}).",
   "settings.featureLabel.behavior_issueAutoResolve": "Probleme automatisch lösen",
-  "settings.featureDesc.behavior_issueAutoResolve": "Wenn der vom Admin angeforderte Ersatz (Datei reparieren, Release wählen oder Neu laden) von Radarr/Sonarr importiert wurde, wird das Problem als gelöst markiert und der Melder informiert. Nur Filme und Einzelfolgen-Probleme – ein Staffel- oder Serienproblem bleibt für einen Admin offen. Eine Antwort des Melders öffnet es erneut."
+  "settings.featureDesc.behavior_issueAutoResolve": "Wenn der vom Admin angeforderte Ersatz (Datei reparieren, Release wählen oder Automatisch suchen) von Radarr/Sonarr importiert wurde, wird das Problem als gelöst markiert und der Melder informiert. Nur Filme und Einzelfolgen-Probleme – ein Staffel- oder Serienproblem bleibt für einen Admin offen. Eine Antwort des Melders öffnet es erneut."
 }

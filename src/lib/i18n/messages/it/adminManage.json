@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Modifica i filtri per vedere il resto della coda.",
   "adminManage.queue.empty.titleFilterTitle": "Nessun download per questo titolo",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr non hanno al momento alcun download di questo titolo in coda.",
+  "adminManage.queue.empty.titleUnreadTitle": "Impossibile verificare i download di questo titolo",
+  "adminManage.queue.empty.titleUnreadDescription": "La sua coda non è stata letta per intero, quindi un suo download potrebbe mancare qui.",
   "adminManage.queue.col.title": "Titolo",
   "adminManage.queue.col.instance": "Istanza",
   "adminManage.queue.col.status": "Stato",

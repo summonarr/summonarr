@@ -1105,6 +1105,26 @@ test("server path: the owner is matched through plex.tv/api/v2/user and read fro
   assert.deepEqual(filed.map((d) => `${d.requestedBy}:${d.tmdbId}`), [`${owner.id}:603`]);
 });
 
+test("server path: an owner another server lists as a friend is still read with their own admin token, not subject to the friend privacy setting", async () => {
+  settings.set(FLAG, "true");
+  settings.set(SERVER_SOURCE, "true");
+  configurePlex("", "admin-1");
+  configurePlex("remote", "admin-2");
+  settings.set("plexInstances", JSON.stringify([{ slug: "remote", name: "Remote" }]));
+  const owner2 = addUser({ plexUserId: "2002", plexWatchlistOptInAt: new Date() });
+  respond = serverResponder({
+    // The first server's owner sees the second one as a friend whose list is private.
+    "admin-1": { owner: "1001", friends: [{ uuid: "uuid-2002", id: "2002", list: "private" }] },
+    "admin-2": { owner: "2002", ownerList: [603], friends: [] },
+  });
+  const r = await inScope(() => plexWatchlist.syncPlexWatchlists());
+  const filed = opsOf("mediaRequest.create").map((o) => (o.args as { data: { requestedBy: string; tmdbId: number } }).data);
+  assert.deepEqual(filed.map((d) => `${d.requestedBy}:${d.tmdbId}`), [`${owner2.id}:603`]);
+  assert.deepEqual(serverStatus().users, { [owner2.id]: "ok" });
+  assert.equal(r.server?.users, 1, "one person, read once");
+  assert.equal(graphqlWatchlistReads().length, 0);
+});
+
 test("server path: new filings are capped per user per run, as on the token path", async () => {
   settings.set(FLAG, "true");
   settings.set(SERVER_SOURCE, "true");

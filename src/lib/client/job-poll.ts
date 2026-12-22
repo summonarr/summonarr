@@ -57,8 +57,9 @@ export const START_REQUEST_TIMEOUT_MS = 60_000;
 
 /**
  * Send a job's start request under a deadline and read its JSON body. Null
- * when the deadline passed with no answer — the job may or may not have
- * started. Any other failure rejects, as a bare fetch would.
+ * when no answer of the route came — the deadline passed, or a 2xx that is not
+ * the route's own (notOurOk) — so the job may or may not have started. Any
+ * other failure rejects, as a bare fetch would.
  */
 export async function startJobRequest(
   fetchFn: typeof fetch,
@@ -70,10 +71,19 @@ export async function startJobRequest(
   const deadline = requestTimeoutSignal(timeoutMs);
   try {
     const res = await fetchFn(url, { ...init, signal: deadline });
-    const data: unknown = await res.json().catch(() => fallback);
+    let data: unknown = fallback;
+    let isJson = false;
+    try {
+      data = await res.json();
+      isJson = true;
+    } catch {
+      // Not JSON: the fallback stands in for the body.
+    }
     // A body cut by the deadline is no answer either, never the fallback
     // wearing the status line that did arrive.
     if (deadline.aborted) return null;
+    // Read as the job's answer, a sign-in page was a finished run of nothing.
+    if (notOurOk(res, isJson)) return null;
     return { status: res.status, data };
   } catch (err) {
     if (deadline.aborted) return null;
@@ -90,6 +100,14 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
  */
 export function failedOnTheWay(status: number, isJson: boolean): boolean {
   return status === 0 || (status >= 400 && !isJson);
+}
+
+/**
+ * A 2xx no route of ours sent: not JSON, or reached through a redirect (a
+ * forward-auth proxy's sign-in page, once its session ran out).
+ */
+function notOurOk(res: Response, isJson: boolean): boolean {
+  return res.status >= 200 && res.status < 300 && (!isJson || res.redirected);
 }
 
 /** The job id a 202 names, or null. */
@@ -121,8 +139,7 @@ async function pollOnce(
   } catch {
     // Not JSON: no route of ours answered it.
   }
-  const okNotOurs = res.status >= 200 && res.status < 300 && (!isJson || res.redirected);
-  return { status: res.status, data, reachedJob: !okNotOurs && !failedOnTheWay(res.status, isJson) };
+  return { status: res.status, data, reachedJob: !notOurOk(res, isJson) && !failedOnTheWay(res.status, isJson) };
 }
 
 /**

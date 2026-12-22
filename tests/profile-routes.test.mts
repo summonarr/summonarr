@@ -197,10 +197,11 @@ const userModel = {
   // matches ZERO rows, and the routes must read that count (pinned below). A
   // `calendarTokenHash: { not: null }` scope matches only a row holding a feed
   // token, and a write of that column is kept so a later revoke can see it.
-  updateMany: async (args: { where?: { id?: unknown; calendarTokenHash?: { not?: null } }; data?: Record<string, unknown> }) => {
+  updateMany: async (args: { where?: { id?: unknown; passwordHash?: string; calendarTokenHash?: { not?: null } }; data?: Record<string, unknown> }) => {
     rec("user.updateMany", args);
     const id = args.where?.id;
     if (typeof id === "string" && !usersById.has(id)) return { count: 0 };
+    if (typeof id === "string" && args.where?.passwordHash !== undefined && usersById.get(id)!.passwordHash !== args.where.passwordHash) return { count: 0 };
     if (typeof id === "string" && args.where?.calendarTokenHash && !calendarHashes.has(id)) return { count: 0 };
     if (typeof id === "string" && args.data && "calendarTokenHash" in args.data) {
       if (args.data.calendarTokenHash == null) calendarHashes.delete(id);
@@ -214,10 +215,11 @@ shadowPrismaModel(prisma, "user", userModel);
 // When a session's row was created (its sign-in) — the SSO step-up's recency
 // check reads it. Absent ⇒ just now.
 const sessionCreatedAt = new Map<string, Date>();
+const sessionOwners = new Map<string, string>();
 const authSessionModel = {
   findUnique: async (args: { where: { sessionId: string } }) =>
     sessionRows.has(args.where.sessionId)
-      ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId, createdAt: sessionCreatedAt.get(args.where.sessionId) ?? new Date() }
+      ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId, userId: sessionOwners.get(args.where.sessionId), createdAt: sessionCreatedAt.get(args.where.sessionId) ?? new Date() }
       : null,
   update: async () => ({}), // lastSeenAt fire-and-forget touch — no-op, unrecorded
   deleteMany: async (args: unknown) => {
@@ -322,10 +324,6 @@ const txObj = {
   // The notification-email route's pending-link replace (delete + create) runs
   // in a transaction behind a row lock on the user (`txRowLocks`).
   verificationToken: verificationTokenModel,
-  $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
-    txRowLocks.push({ sql: strings.join("?"), values });
-    return [];
-  },
   account: accountModel,
   pushSubscription: pushSubscriptionModel,
   discordLinkToken: discordLinkTokenModel,
@@ -341,8 +339,12 @@ const txObj = {
     onTxLock?.(sql);
     return 0;
   },
-  // The last-admin CAS (deactivateUserInTx): rows affected.
-  $executeRaw: async () => txCasRows,
+  // A row lock on the user, or the last-admin CAS (deactivateUserInTx): rows affected.
+  $executeRaw: async (strings: TemplateStringsArray | { sql: string }, ...values: unknown[]) => {
+    const sql = Array.isArray(strings) ? strings.join("?") : "";
+    if (/^SELECT 1 FROM "User"/.test(sql)) txRowLocks.push({ sql, values });
+    return txCasRows;
+  },
 };
 // Runs at the top of a CALLBACK-form tx, before its first read — lets a test land
 // a concurrent write "inside" the verifyPassword window.
@@ -409,6 +411,7 @@ async function mintSession(opts: {
     notifyOnIssue: true,
   });
   sessionRows.add(sessionId);
+  sessionOwners.set(sessionId, userId);
   const iat = Math.floor(Date.now() / 1000);
   const token = await signSessionJwt(
     {
@@ -497,7 +500,11 @@ async function deleteProfile(token: string | null, body?: unknown, raw?: string)
 }
 
 function passwordUpdateData(): Record<string, unknown> {
-  return (opsOf("user.update")[0].args as { data: Record<string, unknown> }).data;
+  return ((passwordWrites()[0] ?? opsOf("user.update")[0]).args as { data: Record<string, unknown> }).data;
+}
+// The password change's write: conditional on the hash it verified.
+function passwordWrites(): Op[] {
+  return opsOf("user.updateMany").filter((o) => "passwordHash" in (o.args as { data: Record<string, unknown> }).data);
 }
 
 beforeEach(() => {
@@ -515,6 +522,7 @@ beforeEach(() => {
   usersById.clear();
   sessionRows.clear();
   sessionCreatedAt.clear();
+  sessionOwners.clear();
   calendarHashes.clear();
   accountDeleteThrows = false;
   verifyTokens = [];
@@ -544,7 +552,7 @@ test("password step-up is MANDATORY: a wrong, absent, or non-string current pass
   assert.deepEqual(await typeRes.json(), { error: "Invalid request" });
 
   // Not one of the three touched the DB write path.
-  assert.equal(opsOf("user.update").length, 0, "a failed step-up must never write the new hash");
+  assert.equal(passwordWrites().length, 0, "a failed step-up must never write the new hash");
   assert.equal(opsOf("authSession.deleteMany").length, 0, "a failed step-up must never revoke sessions");
   assert.equal(txCalls, 0, "a failed step-up must never open the write transaction");
 });
@@ -559,7 +567,7 @@ test("a missing or empty current password judges nothing: no guess spent, no fai
   await new Promise((r) => setImmediate(r));
   assert.equal(peekRateLimit(`step-up-pw:${userId}`, 1, 15 * 60 * 1000), true, "the shared step-up guess budget is untouched");
   assert.equal(opsOf("auditLog.create").length, 0, "nothing was guessed, so nothing is audited");
-  assert.equal(opsOf("user.update").length, 0);
+  assert.equal(passwordWrites().length, 0);
 
   // A WRONG password is still a guess: charged and audited.
   const wrong = await changePassword(token, { currentPassword: "not-the-password", newPassword: NEW_PW });
@@ -607,6 +615,21 @@ test("password change with the CORRECT current password re-hashes, stamps the in
   }
 });
 
+test("a password changed while this request was in flight is never overwritten: refused, nothing written or revoked", async () => {
+  const { userId, token } = await mintSession();
+  beforeTxCallback = () => { usersById.get(userId)!.passwordHash = "the-owners-new-hash"; };
+  try {
+    const res = await changePassword(token, { currentPassword: CURRENT_PW, newPassword: NEW_PW });
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "Invalid password" });
+  } finally {
+    beforeTxCallback = null;
+  }
+  assert.equal(opsOf("user.update").length, 0, "no unconditional write");
+  assert.equal(opsOf("authSession.deleteMany").length, 0);
+  assert.equal(opsOf("pushSubscription.deleteMany").length, 0);
+});
+
 test("new-password validation rejects a missing, too-short, or too-long password before any DB read", async () => {
   const { token } = await mintSession();
 
@@ -625,7 +648,7 @@ test("new-password validation rejects a missing, too-short, or too-long password
   assert.deepEqual(await long.json(), { error: "New password must be at most 1024 characters" });
 
   // These guards precede the passwordHash read, so the step-up never even runs.
-  assert.equal(opsOf("user.update").length, 0);
+  assert.equal(passwordWrites().length, 0);
   assert.equal(txCalls, 0);
 });
 
@@ -637,7 +660,7 @@ test("an SSO account (no local passwordHash) cannot set a shadow local password 
   assert.deepEqual(await res.json(), {
     error: "Local passwords are not available for SSO accounts. Sign in with your provider.",
   });
-  assert.equal(opsOf("user.update").length, 0);
+  assert.equal(passwordWrites().length, 0);
   assert.equal(txCalls, 0);
 });
 
@@ -647,7 +670,7 @@ test("password route caps the request body (guardrail 30): an oversized body is 
   const res = await changePassword(token, undefined, huge);
   assert.equal(res.status, 413);
   assert.deepEqual(await res.json(), { error: "Request body too large (max 16KB)" });
-  assert.equal(opsOf("user.update").length, 0);
+  assert.equal(passwordWrites().length, 0);
 });
 
 test("password route rate-limits repeated attempts per user (6th within the window → 429)", async () => {
@@ -665,7 +688,7 @@ test("password route rate-limits repeated attempts per user (6th within the wind
   assert.deepEqual(await sixth.json(), {
     error: "Too many attempts — please wait 15 minutes before trying again.",
   });
-  assert.equal(opsOf("user.update").length, 0, "the throttled attempt never reaches the write");
+  assert.equal(passwordWrites().length, 0, "the throttled attempt never reaches the write");
 });
 
 // ═══ GET / PATCH /api/profile/notifications ═════════════════════════════════
@@ -875,9 +898,42 @@ test("notification-email replaces the pending link in ONE transaction behind a l
   assert.equal(created.length, 1);
   assert.ok(del[0].inTx && created[0].inTx, "the clear and the store commit together");
   assert.equal(txRowLocks.length, 1, "the transaction locks the user's row first");
-  assert.match(txRowLocks[0].sql, /FROM "User" WHERE "id" = \? FOR UPDATE/);
+  assert.match(txRowLocks[0].sql, /FROM "User" WHERE "id" = \? FOR NO KEY UPDATE/);
   assert.deepEqual(txRowLocks[0].values, [userId]);
 });
+
+// A sign-out or password change can commit between a request's auth check and its
+// write: what the request would plant must not land after that wipe (6g).
+const signedOutMeanwhile: Array<[string, (userId: string, sessionId: string) => void]> = [
+  ["its session row is gone", (_userId, sessionId) => { sessionRows.delete(sessionId); }],
+  ["the account's cutoff moved past it", (userId) => { usersById.get(userId)!.sessionsRevokedAt = new Date(Date.now() + 1_000); }],
+];
+for (const [how, signOut] of signedOutMeanwhile) {
+  test(`a session signed out while the request runs plants no pending email and no calendar feed — ${how}`, async () => {
+    settings.set("enableUserEmails", "true");
+    settings.set("emailBackend", "resend");
+    settings.set("resendApiKey", "re_test_key");
+    settings.set("resendFrom", "Summonarr <noreply@example.com>");
+    fetchImpl = () => new Response(JSON.stringify({ id: "email_123" }), { status: 200 });
+    for (const call of [
+      (token: string) => postNotifEmail(token, { email: "hijacker@example.com" }),
+      (token: string) => calendar("POST", token),
+    ]) {
+      const { userId, sessionId, token } = await mintSession({ provider: "jellyfin", passwordHash: null });
+      beforeTxCallback = () => signOut(userId, sessionId);
+      try {
+        const res = await call(token);
+        assert.equal(res.status, 401);
+      } finally {
+        beforeTxCallback = null;
+      }
+    }
+    assert.equal(opsOf("verificationToken.create").length, 0);
+    assert.equal(opsOf("verificationToken.deleteMany").length, 0);
+    assert.equal(calendarHashes.size, 0);
+    assert.equal(fetchCalls.length, 0, "no mail is sent");
+  });
+}
 
 test("notification-email: the pending token is persisted even when the send fails (502) — store precedes send", async () => {
   settings.set("enableUserEmails", "true");

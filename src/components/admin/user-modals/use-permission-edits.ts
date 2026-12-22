@@ -8,7 +8,7 @@ import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useT } from "@/components/i18n/i18n-provider";
 import { requestFailureText } from "../request-failure-text";
 import { createFieldSave, type FieldSave } from "./field-save";
-import { createSavedFields } from "./saved-fields";
+import { createSavedFields, withoutRefused } from "./saved-fields";
 import type { InstanceGrantMap, MediaServerGrants, User } from "./shared";
 
 // The permissions editor's state and saves. Every change works the same way:
@@ -63,6 +63,11 @@ function editedFields(u: EditedFields): EditedFields {
 // What the editor saved per user, until the page's re-read shows it: a reopen
 // before then starts from these, not from the row's older copy (saved-fields.ts).
 const savedByUser = createSavedFields<EditedFields>();
+
+/** The users table was handed these rows: remembered saves they outdate are dropped. */
+export function permissionRowsDelivered(users: readonly User[]): void {
+  for (const u of users) savedByUser.delivered(u.id, editedFields(u));
+}
 
 /** What the server holds for every edited field, in the row's own shapes. */
 function savedFields(s: Savers): EditedFields {
@@ -167,6 +172,8 @@ export function usePermissionEdits(u: User) {
   const error = failure?.text ?? null;
   // Something was saved since the editor opened: the page is re-read on close.
   const savedAny = useRef(false);
+  // The permission mask this editor builds on was refused as out of date.
+  const staleMask = useRef(false);
 
   // One PATCH of one field. Resolves true when the server took it; a refusal
   // shows the route's own reason (fetchJson's apiErrorText) or its status.
@@ -177,12 +184,17 @@ export function usePermissionEdits(u: User) {
     setPending((n) => n - 1);
     if (res.ok) {
       savedAny.current = true;
+      if (field === "permissions") staleMask.current = false;
       setFailure((f) => (f?.field === field ? null : f));
       return true;
     }
     // The user changed under this editor: closing re-reads the page, so a
-    // reopen starts from what the server holds now.
-    if (res.kind === "http" && res.status === 409) savedAny.current = true;
+    // reopen starts from what the server holds now. Only a permission save
+    // names what it was built on, so only that one is refused this way.
+    if (res.kind === "http" && res.status === 409) {
+      savedAny.current = true;
+      if (field === "permissions") staleMask.current = true;
+    }
     const text = requestFailureText(res, t, { status: "adminManage.notif.failed", network: "adminManage.users.error.network" });
     if (text !== null) setFailure({ field, text });
     return false;
@@ -283,7 +295,9 @@ export function usePermissionEdits(u: User) {
       savedAny.current = false;
       // The row keeps its old copy until the re-read lands; a reopen before
       // then must start from what was just saved.
-      savedByUser.remember(u.id, editedFields(u), savedFields(savers()));
+      const row = editedFields(u);
+      const held = savedFields(savers());
+      savedByUser.remember(u.id, row, staleMask.current ? withoutRefused(held, row, new Set(["permissions"])) : held);
       router.refresh();
     }
     return true;

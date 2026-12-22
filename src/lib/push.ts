@@ -14,6 +14,7 @@ import { issueTypeLabelT, mediaLabelT } from "@/lib/notify-i18n";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import { v, check } from "@/lib/validate";
+import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
 
 type VapidKeys = { publicKey: string; privateKey: string; contact: string };
 
@@ -604,7 +605,7 @@ async function pushContext(): Promise<{ keys: VapidKeys | null } | null> {
 // every send: a revoked permission must stop pushes at once.
 async function permissionHolderSubscriptions(
   permission: bigint,
-  userWhere: { pushOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } },
+  userWhere: { pushOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } | { notIn: string[] } },
 ) {
   const users = await prisma.user.findMany({
     // A disabled account keeps its PushSubscription rows (guardrail 33 — the
@@ -633,13 +634,9 @@ async function getAdminSubscriptions(excludeUserId?: string, userWhere: { pushOn
 }
 
 // Holders of MANAGE_ISSUES who keep issue notifications on.
-async function getIssueAdminSubscriptions(opts: { excludeUserId?: string; restrictToUserId?: string } = {}) {
-  if (opts.restrictToUserId && opts.restrictToUserId === opts.excludeUserId) return [];
-  const idFilter = opts.restrictToUserId
-    ? { id: opts.restrictToUserId }
-    : opts.excludeUserId
-      ? { id: { not: opts.excludeUserId } }
-      : {};
+async function getIssueAdminSubscriptions(opts: IssueAdminScope = {}) {
+  const idFilter = issueAdminIdFilter(opts);
+  if (!idFilter) return [];
   return permissionHolderSubscriptions(Permission.MANAGE_ISSUES, { notifyOnIssue: true, ...idFilter });
 }
 
@@ -899,7 +896,7 @@ export async function notifyAdminsIssueMessagePush(data: {
   mediaType?: string;
   userName: string;
   body: string;
-  excludeUserId?: string;
+  excludeUserId?: IssueAdminScope["excludeUserId"];
   fromAdmin?: boolean;
   restrictToUserId?: string;
   issueId?: string;

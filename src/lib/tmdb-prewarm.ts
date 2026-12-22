@@ -325,12 +325,34 @@ async function backfillCoreRows(fresh: readonly LibraryItem[]): Promise<Pick<Pre
   return out;
 }
 
-async function processPrewarmPage(page: LibraryItem[], stats: PrewarmStats, signal?: AbortSignal): Promise<void> {
-  const cacheRows = await prisma.tmdbCache.findMany({
+// A page's cache rows, tombstones included, sorted by triagePrewarmPage.
+async function triagePageFromCache(page: readonly LibraryItem[]): Promise<PageTriage> {
+  const rows = await prisma.tmdbCache.findMany({
     where: { key: { in: [...page.map(detailsKeyOf), ...page.map(missingKeyOf)] } },
     select: { key: true, cachedAt: true, expiresAt: true },
   });
-  const { fresh, dead, stale } = triagePrewarmPage(page, cacheRows);
+  return triagePrewarmPage(page, rows);
+}
+
+// Two keys a title, so a chunk stays well under Postgres's bind-parameter limit.
+const COUNT_CHUNK = 5_000;
+
+/**
+ * How many of these titles a prewarm run would fetch right now, each counted
+ * once — the Warm Cache button's number. Chunks are read one after another, off
+ * the small connection pool.
+ */
+export async function countTitlesToWarm(items: readonly LibraryItem[]): Promise<number> {
+  const distinct = [...new Map(items.map((i) => [detailsKeyOf(i), i])).values()];
+  let count = 0;
+  for (let i = 0; i < distinct.length; i += COUNT_CHUNK) {
+    count += (await triagePageFromCache(distinct.slice(i, i + COUNT_CHUNK))).stale.length;
+  }
+  return count;
+}
+
+async function processPrewarmPage(page: LibraryItem[], stats: PrewarmStats, signal?: AbortSignal): Promise<void> {
+  const { fresh, dead, stale } = await triagePageFromCache(page);
   stats.skipped += dead.length;
   const backfill = await backfillCoreRows(fresh);
   stats.backfilled += backfill.backfilled;

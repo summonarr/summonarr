@@ -50,7 +50,8 @@ export const CRON_JOBS: ReadonlyArray<CronJobDef> = [
   { target: "arr-watch", nameKey: "settings.cron.job.arrWatch.name", descriptionKey: "settings.cron.job.arrWatch.description", endpoint: "/api/cron/arr-watch", envVar: "ARR_WATCH_INTERVAL", defaultSeconds: "900" },
   { target: "arr-snapshots", nameKey: "settings.cron.job.arrSnapshots.name", descriptionKey: "settings.cron.job.arrSnapshots.description", endpoint: "/api/cron/refresh-arr-snapshots", envVar: "ARR_SNAPSHOT_INTERVAL", defaultSeconds: "300" },
   // Not a container cron of its own: the orchestrator runs the same pass every
-  // sync, so it shares the library sync's interval.
+  // sync, so it shares the library sync's interval. That pass records its run
+  // under this target too (sync-orchestrator-libraries.ts).
   { target: "download-policies", nameKey: "settings.cron.job.downloadPolicy.name", descriptionKey: "settings.cron.job.downloadPolicy.description", endpoint: "/api/cron/sync-download-policies", envVar: "SYNC_INTERVAL", defaultSeconds: "3600" },
 ];
 

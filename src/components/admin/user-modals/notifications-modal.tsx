@@ -52,6 +52,11 @@ function prefsOf(u: User): Record<NotifKey, boolean> {
 // row's older copy (saved-fields.ts — the permissions editor's rule).
 const savedPrefsByUser = createSavedFields<Record<NotifKey, boolean>>();
 
+/** The users table was handed these rows: remembered saves they outdate are dropped. */
+export function notificationRowsDelivered(users: readonly User[]): void {
+  for (const u of users) savedPrefsByUser.delivered(u.id, prefsOf(u));
+}
+
 export function NotificationsModal({ u, onClose }: { u: User; onClose: () => void }) {
   const t = useT();
   const router = useRouter();

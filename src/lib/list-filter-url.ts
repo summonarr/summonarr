@@ -53,3 +53,55 @@ export function searchEcho(raw: string): string {
 export function shouldResyncSearch(initial: string, lastPushedEcho: string, pending: boolean): boolean {
   return !pending && initial !== lastPushedEcho;
 }
+
+const canonical = (query: string): string => {
+  const params = new URLSearchParams(query);
+  params.sort();
+  return params.toString();
+};
+
+/** The list query a page's filters have navigated to but the URL doesn't show
+ *  yet. `useSearchParams` changes only when the navigation commits, so a second
+ *  change made meanwhile would be built on the old query and drop the first.
+ *  One instance is shared by every pill group and the search box on the page.
+ *  (The browse bars keep a delta instead — use-pending-filters.ts — because one
+ *  component owns all of their controls.) */
+export class PendingListQuery {
+  private inFlight: { pathname: string; query: string; pushed: Set<string>; owner: object } | null = null;
+
+  /** The query the next href is built on: the one in flight, else the URL's. */
+  base(pathname: string, committed: string): string {
+    return this.inFlight?.pathname === pathname ? this.inFlight.query : committed;
+  }
+
+  /** `owner` is navigating to `href`. */
+  start(href: string, owner: object): void {
+    const at = href.indexOf("?");
+    const pathname = at === -1 ? href : href.slice(0, at);
+    const query = at === -1 ? "" : href.slice(at + 1);
+    const pushed = this.inFlight?.pathname === pathname ? this.inFlight.pushed : new Set<string>();
+    pushed.add(canonical(query));
+    this.inFlight = { pathname, query, pushed, owner };
+  }
+
+  /** The URL now shows `committed`. An earlier query of ours leaves the newest
+   *  one in flight; anything else (it landed, or something other than these
+   *  filters navigated) ends it. */
+  committed(pathname: string, committed: string): void {
+    if (!this.inFlight) return;
+    const now = canonical(committed);
+    const earlier = this.inFlight.pathname === pathname && now !== canonical(this.inFlight.query) && this.inFlight.pushed.has(now);
+    if (!earlier) this.inFlight = null;
+  }
+
+  /** `owner`'s navigation ended, or it left the page. A no-op once another
+   *  control has navigated since. */
+  settle(owner: object): void {
+    if (this.inFlight?.owner === owner) this.inFlight = null;
+  }
+
+  /** Back/forward replaced the URL, so nothing in flight is wanted. */
+  clear(): void {
+    this.inFlight = null;
+  }
+}

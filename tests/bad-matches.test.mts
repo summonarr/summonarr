@@ -762,3 +762,18 @@ test("mount group keys round-trip, and a group whose first row has no path still
   ]));
   assert.equal(mounts.get(mountGroupKey("", "MOVIE")), "/data/movies/");
 });
+
+test("a Windows share's mount keeps both leading separators, so it strips the paths it came from", async () => {
+  const { inferGroupMounts, mountGroupKey } = await import("../src/lib/bad-matches.ts");
+  const { stripMountPoint } = await import("../src/lib/library-paths.ts");
+  const many = ["\\\\NAS\\Media\\Movies\\Alpha (2020)\\a.mkv", "\\\\NAS\\Media\\Movies\\Beta (2021)\\b.mkv"];
+  const one = "\\\\NAS\\Media\\Movies\\Gamma (2022)\\g.mkv";
+  const mounts = inferGroupMounts(new Map([
+    [mountGroupKey("", "MOVIE"), many.map((filePath) => ({ filePath, mediaType: "MOVIE" as const }))],
+    [mountGroupKey("solo", "MOVIE"), [{ filePath: one, mediaType: "MOVIE" as const }]],
+  ]));
+  const shared = mounts.get(mountGroupKey("", "MOVIE"))!;
+  assert.equal(shared, "//NAS/Media/Movies/");
+  assert.deepEqual(many.map((p) => stripMountPoint(p, shared)), ["Alpha (2020)/a.mkv", "Beta (2021)/b.mkv"]);
+  assert.equal(stripMountPoint(one, mounts.get(mountGroupKey("solo", "MOVIE"))!), "Gamma (2022)/g.mkv", "a one-path group too");
+});

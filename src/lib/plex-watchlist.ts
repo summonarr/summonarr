@@ -596,8 +596,10 @@ async function collectServerTargets(
       const uuidToId = await fetchFriendUuidMap(token, signal);
       const ownerId = await fetchOwnerAccountId(token, signal);
       forgetWarnOnChange(adminTokenWarnKey(inst.slug));
-      // The owner: the admin token IS their account token — read directly.
-      if (ownerId && !targets.has(ownerId)) targets.set(ownerId, { graphId: null, token, slug: inst.slug });
+      // The owner: the admin token IS their account token — read directly, also
+      // when another server's owner listed them as a friend first (a friend's
+      // read is subject to their privacy setting).
+      if (ownerId && targets.get(ownerId)?.graphId !== null) targets.set(ownerId, { graphId: null, token, slug: inst.slug });
       for (const f of friends) {
         const accountId = friendAccountId(f.graphId, uuidToId);
         if (!accountId) {

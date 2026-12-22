@@ -52,8 +52,8 @@ test("#3 Replace file: no answer is never 'network error, try again' — both pa
   const code = stripComments(functionBody(dialog, "async function replace("));
   const NO_ANSWER = /setActionError\(t\("adminQueue\.issueActions\.replaceFileNoAnswer"\)\);\s*reload = true;/;
 
-  const noAnswer = functionBody(code, "if (answer.status === 0)");
-  assert.match(noAnswer, NO_ANSWER, "status 0 (no answer from the job) shows the no-answer text and reloads");
+  const noAnswer = functionBody(code, "if (isNoAnswer(answer))");
+  assert.match(noAnswer, NO_ANSWER, "no answer from the job (status 0, or a gateway answering for the app) shows the no-answer text and reloads");
 
   const masked = maskSource(code, { blankText: true });
   const at = masked.search(/\bcatch\s*\{/);

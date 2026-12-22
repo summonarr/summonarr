@@ -1264,11 +1264,13 @@ test("GET scopes ?mine=1 to the caller, filters ?q= by title, and falls back to 
 // group at _count 1 and "most votes" fell through to tmdbId order, while the
 // badge showed the real totals. A small groupBy that honours where/orderBy/skip
 // stands in for Postgres here, so the ORDER is what is asserted.
-type VoteRow = { tmdbId: number; mediaType: "MOVIE" | "TV"; userId: string; createdAt: Date };
+type VoteRow = { tmdbId: number; mediaType: "MOVIE" | "TV"; userId: string; createdAt: Date; title?: string };
 type KeyIn = { mediaType: string; tmdbId: { in: number[] } };
 function voteRowMatches(r: VoteRow, w: Record<string, unknown>): boolean {
   const inKeys = (keys: KeyIn[]) => keys.some((k) => k.mediaType === r.mediaType && k.tmdbId.in.includes(r.tmdbId));
   if (typeof w.userId === "string" && r.userId !== w.userId) return false;
+  const title = w.title as { contains: string } | undefined;
+  if (title && !(r.title ?? "").toLowerCase().includes(title.contains.toLowerCase())) return false;
   if (w.OR && !inKeys(w.OR as KeyIn[])) return false;
   if (w.NOT && inKeys((w.NOT as { OR: KeyIn[] }).OR)) return false;
   if (w.AND && !(w.AND as Record<string, unknown>[]).every((x) => voteRowMatches(r, x))) return false;
@@ -1334,6 +1336,40 @@ test("GET ?mine=1 sorted by votes orders the caller's titles by their REAL vote 
       [[202, 3, true], [101, 1, true]],
       "the 3-vote title must lead, with its real total",
     );
+    assert.equal(body.total, 2);
+  } finally {
+    deletionVoteModel.groupBy = stockGroupBy;
+  }
+});
+
+test("GET ?q= picks titles, and each one keeps every vote — also those cast under its old name", async () => {
+  const { token } = await mintSession();
+  const at = (d: number) => new Date(Date.UTC(2026, 0, d));
+  const rows: VoteRow[] = [
+    // Renamed on TMDB after two of its three votes.
+    { tmdbId: 101, mediaType: "MOVIE", userId: "a", createdAt: at(1), title: "Working Title" },
+    { tmdbId: 101, mediaType: "MOVIE", userId: "b", createdAt: at(2), title: "Working Title" },
+    { tmdbId: 101, mediaType: "MOVIE", userId: "c", createdAt: at(3), title: "Dune: Final" },
+    { tmdbId: 202, mediaType: "MOVIE", userId: "a", createdAt: at(4), title: "Dune: Other" },
+    { tmdbId: 202, mediaType: "MOVIE", userId: "b", createdAt: at(4), title: "Dune: Other" },
+    { tmdbId: 303, mediaType: "MOVIE", userId: "a", createdAt: at(5), title: "Unrelated" },
+  ];
+  repRows = [
+    { tmdbId: 101, mediaType: "MOVIE", title: "Dune: Final", posterPath: null },
+    { tmdbId: 202, mediaType: "MOVIE", title: "Dune: Other", posterPath: null },
+  ];
+  const stockGroupBy = deletionVoteModel.groupBy;
+  deletionVoteModel.groupBy = (async (args: Parameters<typeof groupVoteRows>[1]) => {
+    rec("deletionVote.groupBy", args);
+    return groupVoteRows(rows, args);
+  }) as typeof deletionVoteModel.groupBy;
+  try {
+    const res = await inScope(() =>
+      listVotes(votesReq(token, { method: "GET", query: "?q=dune&sort=votes" }), undefined),
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { items: Array<{ tmdbId: number; voteCount: number }>; total: number };
+    assert.deepEqual(body.items.map((i) => [i.tmdbId, i.voteCount]), [[101, 3], [202, 2]]);
     assert.equal(body.total, 2);
   } finally {
     deletionVoteModel.groupBy = stockGroupBy;

@@ -4,6 +4,7 @@ import { prisma } from "./prisma";
 import { BATCH_TX_TIMEOUT } from "./batch-write";
 import { fetchTrashFile, fetchTrashTree, setRefreshTruncated, type GhTreeEntry, type TrashTree } from "./trash-github";
 import { isSchemaError } from "./trash-schema-error";
+import { REMOVED_UPSTREAM_ERROR } from "./trash-sync-text";
 import {
   isCustomFormatPayload,
   isCustomFormatGroupPayload,
@@ -104,10 +105,6 @@ interface RefreshContext {
   validation: { skipped: number };
   signal?: AbortSignal;
 }
-
-// Stored on an application whose spec the upstream catalog no longer carries.
-const REMOVED_UPSTREAM_ERROR =
-  "Removed from the TRaSH Guides catalog upstream, so it is no longer applied. Delete this application to drop the spec.";
 
 const blobKey = (kind: TrashSpecKind, path: string, sha: string) => `${kind}::${path}::${sha}`;
 
@@ -297,7 +294,7 @@ async function refreshDir<T>(ctx: RefreshContext, def: DirDef<T>): Promise<KindP
 function downloadBatch<T>(def: DirDef<T>, batch: GhTreeEntry[]): Promise<PromiseSettledResult<SpecWrite>[]> {
   return Promise.allSettled(
     batch.map(async (f) => {
-      const parsedRaw = JSON.parse(await fetchTrashFile(f.path)) as unknown;
+      const parsedRaw = JSON.parse(await fetchTrashFile(f.path, f.sha)) as unknown;
       // Validate shape against the apply-path's contract — malformed payloads are skipped so the
       // prior good upstreamSha is preserved for the next refresh attempt.
       if (!def.validate(parsedRaw)) {
@@ -384,7 +381,7 @@ async function refreshNaming(ctx: RefreshContext): Promise<{ fetched: number; up
 
   let raw: string;
   try {
-    raw = await fetchTrashFile(file.path);
+    raw = await fetchTrashFile(file.path, file.sha);
   } catch (err) {
     ctx.errors.push(`naming: ${err instanceof Error ? err.message : String(err)}`);
     return { fetched: 0, updated: 0 };

@@ -59,7 +59,7 @@ async function updateInBatches(where: Prisma.AuditLogWhereInput, data: Prisma.Au
 }
 
 // ── The details pass's read point (the cron only) ───────────────────────────
-// The details pass finds its rows by substring (six LIKEs over `details`, which
+// The details pass finds its rows by substring (one LIKE per key over `details`, which
 // no index can serve), and it never takes a row out of `createdAt < cutoff`. So
 // every daily run re-read the whole aged trail to find the day's worth that had
 // newly crossed the cutoff. The cron now remembers the cutoff its last complete

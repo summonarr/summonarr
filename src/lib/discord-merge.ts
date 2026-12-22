@@ -89,7 +89,8 @@ type RequestConflict = { loserId: string; survivorId: string; shadowLost: boolea
 
 // One of each colliding pair goes. The web copy wins, unless only the shadow
 // copy was greenlit: an APPROVED/AVAILABLE Discord request must not be thrown
-// away for the same user's PENDING or DECLINED web request. Keyed on
+// away for the same user's PENDING or DECLINED web request, nor for an AVAILABLE
+// one Library cleanup removed (guardrail 14b). Keyed on
 // arrInstance too — the MediaRequest unique is (tmdbId, mediaType, requestedBy,
 // arrInstance), so requests for the same title on different instances (default
 // vs 4K/named) are DISTINCT rows. Keying only on tmdbId:mediaType treated them
@@ -101,7 +102,7 @@ export function requestConflicts(webRequests: readonly MergeRequestRow[], shadow
   for (const r of shadowRequests) {
     const web = webByKey.get(key(r));
     if (web === undefined) continue;
-    const shadowWins = isGreenlit(r) && (web.status === "PENDING" || web.status === "DECLINED");
+    const shadowWins = isGreenlit(r) && !isGreenlit(web);
     conflicts.push(shadowWins
       ? { loserId: web.id, survivorId: r.id, shadowLost: false }
       : { loserId: r.id, survivorId: web.id, shadowLost: true });
@@ -248,6 +249,10 @@ async function mergeInTx(
     await migrateShadowAuthorship(tx, existing.id, webUserId);
     await migrateShadowVotes(tx, existing.id, webUserId);
     await migrateShadowInboxAndOutbox(tx, existing.id, webUserId);
+    // A media-server identity an admin linked to the shadow follows it: the FK is
+    // SetNull, so the delete would leave its watch history with nobody. The
+    // manual pin (guardrail 34) stays on the row.
+    await tx.mediaServerUser.updateMany({ where: { userId: existing.id }, data: { userId: webUserId } });
     await tx.user.delete({ where: { id: existing.id } });
   }
   await tx.user.update({ where: { id: webUserId }, data: { discordId: discordUserId } });

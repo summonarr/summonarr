@@ -491,6 +491,18 @@ test("purge scrubs the requester from its requests' moderation rows — by reque
   assert.deepEqual(errors, []);
 });
 
+test("purge removes the Discord ids a completed link recorded, for this account only", async () => {
+  const link = (id: string, userId: string): AuditRow => ({
+    id, action: "SETTINGS_CHANGE", target: `discord-link:${userId}`, userId, userName: "x",
+    details: JSON.stringify({ type: "discord-link", discordId: "111111111111111111", previousDiscordId: "222222222222222222", migrated: 1 }),
+  });
+  store = [link("d1", PURGED), link("d2", "someone-else")];
+  purgeUser = { deactivatedAt: new Date("2026-10-19T00:00:00.000Z"), purgedAt: null, email: PURGED_EMAIL };
+  await purgeUserDataInTx(purgeTx, PURGED, NOW);
+  assert.deepEqual(detailsOf("d1"), { type: "discord-link", migrated: 1 });
+  assert.equal((detailsOf("d2") as { discordId?: string }).discordId, "111111111111111111");
+});
+
 test("purge scrubs older request moderation rows for an email with a quote or a backslash — and not a look-alike account's", async () => {
   for (const email of [...AWKWARD_EMAILS, "a@b.com"]) {
     store = [

@@ -54,14 +54,20 @@ export function cardView(
  * arrives: a "Requested" the card set itself holds only while the server still
  * reports the viewer's request. Without one the request was declined or
  * deleted, and the card offers Request again.
+ *
+ * `flagCovers`: whether that flag can speak for this request at all. It reads
+ * the default instance only (guardrail 32), so for a request an auto-route
+ * rule filed on a named instance it is false from the start, and says nothing.
  */
-export function requestStateAfterRefresh(state: CardRequestState, requestedByMe: boolean): CardRequestState {
-  return state === "requested" && !requestedByMe ? "idle" : state;
+export function requestStateAfterRefresh(state: CardRequestState, requestedByMe: boolean, flagCovers: boolean): CardRequestState {
+  return state === "requested" && flagCovers && !requestedByMe ? "idle" : state;
 }
 
 export type CardRequestOutcome =
-  /** Created, or this viewer had already requested it (409). */
-  | { kind: "requested" }
+  /** Created, or this viewer had already requested it (409). `flagCovers`: the
+      request is known to be on the default instance, the one the server's
+      requestedByMe reads. A 409 doesn't say where the earlier request is. */
+  | { kind: "requested"; flagCovers: boolean }
   /** Already in a library: no request row was made. */
   | { kind: "available" }
   /** The route refused. A 4xx is a decision (quota, permission, an instance
@@ -77,16 +83,17 @@ export type CardRequestOutcome =
 // card waits at least as long as the POST itself is allowed to.
 export const CARD_REQUEST_TIMEOUT_MS = DEFAULT_FETCH_TIMEOUT_MS + MEDIA_REQUEST_TIMEOUT_MS;
 
-const CreatedBody = v.nullable(v.object({ alreadyAvailable: v.optional(v.boolean()) }));
+const CreatedBody = v.nullable(v.object({ alreadyAvailable: v.optional(v.boolean()), arrInstance: v.optional(v.string()) }));
 const ErrorBody = v.object({ error: v.string() });
 
 /** How the card reads the request route's answer. */
 export function readCardRequestAnswer(status: number, body: unknown): CardRequestOutcome {
   if (status >= 200 && status < 300) {
     const parsed = check(CreatedBody, body);
-    return parsed.ok && parsed.value?.alreadyAvailable ? { kind: "available" } : { kind: "requested" };
+    if (parsed.ok && parsed.value?.alreadyAvailable) return { kind: "available" };
+    return { kind: "requested", flagCovers: !(parsed.ok && parsed.value?.arrInstance) };
   }
-  if (status === 409) return { kind: "requested" };
+  if (status === 409) return { kind: "requested", flagCovers: false };
   const reason = check(ErrorBody, body);
   return {
     kind: "refused",
@@ -103,7 +110,8 @@ function withDeadline(signal: AbortSignal, ms: number): AbortSignal {
 }
 
 /**
- * Requests the title on the default instance. Fetches a token when the card
+ * Requests the title with no instance named (the server's auto-route rules may
+ * pick one). Fetches a token when the card
  * has none, and refreshes a page-minted one that expired (postMediaRequest). A
  * failed token fetch comes back as its own refusal without posting anything.
  * Aborting `signal` (the card unmounting) ends the wait with "no-answer",

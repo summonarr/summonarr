@@ -11,6 +11,7 @@ import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { rich } from "@/components/settings/forms/rich";
 
 const MB = 1024 * 1024;
+const RESULT_ID = "setup-restore-result";
 
 function formatFileSize(bytes: number): string {
   return bytes > MB ? `${(bytes / MB).toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
@@ -23,8 +24,8 @@ function percentOf(progress: ChunkedUploadProgress): number {
 
 // The panel's state and actions: the picked file and its header check, the
 // chunked upload, and its outcome. `onBusyChange` tells the shell an upload is
-// running (through the redirect after a successful restore), so it can lock the
-// create/restore switch meanwhile.
+// running, or a restore is done and waiting for the sign-in button, so it can
+// lock the create/restore switch meanwhile.
 function useSetupImport(onBusyChange?: (busy: boolean) => void) {
   const t = useT();
   const [file, setFile] = useState<File | null>(null);
@@ -45,12 +46,7 @@ function useSetupImport(onBusyChange?: (busy: boolean) => void) {
   // Cancel, or an unmount mid-upload, stops it (before the final chunk; once
   // that is sent the server is already restoring and finishes on its own).
   const uploadAbortRef = useRef<AbortController | null>(null);
-  // The redirect to /login after a successful restore; an unmount cancels it.
-  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => {
-    uploadAbortRef.current?.abort();
-    if (redirectTimerRef.current !== null) clearTimeout(redirectTimerRef.current);
-  }, []);
+  useEffect(() => () => uploadAbortRef.current?.abort(), []);
 
   function setKeepSessions(on: boolean) {
     setKeepSessionsState(on);
@@ -122,14 +118,10 @@ function useSetupImport(onBusyChange?: (busy: boolean) => void) {
     // Checked field by field: a malformed summary would otherwise crash the KPI grid.
     const restored = importResultFrom(outcome.data);
     setResult(restored);
-    if (restored.ok) {
-      // Stays busy: the restore replaced the database, and the redirect follows.
-      redirectTimerRef.current = setTimeout(() => {
-        window.location.href = withBasePath("/login");
-      }, 1500);
-    } else {
-      onBusyChange?.(false);
-    }
+    // A success stays busy: the restore replaced the database, and signing in is
+    // all that is left. No timed redirect — this page is the only place that
+    // shows the restore's warnings (secrets that can't be decrypted, …).
+    if (!restored.ok) onBusyChange?.(false);
   }
 
   // Stops an upload still sending chunks; uploadInChunks drops the server's
@@ -159,11 +151,12 @@ function useSetupImport(onBusyChange?: (busy: boolean) => void) {
 
 type SetupImport = ReturnType<typeof useSetupImport>;
 
-// First-run restore panel: validates + chunk-uploads an encrypted backup, then redirects to /login.
+// First-run restore panel: validates + chunk-uploads an encrypted backup, then shows the result and the way to /login.
 export function SetupImportPanel({ onBusyChange }: { onBusyChange?: (busy: boolean) => void }) {
   const t = useT();
   const imp = useSetupImport(onBusyChange);
   const { file, importing, result, fileInputRef, handleFileChange, clearFile } = imp;
+  const done = result?.ok === true;
 
   return (
     <div className="space-y-4">
@@ -179,7 +172,7 @@ export function SetupImportPanel({ onBusyChange }: { onBusyChange?: (busy: boole
 
       <RestoreDropZone imp={imp} />
 
-      <div className="flex items-center gap-2 flex-wrap">
+      {!done && <div className="flex items-center gap-2 flex-wrap">
         {/* The native file input stays in the DOM (visually hidden) and is
             opened programmatically so the visible control is a real <Button>. */}
         <input
@@ -205,15 +198,26 @@ export function SetupImportPanel({ onBusyChange }: { onBusyChange?: (busy: boole
             {t("auth.restore.clear")}
           </Button>
         )}
-      </div>
+      </div>}
 
-      {!result?.summary && file && <KeepSessionsOption imp={imp} />}
+      {!done && !result?.summary && file && <KeepSessionsOption imp={imp} />}
 
-      {!result?.summary && <RestoreButton imp={imp} />}
+      {!done && !result?.summary && <RestoreButton imp={imp} />}
 
       {importing && imp.progress && <SetupUploadProgress progress={imp.progress} onCancel={imp.cancelUpload} />}
 
-      {result?.summary && <RestoreSummary result={result} summary={result.summary} />}
+      <div id={RESULT_ID} className="empty:hidden">
+        {result?.summary && <RestoreSummary result={result} summary={result.summary} />}
+      </div>
+
+      {/* A full page load, so nothing rendered from the replaced database survives.
+          It takes the focus the removed Restore button held, and its description
+          reads the result and its warnings out. */}
+      {done && (
+        <Button type="button" autoFocus aria-describedby={RESULT_ID} className="w-full min-h-11" onClick={() => { window.location.href = withBasePath("/login"); }}>
+          {t("auth.login.signIn")}
+        </Button>
+      )}
 
       {result?.error && (
         <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
@@ -228,7 +232,7 @@ export function SetupImportPanel({ onBusyChange }: { onBusyChange?: (busy: boole
 // The drop target, showing the picked file and whether its header passed.
 function RestoreDropZone({ imp }: { imp: SetupImport }) {
   const t = useT();
-  const { file, encrypted, size, importing, handleFileChange } = imp;
+  const { file, encrypted, size, importing, result, handleFileChange } = imp;
   const dropBorder =
     encrypted === false
       ? "border-red-500"
@@ -242,7 +246,7 @@ function RestoreDropZone({ imp }: { imp: SetupImport }) {
       onDrop={(e) => {
         // Without preventDefault the browser would open the dropped file itself.
         e.preventDefault();
-        if (importing) return;
+        if (importing || result?.ok) return;
         const dropped = e.dataTransfer.files?.[0];
         if (dropped) void handleFileChange(dropped);
       }}
@@ -308,7 +312,7 @@ function KeepSessionsOption({ imp }: { imp: SetupImport }) {
         </span>
       </label>
       {keepSessions && (
-        <div role="alert" className="space-y-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-[11px] leading-relaxed text-red-300">
+        <div role="alert" className="space-y-2 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-[11px] leading-relaxed text-red-400">
           <p className="font-semibold uppercase tracking-wider">{t("auth.restore.keep.warnTitle")}</p>
           <ul className="list-disc space-y-1 pl-4">
             <li>{t("auth.restore.keep.warnRevoked")}</li>
@@ -316,7 +320,7 @@ function KeepSessionsOption({ imp }: { imp: SetupImport }) {
             <li>{t("auth.restore.keep.warnUrl")}</li>
             <li>{t("auth.restore.keep.warnCompromised")}</li>
           </ul>
-          <label className="flex items-start gap-2 font-medium text-red-200 cursor-pointer">
+          <label className="flex items-start gap-2 font-medium cursor-pointer">
             <input
               type="checkbox"
               className="mt-0.5"

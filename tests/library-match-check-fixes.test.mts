@@ -78,6 +78,17 @@ test("a report from a NEW check voids the old fixes: a re-flagged item is listed
   assert.deepEqual([...next.entries.keys()], [matchFlagKey(all[0])]);
 });
 
+test("a fix finishing after a new check: recorded against the report on screen it hides its row and keeps that report's own fixes", () => {
+  const fresh = { checkedAt: "2026-11-02T10:00:00.000Z", counts: { flagged: 3 }, flags: [all[0], all[1], all[2]] };
+  const own = recordMatchFix(noMatchFixes<Flag>(), fresh.checkedAt, all[1]);
+  // all[0]'s remap was started on the old report and lands now.
+  const view = matchCheckView(fresh, recordMatchFix(own, fresh.checkedAt, all[0]));
+  assert.deepEqual(view.flags, [all[2]]);
+  // Under the report it was clicked on, it would void them all — why the
+  // component reads the report on screen when the fix finishes.
+  assert.equal(matchCheckView(fresh, recordMatchFix(own, CHECKED, all[0])).flags.length, 3);
+});
+
 test("no report: nothing to list", () => {
   assert.deepEqual(matchCheckView(null, fixAllTwenty()), { flags: [], flagged: 0, fixed: new Map() });
 });
@@ -89,8 +100,11 @@ test("structural: the component lists, counts and records fixes through match-ch
   assert.match(src, /flagged: view\.flagged\.toLocaleString\(locale\)/);
   assert.match(src, /const view = useMemo\(\(\) => matchCheckView\(report, fixes\), \[report, fixes\]\);/);
   assert.match(src, /\(\) => view\.flags\.filter\(\(f\) => !mediaType \|\| f\.mediaType === mediaType\)/, "rows come from the view, kept warning rows included");
-  assert.match(src, /setFixes\(\(prev\) => recordMatchFix\(prev, checkedAt, flag, warning\)\)/);
+  // The report on screen when the fix FINISHES (no component harness here).
+  assert.match(src, /useEffect\(\(\) => \{ onScreen\.current = checkedAt; \}, \[checkedAt\]\);/);
+  assert.match(src, /const current = onScreen\.current;\s*setFixes\(\(prev\) => recordMatchFix\(prev, current, flag, warning\)\);\s*\}, \[\]\);/);
   assert.match(src, /onFixed\(flag, warning \?\? undefined\);/, "Fix one passes the flag itself");
+  assert.match(src, /onFixed\(flag, warning \?\? undefined\);[^}]*setState\("idle"\);/, "a finished Fix never leaves its row reading as running");
   assert.match(src, /fixAll\.start\(fixable\.map\(fixAllEntryOf\), \(entry, warning\) => onFixed\(entry\.flag, warning\)\)/, "so does Fix all");
   const run = readFileSync(join(here, "../src/components/admin/fix-all-run.tsx"), "utf8");
   assert.match(run, /if \(result\.kind !== "error"\) onFixed\?\.\(entry, result\.text\);/, "the run hands each remap's warning back");

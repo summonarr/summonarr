@@ -1336,6 +1336,38 @@ test("PATCH: mdblistPlan accepts only auto or a known plan, and a save applies a
   );
 });
 
+test("PATCH: saving a new OMDb or MDBList key ends a quota stop the old key earned, at once", async () => {
+  const mdblist = await import("../src/lib/mdblist.ts");
+  const omdb = await import("../src/lib/omdb.ts");
+  const dns = (await import("node:dns/promises")).default as { lookup: unknown };
+  const realLookup = dns.lookup;
+  dns.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  settings.set("mdblistApiKey", "spent-mdblist-key");
+  settings.set("omdbApiKey", "spent-omdb-key");
+  respond = () => okJson({ error: "Daily API limit exceeded!" }, 429);
+  try {
+    mdblist.reloadMdblistApiKey();
+    omdb.reloadOmdbApiKey();
+    await new Promise((r) => setImmediate(r));
+    await mdblist.fetchAndCacheMdblistForTmdb(603, "movie", "mdblist:tmdb:movie:603");
+    await omdb.getOmdbRatings("tt0133093").catch(() => {});
+  } finally {
+    dns.lookup = realLookup;
+  }
+  assert.equal(mdblist.isMdblistQuotaLocked(), true, "precondition");
+  assert.equal(omdb.isOmdbQuotaLocked(), true, "precondition");
+
+  const admin = await mintSession("ADMIN");
+  const res = await PATCH(
+    patchReq(JSON.stringify({ mdblistApiKey: "new-mdblist-key", omdbApiKey: "new-omdb-key" }), admin.header),
+    undefined,
+  );
+  assert.equal(res.status, 200);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(mdblist.isMdblistQuotaLocked(), false);
+  assert.equal(omdb.isOmdbQuotaLocked(), false);
+});
+
 // ════════════════════════════════════════════════════════════════════════════
 // PATCH — the Trakt Client ID Remove, and audit details that always fit
 // ════════════════════════════════════════════════════════════════════════════

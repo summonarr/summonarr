@@ -60,3 +60,13 @@ test("a series' episodes that failed to load say so, with a Retry, instead of an
   assert.match(src, /\} else if \(series\.episodes === null\) \{[\s\S]*?role="alert"[\s\S]*?onClick=\{series\.retry\}/);
   assert.doesNotMatch(src, /setEpisodes\(\[\]\)/, "a failure is never an empty list");
 });
+
+test("while a file's Apply is out no other editor opens and nothing imports; its verdict closes its own editor only", () => {
+  assert.match(src, /const applying = action\.anyBusy && !busy;/);
+  const row = src.slice(src.indexOf("function ImportFileRow("), src.indexOf("function useSeriesEpisodes("));
+  assert.match(row, /onClick=\{onEdit\}\s*disabled=\{busy \|\| applying\}/, "opening another would unmount the editor a refusal shows in");
+  assert.match(src, /onClick=\{\(\) => void submit\(\)\} disabled=\{busy \|\| applying \|\| /, "an Import would go without the correction");
+  const at = src.indexOf("async function applyEdit(");
+  const body = src.slice(at, src.indexOf("\n  }\n", at));
+  assert.match(body.slice(body.indexOf("await action.run(")), /setEditing\(\(cur\) => \(cur === file\.path \? null : cur\)\);/);
+});

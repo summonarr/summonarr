@@ -10,6 +10,7 @@
   "notify.inApp.issueReply": "{author} hat geantwortet: {text}",
   "notify.inApp.issueResolvedWith": "Gelöst: {resolution}",
   "notify.inApp.issueResolved": "Ihr gemeldetes Problem wurde gelöst.",
+  "notify.inApp.streamLimit": "{count} Streams gleichzeitig (Limit {limit}): {titles}",
   "notify.email.footer": "Gesendet von {brand}",
   "notify.email.posterAlt.movie": "Filmposter",
   "notify.email.posterAlt.tv": "Serienposter",

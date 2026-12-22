@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Change the filters to see the rest of the queue.",
   "adminManage.queue.empty.titleFilterTitle": "Nothing downloading for this title",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr have no download of it in the queue right now.",
+  "adminManage.queue.empty.titleUnreadTitle": "Couldn't check this title's downloads",
+  "adminManage.queue.empty.titleUnreadDescription": "Its queue could not be read in full, so a download of it may be missing here.",
   "adminManage.queue.col.title": "Title",
   "adminManage.queue.col.instance": "Instance",
   "adminManage.queue.col.status": "Status",

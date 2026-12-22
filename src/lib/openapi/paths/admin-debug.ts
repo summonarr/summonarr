@@ -389,7 +389,7 @@ export const adminDebugPaths: OpenApiPaths = {
                         matchesSubject: { type: "boolean" },
                         subjectSuppressedByPin: { type: "boolean", description: "The subject matches but an admin's manual pin hides it (guardrail 34)" },
                         visibleToUser: { type: "boolean" },
-                        emailWouldRelink: { type: "boolean", description: "Not a read-path matcher: whether ingest's email fallback would re-link it" },
+                        emailWouldRelink: { type: "boolean", description: "Not a read-path matcher: whether ingest's email fallback would re-link it. False for a pinned row, and for an account pinned to the other provider or created by a delegate" },
                       },
                     },
                   },

@@ -528,7 +528,7 @@ class SmtpConnection {
       // Armed on the TLSSocket, not `plain`: destroying it tears down the
       // parent too, and parent-socket errors surface here (onError is attached
       // to `s`), so the detachListeners() window above stays covered.
-      const s = tls.connect({ socket: plain, servername: host }, () => {
+      const s = tls.connect({ socket: plain, ...tlsPeerName(host) }, () => {
         clearDeadline();
         s.off("error", onError);
         resolve(s);
@@ -641,13 +641,23 @@ function armConnectDeadline(
   };
 }
 
+// The name the certificate is checked against. An IP literal can't be a
+// `servername` (SNI carries hostnames only, and Node 26 throws on one), so it
+// goes in as `host`, which Node then checks against the certificate's IP SANs.
+// `address` is the pinned connect target; a STARTTLS upgrade has none, its
+// socket is already connected.
+function tlsPeerName(host: string, address?: string): { host?: string; servername?: string } {
+  if (net.isIP(host)) return { host: address ?? host };
+  return address === undefined ? { servername: host } : { host: address, servername: host };
+}
+
 async function connectSocket(config: SmtpConfig): Promise<net.Socket | tls.TLSSocket> {
   if (config.secure) {
     // Implicit TLS (port 465). TCP target is the pre-validated IP; cert
-    // validation uses the original hostname via `servername`.
+    // validation uses the configured host (tlsPeerName).
     return new Promise<tls.TLSSocket>((resolve, reject) => {
       const socket = tls.connect(
-        { host: config.resolvedAddress, port: config.port, servername: config.host },
+        { port: config.port, ...tlsPeerName(config.host, config.resolvedAddress) },
         () => {
           clearConnectDeadline();
           socket.off("error", onError);

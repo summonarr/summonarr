@@ -353,7 +353,7 @@ test("a stale row is served immediately, one background revalidation refreshes i
 // ── fetchMdblistBatch ───────────────────────────────────────────────────────
 
 test("batch wire shape: one POST with a JSON { ids } body, matched on tmdb_id (NOT MDBList's internal id), per-item releaseDates drive per-row cache TTLs", async () => {
-  const currentYear = new Date().getFullYear(); // mocked — 2026
+  const currentYear = new Date().getUTCFullYear(); // mocked — 2026
   // Real MDBList shape: each row carries its OWN internal `id` AND the TMDB id in
   // `tmdb_id`. Matching MUST bind on tmdb_id — the internal ids here (9001/9002)
   // deliberately don't equal any requested id, so a regression to raw.id matching

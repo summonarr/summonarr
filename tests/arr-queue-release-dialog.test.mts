@@ -174,3 +174,10 @@ test("g-pollers#6: the page's Re-check goes through recheckOutcome and shows no 
   assert.doesNotMatch(body, /data\?\.errors\?\.length/);
   assert.match(body, /setRecheckFailed\(\{ all: outcome\.allFailed, failed: outcome\.failed \}\)/);
 });
+
+test("reopening the release dialog starts without an earlier search's 'still searching' line", () => {
+  const dialog = src("components/admin/release-search-dialog.tsx");
+  const open = dialog.slice(dialog.indexOf("if (!open) return;"), dialog.indexOf("}, [open, isTv, requestId, search]);"));
+  const reset = open.indexOf("setSlow(false);");
+  assert.ok(reset > 0 && reset < open.indexOf("if (!isTv)"), "cleared on open, before the season list loads");
+});

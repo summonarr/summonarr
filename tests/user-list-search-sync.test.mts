@@ -55,14 +55,13 @@ test("sameListHref ignores param order but not values or paths", () => {
   assert.equal(sameListHref("/r?", "/r"), true);
 });
 
-test("the SearchBox navigates with replace and FilterPills skip a no-op click", () => {
+// Replace-not-push and the skipped no-op click are driven for real in
+// url-filter-mirrors.test.mts.
+test("the SearchBox remembers the server's echo, and the active pill is not a bare fill", () => {
   const src = readFileSync("src/components/user-list-filters.tsx", "utf8");
   const searchBox = src.slice(src.indexOf("export function SearchBox"));
-  assert.match(searchBox, /router\.replace\(/, "typing must not add a history entry per pause");
-  assert.doesNotMatch(searchBox, /router\.push\(/);
   assert.match(searchBox, /setLastPushed\(searchEcho\(next\)\)/, "lastPushed must be the server's normalised echo");
   const pills = src.slice(src.indexOf("export function FilterPills"), src.indexOf("export function SearchBox"));
-  assert.match(pills, /sameListHref\(/);
   // The light-mode contrast fix from FilterBar: the active pill is not a bare bg-3 fill.
   assert.doesNotMatch(pills, /background: isActive \? "var\(--ds-bg-3\)"/);
 });

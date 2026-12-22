@@ -1,12 +1,62 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useTransition } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { Search, X } from "@/components/icons";
 import { useT } from "@/components/i18n/i18n-provider";
-import { buildParamHref, sameListHref, searchEcho, shouldResyncSearch } from "@/lib/list-filter-url";
+import { buildParamHref, PendingListQuery, sameListHref, searchEcho, shouldResyncSearch } from "@/lib/list-filter-url";
 import { SEGMENTED_TRACK_STYLE, segmentedItemStyle } from "@/components/ui/design/segmented-style";
 import { SegmentCount } from "@/components/ui/design/segment-count";
+
+// Shared by every filter on the page (one list page is mounted at a time).
+const pendingQuery = new PendingListQuery();
+
+/** `listHref`/`isCurrent` build and compare hrefs against the query the filters
+ *  last navigated to, landed or not; `go` navigates and records it. */
+function useListNavigation(preserve: string[] | undefined) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const committed = useSearchParams().toString();
+  const [navigating, startTransition] = useTransition();
+  const [owner] = useState(() => ({}));
+
+  useEffect(() => {
+    pendingQuery.committed(pathname, committed);
+  }, [pathname, committed]);
+  // A navigation to the query already in the URL never changes `committed`.
+  useEffect(() => {
+    if (!navigating) pendingQuery.settle(owner);
+  }, [navigating, owner]);
+  useEffect(() => {
+    const onPop = () => pendingQuery.clear();
+    window.addEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      pendingQuery.settle(owner);
+    };
+  }, [owner]);
+
+  const listHref = useCallback(
+    (param: string, value: string) =>
+      buildParamHref(pathname, new URLSearchParams(pendingQuery.base(pathname, committed)), param, value, preserve),
+    [pathname, committed, preserve],
+  );
+  const isCurrent = useCallback(
+    (href: string) => sameListHref(href, `${pathname}?${pendingQuery.base(pathname, committed)}`),
+    [pathname, committed],
+  );
+  const go = useCallback(
+    (href: string, how: "push" | "replace") => {
+      pendingQuery.start(href, owner);
+      startTransition(() => {
+        if (how === "push") router.push(href);
+        else router.replace(href);
+      });
+    },
+    [router, owner],
+  );
+  return { listHref, isCurrent, go };
+}
 
 export function FilterPills({
   param,
@@ -26,20 +76,14 @@ export function FilterPills({
   // (e.g. the page number) is dropped.
   preserve?: string[];
 }) {
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
+  const { listHref, isCurrent, go } = useListNavigation(preserve);
 
   // A pill change is a real history step (push), but re-clicking the pill
   // that is already active would only add a duplicate entry.
-  const onSelect = useCallback(
-    (value: string) => {
-      const href = buildParamHref(pathname, searchParams, param, value, preserve);
-      if (sameListHref(href, `${pathname}?${searchParams.toString()}`)) return;
-      router.push(href);
-    },
-    [router, pathname, searchParams, param, preserve],
-  );
+  const onSelect = (value: string) => {
+    const href = listHref(param, value);
+    if (!isCurrent(href)) go(href, "push");
+  };
 
   // `flex-wrap` lets the pills wrap to a second row on narrow screens instead
   // of being clipped off-screen.
@@ -151,9 +195,7 @@ export function SearchBox({
 
 /** The SearchBox's text, its debounced URL write and the resync rules. */
 function useUrlSearchInput(param: string, initial: string, preserve: string[] | undefined) {
-  const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
+  const { listHref, isCurrent, go } = useListNavigation(preserve);
   const [value, setValue] = useState(initial);
 
   // What the server will echo back for the last value this box sent to the
@@ -189,18 +231,18 @@ function useUrlSearchInput(param: string, initial: string, preserve: string[] | 
   // one made Back step through "st", "star", "star w"… instead of leaving.
   const navigate = useCallback(
     (next: string) => {
-      router.replace(buildParamHref(pathname, searchParams, param, next, preserve));
+      go(listHref(param, next), "replace");
     },
-    [router, pathname, searchParams, param, preserve],
+    [go, listHref, param],
   );
 
   // The debounce timer (typing waits 350ms before searching) must call the
   // LATEST `navigate`, because it captures the current URL params. Example:
   // type "abc" while on ?status=PENDING, then click the APPROVED pill before
   // the timer fires. An old `navigate` would bring back ?status=PENDING and
-  // undo the click; the latest one gives ?status=APPROVED&q=abc. The ref is
-  // updated in an effect because React's lint rules forbid writing refs during
-  // render.
+  // undo the click; the latest one gives ?status=APPROVED&q=abc (listHref also
+  // sees a click whose navigation hasn't landed yet). The ref is updated in an
+  // effect because React's lint rules forbid writing refs during render.
   const navigateRef = useRef(navigate);
   useEffect(() => {
     navigateRef.current = navigate;
@@ -226,8 +268,7 @@ function useUrlSearchInput(param: string, initial: string, preserve: string[] | 
     setLastPushed("");
     setPending(false);
     // Nothing to write when the URL already has no such param.
-    const href = buildParamHref(pathname, searchParams, param, "", preserve);
-    if (!sameListHref(href, `${pathname}?${searchParams.toString()}`)) navigate("");
+    if (!isCurrent(listHref(param, ""))) navigate("");
   }
 
   return { value, handleChange, handleClear };

@@ -2706,6 +2706,33 @@ test("advisory lock 2000 is acquired and released around a normal run", async ()
   assert.ok(settingUpserts.some((u) => u.key === "cron:lastRun:sync:full"), "a run that happened writes its ledger row");
 });
 
+// The System tab's Download policy row reads this ledger entry, and the
+// container never calls the standalone cron route.
+test("the run's own download-policy pass is recorded under its cron target: ok, failed, and not at all when its lock is busy", async () => {
+  const recorded = () => settingUpserts.filter((u) => u.key === "cron:lastRun:download-policies").map((u) => (JSON.parse(u.value) as { ok: boolean }).ok);
+
+  configureBothServers();
+  respond = bothServersRespond([550], [550]);
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(recorded(), [], "its lock was busy: another pass is running, and records itself");
+
+  // The policy pass runs; the scripted Jellyfin answers its /Users with an error.
+  lockAcquire = () => true;
+  const base = bothServersRespond([550], [550]);
+  respond = (url) => (url.pathname === "/Users" ? new Response("{}", { status: 500 }) : base(url));
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(recorded(), [false], "a pass with errors is a failed run");
+
+  settingUpserts.length = 0;
+  settings.delete("jellyfinUrl");
+  respond = base;
+  await POST(syncReq({ headers: AS_CRON }));
+  await settle();
+  assert.deepEqual(recorded(), [true]);
+});
+
 test("a second concurrent run (lock 2000 busy) is gated: skipped:true, no fetch, no library write", async () => {
   configureBothServers();
   respond = bothServersRespond([550], [550]);
@@ -4144,7 +4171,8 @@ test("GUARDRAIL 14f: the outbox drain runs in a finally around every phase, not 
 
 test("GUARDRAIL 41: the download-policy pass observes the run's lock and the episode-cache rewrite holds for an unconfigured named server", async () => {
   const libs = readFileSync(new URL("../src/lib/sync-orchestrator-libraries.ts", import.meta.url), "utf8");
-  assert.match(libs, /syncDownloadPolicies\(signal \? AbortSignal\.any\(\[lockSignal, signal\]\) : lockSignal\)/);
+  assert.match(libs, /recordedPolicyPass\(signal \? AbortSignal\.any\(\[lockSignal, signal\]\) : lockSignal\)/);
+  assert.match(libs, /await syncDownloadPolicies\(signal\);/);
   assert.equal((libs.match(/await unconfiguredNamedServerHoldsRows\(/g) ?? []).length, 2, "one call per source");
   assert.match(libs, /from "\.\/episode-cache-hold"/, "the orchestrator uses the shared hold, never a private copy");
   assert.ok(!libs.includes("async function unconfiguredNamedServerHoldsRows"), "one implementation, in episode-cache-hold.ts");

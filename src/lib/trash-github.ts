@@ -1,6 +1,7 @@
 // GitHub access for the TRaSH-Guides catalog: the one recursive tree listing
 // (api.github.com) and the raw file downloads (raw.githubusercontent.com), both
 // through safeFetchTrusted with a fixed host allowlist (guardrail 5a).
+import { createHash } from "node:crypto";
 import { prisma } from "./prisma";
 import { safeFetchTrusted } from "./safe-fetch";
 import { check, v } from "./validate";
@@ -116,8 +117,19 @@ export async function setRefreshTruncated(truncated: boolean): Promise<void> {
   }
 }
 
-// One file of the catalog, as text.
-export async function fetchTrashFile(path: string): Promise<string> {
+// Whether `bytes` are the content the tree listed under `sha`. A tree sha is
+// git's blob id: the SHA-1 of a "blob <length>\0" header and the bytes. An id of
+// any other form can't be checked and passes.
+function isBlobContent(bytes: Uint8Array, sha: string): boolean {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return true;
+  return createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex") === sha;
+}
+
+// One file of the catalog, as text. `sha` is the blob the tree listed for it:
+// raw.githubusercontent.com serves a branch URL from a cache that can lag the
+// tree by minutes, and an old copy stored under the new sha would read as
+// current on every later refresh. A mismatch is a failed download instead.
+export async function fetchTrashFile(path: string, sha: string): Promise<string> {
   const url = `https://raw.githubusercontent.com/${TRASH_REPO}/${TRASH_BRANCH}/${path}`;
   const res = await safeFetchTrusted(url, {
     allowedHosts: ["raw.githubusercontent.com"],
@@ -133,5 +145,9 @@ export async function fetchTrashFile(path: string): Promise<string> {
     await res.body?.cancel().catch(() => {});
     throw new Error(`raw fetch failed: ${path} ${res.status}`);
   }
-  return res.text();
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!isBlobContent(bytes, sha)) {
+    throw new Error(`raw fetch returned an outdated copy: ${path} — GitHub's cache has not caught up yet, refresh again in a few minutes`);
+  }
+  return new TextDecoder().decode(bytes);
 }

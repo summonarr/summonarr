@@ -118,6 +118,52 @@ function originSent(opts: { target: string; envFile?: string; authUrl?: string }
   }
 }
 
+// Runs only the admin-cookie section, with a stand-in curl that logs its
+// arguments and answers `sessions` to the sessions read.
+function adminSection(sessions: string): { posts: number; out: string } {
+  const start = script.indexOf('section "Behaviour (admin cookie)"');
+  const end = script.indexOf('section "Tests requiring manual interaction');
+  assert.ok(start > 0 && end > start, "admin-cookie section not found in smoke-test.sh");
+  const out = execFileSync("bash", ["-c", `set -uo pipefail
+section() { :; }
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1: $2"; }
+skip() { echo "SKIP $1: $2"; }
+curl() {
+  case "$*" in
+    *"-X POST"*) echo "POST $*" >&2; printf '%s\\n401' '{"error":"password-required"}' ;;
+    *) printf '%s\\n200' "$SESSIONS" ;;
+  esac
+}
+exec 2>&1
+${script.slice(start, end)}`], {
+    env: { PATH: process.env.PATH ?? "", URL: "http://localhost:3001", ORIGIN: "http://localhost:3001", ADMIN_COOKIE: "summonarr-session=x", SESSIONS: sessions } as unknown as NodeJS.ProcessEnv,
+    encoding: "utf8",
+  });
+  return { posts: out.split("\n").filter((l) => l.startsWith("POST ")).length, out };
+}
+
+test("smoke-test.sh sends the revoke-all POST only from a session too old for the SSO step-up to pass", () => {
+  // An SSO sign-in under 5 minutes old satisfies the step-up without a password,
+  // so the check would sign the admin out everywhere.
+  const session = (ageMs: number, isCurrent: boolean) => ({
+    id: "s", deviceLabel: "Mac {home}", createdAt: new Date(Date.now() - ageMs).toISOString(), lastSeenAt: new Date().toISOString(), isCurrent, indefinite: false,
+  });
+  const HOUR = 3_600_000;
+  const old = adminSection(JSON.stringify([session(1_000, false), session(HOUR, true)]));
+  assert.equal(old.posts, 1, old.out);
+  assert.match(old.out, /PASS revoke-all step-up enforced/);
+  for (const body of [
+    JSON.stringify([session(60_000, true), session(HOUR, false)]),
+    JSON.stringify([session(HOUR, false)]),
+    "<html>",
+  ]) {
+    const young = adminSection(body);
+    assert.equal(young.posts, 0, young.out);
+    assert.match(young.out, /SKIP revoke-all step-up/);
+  }
+});
+
 test("smoke-test.sh sends the configured AUTH_URL origin whatever the target is spelled", () => {
   // A server with AUTH_URL set trusts only that origin, so the target's own
   // origin is refused on every direct-to-container address, not only loopback.

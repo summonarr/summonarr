@@ -296,7 +296,7 @@ test("a whole-series (FULL) TV issue's search is a 422 with NO upstream call —
   for (const q of ["?instance=", "?instance=&async=1"]) {
     const res = await getReleases(token, "issue-tv", q);
     assert.equal(res.status, 422, q);
-    assert.deepEqual(await res.json(), { error: "Sonarr can only search a season or an episode, not a whole series — use Refetch for this issue" });
+    assert.deepEqual(await res.json(), { error: "Sonarr can only search a season or an episode, not a whole series — use “Search automatically” for this issue" });
   }
   assert.deepEqual(fetchCalls, [], "nothing reached Sonarr — not even the series lookup");
 });

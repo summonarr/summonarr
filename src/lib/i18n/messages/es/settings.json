@@ -456,5 +456,5 @@
   "settings.playHistory.timeZone": "Zona horaria de las estadísticas",
   "settings.playHistory.timeZoneHelp": "La zona horaria en la que las estadísticas de actividad, los mapas de calor y el calendario, Mis estadísticas y Tu año en resumen cuentan horas y días: un nombre IANA como America/New_York o Europe/Berlin. Déjalo en blanco para usar la zona del propio servidor ({zone}).",
   "settings.featureLabel.behavior_issueAutoResolve": "Resolver incidencias automáticamente",
-  "settings.featureDesc.behavior_issueAutoResolve": "Cuando Radarr/Sonarr importa el reemplazo que pidió un administrador (Reparar archivo, Elegir versión o Reintentar), la incidencia se marca como resuelta y se avisa a quien la reportó. Solo películas e incidencias de un episodio: una de temporada o de serie completa queda abierta para un administrador. Si quien reportó responde, se reabre."
+  "settings.featureDesc.behavior_issueAutoResolve": "Cuando Radarr/Sonarr importa el reemplazo que pidió un administrador (Reparar archivo, Elegir versión o Buscar automáticamente), la incidencia se marca como resuelta y se avisa a quien la reportó. Solo películas e incidencias de un episodio: una de temporada o de serie completa queda abierta para un administrador. Si quien reportó responde, se reabre."
 }

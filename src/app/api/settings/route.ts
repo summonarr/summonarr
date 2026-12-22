@@ -22,7 +22,8 @@ import { trackingStampsFor } from "@/lib/never-watched";
 import { invalidateNeverWatchedReport } from "@/lib/never-watched-report";
 import { clearArrSnapshots, isArrConfigKey } from "@/lib/arr-snapshot";
 import { invalidateArrLibraryIndexCache } from "@/lib/library-cleanup-arr";
-import { invalidateMdblistPlanCache } from "@/lib/mdblist";
+import { invalidateMdblistPlanCache, reloadMdblistApiKey } from "@/lib/mdblist";
+import { reloadOmdbApiKey } from "@/lib/omdb";
 import { getSyncableMediaInstances } from "@/lib/media-instance-registry";
 import { isOidcConfigured } from "@/lib/oidc";
 import { databaseKnowsTimeZone, invalidateStatsTimeZone } from "@/lib/stats-time-zone-data";
@@ -510,6 +511,9 @@ function invalidateCaches(changedKeys: readonly SettingKey[]): void {
   invalidateApnsRelayCache();
   // The MDBList plan is memoized for 30s too (mdblist.ts); a new plan applies now.
   if (effects.has("mdblistPlan")) invalidateMdblistPlanCache();
+  // A quota pause belongs to the key that earned it: a replaced key works now.
+  if (effects.has("mdblistKey")) reloadMdblistApiKey();
+  if (effects.has("omdbKey")) reloadOmdbApiKey();
   // A new statistics zone applies on the next request: the zone is part of every
   // bucketed aggregate's cache key, so dropping the zone memo is enough.
   if (effects.has("statsTimeZone")) invalidateStatsTimeZone();

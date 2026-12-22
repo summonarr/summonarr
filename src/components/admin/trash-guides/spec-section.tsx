@@ -36,6 +36,7 @@ import { StatusNote } from "./status-note";
 import { useTrashRun, type TrashRun } from "./use-trash-run";
 import { withBasePath } from "@/lib/base-path";
 import { profileScoreSet } from "@/lib/trash-validators";
+import { trashErrorText } from "@/lib/trash-sync-text";
 
 interface SpecSectionProps {
   title: string;
@@ -619,7 +620,7 @@ const SpecRow = memo(function SpecRow({
   const t = useT();
   const locale = useLocale();
   const app = spec.application;
-  const focus = useFocusReturn();
+  const expandRef = useRef<HTMLButtonElement>(null);
 
   return (
     <Fragment>
@@ -637,7 +638,7 @@ const SpecRow = memo(function SpecRow({
         <td className="py-2.5 pr-2">
           <button
             type="button"
-            ref={focus.refFor("expand")}
+            ref={expandRef}
             onClick={() => onToggleRow(spec.id)}
             className="text-zinc-500 hover:text-zinc-100"
             aria-label={isOpen ? t("trash.spec.collapse") : t("trash.spec.expand")}
@@ -677,8 +678,8 @@ const SpecRow = memo(function SpecRow({
               : t("trash.spec.never")
             : ""}
           {app?.lastError && (
-            <div className="text-red-400 text-xs mt-1 max-w-xs truncate" title={app.lastError}>
-              {app.lastError}
+            <div className="text-red-400 text-xs mt-1 max-w-xs truncate" title={trashErrorText(t, app.lastError)}>
+              {trashErrorText(t, app.lastError)}
             </div>
           )}
         </td>
@@ -689,8 +690,10 @@ const SpecRow = memo(function SpecRow({
               onSetManaged={onSetManaged}
               onForget={(appId) => {
                 // The actions cell is about to empty out: focus moves to this
-                // row's expand button rather than falling to <body>.
-                focus.returnTo("expand");
+                // row's expand button rather than falling to <body>. Moved now,
+                // not through useFocusReturn: this row is memoized and may not
+                // render again until long after (or never, on a failed Forget).
+                expandRef.current?.focus();
                 void onForget(appId);
               }}
             />

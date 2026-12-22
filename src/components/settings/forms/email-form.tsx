@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -46,6 +47,7 @@ export function EmailForm({
   initialResendFrom,
 }: EmailFormProps) {
   const t = useT();
+  const router = useRouter();
   const [backend,      setBackend]      = useState<"smtp" | "resend">(initialBackend);
   const [host,         setHost]         = useState(initialHost);
   const [port,         setPort]         = useState(initialPort || "587");
@@ -78,6 +80,9 @@ export function EmailForm({
     // the test email ran is the admin's next edit.
     if (body.smtpPassword) { setPasswordSaved(true); setPassword((p) => (p === body.smtpPassword ? "" : p)); }
     if (body.resendApiKey) { setResendKeySaved(true); setResendApiKey((k) => (k === body.resendApiKey ? "" : k)); }
+    // The card's "Connected" badge is drawn by the server page from the stored
+    // settings; this form's own state is kept.
+    router.refresh();
   }
 
   // Every field edit: clears the last result, never a save in flight.

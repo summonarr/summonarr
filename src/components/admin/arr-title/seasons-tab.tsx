@@ -19,7 +19,7 @@
 // read a newer one superseded, never while a flip or search of this tab is in
 // flight.
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Chip } from "@/components/ui/design";
@@ -68,6 +68,12 @@ export function SeasonsTab({
   const fmt = useMemo(() => queueFormatters(locale), [locale]);
   const day = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "medium" }), [locale]);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
+  // The open seasons as last rendered, for a flip answering later: a season can
+  // be expanded while its own flip is out.
+  const expandedRef = useRef(expanded);
+  useEffect(() => {
+    expandedRef.current = expanded;
+  });
   const [error, setError] = useState("");
   // Every flip and search, under its control's key (`season:<n>`,
   // `episode:<id>`, `search:<n>`, `ep:<id>`): one at a time on the tab, and
@@ -125,8 +131,10 @@ export function SeasonsTab({
     // Sonarr set the season's episodes to match; re-read an open list BEFORE
     // the switches come back — until it answers, its rows show the episodes'
     // old monitoring, and a flip made from them would race this read. The
-    // re-read runs under the flip's own key, which holds every control.
-    if (expanded.has(n) && lists[n]) await action.run(key, () => loadEpisodes(n));
+    // re-read runs under the flip's own key, which holds every control. Open
+    // NOW, not when the switch was clicked: an expand during the flip read the
+    // list before Sonarr had changed it.
+    if (expandedRef.current.has(n)) await action.run(key, () => loadEpisodes(n));
   }
 
   async function setEpisodeMonitored(season: number, ep: TitleEpisode, monitored: boolean) {

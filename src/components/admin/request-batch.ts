@@ -28,13 +28,15 @@ export function pendingIdsOf(groups: readonly Pick<GroupLike, "requesters">[]): 
 /**
  * The selection minus the ids this page shows as no longer PENDING (another
  * admin decided them, the owner deleted them). An id missing from the page may
- * be on another page — selecting across pages is allowed — so it is kept. The
- * same set comes back when nothing changed, so a state update is a no-op.
+ * be on another page — selecting across pages is allowed — so it is kept,
+ * unless the list came back empty: then there is nothing left to select from.
+ * The same set comes back when nothing changed, so a state update is a no-op.
  */
 export function pruneSelection(
   prev: ReadonlySet<string>,
   groups: readonly Pick<GroupLike, "requesters">[],
 ): ReadonlySet<string> {
+  if (groups.length === 0 && prev.size > 0) return new Set();
   const onPage = new Set(groups.flatMap((g) => g.requesters.map((r) => r.requestId)));
   const pending = new Set(pendingIdsOf(groups));
   const next = new Set([...prev].filter((id) => !onPage.has(id) || pending.has(id)));

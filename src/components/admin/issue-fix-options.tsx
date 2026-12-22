@@ -12,6 +12,7 @@ import { queueFormatters } from "@/components/admin/queue-format";
 import { requestPageRefresh } from "@/lib/client/refresh-hold";
 import { apiErrorText } from "@/lib/client/api-error";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
+import { isNoAnswer } from "@/lib/client/library-sync";
 import { runReplaceFileJob } from "@/lib/client/replace-file-job";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { v } from "@/lib/validate";
@@ -101,6 +102,10 @@ export function FixFileOptions({
   const [selected, setSelected] = useState<ReadonlySet<number>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<ReplaceResult | null>(null);
+  // The replace went through in full. Its own flag, never "a result and no
+  // error": a failure can carry a result too (files deleted, no search queued),
+  // and clearing that error for the next action must not read as finished.
+  const [replaced, setReplaced] = useState(false);
   const [searched, setSearched] = useState(false);
   // Only the newest read may write state: an older answer (a re-run effect, a
   // Retry, the reload after a failed delete) must not land on a newer one.
@@ -169,11 +174,6 @@ export function FixFileOptions({
     setConfirming(false);
   }
 
-  function pickRelease() {
-    setActionError(null);
-    onPickRelease();
-  }
-
   async function searchNow() {
     if (writes.busy("search")) return;
     onAction("search");
@@ -227,10 +227,10 @@ export function FixFileOptions({
         { isAlive: () => aliveRef.current },
       );
       if (answer === null) return;
-      if (answer.status === 0) {
-        // No answer (the polls failed or ran out): the replace may still be
-        // running, and files may already be gone — never "try again" on a
-        // destructive job. Show what's left.
+      if (isNoAnswer(answer)) {
+        // No answer (the polls failed or ran out, or a gateway answered for
+        // the app): the replace may still be running, and files may already be
+        // gone — never "try again" on a destructive job. Show what's left.
         setActionError(t("adminQueue.issueActions.replaceFileNoAnswer"));
         reload = true;
       } else {
@@ -248,6 +248,8 @@ export function FixFileOptions({
         if (answer.status < 200 || answer.status >= 300 || !done) {
           setActionError(apiErrorText(answer.data, t("adminQueue.issueActions.replaceFileFailed")));
           reload = true;
+        } else {
+          setReplaced(true);
         }
       }
     } catch {
@@ -269,7 +271,7 @@ export function FixFileOptions({
 
   const files = listing?.files ?? [];
   const advice = fixAdvice(isAdmin && listing !== null ? files : null);
-  const done = (result !== null && actionError === null) || searched;
+  const done = replaced || searched;
   const working = action !== null;
   const chosen = files.filter((f) => selected.has(f.id));
   const chosenSize = chosen.reduce((n, f) => n + f.size, 0);
@@ -286,7 +288,7 @@ export function FixFileOptions({
     <>
       <DialogContent className="grid gap-4 p-4 sm:p-6">
         {/* Hidden once the delete went through: the list would show files no longer on disk. */}
-        {isAdmin && !(result !== null && actionError === null) && (
+        {isAdmin && !replaced && (
           <OnDiskSection
             listLoading={listLoading}
             listError={listError}
@@ -341,7 +343,7 @@ export function FixFileOptions({
             onDelete={() => setConfirming(true)}
             onBlockReleaseChange={(block) => { onBlockReleaseChange(block); setConfirming(false); }}
             onSearch={() => void searchNow()}
-            onPick={pickRelease}
+            onPick={onPickRelease}
           />
         )}
       </DialogContent>

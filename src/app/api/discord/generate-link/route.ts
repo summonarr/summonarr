@@ -10,6 +10,7 @@ import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
 import { secondFactorRequiredResponse } from "@/lib/mfa/step-up";
 import { logAudit, auditContext } from "@/lib/audit";
 import { generateDiscordLinkToken } from "@/lib/discord-link-token";
+import { liveMintingSessionInTx } from "@/lib/session-footholds";
 import { isFeatureEnabled } from "@/lib/features";
 import { maintenanceGuard } from "@/lib/maintenance";
 
@@ -102,6 +103,9 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const gained = await prisma.$transaction(async (tx) => {
     const gainedFactor = await passwordOnlyFactorGainedInTx(tx, session.user.id, factorProved);
     if (gainedFactor) return gainedFactor;
+    // /link redeems the code with no session, so one stored after a sign-out
+    // would outlive it (guardrail 6g).
+    if (!(await liveMintingSessionInTx(tx, session.user.id, session.sessionId))) return "signed-out" as const;
     await tx.discordLinkToken.upsert({
       where: { userId: session.user.id },
       update: { token: tokenHash, expiresAt, discordId },
@@ -109,6 +113,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
     });
     return null;
   });
+  if (gained === "signed-out") return NextResponse.json({ error: t("apiAuth.common.unauthorized") }, { status: 401 });
   if (gained) return secondFactorRequiredResponse(t, gained);
 
   void logAudit({

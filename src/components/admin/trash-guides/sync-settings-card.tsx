@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Loader2, Play, RefreshCw } from "@/components/icons";
 import {
   TRASH_SYNC_TOGGLES,
+  followServerSettings,
   sameTrashSettings,
   trashSettingsPatch,
   type ApplyResult,
@@ -43,14 +44,16 @@ export function SyncSettingsCard({ initialSettings, lastRefreshAt = null, onAfte
   // Relative time is client-only (guardrail 16): empty until mounted.
   const mounted = useHasMounted();
   const [settings, setSettings] = useState<TrashSettings>(initialSettings);
-  // The card re-reads the page (router.refresh) after a refresh or a sync, and
-  // the server hands it the stored switches: follow them, so a change made
-  // elsewhere (another admin, TRaSH switched off server-side) shows here
-  // instead of the values this page first loaded with.
+  // The card re-reads the page (router.refresh) after a refresh, a sync, a
+  // saved switch or a "disabled" skip, and the server hands it the stored
+  // switches: follow them, so a change made elsewhere (another admin, TRaSH
+  // switched off server-side) shows here instead of the values this page first
+  // loaded with. The re-read after a save matters: without it `serverSettings`
+  // keeps the old value, and someone else putting it back looks like no change.
   const [serverSettings, setServerSettings] = useState<TrashSettings>(initialSettings);
   if (!sameTrashSettings(serverSettings, initialSettings)) {
     setServerSettings(initialSettings);
-    setSettings(initialSettings);
+    setSettings((prev) => followServerSettings(prev, serverSettings, initialSettings));
   }
   // A switch saves on flip through the house settings save: the route's own
   // reason when it refuses (the per-key 10 s cooldown, the admin-settings rate
@@ -70,7 +73,9 @@ export function SyncSettingsCard({ initialSettings, lastRefreshAt = null, onAfte
     // this is the backstop.
     if (saver.status === "saving") return;
     const result = await saver.save(trashSettingsPatch(change));
-    if (result.ok) setSettings((prev) => ({ ...prev, ...change }));
+    if (!result.ok) return;
+    setSettings((prev) => ({ ...prev, ...change }));
+    router.refresh();
   }
 
   async function handleSyncNow() {
@@ -93,7 +98,10 @@ export function SyncSettingsCard({ initialSettings, lastRefreshAt = null, onAfte
     if (outcome.kind === "skipped") {
       sync.skip(outcome.reason, outcome.reason === "disabled" ? 6000 : 3000);
       // The toggles were stale: show the server's state.
-      if (outcome.reason === "disabled") setSettings((prev) => ({ ...prev, enabled: false }));
+      if (outcome.reason === "disabled") {
+        setSettings((prev) => ({ ...prev, enabled: false }));
+        router.refresh();
+      }
       return;
     }
     sync.done(

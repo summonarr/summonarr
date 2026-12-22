@@ -9,11 +9,11 @@ import {
   formatArrError,
   recordApplies,
   resolveCfg,
-  STORED_PAYLOAD_INVALID,
   storedPayload,
   toArrInstance,
   type ApplyOutcome,
 } from "./trash-apply-common";
+import { STORED_PAYLOAD_INVALID } from "./trash-sync-text";
 import { isNamingPayload, isQualitySizePayload } from "./trash-validators";
 import type { ApplyResult, TrashQualitySize } from "./trash-types";
 import type { TrashService } from "@/generated/prisma";

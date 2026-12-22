@@ -11,7 +11,9 @@
 // beside the row values it replaced. A reopen is seeded from the remembered
 // values only while the row still shows exactly those replaced values; once
 // the row changed (the re-read landed, or brought someone else's edit) the
-// row wins and the entry is dropped.
+// row wins and the entry is dropped. The table reports every row it is handed
+// (`delivered`): a row that changed and changed back while no editor was open
+// would otherwise look like the replaced copy again.
 //
 // Pure (no React, no imports), so the unit suite drives it directly
 // (tests/admin-user-saved-fields.test.mts).
@@ -21,6 +23,19 @@ export interface SavedFields<T extends object> {
   remember(id: string, base: T, saved: T): void;
   /** The values to seed an editor from: `row`, or the remembered ones while `row` is still the replaced copy. */
   seed(id: string, row: T): T;
+  /** The page delivered `row`: an entry it no longer matches is over. */
+  delivered(id: string, row: T): void;
+}
+
+/**
+ * What to remember after the server refused `refused` as out of date: those
+ * fields go back to the row's own values. Remembering the refused baseline
+ * would seed the next editor with it, and the server would refuse that too.
+ */
+export function withoutRefused<T extends object>(saved: T, base: T, refused: ReadonlySet<keyof T>): T {
+  const out = { ...saved };
+  for (const field of refused) out[field] = base[field];
+  return out;
 }
 
 const sameValues = (a: object, b: object) => JSON.stringify(a) === JSON.stringify(b);
@@ -46,6 +61,10 @@ export function createSavedFields<T extends object>(cap = 50): SavedFields<T> {
       if (sameValues(row, entry.base)) return entry.saved;
       entries.delete(id);
       return row;
+    },
+    delivered(id, row) {
+      const entry = entries.get(id);
+      if (entry && !sameValues(row, entry.base)) entries.delete(id);
     },
   };
 }

@@ -200,7 +200,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
     if (!msgRes.ok) throw new Error(`Could not send DM (${msgRes.status}): ${await msgRes.text()}`);
   } catch (err) {
     console.warn("[discord/initiate-merge] DM failed:", err);
-    await prisma.discordMergeCode.deleteMany({ where: { userId: session.user.id } });
+    await prisma.discordMergeCode.deleteMany({ where: { userId: session.user.id, discordId, code: codeMac } });
     return NextResponse.json(
       { error: t("apiUser.discord.merge.dmFailed") },
       { status: 502 }

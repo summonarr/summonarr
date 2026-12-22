@@ -133,17 +133,18 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   useMinuteTick();
   const t = useT();
   const locale = useLocale();
-  // A counter bumped every time the whole list is wiped (clearAll). removeOne
-  // notes the value when it starts; if it changed by the time its delete fails,
-  // it skips putting the row back — otherwise a failed single delete could
-  // resurrect a row that a successful clear-all already removed on the server.
+  // A counter bumped every time the whole list is replaced (clearAll, or a burst
+  // of new rows below). removeOne notes the value when it starts; if it changed
+  // by the time its delete fails, it skips putting the row back — otherwise a
+  // failed single delete could resurrect a row that a successful clear-all
+  // already removed on the server.
   // (Same pattern as watch-history-list's filterGen.)
   const listGen = useRef(0);
   // The header bell and the mobile badge read the shared store, which only
   // re-fetches on its 60s poll / SSE request+issue events — none of which fire
   // for a read or a delete. Without this nudge, "Mark all read" here left the
   // bell showing the old unread count on the same screen for up to a minute.
-  const { items: storeItems, readAllGen, reload: reloadStore, markAllReadConfirmed: markAllReadInStore } = useNotifications();
+  const { items: storeItems, total: storeTotal, hasOlder: storeHasOlder, readAllGen, reload: reloadStore, markAllReadConfirmed: markAllReadInStore } = useNotifications();
   // Every row this list has ever held (shown, loaded, removed) and the newest
   // createdAt among them. Only a store row newer than that and never seen is
   // a NEW notification to prepend; a row this page removed, or cleared, is
@@ -152,7 +153,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   const readAllGenSeen = useRef(readAllGen);
   // How many "mark all read" writes the server has confirmed. A single
   // mark-read that fails notes it, so its rollback never un-reads a row a
-  // mark-all confirmed while it was in flight.
+  // mark-all confirmed while it was in flight; loadMore notes it for a page
+  // read before the mark-all committed.
   const readAllConfirmed = useRef(0);
   // The latest `total`, for loadMore to compare the server's count against.
   const totalRef = useRef(initialTotal);
@@ -192,6 +194,17 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
       s.ids.add(n.id);
       if (n.createdAt > s.newest) s.newest = n.createdAt;
     }
+    // A whole page of new rows with more behind it doesn't reach back to this
+    // list: the rows in between were never read. Start over from the store's
+    // page, so Load more walks through them instead of past them.
+    if (fresh.length === storeItems.length && storeHasOlder) {
+      listGen.current += 1;
+      countedAhead.current = 0;
+      setItems(fresh);
+      setTotal((n) => storeTotal ?? n + fresh.length);
+      setHasMore(true);
+      return;
+    }
     const readAt = new Map(storeItems.flatMap((n) => (n.readAt ? [[n.id, n.readAt] as const] : [])));
     setItems((cur) => {
       const marked = cur.some((n) => !n.readAt && readAt.has(n.id))
@@ -204,7 +217,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     const uncounted = Math.max(0, fresh.length - countedAhead.current);
     countedAhead.current = Math.max(0, countedAhead.current - fresh.length);
     if (uncounted > 0) setTotal((n) => n + uncounted);
-  }, [storeItems]);
+  }, [storeItems, storeTotal, storeHasOlder]);
 
   const anyUnread = items.some((n) => !n.readAt);
 
@@ -288,8 +301,10 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   async function loadMore() {
     // A clear-all while this page is in flight wins: its GET may have been
     // served before the DELETE committed, and appending it would bring the
-    // deleted rows (and pagination) back.
+    // deleted rows (and pagination) back. A list started over meanwhile no
+    // longer ends where this page begins.
     const gen = listGen.current;
+    const readAllBefore = readAllConfirmed.current;
     setLoading(true);
     setError(null);
     const last = items[items.length - 1];
@@ -314,6 +329,12 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
       const have = new Set(cur.map((n) => n.id));
       return [...cur, ...page.filter((n) => !have.has(n.id))];
     });
+    // A "mark all read" confirmed while this page was in flight read its rows
+    // on the server too, though the page may have been read before it.
+    if (readAllConfirmed.current !== readAllBefore) {
+      const unread = new Set(page.filter((n) => !n.readAt).map((n) => n.id));
+      setItems((cur) => withReadAt(cur, unread, new Date().toISOString()));
+    }
     if (data.total !== undefined) {
       // The removed rows the page still listed were counted by the server but
       // are already off this list's count.

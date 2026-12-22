@@ -77,6 +77,30 @@ test("no answer is a failure with status 0, never a throw", async () => {
   assert.deepEqual(result, { ok: false, status: 0, data: {}, error: "" });
 });
 
+// The route's own connection test has 30 s deadlines: a browser that gives up at
+// 30 s never sees the reason.
+test("the PATCH outwaits the route's 30 s connection test, and still ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const real = globalThis.fetch;
+  globalThis.fetch = ((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
+    setTimeout(() => resolve(json({ ok: false, smtpError: "SMTP connect timed out after 30000ms" }, 422)), 31_000);
+    init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  })) as typeof fetch;
+  try {
+    const answered = patchSettings({ smtpHost: "10.0.0.9" });
+    t.mock.timers.tick(31_000);
+    assert.equal((await answered).data.smtpError, "SMTP connect timed out after 30000ms");
+    globalThis.fetch = ((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    })) as typeof fetch;
+    const hung = patchSettings({ smtpHost: "10.0.0.9" });
+    t.mock.timers.tick(5 * 60_000);
+    assert.equal((await hung).status, 0);
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
 // ── createSettingsSaver ──────────────────────────────────────────────────────
 
 const OK: SettingsPatchResult = { ok: true, status: 200, data: { ok: true }, error: "" };

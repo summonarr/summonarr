@@ -44,6 +44,14 @@ test("the manager sequences reloads, locks the form while saving and announces i
   assert.match(src, /action\.run\("load", \(signal\) => fetchJson\(withBasePath\("\/api\/admin\/notification-agents"\), \{ signal \}\)\)/);
   assert.match(src, /const list = res\.ok \? readAgents\(res\.data\) : null;/);
   assert.match(src, /<fieldset disabled=\{saving\} className="min-w-0 space-y-4">\s*<AgentFormFields/);
+  // Nothing may close or replace the form a save is out for: its answer would
+  // land on whichever form is open next.
+  assert.match(src, /disabled=\{saving\} onClick=\{closeDraft\}>/);
+  assert.match(src, /formLocked=\{saving\}/);
+  assert.match(src, /disabled=\{formLocked\} onClick=\{onEdit\}>/);
+  assert.match(src, /onClick=\{\(\) => onDiscardAndEdit\(pendingDraft\)\}\s*disabled=\{formLocked\}/);
+  // A delete that answers late closes only its own channel's form.
+  assert.match(src, /if \(openDraftId\.current === a\.id\) closeDraft\(\);/);
   assert.match(src, /const allSelected = allEventsSelected\(draft\.events\);/);
   assert.doesNotMatch(src, /draft\.events\.length === NOTIFY_EVENT_KEYS\.length/);
   assert.match(src, /\{formError && <p role="alert"/);

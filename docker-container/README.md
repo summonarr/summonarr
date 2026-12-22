@@ -242,7 +242,7 @@ The internal cron loop and the container health probe read `BASE_PATH` from the 
 
 ## Internal cron schedule
 
-The container runs its own cron loops (see `docker-entrypoint.sh`). They POST to each sync endpoint with `Authorization: Bearer $CRON_SECRET` over `http://localhost:3000`, so the secret never leaves the container. The long jobs (library sync, warm-ups, purges) run one after another; watch sync, the Radarr/Sonarr monitor and the admin Radarr/Sonarr page refresh run in a second loop, so a long sync can't hold them back. Play history is polled by its own long-lived process every `PLAY_HISTORY_SYNC_INTERVAL`. The `Cron started.` line at boot lists the interval each job actually uses, and a value that isn't a whole number of seconds is logged with the default it falls back to.
+The container runs its own cron loops (see `docker-entrypoint.sh`). They POST to each sync endpoint with `Authorization: Bearer $CRON_SECRET` over `http://localhost:3000`, so the secret never leaves the container. The long jobs (library sync, warm-ups, purges, watch sync) run one after another, so watch sync waits while a long sync or warm-up is running (one run of it may itself take up to 20 minutes); the Radarr/Sonarr monitor and the admin Radarr/Sonarr page refresh run in a second loop, so a long sync can't hold them back. Play history is polled by its own long-lived process every `PLAY_HISTORY_SYNC_INTERVAL`. The `Cron started.` line at boot lists the interval each job actually uses, and a value that isn't a whole number of seconds is logged with the default it falls back to.
 
 Jobs that run on startup to warm caches:
 

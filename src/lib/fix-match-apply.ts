@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { getMediaInstances } from "@/lib/media-instance-registry";
+import { getMediaInstancesChecked } from "@/lib/media-instance-registry";
 import { getPlexEpisodesForShow } from "@/lib/plex";
 import { getJellyfinEpisodesForShow } from "@/lib/jellyfin";
 import { batchCreateMany, BATCH_TX_TIMEOUT, type LibraryTxClient } from "@/lib/batch-write";
@@ -142,7 +142,10 @@ function recacheEpisodesInBackground(source: Source, load: () => Promise<Episode
   load()
     .then(async (episodes) => {
       if (episodes.length === 0) return;
-      if ((await getMediaInstances(source)).length > 1) return;
+      // An unreadable registry lists only the default server, which proves
+      // nothing about the others: hold, as the Resync routes do.
+      const { instances, readable } = await getMediaInstancesChecked(source);
+      if (!readable || instances.length > 1) return;
       await prisma.$transaction(async (tx) => {
         await lockEpisodeCacheInTx(tx, source);
         await tx.tVEpisodeCache.deleteMany({ where: { source, tmdbId: correctTmdbId } });
@@ -487,10 +490,11 @@ async function writeJellyfinRemapInTx(
   tx: LibraryTxClient,
   input: FixMatchInput,
   applied: JellyfinApplied[],
-  movedFilePath: string | null,
+  // The id the corrected row takes as canonical, and the file path of that very copy.
+  movedRow: { itemId: string; filePath: string | null },
 ): Promise<boolean> {
   const { tmdbId, mediaType, correctTmdbId, serverInstance } = input;
-  const resolvedItemId = applied[0].newItemId;
+  const { itemId: resolvedItemId, filePath: movedFilePath } = movedRow;
   const resolvedItemIds = unionKeys(applied.map((r) => r.newItemId));
   // The copies that moved, under the ids the old row knew them by. A copy that
   // failed still carries the old match on the server: it stays on the old row
@@ -582,12 +586,16 @@ export async function runJellyfinTitleMode(
   const partialWarning = failed.length > 0
     ? t("apiAdmin.fixMatch.jellyfinPartial", { tmdbId: correctTmdbId, applied: applied.length, total: targetItemIds.length, failed: failed.length })
     : null;
-  // The row's filePath is the canonical copy's: it moves only with that copy.
-  const canonicalMoved = !!canonical.id && applied.some((r) => r.originalId === canonical.id);
-  const movedFilePath = canonicalMoved ? canonical.filePath : null;
+  // The row's filePath is the canonical copy's: it moves only with that copy,
+  // whatever position `onlyKeys` named it in, and the corrected row then keeps
+  // that copy canonical beside its path.
+  const canonicalMoved = canonical.id ? applied.find((r) => r.originalId === canonical.id) : undefined;
+  const movedRow = canonicalMoved
+    ? { itemId: canonicalMoved.newItemId, filePath: canonical.filePath }
+    : { itemId: applied[0].newItemId, filePath: null };
 
   const recache = await prisma.$transaction(
-    (tx) => writeJellyfinRemapInTx(tx, input, applied, movedFilePath),
+    (tx) => writeJellyfinRemapInTx(tx, input, applied, movedRow),
     { timeout: BATCH_TX_TIMEOUT },
   );
   auditFixMatch(actor, `tmdb:${tmdbId}`, {

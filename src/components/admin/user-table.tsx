@@ -32,9 +32,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NotificationsModal } from "./user-modals/notifications-modal";
+import { NotificationsModal, notificationRowsDelivered } from "./user-modals/notifications-modal";
 import { PermissionsModal } from "./user-modals/permissions-modal";
 import { SessionsModal } from "./user-modals/sessions-modal";
+import { permissionRowsDelivered } from "./user-modals/use-permission-edits";
 import { roleLabelKey, type NamedInstance, type RestrictedMediaInstance, type User } from "./user-modals/shared";
 import { requestFailureText } from "./request-failure-text";
 import { WatchGradeChip } from "./watch-grade";
@@ -480,6 +481,12 @@ export function UserTable({ users, currentUserId, has4k, namedInstances, mediaIn
   // permission check, so it must not be a single mis-click away.
   const [confirming, setConfirming] = useState<{ id: string; kind: ConfirmKind; role?: "USER" | "ISSUE_ADMIN" } | null>(null);
   const t = useT();
+
+  // Every re-read reaches the editors' remembered saves, open or not.
+  useEffect(() => {
+    permissionRowsDelivered(users);
+    notificationRowsDelivered(users);
+  }, [users]);
 
   // One request on a user's row: the row shows a spinner while it runs and its
   // old error clears; afterwards focus goes back to the row's menu, and the

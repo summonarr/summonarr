@@ -62,7 +62,7 @@ import { COLUMNS, DEFAULT_HIDDEN, QueueTable, rowKey, useHiddenColumns, useQueue
 import { useQueueData, type QueueReport, type Service } from "@/components/admin/use-queue-data";
 import { useQueueFilters } from "@/components/admin/use-queue-filters";
 import { useQueueActions } from "@/components/admin/use-queue-actions";
-import { queueStats, type QueueFilter } from "@/components/admin/queue-filters";
+import { queueStats, titleQueueUnread, type QueueFilter } from "@/components/admin/queue-filters";
 import { RemoveQueueDialog } from "@/components/admin/queue-remove-dialog";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import type { QueueItem, QueueRemoveAction, RecheckError } from "@/lib/arr-queue";
@@ -467,16 +467,18 @@ function QueueToolbar({ report, filters, multiInstance, instanceName, live, onLi
   );
 }
 
-// Nothing to show: the linked title has no downloads (with a way out), the
+// Nothing to show: the linked title has no downloads, or its instance's queue
+// couldn't be read in full to say so (with a way out of the filter), the
 // filters hide every row, or the queue is empty.
 function QueueEmpty({ report, filters }: { report: QueueReport; filters: Filters }) {
   const t = useT();
   if (filters.titleFilter && filters.titleRows.length === 0) {
+    const unread = titleQueueUnread(report, filters.titleFilter);
     return (
       <EmptyState
-        icon={CircleDashed}
-        title={t("adminManage.queue.empty.titleFilterTitle")}
-        description={t("adminManage.queue.empty.titleFilterDescription")}
+        icon={unread ? AlertTriangle : CircleDashed}
+        title={unread ? t("adminManage.queue.empty.titleUnreadTitle") : t("adminManage.queue.empty.titleFilterTitle")}
+        description={unread ? t("adminManage.queue.empty.titleUnreadDescription") : t("adminManage.queue.empty.titleFilterDescription")}
         action={
           <Button size="sm" variant="outline" onClick={filters.clearTitleFilter}>
             {t("adminManage.queue.filter.clearTitle")}

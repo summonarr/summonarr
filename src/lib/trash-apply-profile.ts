@@ -17,7 +17,6 @@ import {
   RemoteCfListSchema,
   resolveCfg,
   resolveRemoteId,
-  STORED_PAYLOAD_INVALID,
   storedPayload,
   toArrInstance,
   upsertRemote,
@@ -25,6 +24,13 @@ import {
   type RemoteCf,
 } from "./trash-apply-common";
 import { buildProfileItems, SchemaQualityItemsSchema, type ProfileQualityItem, type SchemaQualityItem } from "./trash-profile-items";
+import {
+  cfMissingFromProfileWarning,
+  cfNotInCatalogWarning,
+  moreWarnings,
+  QUALITY_PROFILES_UNREADABLE,
+  STORED_PAYLOAD_INVALID,
+} from "./trash-sync-text";
 import { isCustomFormatGroupPayload, isCustomFormatPayload, isQualityProfilePayload, profileScoreSet } from "./trash-validators";
 import type { ApplyOptions, ApplyResult, TrashCustomFormatGroup, TrashQualityProfile } from "./trash-types";
 import type { TrashService, TrashSpec } from "@/generated/prisma";
@@ -288,11 +294,11 @@ async function cascadeMissingCfs(
 // trash_ids the catalog doesn't carry, capped with a count of the rest.
 function profileWarnings(failed: readonly string[], notInCatalog: readonly string[]): string[] {
   const lines = [
-    ...failed.map((f) => `Custom format not applied, so it is missing from this profile — ${f}`),
-    ...notInCatalog.map((id) => `Custom format ${id} is not in the catalog, so it is unscored — refresh the catalog`),
+    ...failed.map((f) => cfMissingFromProfileWarning(f)),
+    ...notInCatalog.map((id) => cfNotInCatalogWarning(id)),
   ];
   if (lines.length <= MAX_PROFILE_WARNINGS) return lines;
-  return [...lines.slice(0, MAX_PROFILE_WARNINGS), `…and ${lines.length - MAX_PROFILE_WARNINGS} more`];
+  return [...lines.slice(0, MAX_PROFILE_WARNINGS), moreWarnings(lines.length - MAX_PROFILE_WARNINGS)];
 }
 
 // Some CFs in Arr embed a trash_id field in their spec metadata — use it to map remote CFs we didn't apply ourselves
@@ -504,7 +510,7 @@ export async function applyQualityProfiles(
     // Can't read existing quality profiles → a blind POST below would duplicate
     // them. Fail the whole batch instead of guessing, and log a warning.
     console.warn("[trash] failed to prefetch remote qualityprofile list:", err instanceof Error ? err.message : err);
-    return recordAllFailed(specs, "Could not read existing quality profiles from the *arr instance", arrInstance);
+    return recordAllFailed(specs, QUALITY_PROFILES_UNREADABLE, arrInstance);
   }
 
   // Read once per batch (AFTER the prefetch guard above, so the

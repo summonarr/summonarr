@@ -122,6 +122,7 @@ const fakeTx = {
   requestComment: { updateMany: record("requestComment", "updateMany") },
   issueGrab: { updateMany: record("issueGrab", "updateMany") },
   notification: { updateMany: record("notification", "updateMany") },
+  mediaServerUser: { updateMany: record("mediaServerUser", "updateMany") },
   deletionVote: {
     findMany: async (args: { where: { userId: string } }) => {
       ops.push({ op: "deletionVote.findMany", args });
@@ -427,6 +428,23 @@ test("a shadow AVAILABLE row stamped by Library cleanup is not a greenlight — 
   shadowRequests = [{ id: "r-gone", tmdbId: 1, mediaType: "MOVIE", arrInstance: "", status: "AVAILABLE", cleanedUpAt: new Date() }];
   await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
   assert.deepEqual(opArgs("mediaRequest.deleteMany"), { where: { id: { in: ["r-gone"] } } });
+});
+
+test("an APPROVED shadow request survives over a web copy Library cleanup removed", async () => {
+  seedShadow();
+  webRequests = [{ id: "w-gone", tmdbId: 1, mediaType: "MOVIE", arrInstance: "", status: "AVAILABLE", cleanedUpAt: new Date() }];
+  shadowRequests = [{ id: "r-appr", tmdbId: 1, mediaType: "MOVIE", arrInstance: "", status: "APPROVED", cleanedUpAt: null }];
+  const result = await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  assert.deepEqual(opArgs("mediaRequest.deleteMany"), { where: { id: { in: ["w-gone"] } } });
+  assert.deepEqual(result, { migrated: 1 });
+});
+
+test("a media-server identity linked to the shadow moves to the web user BEFORE the delete unlinks it, its pin untouched", async () => {
+  seedShadow();
+  await mergeDiscordIntoWebAccount(WEB, DISCORD_ID, CLAIMED);
+  assert.deepEqual(opArgs("mediaServerUser.updateMany"), { where: { userId: SHADOW }, data: { userId: WEB } });
+  const names = opNames();
+  assert.ok(names.indexOf("mediaServerUser.updateMany") < names.indexOf("user.delete"));
 });
 
 test("the web row's current link is read FOR UPDATE, after the claim and the refusal, before any write", async () => {

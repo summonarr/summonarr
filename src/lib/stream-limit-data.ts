@@ -3,12 +3,14 @@ import { prisma } from "./prisma";
 import { processSingleton } from "./process-singleton";
 import { emitNotificationEvent } from "./notify-agents";
 import { createInAppNotification } from "./in-app-notify";
+import { instanceDefaultLocale, translatorFor } from "./i18n/server-locale";
 import { SESSION_ABSENCE_GRACE_MS } from "./play-history";
 import {
   countStreamsByOwner,
   evaluateStreams,
   parseStreamLimit,
   streamAlertText,
+  streamAlertValues,
   type StreamAlertState,
 } from "./stream-limit";
 
@@ -77,17 +79,20 @@ export async function evaluateConcurrentStreams(tickStartedAt: Date, now: Date =
       .findMany({ where: { role: "ADMIN", deactivatedAt: null }, select: { id: true } })
       .catch(() => [] as { id: string }[]);
     for (const owner of result.alert) {
-      const text = streamAlertText(owner, limit);
+      const values = streamAlertValues(owner, limit);
       emitNotificationEvent({
         event: "stream.concurrent",
         actor: { name: owner.username },
-        text,
+        // Outbound channels are written in the instance's language (14c).
+        text: streamAlertText(values, translatorFor(instanceDefaultLocale())),
       });
       for (const a of admins) {
         createInAppNotification(a.id, {
           type: "STREAM_LIMIT",
           title: owner.username,
-          body: text,
+          // Stored in English; the inbox renders `data` in the reader's language.
+          body: streamAlertText(values, translatorFor("en")),
+          data: { v: 1, ...values },
         });
       }
     }

@@ -130,8 +130,10 @@ export function availableOutboxInsert(claimed: Prisma.Sql, opts: { exceptRequest
  * told commit together. One row per channel per request, read from the rows as
  * the claim left them (the note included). Skipped for a request the deciding
  * admin filed themself (nobody to tell) and for a disabled requester
- * (guardrail 33). Await it as the transaction's LAST statement (guardrail 23c:
- * one query at a time on a transaction client).
+ * (guardrail 33). A row an earlier decision on the same request left unsent is
+ * replaced, so the drain never sends the older note. Await it as the
+ * transaction's LAST statement (guardrail 23c: one query at a time on a
+ * transaction client).
  */
 export async function queueDecisionNotices(
   tx: PrismaTxClient,
@@ -171,7 +173,12 @@ export async function queueDecisionNotices(
     CROSS JOIN unnest(ARRAY[${channels}]) AS ch
     WHERE m.id IN (${Prisma.join([...requestIds])})
       AND m."requestedBy" <> ${actorId}
-    ON CONFLICT ("dedupeKey") DO NOTHING
+    ON CONFLICT ("dedupeKey") DO UPDATE
+      SET payload = EXCLUDED.payload,
+          attempts = 0,
+          "lockedUntil" = EXCLUDED."lockedUntil",
+          "createdAt" = EXCLUDED."createdAt",
+          "expiresAt" = EXCLUDED."expiresAt"
   `);
 }
 

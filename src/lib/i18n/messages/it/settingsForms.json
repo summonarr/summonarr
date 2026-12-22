@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "saltati {count}",
   "settings.form.cache.warm.purged": "eliminati {count}",
   "settings.form.cache.warm.failed": "non riusciti {count}",
+  "settings.form.cache.warm.stopped": "interrotto prima della fine: le richieste a questa fonte sono esaurite o in pausa, riprova più tardi",
   "settings.form.cache.clearFailed": "Cancellazione non riuscita",
   "settings.form.cache.refetchFailed": "Nuovo recupero non riuscito",
   "settings.form.cache.confirmClear": "Cancellare {source}?",

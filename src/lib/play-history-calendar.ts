@@ -8,6 +8,7 @@ import { zonedMidnightSql } from "./stats-time-zone";
 import { CALENDAR_TTL, getCacheKey, memoizeActivity, STATS_TTL } from "./play-history-cache";
 import { count, round1, runCapped } from "./play-history-aggregate";
 import {
+  calendarWindowStartSql,
   DIRECT_PLAY_SQL,
   DIRECT_STREAM_SQL,
   localStartedAt,
@@ -44,14 +45,11 @@ async function getActivityCalendarUncached(
   });
 
   const result = await prisma.$queryRawUnsafe<{ day: string; count: bigint }[]>(
-    // Days are the statistics zone's, and so is the window: today there, back 364
-    // days (365 calendar days inclusive of today), as the zone's midnight in
-    // stored UTC so the bare column keeps its index. CURRENT_DATE would be the
-    // Postgres session's day, which need not be the zone's; the page hands the
+    // Days are the statistics zone's, and so is the window; the page hands the
     // client (activity-calendar.tsx) the same zone's today.
     `SELECT to_char(${localStartedAt("$1")}, 'YYYY-MM-DD') AS day, COUNT(*)::bigint AS count
      FROM "PlayHistory"
-     WHERE "startedAt" >= ${zonedMidnightSql("(now() AT TIME ZONE $1::text)::date - 364", "$1")} AND "watched" = true${filterSql}
+     WHERE "startedAt" >= ${calendarWindowStartSql("$1")} AND "watched" = true${filterSql}
      GROUP BY day
      ORDER BY day ASC`,
     ...filterParams,

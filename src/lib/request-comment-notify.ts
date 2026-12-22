@@ -8,6 +8,7 @@ import { notifyUserRequestComment, notifyAdminsRequestComment } from "./discord-
 import { notifyUserRequestCommentPush, notifyAdminsRequestCommentPush } from "./push";
 import { notifyUserRequestCommentEmail, notifyAdminsRequestCommentEmail } from "./email";
 import { translatorForUser } from "./i18n/server-locale";
+import { requesterLabel } from "./request-policy";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, holdOutboxLock, settleOutbox } from "./outbox";
 
 export interface AnnounceOptions {
@@ -30,7 +31,7 @@ export interface RequestCommentAnnouncement {
     arrInstance: string;
   };
   authorId: string;
-  /** Name shown to managers (they see emails across the request surface). */
+  /** Name shown to managers one by one (push, email); falls back to the email, so never send it to a channel or an outbound agent. */
   authorName: string;
   /** The author's display name; null when they have none. */
   authorDisplayName: string | null;
@@ -119,11 +120,16 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
     // Outbound channels (webhook / ntfy / Gotify) hear about every comment —
     // emitted only once the recipient read below has answered, so a failed read
     // (which leaves the whole announcement owed for the drain) emits nothing.
+    // The agents' endpoints, like the admin Discord channel below, can be read
+    // by people who are not managers: a display name or a label, never the email.
+    const publicName = a.authorIsManager
+      ? requesterFacingAuthor(a.authorDisplayName, { locale: null })
+      : requesterLabel(a.authorDisplayName);
     const emitAgents = () => emitNotificationEvent({
       event: "request.comment",
       media: { type: request.mediaType, tmdbId: request.tmdbId, title: request.title, posterPath: request.posterPath },
       request: { id: request.id, instance: request.arrInstance },
-      actor: { name: a.authorName },
+      actor: { name: publicName },
       text,
     });
 
@@ -180,7 +186,7 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
 
     emitAgents();
     if (audience.to === "managers") {
-      sends.push(notifyAdminsRequestComment(request.title, a.authorName, text, { excludeUserId: a.authorId, ...media }).catch(logFailure("manager discord")));
+      sends.push(notifyAdminsRequestComment(request.title, publicName, text, { excludeUserId: a.authorId, ...media }).catch(logFailure("manager discord")));
       sends.push(notifyAdminsRequestCommentPush({
         title: request.title, tmdbId: request.tmdbId, mediaType: request.mediaType, userName: a.authorName, body: text, requestId: request.id, excludeUserId: a.authorId,
       }).catch(logFailure("manager push")));

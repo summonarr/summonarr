@@ -8,6 +8,7 @@ import { safeMessage } from "./arr-parse";
 import { mapLimit } from "./concurrency";
 import { isPrismaErrorCode } from "./prisma-errors";
 import { check, v, type Infer, type Schema } from "./validate";
+import { notConfiguredError } from "./trash-sync-text";
 import type { ApplyResult, SpecIdentity } from "./trash-types";
 import type { TrashService } from "@/generated/prisma";
 
@@ -15,11 +16,6 @@ import type { TrashService } from "@/generated/prisma";
 // hundreds of custom formats, and each record is its own upsert. Below the
 // pool's five connections, so the sync never holds all of them.
 const RECORD_APPLY_CONCURRENCY = 4;
-
-// Shown on a spec whose stored payload fails its validator: a row written by an
-// older version, or edited by hand. The next refresh of a changed file rewrites it.
-export const STORED_PAYLOAD_INVALID =
-  "The stored TRaSH definition is malformed, so it was not applied. Refresh the catalog to fetch it again.";
 
 // The TrashApplication.arrInstance for an apply variant: "hd" is the legacy
 // spelling of the default instance "".
@@ -47,7 +43,7 @@ export async function resolveCfg(service: TrashService, variant: ArrVariant = "h
   const listed = (await getSyncableArrInstances(key)).some((i) => i.slug === instance);
   const cfg = listed ? await getArrCfg(key, variant) : null;
   if (!cfg) {
-    throw new ArrNotConfiguredError(`${service}${instance ? ` (${instance})` : ""} is not configured`);
+    throw new ArrNotConfiguredError(notConfiguredError(`${service}${instance ? ` (${instance})` : ""}`));
   }
   return cfg;
 }

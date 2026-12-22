@@ -87,3 +87,18 @@ test("every Trivy step in the weekly scan workflow reads the generated ignore fi
     assert.ok(gen < job.indexOf("aquasecurity/trivy-action@"), "before the scan runs");
   }
 });
+
+test("a SARIF scan keeps its severity filter, so a fixable MEDIUM can't fail it", () => {
+  // trivy-action unsets the severities for `format: sarif` unless told not to,
+  // and the exit code then counts every one of them.
+  for (const [file, sarifScans] of [["docker-publish.yml", 1], ["trivy.yml", 2]] as const) {
+    const steps = readFileSync(join(ROOT, ".github/workflows", file), "utf8")
+      .split(/\n\s+- name: /)
+      .filter((s) => /uses:\s+aquasecurity\/trivy-action@/.test(s) && /\n\s+format: sarif\n/.test(s));
+    assert.equal(steps.length, sarifScans, file);
+    for (const step of steps) {
+      assert.match(step, /\n\s+severity: CRITICAL,HIGH\n/, file);
+      assert.match(step, /\n\s+limit-severities-for-sarif: true(\n|$)/, file);
+    }
+  }
+});

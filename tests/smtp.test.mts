@@ -623,6 +623,19 @@ test("implicit TLS (secure): tls.connect targets the resolved IP with hostname S
   assert.equal(r.writes.includes("STARTTLS\r\n"), false);
 });
 
+// SNI carries hostnames only, and Node 26's tls.connect THROWS on an IP
+// `servername`. Passed as `host`, the IP is what the certificate must name.
+test("an IP-literal host never goes in as the TLS servername, on either path", async () => {
+  for (const host of ["192.0.2.10", "2001:db8::10"]) {
+    const implicit = await runSendMail({ config: { host, resolvedAddress: host, secure: true, port: 465 } });
+    assert.equal(implicit.error, undefined);
+    assert.deepEqual(implicit.tlsConnectOpts, [{ host, port: 465, servername: undefined, wrapsExistingSocket: false }]);
+    const starttls = await runSendMail({ caps: ["STARTTLS"], config: { host, resolvedAddress: host, requireTLS: true } });
+    assert.equal(starttls.error, undefined);
+    assert.deepEqual(starttls.tlsConnectOpts, [{ host, port: undefined, servername: undefined, wrapsExistingSocket: true }]);
+  }
+});
+
 // ─── Error surfacing ────────────────────────────────────────────────────────
 
 test("server rejection → SmtpError with code and multi-line text joined by newline", async () => {

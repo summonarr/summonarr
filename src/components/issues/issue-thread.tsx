@@ -313,9 +313,10 @@ export function IssueThread({ issueId, variant = "inline", viewerIsAdmin: viewer
     const msg = res.data;
     stickRef.current = true;
     // The server also sends an SSE event for this message, and the silent
-    // reload it triggers can land first — skip the append if it's already here.
+    // reload it triggers can land first — skip the append if it's already here,
+    // but still hand back a new list so the scroll effect follows the send.
     pendingRef.current.add(msg.id);
-    setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+    setMessages((prev) => (prev.some((m) => m.id === msg.id) ? [...prev] : [...prev, msg]));
     setBody("");
     // The textarea is only read-only while sending, never disabled, so it
     // kept focus through a ⌘↵ send; after a click on Send this brings the

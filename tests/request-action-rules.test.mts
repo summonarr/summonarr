@@ -59,7 +59,8 @@ test("the row shows the route's own reason for a refusal, and each call's busy s
   // fetchJson's error is the route's `message`, then its `error` (a 422 "not configured", a 409, a 429).
   const failure = readFileSync(new URL("../src/lib/client/fetch-failure-text.ts", import.meta.url), "utf8");
   assert.match(failure, /return res\.kind === "http" \|\| res\.kind === "invalid" \? res\.error : t\("shared\.thread\.networkError"\);/);
-  assert.equal(src.match(/setArrError\(fetchFailureText\(/g)?.length, 2, "a decision and a delete");
+  assert.match(src, /const text = fetchFailureText\(outcome\.res, t\);\s*setArrError\(text\);/, "a decision");
+  assert.match(src, /setArrError\(fetchFailureText\(res, t\)\);/, "a delete");
   // No shared loading slot: a reply finishing never re-enables a decision still out.
   assert.doesNotMatch(src, /useState<LoadingKind \| null>|setLoading\(null\)/);
   for (const kind of ["NOTE", "DELETE", "SEARCH", "RETRY"]) assert.ok(src.includes(`"${kind}"`), kind);
@@ -169,5 +170,29 @@ test("a profile picked after the row became a group is refused with a reason, an
   assert.match(src, /if \(forms\.pickerOpen && allowProfilePick\) \{\s*return \(\s*<ProfilePicker/);
   for (const loc of Object.keys(CATALOGS)) {
     assert.ok((CATALOGS as Record<string, Record<string, string>>)[loc]["adminQueue.actions.profileGroupChanged"], loc);
+  }
+});
+
+test("a role sync that Discord partly refused is an error naming the count, never a clean run", async () => {
+  const { roleSyncNote, RoleSyncAnswer } = await import("../src/components/admin/sync-summary.ts");
+  // The route's own 200 for a bot that lost Manage Roles.
+  const read = check(RoleSyncAnswer, { synced: 0, revoked: 0, failed: 12, skipped: 0 });
+  assert.ok(read.ok);
+  assert.deepEqual(roleSyncNote(read.value, t), { text: t("settings.form.discord.syncRolesFailed", { count: 12, synced: 0 }), isError: true });
+  assert.deepEqual(roleSyncNote({ synced: 3, failed: 0 }, t), { text: t("adminQueue.sync.syncedUsers", { count: 3 }), isError: false });
+  assert.deepEqual(roleSyncNote({ error: "no guild" }, t), { text: "no guild", isError: true });
+});
+
+test("a decision's message is kept by the list when its row may leave the status filter", () => {
+  // Rolled back to PENDING, or left APPROVED with the push unanswered: the row
+  // stays only under that status's own filter.
+  assert.equal(rules.messageLeavesWithRow("PENDING", "push-failed"), false);
+  assert.equal(rules.messageLeavesWithRow("DECLINED", "push-failed"), true);
+  assert.equal(rules.messageLeavesWithRow("APPROVED", "push-unknown"), false);
+  assert.equal(rules.messageLeavesWithRow("PENDING", "push-unknown"), true);
+  assert.equal(rules.messageLeavesWithRow("PENDING", "no-answer"), true, "it may have gone through");
+  assert.equal(rules.messageLeavesWithRow("PENDING", "refused"), false, "nothing moved");
+  for (const result of ["push-failed", "push-unknown", "no-answer", "refused"] as const) {
+    assert.equal(rules.messageLeavesWithRow(undefined, result), false, `no filter: ${result}`);
   }
 });

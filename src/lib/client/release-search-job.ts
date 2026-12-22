@@ -56,7 +56,7 @@ export async function runReleaseSearchJob(
   const alive = opts.isAlive ?? (() => true);
   const res = await startJobRequest(fetchFn, url + (url.includes("?") ? "&async=1" : "?async=1"), {}, null, opts.startTimeoutMs);
   if (!alive()) return null;
-  // The first request never answered: no answer, like a run of failed polls.
+  // The route never answered the first request: no answer, like a run of failed polls.
   if (res === null) return { status: 0, data: null };
   const data = res.data;
   if (res.status !== 202) return { status: res.status, data };

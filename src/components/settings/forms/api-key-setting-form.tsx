@@ -72,6 +72,7 @@ export function ApiKeySettingForm({
   // treats ipinfoToken / omdbApiKey / mdblistApiKey as clearable), anything
   // else replaces it.
   async function patchKey(value: string): Promise<boolean> {
+    const sentAt = editSeq.current;
     setStatus("saving");
     setSaveError("");
     const result = await patchSettings({ [settingKey]: value });
@@ -82,7 +83,8 @@ export function ApiKeySettingForm({
     }
     setSavedKey(value);
     setKeyIsSet(value.length > 0);
-    setStatus(value.length > 0 ? "saved" : "removed");
+    // Edited since the click: the field holds a value this save never sent.
+    setStatus(editSeq.current !== sentAt ? "idle" : value.length > 0 ? "saved" : "removed");
     // The card's "Connected" badge is rendered by the server page from the
     // stored key; refresh the RSC payload so it follows the save or remove
     // without a full reload (client state in this form is preserved).
@@ -104,8 +106,10 @@ export function ApiKeySettingForm({
     focus.returnToIfLost("key");
     setTestStatus("idle");
     setTestMessage("");
+    const sentAt = editSeq.current;
     const removed = await patchKey("");
-    if (removed) setApiKey("");
+    // A key typed while the removal ran is the admin's next edit.
+    if (removed && editSeq.current === sentAt) setApiKey("");
   }
 
   async function handleTest() {

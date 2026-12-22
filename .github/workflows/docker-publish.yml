@@ -298,6 +298,9 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           format: sarif
+          # Without this the action drops `severity` for SARIF, and exit-code
+          # then counts every fixable MEDIUM and LOW too.
+          limit-severities-for-sarif: true
           output: trivy-publish-${{ matrix.arch }}.sarif
           exit-code: '1'
           trivyignores: ${{ runner.temp }}/trivyignore

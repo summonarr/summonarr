@@ -164,6 +164,8 @@ function useReleaseSearch({
     setReleases(null);
     setError("");
     setGrabbed(false);
+    // An earlier search's, kept across a close: the season list isn't slow yet.
+    setSlow(false);
     // search() takes its own place in the sequence.
     if (!isTv) {
       void search(null);

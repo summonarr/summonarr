@@ -832,6 +832,24 @@ test("getMovieSuggestions: a PARTIAL answer (one endpoint failed) is served but 
   assert.deepEqual(empty, { kind: "ok", value: [] }, "TMDB answering with nothing is a real \"nothing\"");
 });
 
+test("getSuggestionsResult: a title TMDB no longer has is MISSING, not a failure to retry for good", async () => {
+  const answers = (similar: () => Response, recommended: () => Response) => {
+    respond = (url) => (url.pathname.endsWith("/recommendations") ? recommended() : similar());
+  };
+  const gone = () => jsonResponse({ status_message: "not found" }, 404);
+  const none = () => jsonResponse(pageOf([]));
+
+  answers(gone, gone);
+  assert.equal((await getSuggestionsResult("movie", 15)).kind, "missing");
+  answers(none, gone);
+  assert.equal((await getSuggestionsResult("tv", 16)).kind, "missing", "an empty list beside the 404 agrees with it");
+
+  answers(gone, () => jsonResponse(pageOf([rawMovie(32, "Rec")])));
+  assert.equal((await getSuggestionsResult("movie", 17)).kind, "failed", "a list with titles says it exists");
+  answers(gone, () => jsonResponse({ status_message: "boom" }, 500));
+  assert.equal((await getSuggestionsResult("movie", 18)).kind, "failed", "one endpoint is still unknown");
+});
+
 test("TmdbHttpError: a 404 is recognised by its STATUS, not by a message that happens to read like one", async () => {
   assert.equal(isTmdbNotFound(new TmdbHttpError("/movie/1", 404)), true);
   assert.equal(isTmdbNotFound(new TmdbHttpError("/movie/1", 500)), false);

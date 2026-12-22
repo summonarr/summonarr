@@ -41,6 +41,9 @@ export async function runTitleFileDelete(
   const { signal } = opts;
   const start = await arrCall(url, { method: "DELETE", body: { fileIds, async: true }, schema: DELETE_START, signal, fallback });
   if (signal?.aborted) return null;
+  // No answer to the start itself (a dropped connection, a proxy's own page):
+  // the server may have it already — only a refusal by the route is "failed".
+  if (!start.ok && start.status === 0) return { kind: "running" };
   if (!start.ok) return { kind: "failed", error: start.error };
   if (start.data.job === undefined) return { kind: "deleted", deleted: start.data.deleted ?? 0 };
   const answer = await pollJob(globalThis.fetch, jobUrl(url, start.data.job), {

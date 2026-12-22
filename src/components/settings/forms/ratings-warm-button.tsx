@@ -6,6 +6,7 @@ import { CheckCircle, Loader2, RefreshCw } from "@/components/icons";
 import { withBasePath } from "@/lib/base-path";
 import { isNoAnswer, jobAnswerError } from "@/lib/client/library-sync";
 import { runReplaceFileJob, type ReplaceJobAnswer } from "@/lib/client/replace-file-job";
+import { warmShortfall } from "@/lib/client/warm-answer";
 import { check, v } from "@/lib/validate";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { useT } from "@/components/i18n/i18n-provider";
@@ -25,18 +26,19 @@ const WarmAnswer = v.object({
 const WARM_POLL_MS = 3_000;
 const WARM_MAX_POLLS = 600;
 
-type SourceLine = { text: string; kind: "ok" | "pending" | "error" };
+type SourceLine = { text: string; kind: "ok" | "pending" | "warn" | "error" };
 
 export function RatingsWarmButton() {
   const t = useT();
   // "pending": no answer came from at least one warm (and neither failed).
-  const [status, setStatus] = useState<"idle" | "loading" | "done" | "pending" | "error">("idle");
+  // "warn": a warm finished, but some titles failed or a request limit stopped it.
+  const [status, setStatus] = useState<"idle" | "loading" | "done" | "pending" | "warn" | "error">("idle");
   const [results, setResults] = useState<{ omdb?: string; mdblist?: string } | null>(null);
   // Unmount aborts both requests; a second click while they run does nothing.
   const action = useAsyncAction();
 
-  // Clears a successful run's result 10s after it lands. An error stays put,
-  // with its error styling, until the next run: resetting only the status left
+  // Clears a successful run's result 10s after it lands. An error or a warning
+  // stays put, with its styling, until the next run: resetting only the status left
   // the failure text on screen as a neutral status line. A newer run cancels the
   // previous timer, or it could flip "loading" to "idle" mid-run.
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -54,12 +56,11 @@ export function RatingsWarmButton() {
     if (answer.status < 200 || answer.status >= 300) return { text: t("settings.form.common.requestFailedHttp", { status: answer.status }), kind: "error" };
     const read = check(WarmAnswer, answer.data);
     const data = read.ok ? read.value : {};
-    return {
-      text: (data.purged ?? 0) > 0
-        ? t("settings.form.ratingsWarm.summaryPurged", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0, purged: data.purged ?? 0 })
-        : t("settings.form.ratingsWarm.summary", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0 }),
-      kind: "ok",
-    };
+    const counts = (data.purged ?? 0) > 0
+      ? t("settings.form.ratingsWarm.summaryPurged", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0, purged: data.purged ?? 0 })
+      : t("settings.form.ratingsWarm.summary", { fetched: data.fetched ?? 0, skipped: data.skipped ?? 0 });
+    const missing = warmShortfall(t, answer.data);
+    return { text: [counts, ...missing].join(", "), kind: missing.length > 0 ? "warn" : "ok" };
   }
 
   async function runWarm(force: boolean) {
@@ -82,7 +83,7 @@ export function RatingsWarmButton() {
     if (!answers || answers[0] === null || answers[1] === null) return;
     const [omdb, mdblist] = [sourceLine(answers[0]), sourceLine(answers[1])];
     const lines = [omdb, mdblist];
-    const next = lines.some((l) => l.kind === "error") ? "error" : lines.some((l) => l.kind === "pending") ? "pending" : "done";
+    const next = (["error", "warn", "pending"] as const).find((kind) => lines.some((l) => l.kind === kind)) ?? "done";
     setStatus(next);
     setResults({ omdb: omdb.text, mdblist: mdblist.text });
     if (next === "done") resetTimer.current = setTimeout(() => { setStatus("idle"); setResults(null); }, 10000);
@@ -115,7 +116,7 @@ export function RatingsWarmButton() {
         <RefreshCw className="w-4 h-4" />{t("settings.form.ratingsWarm.fullSync")}
       </Button>
       {results && (
-        <div role={status === "error" ? "alert" : "status"} aria-live={status === "error" ? "assertive" : "polite"} className={`text-xs ${status === "error" ? "text-red-400" : "text-zinc-400"}`}>
+        <div role={status === "error" ? "alert" : "status"} aria-live={status === "error" ? "assertive" : "polite"} className={`text-xs ${status === "error" ? "text-red-400" : status === "warn" ? "text-[var(--ds-warning)]" : "text-zinc-400"}`}>
           <div>OMDB: {results.omdb}</div>
           <div>MDBList: {results.mdblist}</div>
         </div>

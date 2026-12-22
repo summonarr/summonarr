@@ -230,6 +230,8 @@ async function main() {
   const client = new Client(connectionParams());
   await client.connect();
   try {
+    // now() below fills `timestamp` columns the app reads as UTC.
+    await client.query("SET TIME ZONE 'UTC'");
     let row;
     try {
       const { rows } = await client.query(

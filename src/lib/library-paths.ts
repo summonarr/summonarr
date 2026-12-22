@@ -28,6 +28,37 @@ export function stripRelPrefix(rel: string, stripPrefix: string): string {
   return rel.startsWith(p) ? rel.slice(p.length) : rel;
 }
 
+/**
+ * The separators a path starts with, after backslashes are folded: "/" for a
+ * Unix path, "//" for a Windows share (\\NAS\TV), "" for a drive letter. A
+ * mount must keep them all, or it never prefixes the path it came from.
+ */
+export function leadingSeparators(filePath: string): string {
+  return /^\/*/.exec(filePath.replace(/\\/g, "/"))![0];
+}
+
+/**
+ * Longest shared directory prefix across a set of file paths (the file name is
+ * never part of it) — the inferred mount point that stripMountPoint peels off
+ * so paths compare across servers. Only ever hand it ONE server instance's
+ * paths: two bind-mount roots share nothing and collapse it to "".
+ */
+export function commonPathPrefix(paths: readonly (string | null)[]): string {
+  const valid = paths.filter((p): p is string => p !== null && p.length > 0);
+  if (valid.length === 0) return "";
+  const segmented = valid.map((p) => p.replace(/\\/g, "/").split("/").filter(Boolean));
+  const first = segmented[0];
+  let commonLen = first.length - 1;
+  for (const segs of segmented.slice(1)) {
+    let i = 0;
+    while (i < commonLen && i < segs.length - 1 && first[i] === segs[i]) i++;
+    commonLen = i;
+    if (commonLen === 0) return "";
+  }
+  if (commonLen <= 0) return "";
+  return leadingSeparators(valid[0]) + first.slice(0, commonLen).join("/") + "/";
+}
+
 /** The directory a file path sits in ("" for a bare name). */
 export function folderOf(filePath: string): string {
   return filePath.replace(/\\/g, "/").replace(/\/[^/]+$/, "");

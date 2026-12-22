@@ -33,6 +33,7 @@
 // admin-configured SSRF mode with no DNS lookup at all.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-crypto
@@ -738,6 +739,35 @@ test("a tree entry whose path and blob sha match the stored row is skipped WITHO
   assert.equal(specRows.find((r) => r.trashId === "cf-moved")!.upstreamPath, "docs/json/radarr/cf/new-name.json");
   // Nothing the tree still carries was pruned.
   assert.equal(specRows.length, 4);
+});
+
+// raw.githubusercontent.com serves a branch URL from a cache that can lag the
+// tree: an old copy stored under the new sha would never be fetched again.
+test("a download that is not the blob the tree lists is refused, keeps the stored row, and is retried", async () => {
+  const cfPath = "docs/json/radarr/cf/x265.json";
+  const namingPath = "docs/json/radarr/naming/radarr-naming.json";
+  const gitSha = (text: string) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
+  // A BOM and a multi-byte character: the sha is over the bytes, not the text.
+  const current = `\uFEFF${JSON.stringify({ ...CF_PAYLOAD, name: "x265 (é)" })}`;
+  const naming = JSON.stringify(NAMING_PAYLOAD);
+  seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-x265", sha: "old-sha", path: cfPath });
+  const tree = [blob(cfPath, gitSha(current)), blob(namingPath, gitSha(naming))];
+
+  respond = router(ghRoutes(tree, { [cfPath]: JSON.stringify(CF_PAYLOAD), [namingPath]: `${naming}\n` }));
+  const stale = await refreshCatalog("RADARR");
+  assert.equal(stale.customFormats.updated, 0);
+  assert.equal(stale.naming.updated, 0);
+  assert.equal(stale.errors.filter((e) => e.includes("outdated copy")).length, 2);
+  assert.equal(specRows.find((r) => r.kind === "CUSTOM_FORMAT")!.upstreamSha, "old-sha");
+  assert.equal(specRows.some((r) => r.kind === "NAMING"), false);
+
+  respond = router(ghRoutes(tree, { [cfPath]: current, [namingPath]: naming }));
+  const fresh = await refreshCatalog("RADARR");
+  assert.deepEqual(fresh.customFormats, { fetched: 1, updated: 1, unchanged: 0 });
+  assert.equal(fresh.naming.updated, 1);
+  const row = specRows.find((r) => r.kind === "CUSTOM_FORMAT")!;
+  assert.equal(row.upstreamSha, gitSha(current));
+  assert.equal(row.name, "x265 (é)");
 });
 
 test("a malformed file and a validator-rejected file are isolated per file; only shape mismatches count as validationSkipped", async () => {

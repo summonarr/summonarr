@@ -10,6 +10,7 @@ import { useSecondFactorStepUp, type KnownSecondFactor } from "./use-second-fact
 import { SecondFactorCodeField } from "./second-factor-code-field";
 import { timedFetch } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 
 // Self-service "close account" (required by App Store Guideline 5.1.1(v)).
 // It calls DELETE /api/profile, which DISABLES the account: every session is
@@ -32,6 +33,7 @@ export function DeleteAccount({
   const t = useT();
   const action = useAsyncAction();
   const [confirming, setConfirming] = useState(false);
+  const focus = useFocusReturn();
   const [confirmText, setConfirmText] = useState("");
   const [password, setPassword] = useState("");
   const [deleting, setDeleting] = useState(false);
@@ -102,6 +104,7 @@ export function DeleteAccount({
           {t("profile.close.intro")}
         </p>
         <Button
+          ref={focus.refFor("close")}
           type="button"
           variant="destructive"
           onClick={() => setConfirming(true)}
@@ -121,6 +124,7 @@ export function DeleteAccount({
         ))}
       </p>
       <Input
+        autoFocus
         value={confirmText}
         onChange={(e) => setConfirmText(e.target.value)}
         placeholder={confirmWord}
@@ -163,6 +167,7 @@ export function DeleteAccount({
           variant="ghost"
           disabled={deleting}
           onClick={() => {
+            focus.returnTo("close");
             setConfirming(false);
             setConfirmText("");
             setPassword("");

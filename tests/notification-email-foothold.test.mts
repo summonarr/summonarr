@@ -141,7 +141,7 @@ function makeClient(client: "db" | "tx") {
       update: client === "db"
         ? (args: unknown): Marker => { ops.push({ op: "user.update", client, args }); return { marker: "user.update", args }; }
         : async (args: unknown) => { ops.push({ op: "user.update", client, args }); return {}; },
-      updateMany: async () => ({ count: 1 }),
+      updateMany: async (args: unknown) => { ops.push({ op: "user.updateMany", client, args }); return { count: 1 }; },
     },
     authSession: {
       findUnique: async (args: { where: { sessionId: string }; select?: Record<string, unknown> }) => {
@@ -158,9 +158,7 @@ function makeClient(client: "db" | "tx") {
     pushSubscription: { deleteMany: del("pushSubscription") },
     discordLinkToken: { deleteMany: del("discordLinkToken") },
     discordMergeCode: { deleteMany: del("discordMergeCode") },
-    // The notification-email route's row lock before its pending-link replace.
-    $queryRaw: async () => [],
-    // The foothold wipe's per-user push-registration lock (4620).
+    // The user row lock and the per-user push-registration lock (4620).
     $executeRaw: client === "db"
       ? (..._args: unknown[]): Marker => { ops.push({ op: "lock", client }); return { marker: "lock", args: null }; }
       : async () => { ops.push({ op: "lock", client }); return 0; },
@@ -411,11 +409,12 @@ test("the two foothold helpers clear the SAME tables with the same filters, and 
   await clearSessionFootholdsInTx(client, "u-same");
   const inTx = seen.splice(0);
   assert.deepEqual(inTx.map(({ model, args }) => ({ model, args })), batch, "one list: a table added to one form is in the other");
-  assert.equal(batch.length, 5);
-  // The push delete runs under the per-user registration lock, taken first, so
-  // a registration in flight can't land after the wipe.
-  assert.deepEqual(batch.slice(0, 2).map((b) => b.model), ["lock", "pushSubscription"]);
-  assert.equal(batch[0].args, "SELECT pg_advisory_xact_lock(4620, hashtext(?))|u-same");
+  assert.equal(batch.length, 6);
+  // Both locks come before any delete, so a mint or a push registration in
+  // flight can't land after the wipe.
+  assert.deepEqual(batch.slice(0, 3).map((b) => b.model), ["lock", "lock", "pushSubscription"]);
+  assert.equal(batch[0].args, 'SELECT 1 FROM "User" WHERE "id" = ? FOR NO KEY UPDATE|u-same');
+  assert.equal(batch[1].args, "SELECT pg_advisory_xact_lock(4620, hashtext(?))|u-same");
   // Guardrail 23c: a transaction is one connection; never two queries in flight on it.
   assert.ok(inTx.every((s) => !s.startedWhileBusy), "each tx delete starts only after the previous one resolved");
 });
@@ -453,7 +452,7 @@ test("a password change deletes the pending notification-email verification in t
   assert.equal(inTx.length, 1, "the verification delete runs on the transaction's client");
   assert.deepEqual(inTx[0].args, { where: { identifier: { startsWith: verifyIdentifierPrefixFor(s.userId) } } });
   assert.equal(opsOf("authSession.deleteMany", "tx").length, 1, "beside the AuthSession delete");
-  assert.equal(opsOf("user.update", "tx").length, 1, "beside the cutoff stamp");
+  assert.equal(opsOf("user.updateMany", "tx").length, 1, "beside the cutoff stamp");
   assert.equal(opsOf("verificationToken.deleteMany", "db").length, 0, "never outside the transaction");
 });
 

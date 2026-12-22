@@ -361,7 +361,7 @@ test("TMDB reports no imdb_id: the tmdb key gets an age-scaled not-found sentine
 });
 
 test("a FRESH release absent from OMDB keeps the fast 24h negative TTL (late indexing heals within a day)", async () => {
-  const currentYear = new Date().getFullYear(); // mocked — 2026
+  const currentYear = new Date().getUTCFullYear(); // mocked — 2026
   route({ tmdb: () => jsonResponse({ imdb_id: null }) });
   await fetchAndCacheOmdbForTmdb(605, "movie", `${currentYear}-01-01`);
   const row = cacheRows.get("omdb:tmdb:movie:605");

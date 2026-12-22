@@ -131,8 +131,12 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
     // server-local session state. The deleteMany below removes the per-device
     // AuthSession rows; the cutoffs are the DB-checked backstop for any JWT that
     // hasn't yet hit a refresh.
-    await tx.user.update({
-      where: { id: session.user.id },
+    //
+    // Conditional on the hash the current password was verified against: a
+    // change (or a CLI reset) that committed meanwhile made that password the
+    // old one, and this request must not overwrite the owner's new password.
+    const { count } = await tx.user.updateMany({
+      where: { id: session.user.id, passwordHash: user.passwordHash },
       data: {
         passwordHash: newHash,
         passwordChangedAt: now,
@@ -143,6 +147,7 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
         calendarTokenCreatedAt: null,
       },
     });
+    if (count === 0) return "stale-password" as const;
     await tx.authSession.deleteMany({
       where: { userId: session.user.id },
     });
@@ -152,6 +157,9 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
     await clearSessionFootholdsInTx(tx, session.user.id);
     return null;
   });
+  if (gained === "stale-password") {
+    return NextResponse.json({ error: t("apiAuth.common.invalidPassword") }, { status: 400 });
+  }
   if (gained) {
     return secondFactorRequiredResponse(t, gained, t("apiAuth.profile.secondFactorRequired"));
   }

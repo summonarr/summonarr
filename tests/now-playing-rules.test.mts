@@ -65,9 +65,12 @@ test("the network cell shows a placeholder when it has nothing, relayed=false in
   assert.equal(networkSignals({ location: null, secure: false, relayed: null }).empty, false);
 });
 
-const session = (over: Partial<{ id: string; source: string; tmdbId: number | null; mediaType: string | null; posterUrl: string | null }>) => ({
+const session = (over: Partial<{ id: string; source: string; title: string; year: string | null; startedAt: string | null; tmdbId: number | null; mediaType: string | null; posterUrl: string | null }>) => ({
   id: "plex:1",
   source: "plex",
+  title: "The Matrix",
+  year: "1999",
+  startedAt: "2026-11-01T20:00:00.000Z",
   tmdbId: null,
   mediaType: null,
   posterUrl: null,
@@ -92,6 +95,31 @@ test("a push that carries its own tmdbId wins, and another session never lends i
   const prev = [session({ id: "plex:1", tmdbId: 603, mediaType: "MOVIE" })];
   assert.equal(mergeLiveSessions(prev, [session({ id: "plex:1", tmdbId: 604, mediaType: "MOVIE" })], {})[0].tmdbId, 604);
   assert.equal(mergeLiveSessions(prev, [session({ id: "plex:2" })], {})[0].tmdbId, null);
+});
+
+test("a session that moved on to another item under the same id keeps nothing of the previous one", () => {
+  const prev = [session({ tmdbId: 603, mediaType: "MOVIE", posterUrl: "/matrix.jpg" })];
+  const next = { title: "Home video", year: null, startedAt: "2026-11-01T22:00:00.000Z" };
+  const [unmatched] = mergeLiveSessions(prev, [session(next)], {});
+  assert.deepEqual([unmatched.tmdbId, unmatched.mediaType, unmatched.posterUrl], [null, null, null]);
+  const [other] = mergeLiveSessions(prev, [session({ ...next, title: "Dune", year: "2021", tmdbId: 438631, mediaType: "MOVIE" })], {});
+  assert.deepEqual([other.tmdbId, other.posterUrl], [438631, null], "no cached art yet: a blank poster, not the old film's");
+  const [remake] = mergeLiveSessions(prev, [session({ ...next, title: "The Matrix", year: "2030", mediaType: "MOVIE" })], {});
+  assert.equal(remake.tmdbId, null, "two films can share a title");
+});
+
+test("the art survives a push without it while the title is the same, and never crosses to another tmdbId", () => {
+  const prev = [session({ tmdbId: 603, mediaType: "MOVIE", posterUrl: "/matrix.jpg" })];
+  assert.equal(mergeLiveSessions(prev, [session({ tmdbId: 603, mediaType: "MOVIE" })], {})[0].posterUrl, "/matrix.jpg");
+  assert.equal(mergeLiveSessions(prev, [session({ tmdbId: 604, mediaType: "MOVIE" })], {})[0].posterUrl, null);
+});
+
+test("the next episode of a show matched by title keeps the show's link and art", () => {
+  const prev = [session({ title: "Severance", year: "2022", tmdbId: 95396, mediaType: "TV", posterUrl: "/sev.jpg" })];
+  const [next] = mergeLiveSessions(prev, [
+    session({ title: "Severance", year: "2025", startedAt: "2026-11-01T21:00:00.000Z", mediaType: "TV" }),
+  ], {});
+  assert.deepEqual([next.tmdbId, next.posterUrl], [95396, "/sev.jpg"]);
 });
 
 test("a push is filtered to the page's Source and Type", () => {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -26,6 +27,7 @@ interface JellyfinSyncFormProps {
 
 export function JellyfinSyncForm({ initialUrl, initialApiKey, initialJellyfinLibraries, initialWebAddress = "" }: JellyfinSyncFormProps) {
   const t = useT();
+  const router = useRouter();
   const [url,    setUrl]    = useState(initialUrl);
   // Write-only: the field starts EMPTY (the mask is only its placeholder, so a
   // typed edit can never be the mask plus text); blank means "keep the saved key".
@@ -72,6 +74,9 @@ export function JellyfinSyncForm({ initialUrl, initialApiKey, initialJellyfinLib
       setKeySaved(true);
       setSavedWebAddress(sentWebAddress);
       setApiKey((k) => (k === sentKey ? "" : k));
+      // The card's "Connected" badge is drawn by the server page from the stored
+      // settings; this form's own state is kept.
+      router.refresh();
     }
   }
 

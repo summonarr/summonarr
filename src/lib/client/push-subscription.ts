@@ -101,6 +101,11 @@ export async function fetchVapidKey(vapidFailed: string): Promise<string> {
   throw new Error(`vapid key: ${res.detail}`);
 }
 
+/** Registers the push service worker. Repeating it returns the same registration. */
+export function registerPushWorker(): Promise<ServiceWorkerRegistration> {
+  return navigator.serviceWorker.register(withBasePath("/sw.js"), { scope: withBasePath("/") });
+}
+
 export interface PushPrepared {
   publicKey: string;
   reg: ServiceWorkerRegistration;
@@ -112,12 +117,14 @@ export interface PushPrepared {
 // Safari show the prompt only for a recent user gesture, and a slow key fetch
 // or a cold service worker could outlast it.
 //
-// `navigator.serviceWorker.ready` never rejects: if the service worker failed
-// to register it just waits forever, so it is bounded here.
+// The worker is registered here too: a page that loaded with notifications
+// blocked, or whose registration failed at load, has none, and
+// `navigator.serviceWorker.ready` never settles without one. It is bounded for
+// the same reason.
 export function preparePush(vapidFailed: string): Promise<PushPrepared> {
   return Promise.all([
     fetchVapidKey(vapidFailed),
-    withTimeout(navigator.serviceWorker.ready, SW_READY_TIMEOUT_MS),
+    withTimeout(registerPushWorker().then(() => navigator.serviceWorker.ready), SW_READY_TIMEOUT_MS),
   ]).then(([publicKey, reg]) => ({ publicKey, reg }));
 }
 

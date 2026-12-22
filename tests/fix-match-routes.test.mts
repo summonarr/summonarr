@@ -3682,3 +3682,41 @@ test("claimBundleClean: once per server instance per window", () => {
   assert.equal(claimBundleClean("y", t0 + 1), true, "another server has its own window");
   assert.equal(claimBundleClean("x", t0 + BUNDLE_CLEAN_INTERVAL_MS), true);
 });
+
+test("POST onlyKeys (jellyfin): the row's canonical copy named SECOND stays canonical beside its own file path", async () => {
+  const a = await admin();
+  configureServers();
+  jellyfinRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/m/a.mkv", jellyfinItemId: COPY_OK, jellyfinItemIds: [COPY_OK, COPY_WRONG] });
+  removedRow = { jellyfinItemId: COPY_OK, jellyfinItemIds: [COPY_OK, COPY_WRONG] };
+  respond = (url) => jellyfinRemapResponder(JF_DEFAULT, url.pathname.includes(COPY_OK) ? COPY_OK : COPY_WRONG, 222)(url);
+
+  const res = await fixMatch(postBody({ server: "jellyfin", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, onlyKeys: [COPY_WRONG, COPY_OK] }, a.header), undefined);
+  assert.equal(res.status, 200);
+  const up = opsOf("jellyfinLibraryItem.upsert")[0].args as { create: { jellyfinItemId: string; jellyfinItemIds: string[]; filePath: string | null } };
+  assert.deepEqual([up.create.jellyfinItemId, up.create.filePath], [COPY_OK, "/m/a.mkv"], "the path is that copy's own, never beside the other copy's id");
+  assert.deepEqual([...up.create.jellyfinItemIds].sort(), [COPY_OK, COPY_WRONG].sort());
+});
+
+test("POST (plex, TV): the re-cache writes on a readable registry, and leaves the shared cache alone when the registry can't be read", async () => {
+  const a = await admin();
+  const run = async () => {
+    plexRows.length = 0;
+    plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001" });
+    ops = [];
+    respond = (url) => {
+      if (url.pathname === "/library/metadata/1001/allLeaves") {
+        return okJson({ MediaContainer: { totalSize: 1, Metadata: [{ ratingKey: "5001", parentIndex: 1, index: 1 }] } });
+      }
+      return plexRemapResponder(PLEX_DEFAULT, "1001", 222)(url);
+    };
+    const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+    assert.equal(res.status, 200);
+    await flush();
+    return opsOf("tVEpisodeCache.deleteMany").filter((o) => (o.args as { where: { tmdbId: number } }).where.tmdbId === 222).length;
+  };
+  configureServers();
+  settings.delete("plexInstances");
+  assert.equal(await run(), 1, "control: the only server rewrites the show's rows");
+  settings.set("plexInstances", "{not json");
+  assert.equal(await run(), 0, "an unreadable registry lists the default server alone: no proof there is no other");
+});

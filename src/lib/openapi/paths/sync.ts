@@ -9,6 +9,7 @@ import {
   CRON_RUN_FIELDS,
   cronRunOrSkip,
 } from "../shared";
+import { PLAY_HISTORY_POLLS_PER_MINUTE } from "@/lib/api-body-limits";
 import type { OpenApiSchema, OpenApiPaths } from "../types";
 
 // One server's library resync (/sync/plex, /sync/jellyfin), or the skip while
@@ -385,7 +386,7 @@ export const syncPaths: OpenApiPaths = {
           },
         },
         "403": { description: "Neither an admin session nor a valid CRON_SECRET" },
-        "429": { description: "More than 30 runs a minute from one client IP" },
+        "429": { description: `More than ${PLAY_HISTORY_POLLS_PER_MINUTE} runs a minute from one client IP` },
         "500": { description: "{ error: \"Sync failed\" }" },
       },
     },
@@ -410,7 +411,7 @@ export const syncPaths: OpenApiPaths = {
     },
     post: {
       tags: ["Admin – Sync"],
-      summary: "Sync TV episode cache from TMDB",
+      summary: "Rebuild the TV episode cache from the Plex and Jellyfin servers",
       security: ADMIN_OR_CRON_SECURITY,
       description: "Rebuilds the shared TVEpisodeCache from the UNION of every configured server of each type, all-or-nothing: a type with any failed server is left untouched and named in `skipped`.",
       requestBody: { required: false, content: { "application/json": { schema: { type: "object", properties: {

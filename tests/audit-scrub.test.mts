@@ -28,7 +28,7 @@ const {
 } = await import("../src/lib/audit-scrub.ts");
 
 test("stripTargetPii removes exactly the identity keys", () => {
-  assert.deepEqual([...AUDIT_TARGET_PII_KEYS], ["targetUser", "targetEmail", "requestedBy", "accountName", "serverUser", "traktUser"]);
+  assert.deepEqual([...AUDIT_TARGET_PII_KEYS], ["targetUser", "targetEmail", "requestedBy", "accountName", "serverUser", "traktUser", "discordId", "previousDiscordId"]);
   const out = stripTargetPii(JSON.stringify({ targetUser: "Alice", targetEmail: "a@example.com", role: "USER", nested: { targetUser: "kept" } }));
   assert.deepEqual(JSON.parse(out!), { role: "USER", nested: { targetUser: "kept" } }, "top-level keys only — nested values are not target identities");
   assert.deepEqual(JSON.parse(stripTargetPii(JSON.stringify({ targetEmail: "a@example.com" }))!), {});

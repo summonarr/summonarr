@@ -7,7 +7,7 @@
 
 import {
   getSpec, responseSchema, keysOf, handlerSource, interfaceFields, libSource, jsonBodyKeys,
-  specOp, prismaOptionalFields, nullableKeys, routeSource,
+  specOp, prismaOptionalFields, nullableKeys, routeSource, handlerStatuses,
   type SchemaNode,
 } from "./_openapi-spec.mts";
 import { test } from "node:test";
@@ -283,4 +283,13 @@ test("confirm-merge's 403 names the deactivated Discord-only account the route r
   assert.match(src, /DiscordIdentityDisabledError[\s\S]*?status: 403/);
   const op = await specOp("/discord/confirm-merge", "post");
   assert.match(op.responses["403"].description, /deactivated/);
+});
+
+test("the calendar operations document a 404 exactly where the handler can answer one", async () => {
+  // Revoking a leaked feed URL works while the feature is off; a documented 404
+  // tells a client to skip it.
+  for (const method of ["get", "post", "delete"]) {
+    const answers = handlerStatuses("/profile/calendar", method).some((s) => s.status === 404);
+    assert.equal("404" in (await specOp("/profile/calendar", method)).responses, answers, method);
+  }
 });

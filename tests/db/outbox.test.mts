@@ -202,6 +202,24 @@ test("an approval by ANOTHER account queues one locked 'approved' row per channe
   assert.equal(await prisma.outbox.count(), AVAILABLE_CHANNELS.length);
 });
 
+test("a second decision on a request replaces the notice the first left unsent", async () => {
+  const requester = await makeUser();
+  const admin = await makeUser();
+  const [r] = await makeRequests(requester.id, 1, "PENDING");
+  assert.equal(await claimDecline(r.id, "PENDING", { actorId: admin.id, adminNote: "first" }), true);
+  await prisma.outbox.updateMany({ data: { attempts: 4, lockedUntil: new Date(0) } });
+  await prisma.mediaRequest.update({ where: { id: r.id }, data: { status: "PENDING" } });
+
+  assert.equal(await claimDecline(r.id, "PENDING", { actorId: admin.id, adminNote: "second" }), true);
+  const rows = await rowsOfKind(OUTBOX_DECLINED_KIND);
+  assert.equal(rows.length, AVAILABLE_CHANNELS.length, "still one row per channel");
+  for (const x of rows) {
+    assert.equal((x.payload as { adminNote?: string }).adminNote, "second");
+    assert.equal(x.attempts, 0);
+    assert.ok(x.lockedUntil.getTime() > Date.now() + 60_000, "the live sender owns it again");
+  }
+});
+
 test("deciding your OWN request, or a disabled requester's, owes no notice", async () => {
   const self = await makeUser();
   const gone = await makeUser({ deactivated: true });

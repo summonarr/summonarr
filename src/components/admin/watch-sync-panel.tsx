@@ -76,7 +76,9 @@ function DirectionIcon({ direction, label }: { direction: Direction | null; labe
 function useWatchSyncOverview(action: AsyncAction) {
   const t = useT();
   const [data, setData] = useState<Overview | null>(null);
-  const [error, setError] = useState("");
+  // Only the read's own failure: a successful background read clears it, and
+  // must not take away the message of a change or a run that failed.
+  const [loadError, setLoadError] = useState("");
   // Bumped after every background re-read, so the next one is armed whatever
   // the last one returned (a failed load leaves `data` as it was).
   const [pollTick, setPollTick] = useState(0);
@@ -88,11 +90,11 @@ function useWatchSyncOverview(action: AsyncAction) {
     if (!res) return true;
     if (!res.ok) {
       const text = requestFailureText(res, t, { status: "adminManage.watchSync.error.load", network: "adminManage.watchSync.error.loadNetwork" });
-      if (text !== null) setError(text);
+      if (text !== null) setLoadError(text);
       return false;
     }
     setData(toOverview(res.data));
-    setError("");
+    setLoadError("");
     return true;
   }, [action, t]);
 
@@ -107,7 +109,7 @@ function useWatchSyncOverview(action: AsyncAction) {
     return () => clearTimeout(id);
   }, [serverRunning, pollTick, load]);
 
-  return { data, error, setError, load, serverRunning };
+  return { data, loadError, load, serverRunning };
 }
 
 function DirectionStats({ pair, dir }: { pair: Pair; dir: SyncTarget }) {
@@ -389,7 +391,9 @@ export function WatchSyncPanel() {
   const t = useT();
   const locale = useLocale();
   const action = useAsyncAction();
-  const { data, error, setError, load, serverRunning } = useWatchSyncOverview(action);
+  const { data, loadError, load, serverRunning } = useWatchSyncOverview(action);
+  // The last change's or run's own failure, kept until the next one starts.
+  const [error, setError] = useState("");
   const [note, setNote] = useState("");
   // Pairs added: the add form's key, so it starts empty after each one.
   const [added, setAdded] = useState(0);
@@ -470,10 +474,10 @@ export function WatchSyncPanel() {
   if (!data) {
     // A failed FIRST load hides every control that would reload, so this
     // one is the way back without a page reload.
-    return error
+    return loadError
       ? (
         <div className="flex flex-col items-start gap-2">
-          <p role="alert" className="m-0 text-sm text-[var(--ds-danger)]">{error}</p>
+          <p role="alert" className="m-0 text-sm text-[var(--ds-danger)]">{loadError}</p>
           <Button size="xs" variant="outline" onClick={() => void load()} disabled={action.busy(LOAD)}>
             {action.busy(LOAD) ? <Loader2 className="animate-spin" /> : <RefreshCw />}
             {t("adminManage.common.retry")}
@@ -497,9 +501,9 @@ export function WatchSyncPanel() {
       )}
 
       {/* A failure is announced at once (alert); a note waits its turn (status). */}
-      {error ? (
-        <p role="alert" className="text-sm text-[var(--ds-danger)]">{error}</p>
-      ) : note ? (
+      {error && <p role="alert" className="text-sm text-[var(--ds-danger)]">{error}</p>}
+      {loadError && <p role="alert" className="text-sm text-[var(--ds-danger)]">{loadError}</p>}
+      {!error && !loadError && note ? (
         <p role="status" className="text-sm text-[var(--ds-fg-muted)]">{note}</p>
       ) : null}
 

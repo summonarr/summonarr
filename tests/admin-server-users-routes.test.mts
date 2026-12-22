@@ -730,6 +730,18 @@ test("diagnose reports the gap between what Jellyfin returns and what the DB hol
   assert.equal(body.gap, 2);
 });
 
+test("diagnose: a user disabled on the server is no gap — the sync stores it inactive", async () => {
+  const t = await mintSession();
+  jellyfinUsersPayload = [
+    { Id: "1", Name: "a", Policy: {} },
+    { Id: "2", Name: "b", Policy: { IsDisabled: true } },
+  ];
+  msuRows = [msu({ id: "x" })];
+  const body = await (await getDiagnose(t)).json();
+  assert.equal(body.processedCount, 2);
+  assert.equal(body.gap, 0);
+});
+
 test("diagnose truncates emails in the processed list rather than dumping them", async () => {
   const t = await mintSession();
   jellyfinUsersPayload = [{ Id: "1", Name: "alice", Email: "alice@example.com", Policy: {} }];

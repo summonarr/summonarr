@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "调整筛选条件以查看队列中的其余项目。",
   "adminManage.queue.empty.titleFilterTitle": "此作品没有正在下载的内容",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr 的队列中目前没有它的下载。",
+  "adminManage.queue.empty.titleUnreadTitle": "无法检查此作品的下载",
+  "adminManage.queue.empty.titleUnreadDescription": "其队列未能完整读取，因此这里可能缺少它的下载。",
   "adminManage.queue.col.title": "标题",
   "adminManage.queue.col.instance": "实例",
   "adminManage.queue.col.status": "状态",

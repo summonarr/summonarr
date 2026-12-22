@@ -1,6 +1,6 @@
 import type { prisma } from "@/lib/prisma";
 import { verifyIdentifierPrefixFor } from "@/lib/notification-email-verify";
-import { pushRegistrationLockQuery } from "@/lib/push-registration";
+import { liveRegisteringSessionInTx, pushRegistrationLockQuery } from "@/lib/push-registration";
 
 // State that a session holder can PLANT and that outlives the session itself
 // (guardrail 6g). A password change or "sign out everywhere" is the owner's
@@ -48,7 +48,14 @@ function pendingNotificationEmailWhere(userId: string) {
 // while they write: a registration that passed its auth check before this wipe
 // either commits first (and this delete removes its row) or waits and then
 // finds its session gone (liveRegisteringSessionInTx) — never lands after.
+//
+// The user's row is locked first: the calendar feed, pending notification email
+// and Discord link code mints take the same lock (liveMintingSessionInTx), so one
+// in flight either commits before these deletes or waits and is refused. NO KEY
+// UPDATE, so it never blocks the foreign-key check of a registration that holds
+// 4620 and is inserting.
 const FOOTHOLD_DELETES = [
+  (db: FootholdClient, userId: string) => db.$executeRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`,
   (db: FootholdClient, userId: string) => pushRegistrationLockQuery(db, userId),
   (db: FootholdClient, userId: string) => db.pushSubscription.deleteMany({ where: { userId } }),
   (db: FootholdClient, userId: string) => db.discordLinkToken.deleteMany({ where: { userId } }),
@@ -65,4 +72,16 @@ export function footholdDeletes(db: FootholdClient, userId: string) {
 // (guardrail 23c) — never a Promise.all over the tx.
 export async function clearSessionFootholdsInTx(tx: FootholdClient, userId: string): Promise<void> {
   for (const del of FOOTHOLD_DELETES) await del(tx, userId);
+}
+
+type MintClient = Pick<typeof prisma, "authSession" | "user" | "$executeRaw">;
+
+// For a route that mints something from the list above, or the calendar feed
+// token, called first in the transaction that stores it: locks the user's row,
+// then answers whether the calling session is still live. The request's own auth
+// check ran before the lock, so without this a mint that waited out a sign-out or
+// password change would store its credential right after the wipe.
+export async function liveMintingSessionInTx(tx: MintClient, userId: string, sessionId: string | undefined): Promise<boolean> {
+  await tx.$executeRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+  return (await liveRegisteringSessionInTx(tx, userId, sessionId)) !== null;
 }

@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 
 const { runReplaceFileJob } = await import("../src/lib/client/replace-file-job.ts");
 const { runReleaseSearchJob } = await import("../src/lib/client/release-search-job.ts");
+const { runLibrarySyncs } = await import("../src/lib/client/library-sync.ts");
 const { startJobRequest, START_REQUEST_TIMEOUT_MS } = await import("../src/lib/client/job-poll.ts");
 
 // A server that accepts the request and never answers: settles only when the
@@ -53,6 +54,22 @@ test("an answered start is returned with its status and body, and the default de
   const html = (async () => new Response("<html>", { status: 502 })) as typeof fetch;
   assert.deepEqual(await startJobRequest(html, "/x", {}, {}), { status: 502, data: {} }, "a body that is not JSON reads as the fallback");
   assert.ok(START_REQUEST_TIMEOUT_MS >= 60_000);
+});
+
+test("a start answered by a sign-in page (a 2xx that isn't JSON, or came through a redirect) is no answer, never a finished run", async () => {
+  const loginPage = (async () => new Response("<html>Sign in</html>", { status: 200, headers: { "content-type": "text/html" } })) as typeof fetch;
+  const redirected = (async () => {
+    const res = new Response(JSON.stringify({ ok: true }), { status: 200 });
+    Object.defineProperty(res, "redirected", { value: true });
+    return res;
+  }) as typeof fetch;
+  for (const fetchFn of [loginPage, redirected]) {
+    assert.equal(await startJobRequest(fetchFn, "/x", {}, {}), null);
+    assert.deepEqual(await runReplaceFileJob(fetchFn, "/x", {}), { status: 0, data: null });
+    assert.deepEqual(await runReleaseSearchJob(fetchFn, "/x"), { status: 0, data: null });
+  }
+  const runs = await runLibrarySyncs([{ service: "plex", slug: "", name: "Plex" }], { fetchFn: loginPage, url: () => "/x" });
+  assert.equal(runs?.[0].outcome.kind, "noAnswer", "a Resync that never reached the server is not '0 items synced'");
 });
 
 test("a start whose status line arrived but whose body stalls past the deadline is no answer, not that status", async () => {

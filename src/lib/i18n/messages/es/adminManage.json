@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Cambia los filtros para ver el resto de la cola.",
   "adminManage.queue.empty.titleFilterTitle": "No se está descargando nada de este título",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr no tienen ninguna descarga suya en la cola ahora mismo.",
+  "adminManage.queue.empty.titleUnreadTitle": "No se pudieron comprobar las descargas de este título",
+  "adminManage.queue.empty.titleUnreadDescription": "Su cola no se pudo leer por completo, así que puede faltar aquí alguna descarga suya.",
   "adminManage.queue.col.title": "Título",
   "adminManage.queue.col.instance": "Instancia",
   "adminManage.queue.col.status": "Estado",

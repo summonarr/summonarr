@@ -534,6 +534,37 @@ test("grab mapping: an import naming ANOTHER path is a guess — unknown unless 
   assert.equal(replace.replaceableFiles("radarr", { kind: "movie" }, movieFile, movieHist(null))[0].grab?.event.id, 1, "no path on record: still the movie's import");
 });
 
+test("grab mapping: a newer import renamed (or moved) onto a path an older release was once imported to is the newer one's file", () => {
+  const scope = { kind: "episode", seasonNumber: 1, episodeNumber: 1 } as const;
+  const old = "/tv/Breaking Bad/Season 01/S01E01.mkv";
+  const rec = (id: number, eventType: string, downloadId: string | null, data: Record<string, unknown> = {}) =>
+    ({ id, seriesId: 21, episode: ep(1, 1), eventType, sourceTitle: `r${id}`, ...(downloadId ? { downloadId } : {}), data });
+  const upgraded = (secondPath: string) => [
+    rec(1, "grabbed", "REL1"), rec(2, "downloadFolderImported", "REL1", { importedPath: old }),
+    rec(3, "grabbed", "REL2"), rec(4, "episodeFileDeleted", null, { reason: "Upgrade" }),
+    rec(5, "downloadFolderImported", "REL2", { importedPath: secondPath }),
+  ];
+  const grabOf = (h: Record<string, unknown>[]) => replace.replaceableFiles("sonarr", scope, sonarrFiles(), sonarrHistory(h))[0].grab?.event.id ?? null;
+  const other = "/tv/Breaking Bad/Season 01/S01E01.REL2.mkv";
+  const rename = rec(6, "episodeFileRenamed", null, { relativePath: "Season 01/S01E01.mkv" });
+  assert.equal(grabOf([...upgraded(other), rename]), 3, "renamed back to the old name: REL2's file");
+  assert.equal(grabOf([...upgraded("/old/Breaking Bad/Season 01/S01E01.mkv")]), 3, "the folder moved back: REL2's file");
+  assert.equal(grabOf(upgraded(other)), 1, "no rename on record: the import at the file's own path stands");
+  // A movie with several files: the rename doesn't say which one it was, so nothing is guessed.
+  const files = projectFiles("radarr", [
+    { id: 7, movieId: 11, relativePath: "a.mkv", path: "/m/a.mkv", size: 1 },
+    { id: 8, movieId: 11, relativePath: "b.mkv", path: "/m/b.mkv", size: 1 },
+  ]);
+  const hist = projectHistoryRecords("radarr", "", [
+    { id: 1, movieId: 11, eventType: "grabbed", sourceTitle: "A", downloadId: "A" },
+    { id: 2, movieId: 11, eventType: "downloadFolderImported", sourceTitle: "A", downloadId: "A", data: { importedPath: "/m/a.mkv" } },
+    { id: 3, movieId: 11, eventType: "grabbed", sourceTitle: "B", downloadId: "B" },
+    { id: 4, movieId: 11, eventType: "downloadFolderImported", sourceTitle: "B", downloadId: "B", data: { importedPath: "/m/b.mkv" } },
+    { id: 5, movieId: 11, eventType: "movieFileRenamed", sourceTitle: "x", data: { relativePath: "a.mkv" } },
+  ]);
+  assert.deepEqual(replace.replaceableFiles("radarr", { kind: "movie" }, files, hist).map((f) => f.grab?.event.id ?? null), [null, 3]);
+});
+
 test("grab mapping: a title FOLDER that moved since the import keeps its attribution — the import names the same relative file", () => {
   const scope = { kind: "episode", seasonNumber: 1, episodeNumber: 1 } as const;
   // The series moved /old → /tv (no history record for a move): same relative path, other folder.

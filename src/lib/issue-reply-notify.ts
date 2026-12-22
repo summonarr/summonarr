@@ -56,9 +56,9 @@ export function reporterFacingAuthor(authorDisplayName: string | null, reporter:
 /**
  * Fans a new issue message out after it was written: the outbound agents hear
  * every reply; an issue admin's reply reaches the reporter (Discord, push,
- * inbox, email); and every issue admin but the author hears it — only the
- * claimer while the issue is claimed and the claimer is still an active issue
- * admin. Best-effort and never throws: the message is already committed, and
+ * inbox, email); and every issue admin but the author (and a reporter already
+ * told that way) hears it — only the claimer while the issue is claimed and the
+ * claimer is still an active issue admin. Best-effort and never throws: the message is already committed, and
  * each channel swallows its own failure.
  *
  * The reporter is read ONCE (guardrail 33: gate in one place, not per channel),
@@ -147,9 +147,10 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
 
   // The admin side, whoever wrote: every issue admin but the author — or only
   // the claimer, whom the other admins are deliberately kept out of the
-  // conversation for.
+  // conversation for. A reporter who is an issue admin too was just told as the
+  // reporter, on the same channels: not a second time.
   const adminOpts = {
-    excludeUserId: a.authorId,
+    excludeUserId: reporter ? [a.authorId, issue.reportedBy] : a.authorId,
     fromAdmin: a.fromIssueAdmin,
     ...(restrictToUserId ? { restrictToUserId } : {}),
   };

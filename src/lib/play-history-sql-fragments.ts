@@ -6,7 +6,7 @@
 // repo, never from request data. Values a caller supplies are BOUND through
 // sqlParams() and referenced by placeholder.
 import { LEGACY_PLEX_REASON_LABELS, OTHER_REASONS, UNKNOWN_REASON } from "./transcode-reasons";
-import { zonedTimestampSql } from "./stats-time-zone";
+import { zonedMidnightSql, zonedTimestampSql } from "./stats-time-zone";
 import { PLAY_METHOD } from "./play-history-filters";
 
 // A string constant as a SQL string literal. Quotes are doubled, so a label
@@ -42,6 +42,13 @@ export function sqlParams(): {
 // The play's start on the statistics zone's wall clock (stats-time-zone.ts).
 // Every hour, day-of-week, day, month and year bucket groups on it (guardrail 19g).
 export const localStartedAt = (zoneRef: string) => zonedTimestampSql(`"startedAt"`, zoneRef);
+
+// Where the 365-day activity calendars start: today in the statistics zone back
+// 364 days, as that zone's midnight, so the rows cover exactly the days the grid
+// draws (activity-calendar-grid.ts). CURRENT_DATE would be the Postgres
+// session's day, which need not be the zone's.
+export const calendarWindowStartSql = (zoneRef: string) =>
+  zonedMidnightSql(`(now() AT TIME ZONE ${zoneRef}::text)::date - 364`, zoneRef);
 
 // Seconds of `sum` as fractional hours. `sum` is the whole aggregate, FILTER
 // included, so the variants (a table alias, a FILTER) share one conversion.

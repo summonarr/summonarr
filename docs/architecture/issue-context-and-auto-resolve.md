@@ -5,7 +5,7 @@
 When a user files an issue, `createIssue` ([issue-create.ts](../../src/lib/issue-create.ts), shared with Discord's `/issue`) snapshots the reporter's most recent play of that title into `Issue.playbackContext` (version-tagged JSON): player/platform/device, play method, video/audio decision and codec, resolution, container, delivered bitrate (kbps), the recorded transcode reason, and lan/wan/relay.
 
 - **Which play.** The reporter's linked media-server identities (`resolveLinkedMediaServerUserIds`, guardrail 34) → `PlayHistory` rows of that title in the last 45 days → `pickPlay`. An episode issue prefers the exact episode, then the same season, then any play of the title (`exact: false`, shown as "a different episode of this title"); a season issue matches on season.
-- **Never stored:** the IP address, anything else network-identifying, the title of other plays. The admin sees it as chips under the issue's note on `/admin/issues` (server component, `IssuePlaybackContext`).
+- **Never stored:** the IP address, anything else network-identifying, the title of other plays. The admin sees it as chips under the issue's note on `/admin/issues` — on its card, in the side panel and in the phone detail of an issue opened by link (server component, `IssuePlaybackContext`).
 - **Best effort.** No linked identity, no recent play, or a failed read ⇒ no context, and the issue is filed anyway.
 - **Purge.** `purgeUserDataInTx` nulls `playbackContext` on the account's issues.
 

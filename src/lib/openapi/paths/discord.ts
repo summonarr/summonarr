@@ -40,7 +40,7 @@ export const discordPaths: OpenApiPaths = {
           },
         },
         "400": { description: `\`discordId\` is present but not a valid snowflake, or ${LINK_SECOND_FACTOR_400}` },
-        "401": STEP_UP_401,
+        "401": { description: `${STEP_UP_401.description}. Also answered, with nothing written, when the session was signed out while the request ran` },
         "403": { description: "The Discord integration is switched off (feature.integration.discord)" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "Rate limited, or a two-factor code lockout" },

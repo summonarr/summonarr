@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "已跳过 {count} 个",
   "settings.form.cache.warm.purged": "已清除 {count} 个",
   "settings.form.cache.warm.failed": "失败 {count} 个",
+  "settings.form.cache.warm.stopped": "提前停止——对该来源的请求已用尽或暂时暂停，请稍后重试",
   "settings.form.cache.clearFailed": "清除失败",
   "settings.form.cache.refetchFailed": "重新获取失败",
   "settings.form.cache.confirmClear": "清除 {source}？",

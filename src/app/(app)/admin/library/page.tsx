@@ -13,18 +13,21 @@ import { LibraryDiffClient, type DiffItem, type ClientBadMatch } from "@/compone
 import { LibraryMatchCheck, type ClientMatchReport } from "@/components/admin/library-match-check";
 import { readLibraryMatchReport } from "@/lib/library-match-data";
 import { configuredLibrarySyncServers } from "@/lib/library-sync-jobs";
-import { folderKey, ownFolder } from "@/lib/library-match";
 import {
   diffCollator,
   diffSourceFor,
   makeBadMatchComparator,
   makeDiffComparator,
+  sharedMovieFolders,
+  unmatchedLookupKey,
+  unmatchedPathKeys,
   type OtherSidePathEntry,
 } from "@/lib/library-diff";
 import { EmptyState, PageHeader } from "@/components/ui/design";
 import { getLocale, getTranslator } from "@/lib/i18n/server";
 import { Library } from "@/components/icons";
 import { tmdbDetailsKey } from "@/lib/tmdb-cache";
+import { countTitlesToWarm } from "@/lib/tmdb-prewarm";
 import {
   DEFAULT_MEDIA_INSTANCE,
   isValidMediaInstanceSlug,
@@ -33,8 +36,6 @@ import {
   type MediaInstanceKey,
 } from "@/lib/media-instances";
 import { first, type PageSearchParams } from "@/lib/search-params";
-
-const LIBRARY_REFRESH_THRESHOLD = 5 * 24 * 60 * 60 * 1000;
 
 export const dynamic = "force-dynamic";
 
@@ -396,8 +397,6 @@ export default async function LibraryDiffPage({
     : null;
 
   const LIBRARY_ITEM_CAP = 25_000;
-  // eslint-disable-next-line react-hooks/purity -- server component; Date.now() runs once per request
-  const threshold = new Date(Date.now() + LIBRARY_REFRESH_THRESHOLD);
   // overview is omitted here on purpose: it is the heaviest column and is only
   // rendered for the difference sets, so pulling it for up to 50k rows per render
   // is wasted. fetchOverviews backfills it for just the displayed rows below.
@@ -462,31 +461,11 @@ export default async function LibraryDiffPage({
   const plexStripFor     = stripResolver(prefixCfg, plexSettingKey);
   const jellyfinStripFor = stripResolver(prefixCfg, jellyfinSettingKey);
 
-  // The distinct library titles as their TMDB details cache keys. Freshness is
-  // counted over exactly these keys: an unscoped `movie:*:details` count also
-  // takes in every title anyone browsed, requested or was recommended, which
-  // routinely exceeds the library and clamped uncachedCount to 0 — the Warm
-  // Cache button then read "Cache warm" over thousands of uncached titles.
-  const libraryDetailKeys = (() => {
-    const seen = new Set<string>();
-    for (const i of [...plexItems, ...jellyfinItems]) {
-      seen.add(tmdbDetailsKey(i.mediaType, i.tmdbId));
-    }
-    return [...seen];
-  })();
-  const uniqueLibraryCount = libraryDetailKeys.length;
-
-  // Chunked so a capped library (up to 50k keys) stays well under Postgres's
-  // bind-parameter limit; sequential to stay off the small connection pool.
-  const FRESH_COUNT_CHUNK = 10_000;
-  let freshLibraryCount = 0;
-  for (let i = 0; i < libraryDetailKeys.length; i += FRESH_COUNT_CHUNK) {
-    freshLibraryCount += await prisma.tmdbCache.count({
-      where: { key: { in: libraryDetailKeys.slice(i, i + FRESH_COUNT_CHUNK) }, expiresAt: { gt: threshold } },
-    });
-  }
-
-  const uncachedCount = Math.max(0, uniqueLibraryCount - freshLibraryCount);
+  // The distinct library titles the warm would fetch, by the warm's own
+  // freshness rule and over exactly the library: a count of every cached title
+  // (browsed, requested, recommended) routinely exceeds the library, and any
+  // other freshness rule leaves "Warm Cache (N)" standing after a full warm.
+  const uncachedCount = await countTitlesToWarm([...plexItems, ...jellyfinItems]);
 
   // Past the row cap, membership comes from the whole tables, so every row the
   // lists show as "only on X" really is (the lists themselves stay capped,
@@ -618,6 +597,8 @@ export default async function LibraryDiffPage({
       keyByRow: Map<string, string>;
       otherByPath: ReadonlyMap<string, OtherSidePathEntry>;
       otherUnmatched: ReadonlySet<string>;
+      // This server's folders that hold several movies (sharedMovieFolders).
+      sharedFolders: ReadonlySet<string>;
       // Per-instance mounts, not one shared string — an item from a second
       // server must be stripped with ITS root or the card renders a raw
       // absolute path.
@@ -646,10 +627,7 @@ export default async function LibraryDiffPage({
         ? (tvArrPathByTmdbId.get(item.tmdbId) ?? null)
         : null;
 
-      const movieFolder = item.mediaType === "MOVIE" ? ownFolder(item.filePath, "MOVIE") : null;
-      const folder = item.mediaType === "TV"
-        ? (matchKey ? folderKey(matchKey) : null)
-        : (movieFolder ? folderKey(movieFolder) : null);
+      const folder = unmatchedLookupKey(item, matchKey, side.sharedFolders);
 
       return {
         tmdbId:         item.tmdbId,
@@ -671,23 +649,20 @@ export default async function LibraryDiffPage({
       };
     });
 
-  // Folders each server lists WITHOUT a TMDB id: the sync drops those, so the
+  // What each server lists WITHOUT a TMDB id: the sync drops those, so the
   // title reads as "only on the other server" although the file is right there.
-  const unmatchedFolders = (server: "plex" | "jellyfin") => new Set(
-    (matchReport?.flags ?? [])
-      .filter((f) => f.server === server && f.kind === "noTmdbId" && f.folder)
-      .map((f) => `${f.mediaType}:${folderKey(f.folder as string)}`),
-  );
+  const unmatchedOn = (server: "plex" | "jellyfin") =>
+    unmatchedPathKeys((matchReport?.flags ?? []).filter((f) => f.server === server && f.kind === "noTmdbId"));
   const toOther = (m: Map<string, PlexPathEntry | JellyfinPathEntry>): Map<string, OtherSidePathEntry> =>
     new Map([...m].map(([k, v]) => [k, { tmdbId: v.tmdbId, mediaType: v.mediaType, serverInstance: v.serverInstance, title: v.title }]));
   const plexOther = toOther(plexPathMap);
   const jellyfinOther = toOther(jellyfinPathMap);
 
   const clientOnlyPlex = toClientItem(onlyPlex, {
-    keyByRow: plexKeyByRow, otherByPath: jellyfinOther, otherUnmatched: unmatchedFolders("jellyfin"), mountPoints: plexMountPoints,
+    keyByRow: plexKeyByRow, otherByPath: jellyfinOther, otherUnmatched: unmatchedOn("jellyfin"), sharedFolders: sharedMovieFolders(plexItems), mountPoints: plexMountPoints,
   });
   const clientOnlyJellyfin = toClientItem(onlyJellyfin, {
-    keyByRow: jellyfinKeyByRow, otherByPath: plexOther, otherUnmatched: unmatchedFolders("plex"), mountPoints: jellyfinMountPoints,
+    keyByRow: jellyfinKeyByRow, otherByPath: plexOther, otherUnmatched: unmatchedOn("plex"), sharedFolders: sharedMovieFolders(jellyfinItems), mountPoints: jellyfinMountPoints,
   });
 
   const collator = diffCollator(locale);

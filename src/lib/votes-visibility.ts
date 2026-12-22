@@ -62,3 +62,17 @@ export async function myVotesByCountScope(
   const hidden = await titlesHiddenFromViewer(session, voted);
   return { where: votesOnTitlesWhere(voted, hidden), total: voted.length - hidden.length };
 }
+
+// A title search over everyone's votes. Each vote keeps the title TMDB had when
+// it was cast, so after a rename a vote-level filter counted only the votes
+// stored under a matching name. The search picks TITLES, and the page counts and
+// orders every vote on them.
+export async function searchedVotesScope(
+  session: SummonarrSession | null,
+  where: Prisma.DeletionVoteWhereInput,
+): Promise<{ where: Prisma.DeletionVoteWhereInput; total: number }> {
+  const groups = await prisma.deletionVote.groupBy({ by: ["tmdbId", "mediaType"], where });
+  const found = groups.map((g) => ({ tmdbId: g.tmdbId, mediaType: g.mediaType }));
+  const hidden = await titlesHiddenFromViewer(session, found);
+  return { where: votesOnTitlesWhere(found, hidden), total: found.length - hidden.length };
+}

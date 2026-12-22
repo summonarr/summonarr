@@ -10,6 +10,7 @@
   "notify.inApp.issueReply": "{author} 回复：{text}",
   "notify.inApp.issueResolvedWith": "已解决：{resolution}",
   "notify.inApp.issueResolved": "你报告的问题已解决。",
+  "notify.inApp.streamLimit": "同时播放 {count} 个（上限 {limit}）：{titles}",
   "notify.email.footer": "由 {brand} 发送",
   "notify.email.posterAlt.movie": "电影海报",
   "notify.email.posterAlt.tv": "剧集海报",

@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "skipped {count}",
   "settings.form.cache.warm.purged": "purged {count}",
   "settings.form.cache.warm.failed": "failed {count}",
+  "settings.form.cache.warm.stopped": "stopped early — requests to this source are used up or paused for now, try again later",
   "settings.form.cache.clearFailed": "Clear failed",
   "settings.form.cache.refetchFailed": "Refetch failed",
   "settings.form.cache.confirmClear": "Clear {source}?",

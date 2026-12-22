@@ -237,7 +237,7 @@ test("batch: a failed transaction re-throws without logging — the caller logs 
 // ── upsertTmdbMediaCore (single) ────────────────────────────────────────────
 
 test("single: expiry is age-aware — a this-year release gets ~3 days, not the 12h list TTL", async () => {
-  const thisYear = new Date().getFullYear();
+  const thisYear = new Date().getUTCFullYear();
   const before = Date.now();
   await upsertTmdbMediaCore(media({ id: 5, releaseDate: `${thisYear}-06-15` }));
   const after = Date.now();

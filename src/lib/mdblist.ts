@@ -78,7 +78,10 @@ const API_KEY_TTL_MS = 30_000;
 const apiKeyMemo = processSingleton<{
   cache: { value: string | null; at: number } | null;
   inflight: Promise<string | null> | null;
-}>("mdblist:api-key", () => ({ cache: null, inflight: null }));
+  // Bumped by every fresh read: an older read that finishes later must not
+  // overwrite what the fresh one stored.
+  generation: number;
+}>("mdblist:api-key", () => ({ cache: null, inflight: null, generation: 0 }));
 
 async function getApiKey(opts: { fresh?: boolean } = {}): Promise<string | null> {
   const memo = apiKeyMemo.cache;
@@ -86,10 +89,15 @@ async function getApiKey(opts: { fresh?: boolean } = {}): Promise<string | null>
     return memo.value;
   }
   if (!opts.fresh && apiKeyMemo.inflight) return apiKeyMemo.inflight;
+  if (opts.fresh) apiKeyMemo.generation += 1;
+  const generation = apiKeyMemo.generation;
   const p = (async () => {
     const row = await prisma.setting.findUnique({ where: { key: "mdblistApiKey" } });
     const value = row?.value.trim() || null;
-    apiKeyMemo.cache = { value, at: Date.now() };
+    if (generation === apiKeyMemo.generation) {
+      apiKeyMemo.cache = { value, at: Date.now() };
+      noteKeyInUse(value);
+    }
     return value;
   })();
   if (!opts.fresh) {
@@ -97,6 +105,14 @@ async function getApiKey(opts: { fresh?: boolean } = {}): Promise<string | null>
     p.finally(() => { apiKeyMemo.inflight = null; }).catch(() => {});
   }
   return p;
+}
+
+// The settings route (and a restore) calls this when the key may have changed:
+// callers look at the pause between key reads, so the new key is read here for
+// what the old one spent to be dropped at once. A failed read is left to the
+// next lookup.
+export function reloadMdblistApiKey(): void {
+  void getApiKey({ fresh: true }).catch(() => {});
 }
 
 // The key, or a throw turned into a failure: a settings read that fails (a DB
@@ -220,6 +236,10 @@ interface MdblistRuntime {
   // MDBList calls are paused until this time (ms).
   pausedUntil: number;
   pauseReason: string | null;
+  // True for a pause a limit answer set, false for the transport breaker's.
+  pauseIsLimit: boolean;
+  // The key the usage and a limit pause belong to; null before any key read.
+  key: string | null;
   // Requests in a row that got no answer at all (see noteTransportFailure).
   transportFailures: number;
   usage: MdblistUsage;
@@ -231,11 +251,39 @@ interface MdblistRuntime {
 const runtime = processSingleton<MdblistRuntime>("mdblist:runtime", () => ({
   pausedUntil: 0,
   pauseReason: null,
+  pauseIsLimit: false,
+  key: null,
   transportFailures: 0,
   usage: emptyUsage(Date.now()),
   plan: null,
   planInflight: null,
 }));
+
+// The stored key was just read. The day's usage and a limit pause are the
+// ACCOUNT's, so a different key starts clean; if it is another key of the same
+// account, MDBList's next answer says so. A transport pause stays: the host is
+// unreachable whatever the key is.
+function noteKeyInUse(apiKey: string | null): void {
+  if (apiKey === null || runtime.key === apiKey) return;
+  if (runtime.key) {
+    runtime.usage = emptyUsage(Date.now());
+    liftLimitPause();
+  }
+  runtime.key = apiKey;
+}
+
+function liftLimitPause(): void {
+  if (!runtime.pauseIsLimit) return;
+  runtime.pausedUntil = 0;
+  runtime.pauseReason = null;
+  runtime.pauseIsLimit = false;
+}
+
+// A late answer to a key that has since been replaced: its limits say nothing
+// about the key in use.
+function isReplacedKey(apiKey: string | null): boolean {
+  return apiKey !== null && !!runtime.key && runtime.key !== apiKey;
+}
 
 const PLAN_TTL_MS = 30_000;
 
@@ -319,11 +367,12 @@ function noteBudgetStop(pause: "budget" | "reserve"): void {
 }
 
 // Pause every MDBList call until `until`. A longer pause already running wins.
-function pauseMdblist(until: number, reason: string): void {
+function pauseMdblist(until: number, reason: string, isLimit: boolean): void {
   if (until <= runtime.pausedUntil) return;
   const safeReason = sanitizeForLog(reason);
   runtime.pausedUntil = until;
   runtime.pauseReason = safeReason;
+  runtime.pauseIsLimit = isLimit;
   const minutes = Math.max(1, Math.ceil((until - Date.now()) / 60_000));
   console.warn(`[mdblist] Quota lockout tripped (${safeReason}) — suspending calls for ${minutes} min`);
 }
@@ -332,7 +381,8 @@ function pauseMdblist(until: number, reason: string): void {
 // to wait — Retry-After, or the error text plus X-RateLimit-Reset — so the pause
 // lasts exactly that: until the 5-minute window ends, or until midnight UTC for
 // the daily limit. With no hint at all it is the old hour.
-function pauseForLimit(headers: Headers, errorText: string | null, context: string): void {
+function pauseForLimit(headers: Headers, errorText: string | null, apiKey: string, context: string): void {
+  if (isReplacedKey(apiKey)) return;
   pauseMdblist(
     mdblistPauseUntil({
       kind: mdblistLimitKind(errorText),
@@ -341,6 +391,7 @@ function pauseForLimit(headers: Headers, errorText: string | null, context: stri
       now: Date.now(),
     }),
     errorText ? `${errorText} ${context}` : context,
+    true,
   );
 }
 
@@ -373,7 +424,7 @@ function noteTransportFailure(reason: string): void {
   runtime.transportFailures++;
   if (runtime.transportFailures < TRANSPORT_FAILURE_LIMIT) return;
   runtime.transportFailures = 0;
-  pauseMdblist(Date.now() + DEFAULT_PAUSE_MS, `${TRANSPORT_FAILURE_LIMIT} consecutive transport failures (${reason})`);
+  pauseMdblist(Date.now() + DEFAULT_PAUSE_MS, `${TRANSPORT_FAILURE_LIMIT} consecutive transport failures (${reason})`, false);
 }
 
 // "No response arrived", as opposed to "the answer was no". ssrf-blocked,
@@ -401,7 +452,7 @@ async function mdblistRequest(url: string, init: SafeFetchOptions = {}): Promise
   }
   runtime.transportFailures = 0;
   const report = parseUsageHeaders((name) => res.headers.get(name), Date.now());
-  if (report) runtime.usage = recordReport(runtime.usage, report, Date.now());
+  if (report && !isReplacedKey(new URL(url).searchParams.get("apikey"))) runtime.usage = recordReport(runtime.usage, report, Date.now());
   return new Response(NULL_BODY_STATUSES.has(res.status) ? null : body, {
     status: res.status,
     statusText: res.statusText,
@@ -485,9 +536,9 @@ type MdblistVerdict =
 
 // The status half, before the body is read: a 429 pauses, a 401/403 refuses the
 // key, any other non-2xx fails. `context` names the call in the pause log.
-async function classifyMdblistStatus(res: Response, context: string): Promise<MdblistVerdict> {
+async function classifyMdblistStatus(res: Response, apiKey: string, context: string): Promise<MdblistVerdict> {
   if (res.status === 429) {
-    pauseForLimit(res.headers, await errorTextOf(res), `HTTP 429 ${context}`);
+    pauseForLimit(res.headers, await errorTextOf(res), apiKey, `HTTP 429 ${context}`);
     return { kind: "paused" };
   }
   if (res.ok) return { kind: "ok" };
@@ -497,11 +548,11 @@ async function classifyMdblistStatus(res: Response, context: string): Promise<Md
 
 // The body half: MDBList signals quota and auth failures as HTTP 200 with an
 // { error } object, so a parsed body is checked the same way on every path.
-function classifyMdblistBody(res: Response, data: unknown, context: string): MdblistVerdict {
+function classifyMdblistBody(res: Response, data: unknown, apiKey: string, context: string): MdblistVerdict {
   const errMsg = mdblistErrorMessage(data);
   if (!errMsg) return { kind: "ok" };
   if (isQuotaErrorMessage(errMsg)) {
-    pauseForLimit(res.headers, errMsg, context);
+    pauseForLimit(res.headers, errMsg, apiKey, context);
     return { kind: "paused" };
   }
   if (isKeyRefusal(res.status, errMsg)) return { kind: "keyRejected" };
@@ -541,7 +592,7 @@ export async function fetchAndCacheMdblistForTmdb(
     }
 
     const subject = `for ${mediaType}:${tmdbId}`;
-    const statusVerdict = await classifyMdblistStatus(res, subject);
+    const statusVerdict = await classifyMdblistStatus(res, apiKey, subject);
     if (statusVerdict.kind === "paused") {
       return { found: false, keyConfigured: true, quotaExhausted: true, transient: true };
     }
@@ -559,7 +610,7 @@ export async function fetchAndCacheMdblistForTmdb(
 
     const data = await res.json() as unknown;
 
-    const bodyVerdict = classifyMdblistBody(res, data, subject);
+    const bodyVerdict = classifyMdblistBody(res, data, apiKey, subject);
     if (bodyVerdict.kind === "paused") {
       return { found: false, keyConfigured: true, quotaExhausted: true, transient: true };
     }
@@ -842,7 +893,7 @@ async function fetchBatchPage(
   try {
     const res = await postBatchWithRetry(url, page.map((item) => item.id));
     const context = `on batch ${mediaType}`;
-    const statusVerdict = await classifyMdblistStatus(res, context);
+    const statusVerdict = await classifyMdblistStatus(res, apiKey, context);
     if (statusVerdict.kind === "paused" || statusVerdict.kind === "keyRejected") return { kind: statusVerdict.kind };
     if (statusVerdict.kind === "failed") {
       console.warn(`[mdblist] batch ${mediaType} returned ${res.status}`);
@@ -850,7 +901,7 @@ async function fetchBatchPage(
     }
 
     const data = await res.json() as unknown;
-    const bodyVerdict = classifyMdblistBody(res, data, context);
+    const bodyVerdict = classifyMdblistBody(res, data, apiKey, context);
     if (bodyVerdict.kind === "paused" || bodyVerdict.kind === "keyRejected") return { kind: bodyVerdict.kind };
     if (bodyVerdict.kind === "failed") {
       // A 200-with-error body (a malformed request, a backend fault) is not a
@@ -1068,7 +1119,8 @@ async function readMdblistForTmdb(
 // Admin connection test. Ignores the pause, the budget and the refused-key
 // latch (a recovered or replaced key must be checkable at once) but still goes
 // through mdblistRequest, so the reply's usage report is what the settings page
-// shows next. A pass clears the latch for that key.
+// shows next. A pass clears the latch for that key, and a limit pause when the
+// reply says requests are left: the account was upgraded mid-pause.
 export async function testMdblistConnection(): Promise<string> {
   const apiKey = await getApiKey({ fresh: true });
   if (!apiKey) throw new Error("No MDBList API key configured");
@@ -1084,6 +1136,8 @@ export async function testMdblistConnection(): Promise<string> {
   const errMsg = mdblistErrorMessage(data, "unknown error");
   if (errMsg) throw new Error(`MDBList: ${errMsg}`);
   noteKeyAccepted(apiKey);
+  const report = parseUsageHeaders((name) => res.headers.get(name), Date.now());
+  if (report && report.remaining > 0) liftLimitPause();
   const title = (data as { title?: unknown } | null)?.title;
   return typeof title === "string" ? title : "OK";
 }
@@ -1215,7 +1269,7 @@ async function fetchMdblistTopListsWithStatus(
     url.searchParams.set("limit", String(limit));
 
     const res = await mdblistRequest(url.toString());
-    const statusVerdict = await classifyMdblistStatus(res, "on top lists");
+    const statusVerdict = await classifyMdblistStatus(res, apiKey, "on top lists");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (statusVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(statusVerdict) };
 
@@ -1224,7 +1278,7 @@ async function fetchMdblistTopListsWithStatus(
     // body (same shape the single-item path handles). Returning that object as
     // a list crashed getMdblistTopRated on `lists.map` — surface the error,
     // trip the lockout on quota messages, and only ever return an array.
-    const bodyVerdict = classifyMdblistBody(res, data, "on top lists");
+    const bodyVerdict = classifyMdblistBody(res, data, apiKey, "on top lists");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (bodyVerdict.kind === "failed") console.warn(`[mdblist] top lists API error: ${sanitizeForLog(bodyVerdict.message)}`);
     if (bodyVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(bodyVerdict) };
@@ -1270,12 +1324,12 @@ async function fetchMdblistListItemsWithStatus(
     url.searchParams.set("apikey", apiKey);
 
     const res = await mdblistRequest(url.toString());
-    const statusVerdict = await classifyMdblistStatus(res, "on list items");
+    const statusVerdict = await classifyMdblistStatus(res, apiKey, "on list items");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (statusVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(statusVerdict) };
 
     const data: unknown = await res.json();
-    const bodyVerdict = classifyMdblistBody(res, data, "on list items");
+    const bodyVerdict = classifyMdblistBody(res, data, apiKey, "on list items");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (bodyVerdict.kind === "failed") console.warn(`[mdblist] list items API error: ${sanitizeForLog(bodyVerdict.message)}`);
     if (bodyVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(bodyVerdict) };

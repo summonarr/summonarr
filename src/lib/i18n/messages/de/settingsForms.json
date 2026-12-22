@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "{count} übersprungen",
   "settings.form.cache.warm.purged": "{count} bereinigt",
   "settings.form.cache.warm.failed": "{count} fehlgeschlagen",
+  "settings.form.cache.warm.stopped": "vorzeitig gestoppt – Anfragen an diese Quelle sind aufgebraucht oder pausiert, später erneut versuchen",
   "settings.form.cache.clearFailed": "Leeren fehlgeschlagen",
   "settings.form.cache.refetchFailed": "Neuabruf fehlgeschlagen",
   "settings.form.cache.confirmClear": "{source} leeren?",

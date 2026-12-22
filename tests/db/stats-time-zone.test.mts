@@ -161,6 +161,36 @@ test("the rolling statistics and the calendar bucket in the setting's zone, as I
   assert.deepEqual(await getActivityCalendar(), [{ day, count: 1 }]);
 });
 
+test("a person's 365-day calendar holds exactly the days the grid draws, in the zone it was read in", async () => {
+  for (const zone of ["UTC", NY]) {
+    const msu = await viewer();
+    const today = zonedDayKey(new Date(), zone);
+    const [first, before] = [364, 365].map((n) => {
+      const d = new Date(`${today}T00:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - n);
+      return d.toISOString().slice(0, 10);
+    });
+    // Noon and the last minute of the day just outside the window, and the
+    // first day's own midday.
+    for (const at of [`${before}T17:00:00Z`, `${before}T23:59:00Z`, `${first}T17:00:00Z`]) await play(msu, new Date(at));
+    const { activityCalendar } = await getPlayStatsForServerUsers([msu], zone);
+    assert.deepEqual(activityCalendar, [{ day: first, count: 1 }], zone);
+  }
+});
+
+test("the platform and device totals count every named one, past the top ten and without the unnamed", async () => {
+  const msu = await viewer();
+  for (let i = 0; i < 12; i++) await play(msu, daysAgo(1), { platform: `P${i}`, device: `D${i}` });
+  await play(msu, daysAgo(1), { platform: "P0", device: "" });
+  await play(msu, daysAgo(1), { platform: null, device: null });
+  await play(msu, daysAgo(1), { platform: "Unwatched", device: "Unwatched", watched: false });
+  const stats = await getPlayHistoryStats({ days: 7 });
+  assert.equal(stats.playsByPlatform.length, 10);
+  assert.equal(stats.topDevices.length, 10);
+  assert.equal(stats.platformTotal, 12);
+  assert.equal(stats.deviceTotal, 12);
+});
+
 test("the settings check knows what Postgres knows", async () => {
   assert.equal(await databaseKnowsTimeZone(NY), true);
   assert.equal(await databaseKnowsTimeZone("utc"), true, "case-insensitive, as Postgres matches zone names");

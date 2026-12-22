@@ -77,6 +77,9 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
   // download's files.
   const action = useAsyncAction();
   const busy = action.busy("submit");
+  // An Apply is out: opening another editor would unmount the one its refusal
+  // shows in, and an Import would go without the correction being judged.
+  const applying = action.anyBusy && !busy;
   // The translator through a ref: a new catalog object must not reload the files.
   const tRef = useRef(t);
   useEffect(() => {
@@ -189,7 +192,8 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
     setViews((m) => ({ ...m, [file.path]: view }));
     // Ticked when the arr now accepts it, unticked when it no longer does.
     setSelected((sel) => nextImportSelection(sel, file.path, view.importable));
-    setEditing(null);
+    // This file's editor only, never one opened since.
+    setEditing((cur) => (cur === file.path ? null : cur));
     return null;
   }
 
@@ -204,7 +208,7 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
 
   return {
     files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing,
-    mode, setMode, loading, pending, busy, error, submit, applyEdit,
+    mode, setMode, loading, pending, busy, applying, error, submit, applyEdit,
   };
 }
 
@@ -220,7 +224,7 @@ export function QueueImportDialog({
   const t = useT();
   const locale = useLocale();
   const fmt = useMemo(() => queueFormatters(locale), [locale]);
-  const { files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing, mode, setMode, loading, pending, busy, error, submit, applyEdit } =
+  const { files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing, mode, setMode, loading, pending, busy, applying, error, submit, applyEdit } =
     useImportDialog(row, onImported);
 
   // What a row shows: the arr's verdict on the corrected file when there is one.
@@ -289,6 +293,7 @@ export function QueueImportDialog({
                     view={views[orig.path]}
                     checked={selected.has(orig.path)}
                     busy={busy}
+                    applying={applying}
                     serviceLabel={label}
                     fmt={fmt}
                     onToggle={() => toggle(orig.path)}
@@ -323,7 +328,7 @@ export function QueueImportDialog({
                   <button type="button" onClick={onClose} disabled={busy} className="rounded px-2 py-1 text-sm text-zinc-500 hover:text-zinc-300">
                     {t("shared.common.cancel")}
                   </button>
-                  <Button size="sm" onClick={() => void submit()} disabled={busy || selected.size === 0 || editing !== null}>
+                  <Button size="sm" onClick={() => void submit()} disabled={busy || applying || selected.size === 0 || editing !== null}>
                     {busy ? <Loader2 className="animate-spin" /> : <FileCheck />}
                     {t("adminManage.queue.import.submit", { count: selected.size })}
                   </Button>
@@ -352,6 +357,7 @@ function ImportFileRow({
   view,
   checked,
   busy,
+  applying,
   serviceLabel,
   fmt,
   onToggle,
@@ -366,6 +372,8 @@ function ImportFileRow({
   view: FileView | undefined;
   checked: boolean;
   busy: boolean;
+  /** Some file's Apply is out: no other editor opens until its verdict. */
+  applying: boolean;
   serviceLabel: string;
   fmt: QueueFormatters;
   onToggle: () => void;
@@ -419,7 +427,7 @@ function ImportFileRow({
             size="xs"
             variant="outline"
             onClick={onEdit}
-            disabled={busy}
+            disabled={busy || applying}
             aria-label={t("adminManage.queue.import.editAria", { name: file.name })}
             className="shrink-0"
           >

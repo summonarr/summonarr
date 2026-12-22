@@ -130,6 +130,9 @@ function FixOneButton({ flag, onFixed, locked }: { flag: FixableMatchFlag; onFix
       if (ac.signal.aborted) return;
       const warning = fixMatchWarningMessage(outcome, t);
       onFixed(flag, warning ?? undefined);
+      // The row normally leaves with that; one a later report lists again must not still read as running.
+      setProgress(null);
+      setState("idle");
     } catch (err) {
       if (ac.signal.aborted) return;
       setState("error");
@@ -276,10 +279,14 @@ export function LibraryMatchCheck({ report, mediaType }: { report: ClientMatchRe
   // dropped the flag and lowered counts.flagged. `fixed`: key -> warning ("" = none).
   const [fixes, setFixes] = useState<MatchFixes<ClientMatchFlag>>(noMatchFixes);
   const checkedAt = report?.checkedAt ?? "";
-  const onFixed = useCallback<OnFixed>(
-    (flag, warning) => setFixes((prev) => recordMatchFix(prev, checkedAt, flag, warning)),
-    [checkedAt],
-  );
+  // Read when a fix finishes, not when it was clicked: a "Check now" can bring
+  // a new report meanwhile (recordMatchFix). Stable, so a run holds no old one.
+  const onScreen = useRef(checkedAt);
+  useEffect(() => { onScreen.current = checkedAt; }, [checkedAt]);
+  const onFixed = useCallback<OnFixed>((flag, warning) => {
+    const current = onScreen.current;
+    setFixes((prev) => recordMatchFix(prev, current, flag, warning));
+  }, []);
   const view = useMemo(() => matchCheckView(report, fixes), [report, fixes]);
   const fixed = view.fixed;
 

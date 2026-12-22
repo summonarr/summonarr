@@ -161,6 +161,25 @@ function parseBody(text: string): Parsed {
   }
 }
 
+// Why a 5xx is the page of something in front of the app rather than a route's
+// answer, or null. A route answers JSON; the one empty 5xx that is the app's
+// own is Next's bare 500 for a handler that threw.
+function proxyErrorDetail(status: number, parsed: Parsed): string | null {
+  if (status < 500) return null;
+  if (!parsed.json) return `HTTP ${status} that is not JSON`;
+  return status > 500 && parsed.empty ? `HTTP ${status} with an empty body` : null;
+}
+
+/**
+ * Whether an answer is a proxy's own error page (nginx's 502/504, Cloudflare's
+ * 520–524), so the route never answered and may still be running (guardrail
+ * 37a). For a caller that reads the Response itself; fetchJson answers
+ * "network" for the same case.
+ */
+export function isProxyErrorAnswer(status: number, bodyText: string): boolean {
+  return proxyErrorDetail(status, parseBody(bodyText)) !== null;
+}
+
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message || err.name : String(err);
 }
@@ -227,10 +246,8 @@ export async function fetchJson(
 
     const body = parsed.json ? parsed.value : null;
     if (status < 200 || status > 299) {
-      if (status >= 500 && !parsed.json) return failure("network", 0, `HTTP ${status} that is not JSON`);
-      // A bare 5xx is something in front of the app (a route answers JSON),
-      // except Next's own empty 500 for a handler that threw.
-      if (status > 500 && parsed.json && parsed.empty) return failure("network", 0, `HTTP ${status} with an empty body`);
+      const proxyError = proxyErrorDetail(status, parsed);
+      if (proxyError !== null) return failure("network", 0, proxyError);
       return failure("http", status, `HTTP ${status}`, body, apiErrorText(body, fallback));
     }
     if (!parsed.json) return failure("invalid", status, "the body is not JSON");

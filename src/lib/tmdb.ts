@@ -1664,10 +1664,12 @@ export async function getTopRatedWithStatus(mediaType: "movie" | "tv"): Promise<
 
 // A title's suggestions and whether they are a complete answer: both
 // /recommendations and /similar answered with a results array (a cache hit is
-// complete). `failure` is the first reason one did not.
+// complete). `failure` is the first reason one did not. `missing`: TMDB said the
+// title doesn't exist, and nothing it answered says otherwise.
 interface SuggestionList {
   items: TmdbMedia[];
   complete: boolean;
+  missing?: boolean;
   failure?: unknown;
 }
 
@@ -1699,7 +1701,11 @@ function loadSuggestions(type: "movie" | "tv", id: number): Promise<SuggestionLi
     const failure = complete
       ? undefined
       : rejected?.status === "rejected" ? rejected.reason : new Error(`TMDB ${type}:${id} suggestions answered without a results list`);
-    return { items, complete, failure };
+    // A 404 on either endpoint beside a 404 or an empty list on the other.
+    const answers = [recommended, similar];
+    const missing = !complete && answers.every((r) =>
+      r.status === "rejected" ? isTmdbNotFound(r.reason) : Array.isArray(r.value.results) && r.value.results.length === 0);
+    return { items, complete, missing, failure };
   });
 }
 
@@ -1724,7 +1730,8 @@ export async function getTVSuggestions(
  * A title's whole suggestion list (SUGGESTIONS_CACHE_MAX wide) as an answer or a
  * failure, for the For You graph (guardrail 40). "ok" only for a complete
  * answer — both endpoints, or the cache; a partial or failed fetch is "failed",
- * never a list to stamp. An empty "ok" is TMDB saying it has nothing similar.
+ * never a list to stamp. An empty "ok" is TMDB saying it has nothing similar;
+ * "missing" is TMDB saying the title is gone (a deleted or merged id).
  */
 export async function getSuggestionsResult(type: "movie" | "tv", id: number): Promise<UpstreamResult<TmdbMedia[]>> {
   let list: SuggestionList;
@@ -1733,6 +1740,7 @@ export async function getSuggestionsResult(type: "movie" | "tv", id: number): Pr
   } catch (err) {
     return upstreamFailed(err);
   }
+  if (list.missing) return upstreamMissing();
   return list.complete ? upstreamOk(list.items.slice()) : upstreamFailed(list.failure);
 }
 

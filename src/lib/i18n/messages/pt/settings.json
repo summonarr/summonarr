@@ -456,5 +456,5 @@
   "settings.playHistory.timeZone": "Fuso horário das estatísticas",
   "settings.playHistory.timeZoneHelp": "O fuso horário em que as estatísticas de atividade, os mapas de calor e o calendário, Minhas estatísticas e a Retrospectiva contam horas e dias: um nome IANA como America/New_York ou Europe/Berlin. Deixe em branco para usar o fuso do próprio servidor ({zone}).",
   "settings.featureLabel.behavior_issueAutoResolve": "Resolver problemas automaticamente",
-  "settings.featureDesc.behavior_issueAutoResolve": "Quando o substituto pedido por um administrador (Corrigir arquivo, Escolher versão ou Repetir) é importado pelo Radarr/Sonarr, o problema é marcado como resolvido e quem reportou é avisado. Só filmes e problemas de um único episódio — um problema de temporada ou da série inteira continua aberto para um administrador. Se quem reportou responder, ele reabre."
+  "settings.featureDesc.behavior_issueAutoResolve": "Quando o substituto pedido por um administrador (Corrigir arquivo, Escolher versão ou Buscar automaticamente) é importado pelo Radarr/Sonarr, o problema é marcado como resolvido e quem reportou é avisado. Só filmes e problemas de um único episódio — um problema de temporada ou da série inteira continua aberto para um administrador. Se quem reportou responder, ele reabre."
 }

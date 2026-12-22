@@ -32,6 +32,11 @@ export function settingsPatchSucceeded(res: { ok: boolean; redirected?: boolean 
   return res.ok && !res.redirected && typeof data === "object" && data !== null && (data as { ok?: unknown }).ok === true;
 }
 
+// The route tests a changed server, or sends the SMTP test email, before it
+// answers, and each step of those has its own 30 s deadline. With the default
+// 30 s here the browser always gave up first and the reason was lost.
+const SETTINGS_PATCH_TIMEOUT_MS = 2 * 60_000;
+
 export async function patchSettings(body: Record<string, unknown>): Promise<SettingsPatchResult> {
   let res: Response;
   try {
@@ -39,7 +44,7 @@ export async function patchSettings(body: Record<string, unknown>): Promise<Sett
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    });
+    }, SETTINGS_PATCH_TIMEOUT_MS);
   } catch {
     return { ok: false, status: 0, data: {}, error: "" };
   }

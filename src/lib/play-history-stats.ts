@@ -31,7 +31,9 @@ export type PlayHistoryStatsResult = {
   topUsers: { id: string; username: string; source: string; count: number }[];
   topMedia: { title: string; tmdbId: number | null; mediaType: string | null; count: number }[];
   transcodeRatio: { method: string; count: number }[];
+  // The top ten; platformTotal counts every named platform.
   playsByPlatform: { platform: string; count: number }[];
+  platformTotal: number;
   playsByHour: { hour: number; count: number }[];
   mediaTypeBreakdown: { type: string; count: number }[];
   watchTimeByDay: { day: string; hours: number }[];
@@ -65,7 +67,9 @@ export type PlayHistoryStatsResult = {
   bitrateBuckets: { bucket: string; count: number }[];
   transcodeReasons: { reason: string; count: number }[];
 
+  // The top ten; deviceTotal counts every named device.
   topDevices: { device: string; count: number }[];
+  deviceTotal: number;
   topPlayers: { player: string; count: number }[];
   sourceSplit: { source: string; count: number }[];
 
@@ -280,7 +284,8 @@ function windowStatements(s: StatsScope) {
     // row, so "how long do people sit through this" stays honest. unique_titles
     // counts (tmdbId, mediaType) PAIRS: TMDB movie and TV ids are separate
     // namespaces that overlap numerically, so a bare DISTINCT "tmdbId" merged a
-    // movie and a show sharing an integer into one title.
+    // movie and a show sharing an integer into one title. platforms and devices
+    // are the totals behind the two top-ten lists, plays naming none left out.
     //
     // DELIVERED_KBPS_SQL, not the raw column: these figures answer "how many
     // bytes left the server", so a transcoded Plex session must not be measured
@@ -300,6 +305,8 @@ function windowStatements(s: StatsScope) {
       hours: number | null;
       unique_viewers: bigint;
       unique_titles: bigint;
+      platforms: bigint;
+      devices: bigint;
       avg_session_s: number | null;
       longest_session_s: number | null;
       pause_ratio: number | null;
@@ -310,6 +317,8 @@ function windowStatements(s: StatsScope) {
               ${PLAY_HOURS_SQL} AS hours,
               COUNT(DISTINCT "mediaServerUserId") FILTER (WHERE "watched" = true)::bigint AS unique_viewers,
               COUNT(DISTINCT ("tmdbId", "mediaType")) FILTER (WHERE "tmdbId" IS NOT NULL AND "watched" = true)::bigint AS unique_titles,
+              COUNT(DISTINCT NULLIF("platform", '')) FILTER (WHERE "watched" = true)::bigint AS platforms,
+              COUNT(DISTINCT NULLIF("device", '')) FILTER (WHERE "watched" = true)::bigint AS devices,
               COALESCE(AVG(NULLIF("playDuration", 0)), 0)::float8 AS avg_session_s,
               COALESCE(MAX("playDuration"), 0)::int AS longest_session_s,
               (COALESCE(SUM("pausedDuration"), 0)::float8
@@ -671,6 +680,7 @@ async function getPlayHistoryStatsUncached(filters: PlayHistoryStatsFilters, tim
     topMedia: r.topMedia.map((m) => ({ title: m.title, tmdbId: m.tmdbId, mediaType: m.mediaType, count: count(m.count) })),
     transcodeRatio: r.transcodeRatio.map((t) => ({ method: t.method ?? "Unknown", count: count(t.count) })),
     playsByPlatform: r.playsByPlatform.map((p) => ({ platform: p.platform ?? "Unknown", count: count(p.count) })),
+    platformTotal: count(summary?.platforms),
     playsByHour: margins.playsByHour,
     mediaTypeBreakdown: r.mediaTypeBreakdown.map((m) => ({ type: m.type, count: count(m.count) })),
     watchTimeByDay: series((d) => ({ day: d.day, hours: Math.round(d.hours * 100) / 100 }), (day) => ({ day, hours: 0 })),
@@ -697,6 +707,7 @@ async function getPlayHistoryStatsUncached(filters: PlayHistoryStatsFilters, tim
     bitrateBuckets: r.bitrateBuckets.map((b) => ({ bucket: b.bucket, count: count(b.count) })),
     transcodeReasons: r.transcodeReasons.map((t) => ({ reason: t.reason, count: count(t.count) })),
     topDevices: r.topDevices.map((d) => ({ device: d.device, count: count(d.count) })),
+    deviceTotal: count(summary?.devices),
     topPlayers: r.topPlayers.map((p) => ({ player: p.player, count: count(p.count) })),
     sourceSplit: r.sourceSplit.map((s) => ({ source: s.source, count: count(s.count) })),
     decadeBreakdown: r.decadeBreakdown.map((d) => ({ decade: d.decade, count: count(d.count) })),

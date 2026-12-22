@@ -139,7 +139,7 @@ export const FEATURE_DEFINITIONS = [
   {
     key: "feature.behavior.issueAutoResolve",
     label: "Auto-resolve issues",
-    description: "When the replacement an admin asked for (Fix file, Pick release or Refetch) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it.",
+    description: "When the replacement an admin asked for (Fix file, Pick release or Search automatically) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it.",
     category: "behaviors",
     defaultEnabled: true,
   },

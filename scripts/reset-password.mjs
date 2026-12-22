@@ -200,6 +200,10 @@ async function main() {
   const client = new Client(connectionParams());
   await client.connect();
   try {
+    // The date columns are `timestamp` without a zone and the app reads them as UTC.
+    // In another session zone NOW() stores local wall-clock time, and a cutoff that
+    // lands in the future refuses every new sign-in until then.
+    await client.query("SET TIME ZONE 'UTC'");
     await client.query("BEGIN");
     // The same invalidation the in-app password change performs (guardrail
     // 6g): both cutoffs move to now, so every session token minted before

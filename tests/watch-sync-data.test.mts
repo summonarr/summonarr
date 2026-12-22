@@ -1156,12 +1156,12 @@ test("Jellyfin → Plex: every item refused while the account itself reads fine 
 });
 
 test("Plex view-count isolation: refused keys in every quarter of a 500-key batch are isolated and the rest is read", async () => {
-  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating } = await import("../src/lib/watch-sync-data.ts");
   const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
   const bad = new Set(["1010", "1140", "1260", "1390"]);
   const refusal = () => Object.assign(new Error("Plex metadata read failed: 403"), { noRetry: true });
   let probes = 0;
-  const out = await readPlexViewCountsIsolating(
+  const out = await readPlexIsolating(
     keys,
     undefined,
     async (group) => {
@@ -1176,11 +1176,11 @@ test("Plex view-count isolation: refused keys in every quarter of a 500-key batc
 });
 
 test("Plex view-count isolation: a dense refusal past the read budget settles the front of the batch first and never throws", async () => {
-  const { readPlexViewCountsIsolating, WATCH_SYNC_ISOLATE_MAX_READS } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating, WATCH_SYNC_ISOLATE_MAX_READS } = await import("../src/lib/watch-sync-data.ts");
   const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
   const bad = new Set(keys.filter((_, i) => i % 7 === 0));
   let reads = 0;
-  const out = await readPlexViewCountsIsolating(
+  const out = await readPlexIsolating(
     keys,
     undefined,
     async (group) => {
@@ -1197,12 +1197,12 @@ test("Plex view-count isolation: a dense refusal past the read budget settles th
 });
 
 test("Plex view-count isolation: an account check that is refused rethrows the batch's refusal; a transient one throws its own error", async () => {
-  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating } = await import("../src/lib/watch-sync-data.ts");
   const first = Object.assign(new Error("401"), { noRetry: true });
   const readAll = async () => { throw first; };
-  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw Object.assign(new Error("401 probe"), { noRetry: true }); }), (e) => e === first);
+  await assert.rejects(readPlexIsolating(["1", "2"], undefined, readAll, async () => { throw Object.assign(new Error("401 probe"), { noRetry: true }); }), (e) => e === first);
   const transient = new Error("503");
-  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw transient; }), (e) => e === transient);
+  await assert.rejects(readPlexIsolating(["1", "2"], undefined, readAll, async () => { throw transient; }), (e) => e === transient);
 });
 
 test("a recent play whose title the source library can't name yet HOLDS the read point and is planned once it can", async () => {
@@ -1244,4 +1244,35 @@ test("Jellyfin → Plex: a recent unresolved Jellyfin play holds the Jellyfin re
   ];
   await runWatchSync();
   assert.equal(pairs[0].jellyfinReadTo!.getTime(), held.getTime() - 1);
+});
+
+test("resume points: a Plex copy the server refuses to show the user (403) is that copy's own — the pair's other titles still carry over", async () => {
+  pairs = [progressPair("both")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfResumable = ["jm1", "jm2"];
+  jfState.set("jm1", { pos: 1_200_000, last: isoAgo(60) });
+  jfState.set("jm2", { pos: 1_800_000, last: isoAgo(60) });
+  for (const key of ["11", "12"]) plexState.set(key, { lastViewedAt: NOW_S - 86_400 });
+  // Movie 200's second copy sits in a library that isn't shared with the user.
+  respond = (url, method, token) => {
+    const m = /^\/library\/metadata\/([\d,]+)$/.exec(url.pathname);
+    if (url.origin === PLEX && m && m[1].split(",").includes("13")) return new Response("", { status: 403 });
+    return defaultRespond(url, method, token);
+  };
+  const r = await runWatchSync();
+  assert.equal(r.pairs[0].progress?.error, undefined);
+  assert.deepEqual(progressWrites.map((w) => [w.side, w.id, w.ms]).sort(), [["plex", "11", 1_200_000], ["plex", "12", 1_800_000]]);
+  assert.equal(r.pairs[0].progress?.toPlex, 2);
+});
+
+test("resume points: a refusal the account check shares is the account's: the pair's resume points error and nothing is written", async () => {
+  pairs = [progressPair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfResumable = ["jm2"];
+  jfState.set("jm2", { pos: 1_800_000, last: isoAgo(60) });
+  respond = (url, method, token) => (url.origin === PLEX && (/^\/library\/metadata\/[\d,]+$/.test(url.pathname) || url.pathname === "/library/onDeck")
+    ? new Response("", { status: 401 }) : defaultRespond(url, method, token));
+  const r = await runWatchSync();
+  assert.ok(r.pairs[0].progress?.error);
+  assert.deepEqual(progressWrites, []);
 });

@@ -96,7 +96,7 @@ const { HeadersAdapter } = cjsRequire("next/dist/server/web/spec-extension/adapt
 
 const { NextRequest } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
-const { shadowPrismaModel } = await import("./_helpers.mts");
+const { shadowPrismaClientMethod, shadowPrismaModel } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
@@ -136,7 +136,7 @@ let wrongRowFor: string | null = null;
 // ── prisma stubs ────────────────────────────────────────────────────────────
 shadowPrismaModel(prisma, "authSession", {
   findUnique: async (args: { where: { sessionId: string } }) =>
-    sessionRows.has(args.where.sessionId) ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId } : null,
+    sessionRows.has(args.where.sessionId) ? { id: `row-${args.where.sessionId}`, sessionId: args.where.sessionId, userId: args.where.sessionId.replace(/^sess-/, ""), createdAt: new Date() } : null,
   update: async () => ({}),
 });
 
@@ -164,6 +164,9 @@ shadowPrismaModel(prisma, "user", {
   },
   update: async () => ({}),
 });
+
+shadowPrismaClientMethod(prisma, "$executeRaw", async () => 0);
+shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Promise<unknown>) => fn(prisma));
 
 function matchStatus(status: string, where: { not?: string } | string | undefined): boolean {
   if (where === undefined) return true;
@@ -535,6 +538,24 @@ test("tv: a season premiere and a bare next-episode date on the same day are one
     null,
   );
   assert.deepEqual(out.map((e) => e.uid), ["tv-8-s3-premiere@summonarr"]);
+});
+
+test("tv: a premiere and the numbered next episode are one event only when that is the season's episode 1 that day", () => {
+  const run = (next: { airDate: string; seasonNumber: number; episodeNumber: number; name?: string }) =>
+    events.buildCalendarEvents(
+      [{ tmdbId: 8, mediaType: "tv", title: "Show" }],
+      {
+        movies: new Map(),
+        tv: new Map([[8, { seasons: [{ seasonNumber: 3, airDate: "2027-01-05" }], nextEpisode: next }]]),
+        episodes: new Map([[8, [{ seasonNumber: 3, episodeNumber: 1, name: null, airDate: null }]]]),
+      },
+      W,
+      null,
+    ).map((e) => e.uid).sort();
+  const both = ["tv-8-next@summonarr", "tv-8-s3-premiere@summonarr"];
+  assert.deepEqual(run({ airDate: "2027-01-05", seasonNumber: 3, episodeNumber: 1, name: "Back" }), ["tv-8-s3-premiere@summonarr"]);
+  assert.deepEqual(run({ airDate: "2027-01-05", seasonNumber: 3, episodeNumber: 2 }), both, "a second episode that day is its own event");
+  assert.deepEqual(run({ airDate: "2027-01-06", seasonNumber: 3, episodeNumber: 1 }), both, "another day is another event");
 });
 
 test("seasonsToRead: newest two premiered seasons plus next-episode's; none for a long-ended show", () => {
@@ -938,6 +959,35 @@ test("warm: when the dates outnumber the budget, a title with no row goes first,
   // Skipped: exactly the most recently expired ones.
   const skipped = requests.map((r) => r.tmdbId).filter((id) => !fetchedIds.has(id)).sort((a, b) => a - b);
   assert.deepEqual(skipped, Array.from({ length: 11 }, (_, i) => 30_000 + i));
+});
+
+// Title order starved the season lists the way it had starved the dates, and a
+// season with no episodes yet is never cached, so it asked again on every run.
+test("warm: when the season lists outnumber the budget, one with no row goes first, then the longest expired; an empty season goes last", async () => {
+  const me = addUser();
+  const MIN = 60_000;
+  const total = MAX_CALENDAR_WARM_FETCHES + 10;
+  const show = (tmdbId: number, i: number, episodeCount: number) => {
+    requests.push({ requestedBy: me.id, tmdbId, mediaType: "TV", title: `S${i}`, status: "APPROVED", createdAt: new Date(Date.now() - i * MIN) });
+    putCache(`tv:${tmdbId}:calendar:v1`, {
+      status: "Returning Series", lastAirDate: null, seasons: [{ seasonNumber: 1, airDate: iso(-3), episodeCount }], nextEpisode: null,
+    });
+  };
+  // The newest requests: announced seasons TMDB lists no episodes for.
+  for (let i = 0; i < 5; i++) show(41_000 + i, i, 0);
+  // Then, newest first, the most recently expired list to the longest expired.
+  for (let i = 0; i < total; i++) {
+    show(40_000 + i, 5 + i, 8);
+    putCache(`tv:${40_000 + i}:season:1`, [{ seasonNumber: 1, episodeNumber: 1, name: "One", airDate: iso(-3) }], new Date(Date.now() - (i + 1) * MIN));
+  }
+  show(42_000, 5 + total, 8); // the oldest request, its list never read
+
+  await warmCalendarCache();
+  const fetched = new Set(fetchCalls.map((u) => Number(u.pathname.split("/")[3])));
+  assert.equal(fetched.size, MAX_CALENDAR_WARM_FETCHES);
+  assert.ok(fetched.has(42_000), "the show whose list was never read");
+  const skipped = requests.map((r) => r.tmdbId).filter((id) => !fetched.has(id)).sort((a, b) => a - b);
+  assert.deepEqual(skipped, [...Array.from({ length: 11 }, (_, i) => 40_000 + i), ...Array.from({ length: 5 }, (_, i) => 41_000 + i)]);
 });
 
 test("feed route: a built document is reused for later polls, and every poll is still authorized", async () => {

@@ -61,16 +61,35 @@ export function classifyOmdbError(msg: string | undefined): OmdbErrorKind {
 // One copy for the whole server (guardrail 27a): Turbopack gives every server chunk
 // its own copy of a module-level `let`, so a lockout tripped by a cron route was
 // invisible to page renders, which kept calling and failing.
-const lockout = processSingleton("omdb:lockout", () => ({ until: 0, transportFailures: 0 }));
+//
+// `key` is the key whose quota ran out, null for a transport lockout. A quota
+// belongs to its key, so a replaced key lifts it (noteKeyInUse); an unreachable
+// host is unreachable whatever the key is.
+const lockout = processSingleton<{ until: number; transportFailures: number; key: string | null }>(
+  "omdb:lockout",
+  () => ({ until: 0, transportFailures: 0, key: null }),
+);
 const QUOTA_LOCKOUT_MS = 60 * 60 * 1000;
 
 export function isOmdbQuotaLocked(): boolean {
   return Date.now() < lockout.until;
 }
 
-function tripQuotaLockout(reason: string) {
+function tripQuotaLockout(reason: string, apiKey: string | null) {
+  // A late answer to a key that has since been replaced says nothing about the
+  // one in use.
+  const inUse = apiKeyMemo.cache?.value;
+  if (apiKey !== null && inUse && inUse !== apiKey) return;
+  lockout.key = apiKey;
   lockout.until = Date.now() + QUOTA_LOCKOUT_MS;
   console.warn(`[omdb] Quota lockout tripped (${sanitizeForLog(reason)}) — suspending calls for ${QUOTA_LOCKOUT_MS / 60000} min`);
+}
+
+// The stored key was just read: a quota lockout another key earned is over.
+function noteKeyInUse(apiKey: string | null): void {
+  if (apiKey === null || !lockout.key || lockout.key === apiKey) return;
+  lockout.until = 0;
+  lockout.key = null;
 }
 
 // ── Transport circuit breaker ──────────────────────────────────────────────
@@ -119,7 +138,7 @@ function noteTransportFailure(reason: string): void {
   // Reuses the quota lockout rather than adding a second flag: every caller
   // already asks "should I skip OMDB right now", and unreachable and exhausted
   // are the same answer to that question (guardrail 40 reads it for that).
-  tripQuotaLockout(`${count} consecutive transport failures (${sanitizeForLog(reason)})`);
+  tripQuotaLockout(`${count} consecutive transport failures (${sanitizeForLog(reason)})`, null);
 }
 
 // A failure that means "no response arrived", as opposed to one that means "the
@@ -252,7 +271,10 @@ async function getApiKey(opts: { fresh?: boolean } = {}): Promise<string | null>
   const p = (async () => {
     const row = await prisma.setting.findUnique({ where: { key: "omdbApiKey" } });
     const value = row?.value.trim() || null;
-    if (generation === apiKeyMemo.generation) apiKeyMemo.cache = { value, at: Date.now() };
+    if (generation === apiKeyMemo.generation) {
+      apiKeyMemo.cache = { value, at: Date.now() };
+      noteKeyInUse(value);
+    }
     return value;
   })();
   if (!opts.fresh) {
@@ -260,6 +282,14 @@ async function getApiKey(opts: { fresh?: boolean } = {}): Promise<string | null>
     p.finally(() => { apiKeyMemo.inflight = null; }).catch(() => {});
   }
   return p;
+}
+
+// The settings route (and a restore) calls this when the key may have changed:
+// most callers look at the lockout before they read the key, so the new key has
+// to be read here for a lockout the old one earned to lift. A failed read is
+// left to the next lookup.
+export function reloadOmdbApiKey(): void {
+  void getApiKey({ fresh: true }).catch(() => {});
 }
 
 // The fields of an OMDb answer this module reads, each narrowed on its own: a
@@ -313,7 +343,7 @@ function ratingsFromBody(imdbId: string, body: OmdbBody): OmdbRatings {
 // either transport), a refused key is latched and failed with
 // OmdbKeyRejectedError (logged once per key, not per title).
 function failForOmdbError(apiKey: string, imdbId: string, kind: OmdbErrorKind, error: string | undefined, message: string): UpstreamFailed {
-  if (kind === "quota") tripQuotaLockout(`${error ?? ""} for ${imdbId}`);
+  if (kind === "quota") tripQuotaLockout(`${error ?? ""} for ${imdbId}`, apiKey);
   if (kind === "invalidKey") {
     noteKeyRejected(apiKey);
     return upstreamFailed(new OmdbKeyRejectedError(message));
@@ -353,7 +383,7 @@ async function lookupOmdb(imdbId: string, apiKey: string): Promise<UpstreamResul
   if (!res.ok) {
     if (res.status === 429) {
       res.body?.cancel().catch(() => {});
-      tripQuotaLockout(`HTTP 429 for ${imdbId}`);
+      tripQuotaLockout(`HTTP 429 for ${imdbId}`, apiKey);
       return upstreamFailed(new Error(`OMDB API returned 429 for ${sanitizeForLog(imdbId)}`));
     }
     // OMDB's key layer sends "Request limit reached!" as HTTP 401 + JSON body —

@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createSavedFields } from "../src/components/admin/user-modals/saved-fields.ts";
+import { createSavedFields, withoutRefused } from "../src/components/admin/user-modals/saved-fields.ts";
 
 type Row = { permissions: string; grants: Record<string, { request?: boolean }> };
 const before: Row = { permissions: "1", grants: {} };
@@ -53,7 +53,7 @@ test("the permissions editor seeds every field and every FieldSave from the reme
   const hook = src.slice(src.indexOf("export function usePermissionEdits("));
   assert.doesNotMatch(hook, /useState[^\n]*\(u\.(permissions|instanceGrants|mediaServerGrants|maxContentRating|movieQuota|tvQuota)/, "no field starts from the row prop");
   // Recorded against the row AS GIVEN, before the page is re-read.
-  assert.match(hook, /savedByUser\.remember\(u\.id, editedFields\(u\), savedFields\(savers\(\)\)\);\s*router\.refresh\(\);/);
+  assert.match(hook, /const row = editedFields\(u\);\s*const held = savedFields\(savers\(\)\);\s*savedByUser\.remember\(u\.id, row, staleMask\.current \? withoutRefused\(held, row, new Set\(\["permissions"\]\)\) : held\);\s*router\.refresh\(\);/);
 });
 
 test("the notifications editor seeds from the remembered values and remembers every accepted save", () => {
@@ -63,4 +63,32 @@ test("the notifications editor seeds from the remembered values and remembers ev
   const ok = src.slice(src.indexOf("if (res.ok) {"), src.indexOf("// Refused, or no answer"));
   assert.match(ok, /serverPrefs\.current = \{ \.\.\.serverPrefs\.current, \[key\]: newVal \};/);
   assert.match(ok, /savedPrefsByUser\.remember\(u\.id, prefsOf\(u\), serverPrefs\.current\);/);
+});
+
+test("a row that changed while no editor was open ends the entry, even once it changes back", () => {
+  const saved = createSavedFields<Row>();
+  saved.remember("u1", before, after);
+  saved.delivered("u1", { permissions: "1", grants: {} });
+  assert.deepEqual(saved.seed("u1", before), after, "the replaced copy again: the re-read hasn't landed");
+  saved.delivered("u1", { permissions: "5", grants: { anime: { request: true } } });
+  // Someone put the old values back.
+  assert.equal(saved.seed("u1", before), before);
+  saved.delivered("unknown", before);
+});
+
+test("after a refusal as out of date, the refused field goes back to the row's own value", () => {
+  // The editor saved a grant, then its permission mask was refused.
+  const held: Row = { permissions: "5", grants: { anime: { request: true } } };
+  const kept = withoutRefused(held, before, new Set(["permissions"] as const));
+  assert.deepEqual(kept, { permissions: "1", grants: { anime: { request: true } } }, "what the server did take stays");
+  assert.equal(held.permissions, "5", "the input is not changed");
+  // Nothing else saved: no entry, so the next editor opens on the row.
+  const saved = createSavedFields<Row>();
+  saved.remember("u1", before, withoutRefused({ ...before, permissions: "5" }, before, new Set(["permissions"] as const)));
+  assert.equal(saved.seed("u1", before), before);
+});
+
+test("the users table reports every row it is handed to both editors' stores", () => {
+  const src = readFileSync(new URL("../src/components/admin/user-table.tsx", import.meta.url), "utf8");
+  assert.match(src, /useEffect\(\(\) => \{\s*permissionRowsDelivered\(users\);\s*notificationRowsDelivered\(users\);\s*\}, \[users\]\);/);
 });

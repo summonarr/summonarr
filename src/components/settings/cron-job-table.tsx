@@ -9,8 +9,7 @@ import { formatRelativeTimeLocalized } from "@/lib/relative-time";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { withBasePath } from "@/lib/base-path";
 import { CRON_DEGRADED_HEADER, manualRunOutcome } from "@/lib/cron-run-outcome";
-import { isGatewayStatus } from "@/lib/gateway-status";
-import { LONG_RUN_TIMEOUT_MS, timedFetch } from "@/lib/client/fetch-json";
+import { isProxyErrorAnswer, LONG_RUN_TIMEOUT_MS, timedFetch } from "@/lib/client/fetch-json";
 
 export interface CronJobInfo {
   name: string;
@@ -45,6 +44,14 @@ function withMessage(prev: Record<string, string>, name: string, message: string
   if (message) next[name] = message;
   else delete next[name];
   return next;
+}
+
+function jsonOrNull(text: string): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 // Admin table of the app's scheduled (cron) jobs: when each last ran, whether
@@ -85,14 +92,15 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
     try {
       const res = await timedFetch(withBasePath(endpoint), { method: "POST" }, LONG_RUN_TIMEOUT_MS);
       // A followed redirect is a page in front of the app: the job never ran.
-      const parsed: unknown = res.redirected ? null : await res.json().catch(() => null);
-      // A proxy's own 502/503/504 page (not the route's JSON) means the proxy
-      // gave up waiting, not that the job failed: it may still be running, and
-      // the server will record how it ends (guardrail 37a).
-      if (!res.redirected && isGatewayStatus(res.status) && parsed === null) {
+      const text = res.redirected ? "" : await res.text();
+      // A proxy's own error page (nginx's 502/504, Cloudflare's 524) means the
+      // proxy gave up waiting, not that the job failed: it may still be
+      // running, and the server will record how it ends (guardrail 37a).
+      if (!res.redirected && isProxyErrorAnswer(res.status, text)) {
         setSkipNote(t("settings.cron.noAnswer"));
         return;
       }
+      const parsed = jsonOrNull(text);
       const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
       // Real failures come back as a non-2xx status (e.g. upcoming's 502) or
       // as an `error` field on a 200 (a partly failed sync); a skip carries
@@ -120,7 +128,7 @@ export function CronJobTable({ jobs: initialJobs }: { jobs: CronJobInfo[] }) {
       );
       markRun(name, succeeded ? "ok" : "error", typeof data.durationMs === "number" ? data.durationMs : null, startedAt);
     } catch {
-      // No answer at all (a dropped connection, the client timeout): the job
+      // No whole answer (a dropped connection, the client timeout): the job
       // may still be running, so this is not recorded as a failed run.
       setSkipNote(t("settings.cron.noAnswer"));
     } finally {

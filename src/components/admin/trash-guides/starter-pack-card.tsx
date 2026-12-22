@@ -32,6 +32,7 @@ import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { check, v } from "@/lib/validate";
+import { trashErrorText } from "@/lib/trash-sync-text";
 import { useT } from "@/components/i18n/i18n-provider";
 import { rich } from "@/components/settings/forms/rich";
 
@@ -498,8 +499,8 @@ function StarterPackRow({
             </p>
           )}
           {application?.lastError && (
-            <p className="text-[11px] text-red-400 mt-1 truncate" title={application.lastError}>
-              {application.lastError}
+            <p className="text-[11px] text-red-400 mt-1 truncate" title={trashErrorText(t, application.lastError)}>
+              {trashErrorText(t, application.lastError)}
             </p>
           )}
         </div>

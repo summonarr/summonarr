@@ -216,6 +216,7 @@
   "settings.form.cache.warm.skipped": "{count} ignorados",
   "settings.form.cache.warm.purged": "{count} removidos",
   "settings.form.cache.warm.failed": "{count} com falha",
+  "settings.form.cache.warm.stopped": "interrompido antes do fim — as requisições a esta fonte se esgotaram ou estão pausadas, tente mais tarde",
   "settings.form.cache.clearFailed": "Falha ao limpar",
   "settings.form.cache.refetchFailed": "Falha ao buscar novamente",
   "settings.form.cache.confirmClear": "Limpar {source}?",

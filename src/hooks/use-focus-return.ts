@@ -17,7 +17,9 @@ import { useCallback, useRef } from "react";
 // disabled while it ran: focus goes back only if it is still on <body>, never
 // taken from wherever the admin moved it meanwhile.
 //
-// Every call is followed by a state change, and refFor hands React a new
+// Every call is followed by a state change of the component that owns the hook
+// (a memoized owner whose child alone changes never re-runs its refs: focus the
+// element directly there), and refFor hands React a new
 // callback each render, so the target's ref runs on that render even when it
 // was mounted all along.
 export function useFocusReturn() {

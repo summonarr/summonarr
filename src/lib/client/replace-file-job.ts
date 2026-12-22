@@ -49,7 +49,8 @@ export function jobPollUrl(url: string, job: string): string {
  * POST the replace as a background job and wait for its answer. Resolves with
  * the answer (status 0 = none came), or null when `isAlive` turned false.
  * A network failure on the POST itself rejects, as a bare fetch would; a POST
- * that gets no answer within its deadline is status 0.
+ * that gets no answer within its deadline, or a 2xx that isn't the route's own
+ * (a proxy's sign-in page), is status 0.
  */
 export async function runReplaceFileJob(
   fetchFn: typeof fetch,
@@ -62,7 +63,7 @@ export async function runReplaceFileJob(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...body, async: true }),
   }, {}, opts.startTimeoutMs);
-  // The start never answered: "no answer, it may still be running", as for polls.
+  // The route never answered the start: "no answer, it may still be running", as for polls.
   if (res === null) return { status: 0, data: null };
   const data = res.data;
   const job = res.status === 202 ? jobIdOf(data) : null;

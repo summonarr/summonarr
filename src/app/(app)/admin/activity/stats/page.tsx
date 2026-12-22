@@ -100,7 +100,9 @@ function pickStatsForPage(stats: Awaited<ReturnType<typeof getPlayHistoryStats>>
     bitrateBuckets: stats.bitrateBuckets,
     topPlayers: stats.topPlayers,
     playsByPlatform: stats.playsByPlatform,
+    platformTotal: stats.platformTotal,
     topDevices: stats.topDevices,
+    deviceTotal: stats.deviceTotal,
     decadeBreakdown: stats.decadeBreakdown,
   };
 }

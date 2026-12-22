@@ -43,6 +43,9 @@ export type LibrariesLoad = { ok: boolean; count: number; error?: string; supers
  * picker then shows.
  */
 export function useLibraryLoader(service: LibraryService, autoLoad: boolean) {
+  // Decided once: the refresh after a first save turns the prop on, and
+  // Save & Test has already loaded the list.
+  const [loadOnMount] = useState(autoLoad);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [status, setStatus] = useState<LoadStatus>(autoLoad ? "loading" : "idle");
   const [error, setError] = useState("");
@@ -94,8 +97,8 @@ export function useLibraryLoader(service: LibraryService, autoLoad: boolean) {
   }, [loadLibraries]);
 
   useEffect(() => {
-    if (autoLoad) void loadLibraries();
-  }, [autoLoad, loadLibraries]);
+    if (loadOnMount) void loadLibraries();
+  }, [loadOnMount, loadLibraries]);
 
   // Unmount: the load in flight writes nothing.
   useEffect(() => () => {

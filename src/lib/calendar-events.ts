@@ -48,6 +48,8 @@ export interface MovieReleaseDates {
 export interface CalendarTvSeason {
   seasonNumber: number;
   airDate: string | null;
+  /** 0 for a season announced with no episodes yet. Absent when the blob has none. */
+  episodeCount?: number;
 }
 
 /** What the feed needs to know about a show, from either TV cache shape. */
@@ -186,6 +188,8 @@ type EpisodeCoverage = {
   /** In-window SxxEyy codes and days. */
   episodeCodes: Set<string>;
   episodeDays: Set<string>;
+  /** `<season>:<day>` of the premieres premiereEvents emitted. */
+  premieres: Set<string>;
 };
 
 function episodeEvents(
@@ -194,7 +198,7 @@ function episodeEvents(
   { w, url, tr }: EventContext,
 ): { events: IcsEvent[]; coverage: EpisodeCoverage } {
   const events: IcsEvent[] = [];
-  const coverage: EpisodeCoverage = { seasonsWithEpisodes: new Set(), episodeCodes: new Set(), episodeDays: new Set() };
+  const coverage: EpisodeCoverage = { seasonsWithEpisodes: new Set(), episodeCodes: new Set(), episodeDays: new Set(), premieres: new Set() };
   for (const ep of episodes) {
     if (ep.seasonNumber <= 0) continue; // specials never carry a dependable date
     const day = toDay(ep.airDate);
@@ -233,6 +237,7 @@ function premiereEvents(
     const day = toDay(s.airDate);
     if (!inWindow(day, w)) continue;
     coverage.episodeDays.add(day);
+    coverage.premieres.add(`${s.seasonNumber}:${day}`);
     out.push({
       uid: `tv-${t.tmdbId}-s${s.seasonNumber}-premiere@summonarr`,
       date: day,
@@ -245,8 +250,8 @@ function premiereEvents(
 }
 
 // The next episode, when the episode lists don't already emit it — by its
-// SxxEyy when known (an in-window list row's own date wins), otherwise by
-// date. One stable UID, so a date change updates the event instead of adding one.
+// SxxEyy when known (an in-window list row's own date wins, and a premiere event
+// that day is its episode 1), otherwise by date. One stable UID, so a date change updates the event instead of adding one.
 function nextEpisodeEvent(
   t: CalendarTitle,
   info: CalendarTvInfo,
@@ -259,7 +264,9 @@ function nextEpisodeEvent(
   const s = next.seasonNumber;
   const e = next.episodeNumber;
   const hasCode = typeof s === "number" && s > 0 && typeof e === "number" && e > 0;
-  const covered = hasCode ? coverage.episodeCodes.has(`${s}:${e}`) : coverage.episodeDays.has(nextDay);
+  const covered = hasCode
+    ? coverage.episodeCodes.has(`${s}:${e}`) || (e === 1 && coverage.premieres.has(`${s}:${nextDay}`))
+    : coverage.episodeDays.has(nextDay);
   if (covered) return null;
   const code = hasCode ? ` S${pad2(s)}E${pad2(e)}` : "";
   const suffix = hasCode && !isPlaceholderName(next.name, e) ? ` – ${next.name!.trim()}` : "";
@@ -360,7 +367,11 @@ export function parseTvInfo(raw: unknown): CalendarTvInfo | null {
     if (!s || typeof s !== "object") continue;
     const so = s as Record<string, unknown>;
     if (typeof so.seasonNumber !== "number") continue;
-    seasons.push({ seasonNumber: so.seasonNumber, airDate: typeof so.airDate === "string" ? so.airDate : null });
+    seasons.push({
+      seasonNumber: so.seasonNumber,
+      airDate: typeof so.airDate === "string" ? so.airDate : null,
+      ...(typeof so.episodeCount === "number" ? { episodeCount: so.episodeCount } : {}),
+    });
   }
   let nextEpisode: CalendarTvInfo["nextEpisode"] = null;
   if (r.nextEpisode && typeof r.nextEpisode === "object") {

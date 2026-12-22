@@ -421,6 +421,17 @@ async function readExpiredBlobs(keys: readonly string[]): Promise<Map<string, { 
   return out;
 }
 
+type WarmTask = { expiredAt: number; run: () => Promise<unknown> };
+
+// A cache row that was never written sorts before every expired one.
+const NEVER_FETCHED = Number.NEGATIVE_INFINITY;
+
+// Longest expired first. Stable: tasks that tie keep their newest-title order.
+function inExpiryOrder(tasks: WarmTask[]): Array<() => Promise<unknown>> {
+  tasks.sort((a, b) => (a.expiredAt === b.expiredAt ? 0 : a.expiredAt < b.expiredAt ? -1 : 1));
+  return tasks.map((t) => t.run);
+}
+
 // Phase 1 — per-title date blobs that are missing or expired and still matter.
 // Ordered so a budget smaller than the list rotates through every title: a
 // title with no row first (it has no event at all), then the longest expired.
@@ -429,12 +440,12 @@ async function readExpiredBlobs(keys: readonly string[]): Promise<Map<string, { 
 async function dateBlobTasks(titles: CalendarTitle[], w: CalendarWindow, now: Date): Promise<Array<() => Promise<unknown>>> {
   const fresh = await freshKeys(titles.map(releaseKeyFor), now);
   const stale = await readExpiredBlobs(titles.map(releaseKeyFor).filter((k) => !fresh.has(k)));
-  const tasks: Array<{ expiredAt: number; run: () => Promise<unknown> }> = [];
+  const tasks: WarmTask[] = [];
   for (const t of titles) {
     const key = releaseKeyFor(t);
     const row = stale.get(key);
     if (fresh.has(key) || settledCalendarTitle(t, row?.blob, w)) continue;
-    const expiredAt = row ? row.expiredAt : Number.NEGATIVE_INFINITY;
+    const expiredAt = row ? row.expiredAt : NEVER_FETCHED;
     if (t.mediaType === "movie") {
       // getMovieReleaseInfo swallows its own failures to null; a null with
       // credentials configured is a failed fetch, not a success.
@@ -448,24 +459,46 @@ async function dateBlobTasks(titles: CalendarTitle[], w: CalendarWindow, now: Da
       tasks.push({ expiredAt, run: () => getTVCalendarInfo(t.tmdbId) });
     }
   }
-  // Stable: titles that tie (every missing one) keep their newest-first order.
-  tasks.sort((a, b) => (a.expiredAt === b.expiredAt ? 0 : a.expiredAt < b.expiredAt ? -1 : 1));
-  return tasks.map((t) => t.run);
+  return inExpiryOrder(tasks);
 }
 
-// Phase 2 — episode lists for the seasons the feed will read.
+// When each stored row among `keys` expires (or expired).
+async function readExpiries(keys: readonly string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  for (let i = 0; i < keys.length; i += CACHE_READ_CHUNK) {
+    const rows = await prisma.tmdbCache.findMany({
+      where: { key: { in: keys.slice(i, i + CACHE_READ_CHUNK) } },
+      select: { key: true, expiresAt: true },
+    });
+    for (const r of rows) out.set(r.key, r.expiresAt.getTime());
+  }
+  return out;
+}
+
+// Phase 2 — episode lists for the seasons the feed will read, in the same
+// rotating order as phase 1. A season TMDB counts no episodes for goes last: an
+// empty list is never cached, so ahead of the others it would be asked for
+// again on every run and hold their place.
 async function seasonTasks(tvIds: number[], w: CalendarWindow, now: Date): Promise<Array<() => Promise<unknown>>> {
   const blobs = await readCacheBlobs(tvIds.map(tvCalendarKey));
-  const wanted: Array<{ id: number; n: number }> = [];
+  const wanted: Array<{ id: number; n: number; empty: boolean }> = [];
   for (const id of tvIds) {
     const info = parseTvInfo(blobs.get(tvCalendarKey(id)));
     if (!info) continue;
-    for (const n of seasonsToRead(info, w)) wanted.push({ id, n });
+    const emptySeasons = new Set(info.seasons.filter((s) => s.episodeCount === 0).map((s) => s.seasonNumber));
+    for (const n of seasonsToRead(info, w)) wanted.push({ id, n, empty: emptySeasons.has(n) });
   }
-  const fresh = await freshKeys(wanted.map((s) => tvSeasonKey(s.id, s.n)), now);
-  return wanted
-    .filter((s) => !fresh.has(tvSeasonKey(s.id, s.n)))
-    .map((s) => () => getTVSeasonEpisodes(s.id, s.n));
+  const expiries = await readExpiries(wanted.map((s) => tvSeasonKey(s.id, s.n)));
+  const tasks: WarmTask[] = [];
+  for (const { id, n, empty } of wanted) {
+    const expiresAt = expiries.get(tvSeasonKey(id, n));
+    if (expiresAt !== undefined && expiresAt > now.getTime()) continue;
+    tasks.push({
+      expiredAt: expiresAt ?? (empty ? Number.POSITIVE_INFINITY : NEVER_FETCHED),
+      run: () => getTVSeasonEpisodes(id, n),
+    });
+  }
+  return inExpiryOrder(tasks);
 }
 
 /**

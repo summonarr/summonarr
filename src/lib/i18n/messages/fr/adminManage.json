@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Modifiez les filtres pour voir le reste de la file.",
   "adminManage.queue.empty.titleFilterTitle": "Aucun téléchargement en cours pour ce titre",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr n'ont aucun téléchargement de ce titre dans la file en ce moment.",
+  "adminManage.queue.empty.titleUnreadTitle": "Impossible de vérifier les téléchargements de ce titre",
+  "adminManage.queue.empty.titleUnreadDescription": "Sa file n'a pas pu être lue en entier : un téléchargement de ce titre peut manquer ici.",
   "adminManage.queue.col.title": "Titre",
   "adminManage.queue.col.instance": "Instance",
   "adminManage.queue.col.status": "Statut",

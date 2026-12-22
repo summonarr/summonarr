@@ -20,7 +20,7 @@ import { Chip, type ChipTone } from "@/components/ui/design";
 import { AlertTriangle, Ban, ChevronDown, Loader2 } from "@/components/icons";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { episodeCode, queueFormatters } from "@/components/admin/queue-format";
-import { grabStateKnown, grabStatesFor, groupHistoryEvents, type ArrHistoryEvent, type HistoryKind, type HistoryRow } from "@/lib/arr-history";
+import { grabStateKnown, grabStatesFor, groupHistoryEvents, isMarkedFailed, withFailedMark, type ArrHistoryEvent, type FailedMarks, type HistoryKind, type HistoryRow } from "@/lib/arr-history";
 
 const KIND_TONE: Record<HistoryKind, ChipTone> = {
   grabbed: "accent",
@@ -55,9 +55,6 @@ export const historyKindLabel = (kind: HistoryKind) => KIND_LABEL[kind];
 
 const NO_GRAB_STATE = { failed: false, imported: false } as const;
 const seasonCode = (n: number) => `S${String(n).padStart(2, "0")}`;
-// The marker a successful Mark failed leaves until the list's own records say
-// so. Keyed by download: marking any grab of it failed the whole download.
-const markKey = (e: ArrHistoryEvent) => `${e.instance}\u0000${e.downloadId !== null ? `d:${e.downloadId}` : `h:${e.id}`}`;
 
 export function ArrHistoryList({
   events,
@@ -108,8 +105,8 @@ export function ArrHistoryList({
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   // Bridges the moment between the arr accepting a Mark failed and a reload
   // showing its failure records — and a list filtered to grabs, which never
-  // shows them.
-  const [marked, setMarked] = useState<ReadonlySet<string>>(new Set());
+  // shows them. A later grab of the same download is not covered.
+  const [marked, setMarked] = useState<FailedMarks>(new Map());
   // The inline confirm replaces the button that opened it: focus moves to its
   // Cancel, and back to the row's Mark failed when it closes unconfirmed. A
   // confirmed mark leaves no button to return to — the row now says "marked
@@ -151,7 +148,7 @@ export function ArrHistoryList({
     // failed status takes the button's place, and focus goes there.
     refocus.current = row.key;
     if (err) setErrors((m) => ({ ...m, [row.key]: err }));
-    else setMarked((s) => new Set(s).add(markKey(row.lead)));
+    else setMarked((m) => withFailedMark(m, row.lead, events));
     setConfirming(null);
   }
   function cancel(row: HistoryRow) {
@@ -189,7 +186,7 @@ export function ArrHistoryList({
             action={markable ? (
               <MarkFailedControl
                 row={row}
-                failed={state.failed || marked.has(markKey(row.lead))}
+                failed={state.failed || isMarkedFailed(marked, row.lead)}
                 failedOnList={state.failed}
                 imported={state.imported}
                 known={grabStateKnown(state, { complete })}

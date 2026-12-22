@@ -33,3 +33,9 @@ export const FIX_MATCH_ONLY_KEYS_MAX = 20;
 // activity first). The body is a bare array (an iOS wire contract), so the web
 // modal reads "listed exactly the cap" as "older ones may exist".
 export const ADMIN_SESSION_LIST_CAP = 200;
+
+// POST /api/sync/play-history: runs a minute from one client IP. The container's
+// own poller waits at least one second between ticks (PLAY_HISTORY_SYNC_INTERVAL=1),
+// so it sends at most 60 a minute from one address. Twice that, so the limit
+// never refuses the supported interval.
+export const PLAY_HISTORY_POLLS_PER_MINUTE = 120;

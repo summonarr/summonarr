@@ -363,6 +363,7 @@ export default async function AdminIssuesPage({
               </p>
               <StatusChip t={t} status={sel.status} />
               <Chip>{issueTypeLabel(t, sel.issueType)}</Chip>
+              {sel.mediaType === "TV" && sel.scope !== "FULL" && <Chip>{scopeLabel(t, sel)}</Chip>}
             </div>
             <ReportedByLine t={t} issue={sel} style={{ marginTop: 4, fontSize: 10.5, color: "var(--ds-fg-subtle)" }} />
             {sel.note && (
@@ -380,6 +381,7 @@ export default async function AdminIssuesPage({
                 {sel.note}
               </p>
             )}
+            <IssuePlaybackContext value={sel.playbackContext} t={t} />
             {sel.resolution && (
               <IssueResolution
                 t={t}
@@ -639,7 +641,7 @@ function IssueSidePanel({
   selectedIssue: {
     id: string; title: string; posterPath: string | null; mediaType: string; status: string; issueType: string;
     scope: string; seasonNumber: number | null; episodeNumber: number | null; note: string | null; resolution: string | null;
-    claimedBy: string | null; createdAt: Date;
+    playbackContext: unknown; claimedBy: string | null; createdAt: Date;
     user: { name: string | null; email: string }; claimedUser: { name: string | null; email: string } | null;
   };
   actions: ReactNode;
@@ -744,6 +746,7 @@ function IssueSidePanel({
             {selectedIssue.note}
           </p>
         )}
+        <IssuePlaybackContext value={selectedIssue.playbackContext} t={t} />
         {selectedIssue.resolution && (
           <IssueResolution
             t={t}

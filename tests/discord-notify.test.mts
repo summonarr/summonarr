@@ -1004,6 +1004,24 @@ test("a DM channel is opened once per user and reused; an open answering no id s
   assert.ok(errors.some((e) => e.includes("no channel id")));
 });
 
+test("a replaced bot token opens its own DM channel: the old bot's channel is refused to the new one", async () => {
+  userFindUniqueRow = linkedUser();
+  const NEW_BOT = `${BOT}-replaced`;
+  const channelOf: Record<string, string> = { [`Bot ${BOT}`]: "222222222222222222", [`Bot ${NEW_BOT}`]: "333333333333333333" };
+  respond = (url, init) => {
+    const channel = channelOf[new Headers(init?.headers).get("authorization") ?? ""];
+    return url.endsWith("/users/@me/channels") ? okJson({ id: channel }) : okJson({});
+  };
+  setSettings({ discordBotToken: BOT });
+  await notifyUserRequestAvailable("u1", "Dune", "MOVIE");
+  setSettings({ discordBotToken: NEW_BOT });
+  await notifyUserRequestAvailable("u1", "Dune", "MOVIE");
+  assert.deepEqual(
+    sent.filter((r) => r.url.endsWith("/messages")).map((r) => r.url),
+    [`${API}/channels/222222222222222222/messages`, `${API}/channels/333333333333333333/messages`],
+  );
+});
+
 test("a multi-line message keeps every line inside the quote in a DM", async () => {
   setSettings({ discordBotToken: BOT });
   userFindUniqueRow = linkedUser();
@@ -1152,4 +1170,82 @@ test("the comment and reply announcers hand Discord the author's display name, n
   const reply = readFileSync(new URL("../src/lib/issue-reply-notify.ts", import.meta.url), "utf8");
   assert.match(comment, /notifyUserRequestComment\(request\.requestedBy, request\.title, a\.authorDisplayName,/);
   assert.match(reply, /notifyUserIssueMessage\(issue\.reportedBy, issue\.title, a\.authorDisplayName,/);
+});
+
+// ── who the announcers name and leave out ───────────────────────────────────
+
+const { announceRequestComment } = await import("../src/lib/request-comment-notify.ts");
+const { announceIssueReply } = await import("../src/lib/issue-reply-notify.ts");
+const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
+const { issueAdminIdFilter } = await import("../src/lib/issue-admin-filter.ts");
+let agentRows: unknown[] = [];
+shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => agentRows });
+shadowPrismaModel(prisma, "pushSubscription", { findMany: async () => [] });
+shadowPrismaModel(prisma, "notification", { create: async () => ({ id: "n" }) });
+
+const HOOK = "https://hooks.example/in";
+async function waitForHook(): Promise<SentRequest> {
+  for (let i = 0; i < 200; i++) {
+    const hit = sent.find((r) => r.url === HOOK);
+    if (hit) return hit;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.fail("the agent never received the event");
+}
+
+test("a requester with no display name is never named by email in the admin channel or to an outbound agent", async () => {
+  setSettings({ discordBotToken: BOT, discordAdminRequestChannelId: ADMIN_CHANNEL });
+  userFindManyRows = [{ discordId: "555555555555555555", role: "ADMIN", permissions: 1n }];
+  agentRows = [{ id: "a1", kind: "webhook", name: "hook", enabled: true, events: ["request.comment"], config: { url: HOOK }, secret: null }];
+  invalidateAgentCache();
+  try {
+    await announceRequestComment({
+      request: { id: "r1", title: "Dune", mediaType: "MOVIE", tmdbId: 438631, posterPath: null, requestedBy: "u-req", arrInstance: "" },
+      authorId: "u-req",
+      authorName: "private.person@example.com",
+      authorDisplayName: null,
+      authorIsManager: false,
+      text: "any news?",
+    }, { awaitChannels: true });
+    const hook = await waitForHook();
+    const post = sent.find((r) => r.url === `${API}/channels/${ADMIN_CHANNEL}/messages`);
+    assert.ok(post, "the managers are pinged");
+    for (const r of [hook, post]) assert.ok(!JSON.stringify(r.body).includes("private.person"), r.url);
+  } finally {
+    agentRows = [];
+    invalidateAgentCache();
+  }
+});
+
+test("a reporter told as the reporter is left out of the issue-admin side; the author always is", async () => {
+  setSettings({ discordBotToken: BOT, discordNotifyChannelId: CHANNEL });
+  // The reporter: an issue admin too, notified on Discord as the reporter.
+  userFindUniqueRow = linkedUser({ deactivatedAt: null, email: "rep@example.com", notificationEmail: null, locale: null, role: "ISSUE_ADMIN", permissions: 0n });
+  const announce = (over: Record<string, unknown> = {}) => announceIssueReply({
+    issue: { id: "i1", title: "Dune", mediaType: "MOVIE", tmdbId: 438631, issueType: "VIDEO", posterPath: null, reportedBy: "u-rep", claimedBy: null, ...over },
+    authorId: "u-admin", authorName: "jane", authorDisplayName: "jane", fromIssueAdmin: true, text: "fixed",
+  } as Parameters<typeof announceIssueReply>[0], { awaitChannels: true });
+
+  await announce();
+  const adminReads = userFindManyWheres.filter((w) => w.notifyOnIssue === true);
+  assert.ok(adminReads.length >= 1);
+  for (const w of adminReads) assert.deepEqual(w.id, { notIn: ["u-admin", "u-rep"] });
+
+  // The reporter claimed it: the admin side was theirs alone, so there is none.
+  userFindManyWheres.length = 0;
+  await announce({ claimedBy: "u-rep" });
+  assert.equal(userFindManyWheres.filter((w) => w.notifyOnIssue === true).length, 0);
+
+  // A disabled reporter was told nothing; the admin side is the author's exclusion only.
+  userFindUniqueRow = { ...userFindUniqueRow, deactivatedAt: new Date() };
+  await announce();
+  for (const w of userFindManyWheres.filter((x) => x.notifyOnIssue === true)) assert.deepEqual(w.id, { not: "u-admin" });
+});
+
+test("the issue-admin filter: one exclusion, several, the claimer alone, and the claimer left out", () => {
+  assert.deepEqual(issueAdminIdFilter({}), {});
+  assert.deepEqual(issueAdminIdFilter({ excludeUserId: "a" }), { id: { not: "a" } });
+  assert.deepEqual(issueAdminIdFilter({ excludeUserId: ["a", "b"] }), { id: { notIn: ["a", "b"] } });
+  assert.deepEqual(issueAdminIdFilter({ excludeUserId: "a", restrictToUserId: "c" }), { id: "c" });
+  assert.equal(issueAdminIdFilter({ excludeUserId: ["a", "c"], restrictToUserId: "c" }), null);
 });

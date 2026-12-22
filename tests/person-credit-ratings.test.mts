@@ -9,7 +9,7 @@
 //
 // No DB or network: prisma is shadowed in-memory, fetch is scripted for TMDB,
 // dns.lookup is stubbed. No MDBList key, so the OMDb fallback answers.
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 
@@ -27,6 +27,8 @@ console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" "));
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 
+// Mid-year, so "this year" is the same in every zone and can't turn over mid-run.
+mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 5, 15, 12) });
 const THIS_YEAR = new Date().getFullYear();
 const NEW_MOVIE = 7001;
 const OLD_SHOW = 7002;

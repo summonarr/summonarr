@@ -47,6 +47,8 @@ import {
   getPlexWatchHistory,
   scrobblePlexItem,
   setPlexProgress,
+  PLEX_STATE_CHUNK,
+  type PlexUserItemState,
   type PlexWatchHistory,
 } from "./plex";
 import {
@@ -766,17 +768,17 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
   const cfg = await plex.config();
   if (!cfg) { fail(PLEX_NOT_CONFIGURED); return 0; }
   let token: string | null;
-  let states: IsolatedViewCounts;
+  let states: IsolatedPlexRead<number>;
   try {
     token = await plex.userToken(pair.plexUser.sourceUserId, pair.plexUser.isServerAdmin);
     if (!token) { fail(NO_PLEX_ACCESS); return 0; }
     // The account's OWN played state: already watched → "already", no scrobble.
     // An item the server refuses to show this user is isolated rather than
-    // failing the whole batch (readPlexViewCountsIsolating).
+    // failing the whole batch (readPlexIsolating).
     // The account check is the user's own On Deck: a read every account that
     // can see the server is allowed.
     const asUser = token;
-    states = await readPlexViewCountsIsolating(
+    states = await readPlexIsolating(
       batch.map((m) => m.id),
       signal,
       (keys) => getPlexViewCounts(cfg.url, asUser, keys, signal),
@@ -788,7 +790,7 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
   }
   if (signal.aborted) return 0;
   const userToken = token;
-  const { counts: viewCounts, read } = states;
+  const { values: viewCounts, read } = states;
   // Only the items whose state was read: a key the server didn't return
   // there is gone ("missing"); an unread one is left for the next run.
   const outcome = await applyBatch(
@@ -804,12 +806,13 @@ async function applyToPlex(run: DirectionRun, pendingOnly = false): Promise<numb
   return outcome.marked.length + outcome.already.length + outcome.missing.length;
 }
 
-// A batch's view counts, read past items the server refuses to show the user.
-export interface IsolatedViewCounts {
-  // ratingKey → viewCount for every key the server returned.
-  counts: Map<string, number>;
+// A batch's per-key values (view counts, or whole states), read past items the
+// server refuses to show the user.
+export interface IsolatedPlexRead<T> {
+  // ratingKey → value for every key the server returned.
+  values: Map<string, T>;
   // Every key whose state was READ (in an answered group): absent from
-  // `counts` means the server no longer has it.
+  // `values` means the server no longer has it.
   read: Set<string>;
   // Keys refused on their own (a permanent 4xx for that one key) → the error.
   refused: Map<string, string>;
@@ -823,7 +826,7 @@ function isPermanentRefusal(err: unknown): boolean {
 }
 
 /**
- * One Plex batch's view counts as the user. A permanent refusal for the whole
+ * One Plex batch's per-item state as the user. A permanent refusal for the whole
  * list (a 401/403 for one item the user can't see — Plex answers the comma list
  * with one status) is first checked against the ACCOUNT with one read the user
  * is always allowed (`probeAccount`): refused there too, the refusal is the
@@ -834,19 +837,20 @@ function isPermanentRefusal(err: unknown): boolean {
  * item, or a dense run of them, never stops every item queued behind it. Keys
  * left unread at the read budget are neither read nor refused (next run): the
  * depth-first order settles the front of the batch first, so each run moves the
- * queue on. A transient error throws as before. An aborted signal returns what
+ * queue on. (`maxReads` 2 × the batch settles every key.) A transient error throws as before. An aborted signal returns what
  * was read.
  */
-export async function readPlexViewCountsIsolating(
+export async function readPlexIsolating<T>(
   keys: readonly string[],
   signal: AbortSignal | undefined,
-  read: (keys: readonly string[]) => Promise<Map<string, number>>,
+  read: (keys: readonly string[]) => Promise<Map<string, T>>,
   probeAccount: () => Promise<unknown>,
-): Promise<IsolatedViewCounts> {
-  const out: IsolatedViewCounts = { counts: new Map(), read: new Set(), refused: new Map() };
-  const take = (group: readonly string[], counts: Map<string, number>) => {
+  maxReads: number = WATCH_SYNC_ISOLATE_MAX_READS,
+): Promise<IsolatedPlexRead<T>> {
+  const out: IsolatedPlexRead<T> = { values: new Map(), read: new Set(), refused: new Map() };
+  const take = (group: readonly string[], values: Map<string, T>) => {
     for (const k of group) out.read.add(k);
-    for (const [k, n] of counts) out.counts.set(k, n);
+    for (const [k, value] of values) out.values.set(k, value);
   };
   try {
     take(keys, await read(keys));
@@ -870,7 +874,7 @@ export async function readPlexViewCountsIsolating(
     };
     refuse(keys, firstError);
     let reads = 0;
-    while (stack.length > 0 && reads < WATCH_SYNC_ISOLATE_MAX_READS) {
+    while (stack.length > 0 && reads < maxReads) {
       if (signal?.aborted) return out;
       const group = stack.pop()!;
       reads++;
@@ -883,6 +887,38 @@ export async function readPlexViewCountsIsolating(
     }
     return out;
   }
+}
+
+/**
+ * Every key's Plex state as the user, for the resume points. One request's worth
+ * of keys at a time, each past the items the server refuses to show this user
+ * (readPlexIsolating): a title in a library that isn't shared with them has no
+ * copy they could resume, exactly like a key the server no longer returns, and
+ * must not cost the pair's other titles. The account itself is checked at most
+ * once. Every key is settled — an unsettled copy would read as absent.
+ */
+async function plexStatesPastRefused(
+  serverUrl: string,
+  userToken: string,
+  keys: readonly string[],
+  signal: AbortSignal | undefined,
+): Promise<Map<string, PlexUserItemState>> {
+  const out = new Map<string, PlexUserItemState>();
+  let accountCheck: Promise<unknown> | null = null;
+  const distinct = [...new Set(keys)];
+  for (let i = 0; i < distinct.length; i += PLEX_STATE_CHUNK) {
+    if (signal?.aborted) break;
+    const chunk = distinct.slice(i, i + PLEX_STATE_CHUNK);
+    const { values } = await readPlexIsolating(
+      chunk,
+      signal,
+      (group) => getPlexUserStates(serverUrl, userToken, group, signal),
+      () => (accountCheck ??= getPlexInProgress(serverUrl, userToken)),
+      2 * chunk.length,
+    );
+    for (const [k, state] of values) out.set(k, state);
+  }
+  return out;
 }
 
 // ── Resume positions ─────────────────────────────────────────────────────────
@@ -964,7 +1000,7 @@ async function syncProgress(
     const plexKeys = plays.flatMap((p) => [...targetIdsFor(p, plexTargets)]);
     const jfIds = plays.flatMap((p) => [...targetIdsFor(p, jfTargets)]);
     const [plexStates, jfStates] = await Promise.all([
-      getPlexUserStates(plexUrl, userToken, plexKeys, signal),
+      plexStatesPastRefused(plexUrl, userToken, plexKeys, signal),
       getJellyfinUserStates(jfCfg.url, jfCfg.apiKey, jfUser, jfIds, signal),
     ]);
     if (signal?.aborted) return;

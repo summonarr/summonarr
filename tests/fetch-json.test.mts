@@ -5,7 +5,7 @@
 // timer functions are stubbed; nothing touches the network or a real clock.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DEFAULT_FETCH_TIMEOUT_MS, fetchJson, jsonInit, type FetchJsonResult } from "../src/lib/client/fetch-json.ts";
+import { DEFAULT_FETCH_TIMEOUT_MS, fetchJson, isProxyErrorAnswer, jsonInit, type FetchJsonResult } from "../src/lib/client/fetch-json.ts";
 import { v } from "../src/lib/validate.ts";
 
 type FetchStub = (url: string, init: RequestInit) => Promise<Response>;
@@ -334,4 +334,16 @@ test("the URL and init go to fetch as given; jsonInit builds a JSON request", as
   assert.deepEqual(calls[0].init.headers, { "Content-Type": "application/json" });
   assert.equal(calls[0].init.body, JSON.stringify({ status: "APPROVED" }));
   assert.ok(calls[0].init.signal instanceof AbortSignal);
+});
+
+// The cron table reads the Response itself, so it asks this instead of fetchJson.
+test("isProxyErrorAnswer: a proxy's own 5xx page is no answer; a route's JSON and Next's bare 500 are answers", () => {
+  const html = "<html><body>A timeout occurred</body></html>";
+  for (const status of [500, 502, 503, 504, 520, 522, 524]) assert.equal(isProxyErrorAnswer(status, html), true, `HTML ${status}`);
+  assert.equal(isProxyErrorAnswer(502, ""), true, "a bare 502");
+  assert.equal(isProxyErrorAnswer(500, ""), false, "a handler that threw");
+  assert.equal(isProxyErrorAnswer(502, '{"error":"upstream"}'), false, "the route's own 502");
+  assert.equal(isProxyErrorAnswer(500, "null"), false);
+  assert.equal(isProxyErrorAnswer(404, html), false);
+  assert.equal(isProxyErrorAnswer(200, html), false);
 });

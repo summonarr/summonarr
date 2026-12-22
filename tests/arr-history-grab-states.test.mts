@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ArrHistoryEvent } from "../src/lib/arr-history.ts";
 
-const { grabStateOf, grabStatesFor, groupHistoryEvents, projectHistoryRecords } = await import("../src/lib/arr-history.ts");
+const { grabStateOf, grabStatesFor, groupHistoryEvents, isMarkedFailed, projectHistoryRecords, withFailedMark } = await import("../src/lib/arr-history.ts");
 
 function assertSameAsPerRow(events: ArrHistoryEvent[], label: string) {
   const rows = groupHistoryEvents(events);
@@ -120,4 +120,22 @@ test("the list is read a bounded number of times — never once per row", () => 
   assert.equal(states.size, rows.length);
   assert.ok(reads <= 2 * events.length, `read ${reads} elements for ${events.length} records and ${rows.length} rows`);
   for (const row of rows.slice(0, 200)) assert.deepEqual(states.get(row.key), grabStateOf(row, events));
+});
+
+test("a Mark failed made here covers the download's grabs of that moment, never a later grab of the same torrent", () => {
+  const grab = (id: number, downloadId: string | null, instance = "") =>
+    projectHistoryRecords("sonarr", instance, [{ id, seriesId: 3, episodeId: id, eventType: "grabbed", sourceTitle: "Show.S01", ...(downloadId ? { downloadId } : {}) }])[0];
+  const list = [grab(12, "HASH"), grab(11, "HASH"), grab(10, "HASH"), grab(9, "OTHER"), grab(8, null)];
+  const marks = withFailedMark(new Map(), list[1], list);
+  assert.deepEqual(list.map((e) => isMarkedFailed(marks, e)), [true, true, true, false, false], "the whole download, nothing else");
+  // Grabbed again by hand: the same info hash, a newer record.
+  assert.equal(isMarkedFailed(marks, grab(20, "HASH")), false, "the new grab has not failed");
+  assert.equal(isMarkedFailed(marks, grab(11, "HASH", "4k")), false, "another instance's download");
+  // Marking the new one too covers it, and still covers the older ones.
+  const again = withFailedMark(marks, grab(20, "HASH"), [grab(20, "HASH"), ...list]);
+  assert.equal(isMarkedFailed(again, grab(20, "HASH")), true);
+  assert.equal(isMarkedFailed(again, list[2]), true);
+  // A grab with no download id is only itself.
+  const idless = withFailedMark(new Map(), list[4], list);
+  assert.deepEqual(list.map((e) => isMarkedFailed(idless, e)), [false, false, false, false, true]);
 });

@@ -668,6 +668,12 @@ interface Carried {
 // unstamped for good: a last-page leftover has no next page, the speculative
 // pass never sees a required key, and the user then sits under the coverage
 // floor every run. Failures are still never written.
+//
+// "missing" (TMDB answers 404: the id was deleted or merged) is an answer about
+// that title alone, so it is written as no suggestions on any page. Counted as a
+// failure, it would never be stamped, and a user with fewer than five seeds
+// would sit under the coverage floor for good. It says nothing about whether the
+// page's empty answers are real.
 export function judgeSourcePage(
   page: GraphSource[],
   results: UpstreamResult<TmdbMedia[]>[],
@@ -682,6 +688,10 @@ export function judgeSourcePage(
   for (let j = 0; j < page.length; j++) {
     const r = results[j];
     const wasCarried = j < carriedCount;
+    if (r.kind === "missing") {
+      write.push({ source: page[j], suggestions: [] });
+      continue;
+    }
     if (r.kind !== "ok") {
       if (wasCarried) failed++;
       else carry.push({ source: page[j], failed: true });

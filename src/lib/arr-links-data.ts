@@ -39,9 +39,9 @@ async function heldSlugByTmdbId(cfg: ArrCfg, service: ArrLinkService, tmdbId: nu
   }
   // Sonarr can't filter its library by TMDB id; its lookup marks a series it
   // already has with a positive `id`, which is the cheap way to tell. The
-  // client's one lookup and wrong-series guard, Sonarr-sourced only: a TMDB
-  // cross-reference could name a series by TVDB id, never one in the library.
-  const row = await lookupSeriesByTmdbId(cfg, tmdbId, { tvdbCrossRef: false });
+  // client's one lookup, its TVDB cross-reference included: Sonarr's tmdb index
+  // lags a new show, which it can hold all the same (added by TVDB id).
+  const row = await lookupSeriesByTmdbId(cfg, tmdbId);
   return posInt(row?.id) !== null ? titleSlugOf(row?.titleSlug) : null;
 }
 

@@ -1079,6 +1079,8 @@ let tmdbOutage = false;
 let tmdbSuggestionFailures = 0;
 // Sources ("movie:<id>") whose /similar and /recommendations always fail.
 const failingSuggestionSources = new Set<string>();
+// Titles TMDB answers 404 for (a deleted or merged id).
+const missingSuggestionSources = new Set<string>();
 let omdbTimesOut = false;
 // MDBList (only reachable once mdblistKeyConfigured is set): "timeout" throws
 // the shape safe-fetch turns into SafeFetchError("timeout"); "answer" replies
@@ -1117,6 +1119,9 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   const failing = url.pathname.match(/\/(movie|tv)\/(\d+)\/(similar|recommendations)$/);
   if (failing && failingSuggestionSources.has(`${failing[1]}:${failing[2]}`)) throw new TypeError("fetch failed");
+  if (failing && missingSuggestionSources.has(`${failing[1]}:${failing[2]}`)) {
+    return new Response(JSON.stringify({ status_message: "not found" }), { status: 404, headers: { "content-type": "application/json" } });
+  }
   // Not anchored to the start: TMDB's real paths carry a version prefix
   // (/3/movie/{id}/similar) — match the suffix shape regardless of it.
   const listed = [...listFixtures.entries()].find(([path]) => url.pathname.endsWith(path));
@@ -1257,6 +1262,7 @@ beforeEach(() => {
   tmdbOutage = false;
   tmdbSuggestionFailures = 0;
   failingSuggestionSources.clear();
+  missingSuggestionSources.clear();
   transactionCalls = 0;
   userRecTransactionCalls = 0;
   userRecDeletes = 0;
@@ -3853,6 +3859,22 @@ test("a REQUIRED seed TMDB answers with nothing is stamped even when nothing on 
   const judged = judgeSourcePage([src(1), src(2)], [{ kind: "ok" as const, value: [] }, failed], 0, { emptyIsAnswer: true });
   assert.deepEqual(judged.write.map((w) => w.source.tmdbId), [1]);
   assert.deepEqual(judged.carry, [{ source: src(2), failed: true }], "a failure is still never written");
+});
+
+test("a seed TMDB no longer has is stamped with no suggestions, so its user is not held under the coverage floor", async () => {
+  missingSuggestionSources.add("movie:7401");
+  const graph = await refreshRecommendationGraph({ required: [{ tmdbId: 7401, mediaType: "MOVIE" }] });
+  assert.equal(graph.requiredCovered, 1);
+  assert.equal(graph.sourcesFailed, 0);
+  const node = nodeRows.find((n) => n.tmdbId === 7401);
+  assert.ok(node?.suggestionsRefreshedAt, "the seed is stamped");
+  assert.equal(node.suggestionCount, 0);
+
+  // Without vouching for a neighbour: its 404 doesn't make an empty answer real.
+  const src = (id: number) => ({ tmdbId: id, mediaType: "MOVIE" as MT });
+  const judged = judgeSourcePage([src(1), src(2)], [{ kind: "missing" }, { kind: "ok", value: [] }], 0);
+  assert.deepEqual(judged.write.map((w) => w.source.tmdbId), [1]);
+  assert.deepEqual(judged.carry, [{ source: src(2), failed: false }]);
 });
 
 test("a title first created as a SOURCE gets its release date once it shows up as a suggestion target", async () => {

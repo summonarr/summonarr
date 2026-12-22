@@ -12,6 +12,8 @@
 //   - the transport breaker: five timeouts in a row — singles and batches
 //     alike, and a reply that stalls MID-BODY — pause every call for an hour,
 //     and any response clears the count (seen live 2026-10-28);
+//   - usage and a limit pause belong to the KEY (another key starts clean, a late
+//     answer to the old one is ignored); a transport pause does not;
 //   - the pause and usage are PROCESS-wide (guardrail 27a): a cache-busted
 //     second import of mdblist.ts and of omdb.ts sees the first one's pause.
 //
@@ -57,13 +59,15 @@ const {
   invalidateMdblistPlanCache,
   isMdblistQuotaLocked,
   mdblistPause,
+  reloadMdblistApiKey,
   testMdblistConnection,
 } = mdblist;
 
 let planValue: string | null = null;
+let mdblistKey: string | null = "test-mdblist-key";
 let omdbKey: string | null = "test-omdb-key";
 const settingValues: Record<string, () => string | null> = {
-  mdblistApiKey: () => "test-mdblist-key",
+  mdblistApiKey: () => mdblistKey,
   mdblistPlan: () => planValue,
   omdbApiKey: () => omdbKey,
 };
@@ -351,4 +355,76 @@ test("guardrail 27a: OMDb's lockout is process-wide too", async () => {
   await cron.getOmdbRatings("tt0133093").catch(() => {});
   assert.equal(cron.isOmdbQuotaLocked(), true);
   assert.equal(page.isOmdbQuotaLocked(), true, "a lockout tripped by a cron route stops page renders too");
+});
+
+const settle = () => new Promise((r) => setImmediate(r));
+const DAILY = { error: "Daily API limit exceeded!" };
+
+test("a replaced key starts clean: the old key's limit pause and spent day don't follow it", async () => {
+  advanceClock(48 * HOUR_MS); // past every pause above
+  const reset = clockNow + 5 * HOUR_MS;
+  respond = () => json(DAILY, 429, usageHeaders(1_000, 0, reset));
+  await single(9_000);
+  assert.equal(isMdblistQuotaLocked(), true, "precondition: the old key ran out");
+
+  // Removing the key changes nothing; the same key put back is still spent.
+  mdblistKey = null;
+  reloadMdblistApiKey();
+  await settle();
+  mdblistKey = "test-mdblist-key";
+  reloadMdblistApiKey();
+  await settle();
+  assert.equal(isMdblistQuotaLocked(), true, "the same key is still out of requests");
+
+  mdblistKey = "second-key";
+  reloadMdblistApiKey();
+  await settle();
+  assert.equal(isMdblistQuotaLocked(), false, "the new key may be asked at once");
+  assert.equal((await getMdblistUsageSnapshot()).reportedLimit, null, "the old account's numbers are gone");
+  respond = () => json(title);
+  assert.equal((await single(9_001)).found, true);
+});
+
+test("a late limit answer to the replaced key does not pause or bill the new one", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => { release = r; });
+  const scripted = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    await held;
+    return json(DAILY, 429, usageHeaders(1_000, 0, clockNow + 5 * HOUR_MS));
+  }) as typeof fetch;
+  try {
+    const late = single(9_100);
+    await settle();
+    mdblistKey = "third-key";
+    reloadMdblistApiKey();
+    await settle();
+    release();
+    await late;
+  } finally {
+    globalThis.fetch = scripted;
+  }
+  assert.equal(isMdblistQuotaLocked(), false);
+  assert.equal((await getMdblistUsageSnapshot()).reportedLimit, null);
+});
+
+test("a passing Test that reports requests left ends a limit pause; a transport pause outlives a key change", async () => {
+  respond = () => json(DAILY, 429, usageHeaders(1_000, 0, clockNow + 5 * HOUR_MS));
+  await single(9_200);
+  assert.equal(isMdblistQuotaLocked(), true);
+  respond = () => json({ title: "Breaking Bad" }, 200, usageHeaders(1_000, 0, clockNow + 5 * HOUR_MS));
+  await testMdblistConnection();
+  assert.equal(isMdblistQuotaLocked(), true, "a reply with nothing left proves nothing");
+  // The account was upgraded: a different limit and reset.
+  respond = () => json({ title: "Breaking Bad" }, 200, usageHeaders(100_000, 99_000, clockNow + 6 * HOUR_MS));
+  await testMdblistConnection();
+  assert.equal(isMdblistQuotaLocked(), false);
+
+  respond = () => { throw timeoutError(); };
+  for (let i = 0; i < 5; i++) await single(9_300 + i);
+  assert.equal(isMdblistQuotaLocked(), true, "precondition: the breaker tripped");
+  mdblistKey = "fourth-key";
+  reloadMdblistApiKey();
+  await settle();
+  assert.equal(isMdblistQuotaLocked(), true, "the host is unreachable whatever the key is");
 });

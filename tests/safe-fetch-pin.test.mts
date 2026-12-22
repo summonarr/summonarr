@@ -736,3 +736,24 @@ test("env-proxy mode cannot be pinned and falls back to fetch() (documented exce
     globalThis.fetch = realFetch;
   }
 });
+
+test("bytes after the end of a deflate stream are ignored, as fetch ignores them — the body never hangs", async () => {
+  const { port } = await listen((req, r) => {
+    const src = Buffer.from(JSON_BODY);
+    const body = req.url!.includes("raw") ? zlib.deflateRawSync(src) : zlib.deflateSync(src);
+    r.setHeader("content-encoding", "deflate");
+    if (req.url!.includes("split")) {
+      r.write(body);
+      setTimeout(() => { r.write("\r\n"); setTimeout(() => r.end("\r\n"), 50); }, 50);
+    } else {
+      r.end(Buffer.concat([body, Buffer.from("\r\n")]));
+    }
+  });
+  for (const p of ["/zlib", "/raw", "/zlib-split", "/raw-split"]) {
+    const res = await safeFetchAdminConfigured(`http://127.0.0.1:${port}${p}`, { timeoutMs: 5000 });
+    let timer: NodeJS.Timeout | undefined;
+    const hung = new Promise<string>((r) => { timer = setTimeout(() => r("hung"), 2000); });
+    assert.equal(await Promise.race([res.text(), hung]), JSON_BODY, p);
+    clearTimeout(timer);
+  }
+});

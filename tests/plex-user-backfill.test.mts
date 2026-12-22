@@ -217,8 +217,8 @@ test("no Plex-only candidates → complete no-op: no Setting reads, no network, 
 });
 
 test("the candidate query pins the Plex-only definition (who would ACTUALLY be locked out)", async () => {
-  // Local (passwordHash), Jellyfin (jellyfinUserId or synthetic email), and
-  // OIDC users have another way in — they must not be candidates, or every
+  // Local (passwordHash), Jellyfin (jellyfinUserId or synthetic email), OIDC
+  // and Discord shadow users have another way in (or none at all) — they must not be candidates, or every
   // boot spams REFUSED warnings for users that are fine. `deactivatedAt: null`
   // is the same rule for REMOVED accounts: sign-in is refused for them outright,
   // so a plexUserId they can never use is pointless to backfill — and a PURGED
@@ -233,7 +233,7 @@ test("the candidate query pins the Plex-only definition (who would ACTUALLY be l
       passwordHash: null,
       deactivatedAt: null,
       accounts: { none: { provider: "oidc" } },
-      NOT: { email: { endsWith: "@jellyfin.local" } },
+      NOT: { OR: ["@jellyfin.local", "@discord.local", "@deleted.invalid"].map((endsWith) => ({ email: { endsWith } })) },
     },
     select: { id: true, email: true },
   });

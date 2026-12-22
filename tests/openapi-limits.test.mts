@@ -81,6 +81,13 @@ const PROSE: Array<{ what: string; text: () => string; shared: string; bound: Bi
     bound: ["src/lib/notify-agents-admin.ts", "MAX_AGENTS"],
     pattern: (n) => new RegExp(`At most ${n} channels`),
   },
+  {
+    what: "POST /sync/play-history: the per-IP poll limit",
+    text: () => spec.paths["/sync/play-history"].post.responses["429"].description ?? "",
+    shared: "PLAY_HISTORY_POLLS_PER_MINUTE",
+    bound: [route("/sync/play-history"), "PLAY_HISTORY_POLL_LIMIT_PER_MINUTE"],
+    pattern: (n) => new RegExp(`More than ${n} runs a minute`),
+  },
 ];
 
 for (const { what, text, shared, bound, pattern } of PROSE) {
@@ -89,6 +96,14 @@ for (const { what, text, shared, bound, pattern } of PROSE) {
     assertBound(bound, shared);
   });
 }
+
+test("POST /admin/media-instances: every free-text field documents the route's own length limit", () => {
+  const max = fileConstNumber(route("/admin/media-instances"), "FREE_TEXT_MAX_LEN");
+  const fields = field("/admin/media-instances", "post", "instances").items?.properties ?? {};
+  for (const name of ["serverUrl", "url", "webAddress", "adminEmail", "libraries", "moviePathStripPrefix", "tvPathStripPrefix"]) {
+    assert.equal(fields[name]?.maxLength, max, name);
+  }
+});
 
 test("play-history days and years are documented in the statistics time zone, never as UTC", () => {
   // Guardrail 19g: every play bucket is counted in the statistics zone. The

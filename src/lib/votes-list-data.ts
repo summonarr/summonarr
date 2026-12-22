@@ -3,7 +3,7 @@ import { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
 import { mapLimit } from "@/lib/concurrency";
-import { hiddenVoteTitles, myVotesByCountScope, scopeVotesWhere } from "@/lib/votes-visibility";
+import { hiddenVoteTitles, myVotesByCountScope, scopeVotesWhere, searchedVotesScope } from "@/lib/votes-visibility";
 
 // The deletion-votes list behind GET /api/votes (the native mirror of the web
 // /votes page): one page of voted titles, the caller's own vote on each, and a
@@ -61,6 +61,8 @@ export async function loadVotesList(
   let total: number;
   if (byTotalCount) {
     ({ where: scopedWhere, total } = await myVotesByCountScope(session, where));
+  } else if (opts.q && !opts.mine) {
+    ({ where: scopedWhere, total } = await searchedVotesScope(session, where));
   } else {
     const { hidden, votedTitles } = await hiddenVoteTitles(session, where);
     scopedWhere = scopeVotesWhere(where, hidden);

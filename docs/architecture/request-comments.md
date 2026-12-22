@@ -13,7 +13,7 @@ A private conversation between a requester and the people who manage requests, u
 - Read and write: the requester and `MANAGE_REQUESTS` holders (ADMIN included). Nobody else — 403.
 - A requester is refused (403) on a `permanentlyDeclined` request; managers are not.
 - `feature.behavior.requestComments` (default ON) off ⇒ requesters are refused on read and write; managers still read and post (closing notes).
-- `author.email` is selected for managers only. A name-less manager reads as "Admin" to the requester.
+- `author.email` is selected for managers only. A name-less manager reads as "Admin" to the requester. A name-less requester reads as the generic `requesterLabel` in the admin Discord channel and to the outbound agents (people who are not managers can read both); the push and email sent to each manager keep the address.
 - 10 comments/min/user (`request-comment:`, not a protected bucket — a cheap key, guardrail 6e), `readJsonCapped` 64 KB (guardrail 30), `sanitizeText`, 2000 characters.
 
 ## Notifications

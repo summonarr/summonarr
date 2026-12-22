@@ -456,5 +456,5 @@
   "settings.playHistory.timeZone": "统计时区",
   "settings.playHistory.timeZoneHelp": "活动统计、热力图和日历、我的统计以及年度回顾按此时区计算小时和日期：填写 IANA 名称，例如 America/New_York 或 Europe/Berlin。留空则使用服务器自身的时区（{zone}）。",
   "settings.featureLabel.behavior_issueAutoResolve": "自动解决问题",
-  "settings.featureDesc.behavior_issueAutoResolve": "当管理员要求的替换文件（修复文件、选择版本或重新获取）被 Radarr/Sonarr 导入后，自动将问题标记为已解决并通知报告者。仅限电影和单集问题——整季或整部剧的问题仍由管理员处理。报告者回复后会重新打开。"
+  "settings.featureDesc.behavior_issueAutoResolve": "当管理员要求的替换文件（修复文件、选择版本或自动搜索）被 Radarr/Sonarr 导入后，自动将问题标记为已解决并通知报告者。仅限电影和单集问题——整季或整部剧的问题仍由管理员处理。报告者回复后会重新打开。"
 }

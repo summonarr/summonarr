@@ -15,7 +15,8 @@ import type { prisma } from "./prisma";
 // name and email. These keys are removed (AUDIT_TARGET_PII_KEYS):
 //   - on the retention schedule, from every aged row (both scrub paths), and
 //   - at account purge, inside the purge transaction (purgeUserDataInTx), from
-//     every row ABOUT the purged user (`user:<id>` target), from the admin
+//     every row ABOUT the purged user (`user:<id>` and `discord-link:<id>`
+//     targets), from the admin
 //     single-session revokes written before 2026-10-20, which named the account
 //     only inside their details under a `session:<sid>` target
 //     (scrubLegacySessionRevokePii), and from the moderation rows of the
@@ -38,7 +39,9 @@ import type { prisma } from "./prisma";
 // on a Trakt-connect row). They name a third party's account and the row
 // outlives it, so the retention scrub removes them like the others; the
 // Trakt-connect row sits under `user:<id>`, so a purge reaches it too.
-export const AUDIT_TARGET_PII_KEYS = ["targetUser", "targetEmail", "requestedBy", "accountName", "serverUser", "traktUser"] as const;
+// `discordId` / `previousDiscordId` (a completed Discord link) sit under
+// `discord-link:<userId>`, which the purge matches as well.
+export const AUDIT_TARGET_PII_KEYS = ["targetUser", "targetEmail", "requestedBy", "accountName", "serverUser", "traktUser", "discordId", "previousDiscordId"] as const;
 
 const SCRUB_BATCH = 500;
 

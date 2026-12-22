@@ -969,6 +969,8 @@
   "adminManage.queue.empty.filteredDescription": "Ändern Sie die Filter, um den Rest der Warteschlange zu sehen.",
   "adminManage.queue.empty.titleFilterTitle": "Für diesen Titel wird nichts heruntergeladen",
   "adminManage.queue.empty.titleFilterDescription": "Radarr/Sonarr haben gerade keinen Download davon in der Warteschlange.",
+  "adminManage.queue.empty.titleUnreadTitle": "Die Downloads dieses Titels konnten nicht geprüft werden",
+  "adminManage.queue.empty.titleUnreadDescription": "Die Warteschlange konnte nicht vollständig gelesen werden, daher kann hier ein Download davon fehlen.",
   "adminManage.queue.col.title": "Titel",
   "adminManage.queue.col.instance": "Instanz",
   "adminManage.queue.col.status": "Status",

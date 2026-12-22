@@ -85,6 +85,9 @@ const nextConfig: NextConfig = {
         source: "/(.*)",
         headers: securityHeaders,
       },
+      // Under a sub-path Next prefixes that to "/request/(.*)", which misses the
+      // bare "/request" (the home page). "/" becomes exactly that path.
+      ...(process.env.BASE_PATH ? [{ source: "/", headers: securityHeaders }] : []),
       {
         // Prevent CDNs and shared caches from serving authenticated API responses
         // to other users. Private ensures only the browser can cache; no-store

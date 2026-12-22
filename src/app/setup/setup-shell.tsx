@@ -9,7 +9,7 @@ import { useT } from "@/components/i18n/i18n-provider";
 type Tab = "create" | "restore";
 
 // The login card's recipe (login/page.tsx), token for token: the restore path
-// redirects straight from /setup to /login, so the two consecutive auth cards
+// leads straight from /setup to /login, so the two consecutive auth cards
 // must share radius, padding, border and shadow.
 const CARD_STYLE: React.CSSProperties = {
   background: "var(--ds-bg-1)",

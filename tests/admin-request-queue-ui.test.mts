@@ -80,7 +80,7 @@ test("a new status or type filter clears the selection; the bar names what is se
 test("the batch decline reason has an accessible name and the routes' note cap", () => {
   const src = list();
   assert.match(src, /import \{ ADMIN_NOTE_MAX \} from "@\/lib\/request-limits";/);
-  const input = between(src, "<input\n        type=\"text\"\n        value={note}", "/>");
+  const input = between(src, "<input\n        type=\"text\"\n        autoFocus\n        value={note}", "/>");
   assert.match(input, /aria-label=\{t\("adminQueue\.actions\.declineReasonAria"\)\}/);
   assert.match(input, /maxLength=\{ADMIN_NOTE_MAX\}/);
 });
@@ -130,7 +130,7 @@ test("a group reply is saved request by request; what saved is shown, and a part
   assert.doesNotMatch(save, /Promise\.all\(/);
   assert.match(save, /for \(const id of targetIds\) \{/);
   assert.match(save, /if \(res\.status === 429\) break;/, "a rate-limit refusal stops the rest");
-  assert.match(save, /if \(saved > 0\) router\.refresh\(\);/);
+  assert.match(save, /if \(saved > 0\) refresh\(\);/);
   assert.match(save, /t\("adminQueue\.actions\.saveReplyPartial", \{ saved, total: targetIds\.length \}\)/);
   assert.match(save, /init: jsonInit\("PATCH", \{ adminNote: note \}\)/, "note-only: no status, so no same-status 422");
 });
@@ -237,8 +237,8 @@ test("the row's actions can be aimed at any request of the group, and a picked o
   // reply draft or decline note instead of pointing it at the new request,
   // without aborting an approve still out or losing its push failure.
   const outer = between(actions(), "export function RequestActions(", "function RequestActionForms(");
-  assert.match(outer, /const m = useRequestMutations\(\{ requestId, currentStatus, groupPendingIds \}\);/);
-  assert.match(outer, /<RequestActionForms key=\{requestId\} \{\.\.\.props\} m=\{m\} \/>/);
+  assert.match(outer, /const m = useRequestMutations\(props\);/);
+  assert.match(outer, /<RequestActionForms key=\{props\.requestId\} \{\.\.\.props\} m=\{m\} \/>/);
   assert.doesNotMatch(outer, /useState|usePendingForms/, "no form state above the request key");
   const inner = between(actions(), "function RequestActionForms(", "function PendingActions(");
   assert.doesNotMatch(inner, /useRequestMutations\(/, "the calls are not remounted with the forms");
@@ -254,10 +254,12 @@ test("Pick release holds the list's live refresh like the title manager, and an 
   assert.match(src, /onDialogActive=\{onManagerActive\}/);
   const approved = between(actions(), "function ApprovedActions(", "function DeclineNoteForm(");
   assert.match(approved, /useEffect\(\(\) => \{\s*if \(!showReleases\) return;\s*dialogActiveRef\.current\?\.\(true\);\s*const active = dialogActiveRef;\s*return \(\) => active\.current\?\.\(false\);\s*\}, \[showReleases\]\);/);
-  // The list carries the live listener; with no rows there is no list.
+  // The list carries the live listener and the notices, so it stays mounted
+  // when its last row leaves: the page hands it the empty state to show.
   const page = read("src/app/(app)/admin/page.tsx");
-  const empty = between(page, "{rows.length === 0 ? (", "<AdminRequestList");
-  assert.match(empty, /<LiveRefresh on=\{\["request:new", "request:updated", "request:deleted"\]\} \/>/);
+  assert.doesNotMatch(page, /rows\.length === 0/);
+  assert.match(page, /<AdminRequestList\s+requests=\{rows\}\s+empty=\{\s*<EmptyState/);
+  assert.match(src, /\{requests\.length === 0 && empty\}/);
 });
 
 test("/admin's status tabs count title groups under the type filter, as the list pages them", () => {
@@ -268,4 +270,13 @@ test("/admin's status tabs count title groups under the type filter, as the list
   );
   assert.match(src, /statusCounts=\{tabCounts\}\s+totalAll=\{tabTotal\}/);
   assert.doesNotMatch(src, /statusCounts=\{statusCountsMap\}/, "not the all-types request-row counts");
+});
+
+test("a batch holds the list's refresh until it ends, and the rows refresh through the list", () => {
+  const src = list();
+  const batch = between(src, "async function batchAction(", "function outcomeUnknownNotice(");
+  assert.match(batch, /onManagerActive\(true\);\s*const run = await batchRun\.run\(/);
+  assert.match(batch, /\)\.finally\(\(\) => onManagerActive\(false\)\);/, "released before the run's own refresh, whatever happened");
+  assert.match(src, /onRefresh=\{refreshNow\}/);
+  assert.doesNotMatch(actions(), /router\.refresh\(\);/, "one row's end never drops another's");
 });

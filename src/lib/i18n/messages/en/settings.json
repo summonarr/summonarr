@@ -456,5 +456,5 @@
   "settings.playHistory.timeZone": "Statistics time zone",
   "settings.playHistory.timeZoneHelp": "The time zone the activity statistics, heatmaps and calendar, My Stats and Year in Review count hours and days in: an IANA name such as America/New_York or Europe/Berlin. Leave blank to use the server's own zone ({zone}).",
   "settings.featureLabel.behavior_issueAutoResolve": "Auto-resolve issues",
-  "settings.featureDesc.behavior_issueAutoResolve": "When the replacement an admin asked for (Fix file, Pick release or Refetch) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it."
+  "settings.featureDesc.behavior_issueAutoResolve": "When the replacement an admin asked for (Fix file, Pick release or Search automatically) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it."
 }

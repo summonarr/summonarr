@@ -3,6 +3,7 @@ import { withAdmin } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
 import { normalizeEmail } from "@/lib/email-normalize";
 import { isPurgedRow } from "@/lib/account-lifecycle";
+import { emailLinkAllowed } from "@/lib/play-history-identity";
 
 // Play-history attribution counterpart to /api/admin/debug/arr-state: answers
 // "why does this account see no watch history?" in one call.
@@ -71,8 +72,11 @@ export const GET = withAdmin(async (req, _ctx, _session) => {
     const matchesSubject = subjectEquals && !r.manualUserLink;
     // NOT a matcher in the read path — shown because it IS the key automatic
     // linking falls back to at ingest, so it explains whether the FK would heal
-    // itself on this person's next watch.
-    const emailWouldRelink = !!r.email && !!user.email && r.email === user.email;
+    // itself on this person's next watch. The same rules ingest applies: a pinned
+    // row is skipped (guardrail 34), and an account pinned to the other provider
+    // or created by a delegate is never matched by email (34d).
+    const emailWouldRelink =
+      !r.manualUserLink && !!r.email && !!user.email && r.email === user.email && emailLinkAllowed(user, r.source);
     return {
       ...r,
       playHistoryRows: r._count.playHistory,

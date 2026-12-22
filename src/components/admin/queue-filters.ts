@@ -41,6 +41,21 @@ export function filterQueueRows<T extends Row>(rows: readonly T[], f: { filter: 
   );
 }
 
+/**
+ * Whether "no download of this title" is unproven: the queue of the title's
+ * instance could not be read, or was read only in part.
+ */
+export function titleQueueUnread(
+  report: {
+    errors: ReadonlyArray<{ service: QueueService; instance: string }>;
+    truncated?: ReadonlyArray<{ service: QueueService; instance: string }>;
+  },
+  title: { service: QueueService; instance: string },
+): boolean {
+  const same = (e: { service: QueueService; instance: string }) => e.service === title.service && e.instance === title.instance;
+  return report.errors.some(same) || (report.truncated ?? []).some(same);
+}
+
 /** Rows per tab, in one pass. */
 export function queueTabCounts(rows: readonly Row[]): Record<QueueFilter, number> {
   const counts: Record<QueueFilter, number> = { all: 0, attention: 0, radarr: 0, sonarr: 0 };

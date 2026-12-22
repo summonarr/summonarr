@@ -20,12 +20,25 @@ export type SyncRunAnswer = Infer<typeof SyncRunAnswer>;
 /** POST /api/discord/sync-roles' answer. */
 export const RoleSyncAnswer = v.object({
   synced: v.optional(v.number()),
+  failed: v.optional(v.number()),
   error: v.optional(v.string()),
 });
 
 export interface SyncNote {
   text: string;
   isError: boolean;
+}
+
+/**
+ * The line for a 200 from /api/discord/sync-roles. A 200 can still carry
+ * `error` (nothing was synced), or a count of role changes Discord refused:
+ * neither reads as a clean run.
+ */
+export function roleSyncNote(data: Infer<typeof RoleSyncAnswer>, t: Translator): SyncNote {
+  if (data.error) return { text: data.error, isError: true };
+  const synced = data.synced ?? 0;
+  if (data.failed) return { text: t("settings.form.discord.syncRolesFailed", { count: data.failed, synced }), isError: true };
+  return { text: t("adminQueue.sync.syncedUsers", { count: synced }), isError: false };
 }
 
 // The media servers, then the arrs, by display name — never the wire slug
