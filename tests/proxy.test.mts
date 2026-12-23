@@ -88,7 +88,7 @@ console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" "));
 console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
 
 // Dynamic imports so the env/global stubs above genuinely precede the
-// module-graph load (static imports would hoist — the trakt.test pattern).
+// module-graph load (static imports would hoist — the plex.test pattern).
 const { NextRequest, NextResponse } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");

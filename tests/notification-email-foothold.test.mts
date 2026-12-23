@@ -10,8 +10,8 @@
 //      the SAME transaction as the session revocation, through the shared
 //      foothold helpers (session-footholds.ts). Otherwise a hijacker who asked
 //      for a link at THEIR address confirms it after the sign-out.
-//   2. Planting one needs a step-up, exactly like linking Discord or connecting
-//      Trakt: a web session older than 5 minutes (an SSO account) or without the
+//   2. Planting one needs a step-up, exactly like linking
+//      Discord: a web session older than 5 minutes (an SSO account) or without the
 //      password (a password account) is refused with the shared step-up shapes,
 //      BEFORE the send budget is spent, the token write or the mail. A NATIVE
 //      session is exempt (the shipped iOS app calls this route and has no

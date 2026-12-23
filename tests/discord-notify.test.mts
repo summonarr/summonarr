@@ -41,7 +41,7 @@
 // is stubbed so the safe-fetch SSRF resolver never issues a real lookup for
 // discord.com. The feature-flag cache is invalidated per test (10s TTL would
 // otherwise leak a flag value across tests). Dynamic imports keep the stubs
-// ahead of the module graph (static imports would hoist — trakt.test pattern).
+// ahead of the module graph (static imports would hoist — plex.test pattern).
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";

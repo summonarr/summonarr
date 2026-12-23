@@ -15,7 +15,7 @@ import { apnsEndpointFor, legacyApnsToken } from "@/lib/apns-endpoint";
 type PushRegistrationClient = Pick<typeof prisma, "pushSubscription" | "pushSubscriptionRemoval" | "$executeRaw">;
 
 // Per-user advisory lock, two-key form (4620, hashtext(userId)) — 4610/4611 are
-// the MFA and Trakt per-user namespaces. Without it the cap check was a count →
+// the MFA per-user namespace. Without it the cap check was a count →
 // delete-oldest → insert at READ COMMITTED, so two concurrent registrations both
 // saw room and left the user one over the cap for good.
 export async function lockUserPushRegistrationsInTx(tx: PushRegistrationClient, userId: string): Promise<void> {

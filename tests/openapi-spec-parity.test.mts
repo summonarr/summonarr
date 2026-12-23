@@ -407,12 +407,10 @@ function interfaceFields(src: string, name: string): string[] {
   return [...m[1].matchAll(/^\s{2}(\w+)\??:/gm)].map((x) => x[1]).sort();
 }
 
-test("statuses the handlers answer are documented: /popular 500, Trakt device 503, watchlist add 413, fix-match thumb 403/500", async () => {
+test("statuses the handlers answer are documented: /popular 500, watchlist add 413, fix-match thumb 403/500", async () => {
   const spec = await fullSpec();
   assert.match(routeSource("/popular"), /status: 500/);
   assert.ok(spec.paths["/popular"].get.responses["500"], "/popular 500");
-  assert.match(routeSource("/profile/trakt/device"), /maintenanceGuard\(/);
-  assert.ok(spec.paths["/profile/trakt/device"].post.responses["503"], "trakt device 503");
   assert.match(handlerSlices(routeSource("/watchlist")).get("post") ?? "", /readJsonCapped[<(]/);
   assert.ok(spec.paths["/watchlist"].post.responses["413"], "watchlist POST 413");
   const thumb = readFileSync(new URL("../src/app/api/admin/fix-match/thumb/route.ts", import.meta.url), "utf8");

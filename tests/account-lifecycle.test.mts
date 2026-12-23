@@ -31,7 +31,7 @@
 //     Discord link tokens + merge codes, watchlist / hidden / notifications /
 //     recommendations (the derived taste profile — same class of private per-user
 //     data, and NOT among the "requests/votes/issues" the User model keeps),
-//     Trakt data and the watchlist auto-request ledger;
+//     the watchlist auto-request ledger;
 //   - UNLINKED, never deleted: MediaServerUser rows get userId → null
 //     (guardrail 28 — hard-deleting would restrict on play history);
 //   - NEVER a hard-delete of the User row itself (requests/votes/issues stay
@@ -129,9 +129,6 @@ const baseTx = {
   outbox: { deleteMany: record("outbox", "deleteMany") },
   issue: { updateMany: record("issue", "updateMany") },
   userRecommendation: { deleteMany: record("userRecommendation", "deleteMany") },
-  traktWatchedItem: { deleteMany: record("traktWatchedItem", "deleteMany") },
-  traktRating: { deleteMany: record("traktRating", "deleteMany") },
-  traktConnection: { deleteMany: record("traktConnection", "deleteMany") },
   autoRequestLedger: { deleteMany: record("autoRequestLedger", "deleteMany") },
   verificationToken: { deleteMany: record("verificationToken", "deleteMany") },
   plexTokenCache: { deleteMany: record("plexTokenCache", "deleteMany") },
@@ -243,12 +240,8 @@ const PURGE_OPS = [
   // The reporter's playback-context snapshot on their issues (issue-playback-context.ts).
   "issue.updateMany",
   "userRecommendation.deleteMany",
-  // Trakt (guardrail 34c): the imported history, ratings (40c) and the connection row.
-  "traktWatchedItem.deleteMany",
-  "traktRating.deleteMany",
-  "traktConnection.deleteMany",
   // The watchlist auto-request ledger (guardrail 34b): every title from this
-  // person's Summonarr/Plex/Trakt watchlists, with its source.
+  // person's Summonarr/Plex watchlists, with its source.
   "autoRequestLedger.deleteMany",
   "verificationToken.deleteMany",
   // The audit trail's copies of who this was (audit-scrub.ts): rows ABOUT the

@@ -173,7 +173,7 @@ shadowPrismaModel(prisma, "setting", {
 shadowPrismaModel(prisma, "user", {
   findUnique: async (args: { where: { id: string } }) => {
     ops.push({ op: "top.user.findUnique", args });
-    return args.where.id === WEB ? { name: "Web", email: "web@example.com", notificationEmail: null, locale: null, discordId: DISCORD_ID, traktConnection: null } : null;
+    return args.where.id === WEB ? { name: "Web", email: "web@example.com", notificationEmail: null, locale: null, discordId: DISCORD_ID } : null;
   },
 });
 shadowPrismaModel(prisma, "auditLog", {

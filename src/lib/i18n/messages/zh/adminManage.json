@@ -770,7 +770,6 @@
   "adminManage.stats.source.manual": "手动",
   "adminManage.stats.source.watchlist": "想看列表自动请求",
   "adminManage.stats.source.plexWatchlist": "Plex 想看列表自动请求",
-  "adminManage.stats.source.traktWatchlist": "Trakt 想看列表自动请求",
   "adminManage.stats.sourcesHint": "手动包括网页、iOS 应用、Discord 和批量请求 — 这些来源没有分开记录。",
   "adminManage.stats.byInstance": "按 Radarr/Sonarr 实例",
   "adminManage.stats.defaultInstance": "默认",

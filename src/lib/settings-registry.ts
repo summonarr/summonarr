@@ -291,10 +291,6 @@ const BASE_SETTINGS = {
   // The MDBList plan the budget is kept against (mdblist-plan.ts); anything but
   // "auto" or a known plan would read back as "auto". Memoized 30s in mdblist.ts.
   [MDBLIST_PLAN_SETTING_KEY]: { type: { kind: "mdblistPlan" }, effects: ["mdblistPlan"] },
-  // With the secret, what lets users connect their own Trakt accounts
-  // (trakt-user.ts); the id alone also drives the public Trakt lists.
-  traktClientId: { type: TEXT, sensitive: true, clearable: true },
-  traktClientSecret: { type: SECRET, sensitive: true, clearable: true },
   // 11 checkboxes in the ratings grid all write this one key.
   ratingsHiddenSources: { type: TEXT, cooldownExempt: true },
   ipinfoToken: { type: SECRET, sensitive: true, clearable: true },

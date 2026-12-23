@@ -1334,8 +1334,7 @@ const LIST_ITEMS_LIMIT = 1000;
 
 // Fetches one list, distinguishing a genuine empty list (ok:true, items:[]) from
 // a FAILED fetch (ok:false). The aggregate below needs that split so it never
-// caches a partial union for 12h — the exact failure mode trakt.ts's `complete`
-// flag exists to prevent. The per-list cache row is still only written on
+// caches a partial union for 12h. The per-list cache row is still only written on
 // success, so a failure never poisons this list's own cache either.
 type ListItemsStatus = { items: TmdbMedia[]; ok: boolean; skip?: MdblistListSkip; reason?: string };
 
@@ -1441,7 +1440,7 @@ function loadMdblistTopRated(
   const key = `mdblist:top-rated:${mediaType}`;
   // coalesce: the /top page and /api/top-rated both call this per request, so
   // simultaneous cold-cache callers must share one list fan-out (guardrail 31
-  // — same shape as the trakt/tmdb list helpers) — per caller class.
+  // — same shape as the tmdb list helpers) — per caller class.
   return coalesce(listCoalesceKey(key, opts), async (): Promise<MdblistTopRatedList> => {
   const cached = await getCache<TmdbMedia[]>(key);
   if (cached?.length) return { items: cached, complete: true };
@@ -1457,8 +1456,7 @@ function loadMdblistTopRated(
   // partial picture — cache it and the 12h hard TTL would pin the truncated
   // list, and the cache-first read (including the warm cron's own next run)
   // could never repair it until it expired. Serve the partial this once, but
-  // don't cache it; the next call retries the failed lists. (trakt.ts's
-  // `complete` gate, applied to this fan-out.)
+  // don't cache it; the next call retries the failed lists.
   const allOk = settled.every((s) => s.ok);
 
   const seen = new Set<number>();

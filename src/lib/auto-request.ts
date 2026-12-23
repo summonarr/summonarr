@@ -23,14 +23,13 @@ import type { Translator } from "@/lib/i18n/translate";
 //                         /watchlist add in Discord), filed inline so the add can
 //                         report the outcome;
 //   - "plex-watchlist":  the user's plex.tv watchlist, polled by
-//                         /api/cron/sync-plex-watchlists (src/lib/plex-watchlist.ts);
-//   - "trakt-watchlist": the user's Trakt watchlist, polled by
-//                         /api/cron/sync-trakt (src/lib/trakt-user.ts) — also the
-//                         Jellyfin user's route to a watchlist of titles the
-//                         library doesn't hold (Jellyfin has no such list).
+//                         /api/cron/sync-plex-watchlists (src/lib/plex-watchlist.ts).
+//
+// A ledger row may still say "trakt-watchlist", a source that was removed. It
+// keeps its title from being auto-requested a second time.
 //
 // Gated three ways: the global feature flag (default OFF), an AUTO_REQUEST*
-// permission bit for the media type, and — for the Plex and Trakt sources — the
+// permission bit for the media type, and — for the Plex source — the
 // user's own profile toggle. Every auto-request goes through createMediaRequest, the same
 // chokepoint POST /api/requests uses, so it inherits every gate a manual request
 // has (base REQUEST bits, instance access, quota, blacklist, content cap,
@@ -62,7 +61,7 @@ import type { Translator } from "@/lib/i18n/translate";
 
 export const WATCHLIST_AUTO_REQUEST_FEATURE_KEY = "feature.behavior.watchlistAutoRequest";
 
-export type AutoRequestSource = "watchlist" | "plex-watchlist" | "trakt-watchlist";
+export type AutoRequestSource = "watchlist" | "plex-watchlist";
 // The sources a cron polls (everything but the inline Summonarr add).
 export type PolledAutoRequestSource = Exclude<AutoRequestSource, "watchlist">;
 
@@ -108,7 +107,6 @@ export function shouldAttemptAutoRequest(
 export const AUTO_REQUEST_NOTES: Record<AutoRequestSource, string> = {
   watchlist: "Auto-requested from watchlist",
   "plex-watchlist": "Auto-requested from Plex watchlist",
-  "trakt-watchlist": "Auto-requested from Trakt watchlist",
 };
 
 export interface AutoRequestAttempt {
@@ -347,7 +345,7 @@ export async function fileAutoRequestTitles(
     else tally.alreadyHandled++;
   }
   if (due.length === 0) return;
-  // The cap must not follow list order: a list read movies-then-shows (Trakt)
+  // The cap must not follow list order: a list read movies-then-shows
   // with more retrying movies than the cap would defer every show, run after
   // run. Never-tried titles first (in list order), then retries oldest attempt
   // first, so every due title reaches the front eventually.

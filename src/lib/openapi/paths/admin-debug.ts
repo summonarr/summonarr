@@ -267,8 +267,8 @@ export const adminDebugPaths: OpenApiPaths = {
                   now: { type: "string", format: "date-time" },
                   providers: {
                     type: "object",
-                    description: "Whether each provider's key (Trakt: client id) is set",
-                    properties: { mdblist: { type: "boolean" }, omdb: { type: "boolean" }, trakt: { type: "boolean" } },
+                    description: "Whether each provider's key is set",
+                    properties: { mdblist: { type: "boolean" }, omdb: { type: "boolean" } },
                   },
                   lockouts: { type: "object", properties: { mdblistQuotaLocked: { type: "boolean" }, omdbQuotaLocked: { type: "boolean" } } },
                   mdblistUsage: {

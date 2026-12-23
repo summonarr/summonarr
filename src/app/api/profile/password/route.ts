@@ -165,8 +165,8 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
   }
 
   invalidateUserSession(session.user.id);
-  // Best-effort owner email, listing what is still connected (a Discord link, a
-  // Trakt connection) — the password change is the usual compromise response.
+  // Best-effort owner email, listing what is still connected (a Discord
+  // link) — the password change is the usual compromise response.
   void notifyAccountSecurityEvent(session.user.id, "password-changed");
 
   void logAudit({

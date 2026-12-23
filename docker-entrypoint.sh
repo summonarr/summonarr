@@ -438,6 +438,39 @@ try {
 }
 MEDIAINSTANCE_EOF
 
+echo "Removing data left by the retired Trakt integration..."
+node --input-type=module <<'TRAKT_REMOVAL_EOF'
+const { DATABASE_URL } = process.env;
+// The Trakt integration was removed. Its three tables hold users' watch history
+// and ratings, its Account rows hold their OAuth tokens, and its Settings hold
+// the admin's app credentials: all deleted here. It runs BEFORE db push, which
+// refuses to drop a table that still has rows, and after the opt-in pre-upgrade
+// dump. AutoRequestLedger rows stay: they stop a title being requested twice.
+//
+// One transaction, idempotent (a fresh or already-cleaned DB is a no-op). On
+// failure boot continues and db push then refuses loudly, with nothing dropped.
+let client;
+try {
+  const { default: { Client } } = await import('pg');
+  client = new Client({ connectionString: DATABASE_URL });
+  await client.connect();
+  const t = await client.query(`SELECT to_regclass('"Account"') AS a, to_regclass('"Setting"') AS s, to_regclass('"TmdbCache"') AS c`);
+  await client.query('BEGIN');
+  let removed = 0;
+  if (t.rows[0].a !== null) removed += (await client.query(`DELETE FROM "Account" WHERE provider = 'trakt'`)).rowCount;
+  if (t.rows[0].s !== null) removed += (await client.query(`DELETE FROM "Setting" WHERE key IN ('traktClientId', 'traktClientSecret', 'cron:lastRun:trakt')`)).rowCount;
+  if (t.rows[0].c !== null) removed += (await client.query(`DELETE FROM "TmdbCache" WHERE key IN ('trakt:popular:movies', 'trakt:popular:tv')`)).rowCount;
+  await client.query('DROP TABLE IF EXISTS "TraktRating", "TraktWatchedItem", "TraktConnection"');
+  await client.query('COMMIT');
+  if (removed > 0) console.log(`[entrypoint] Deleted the stored Trakt data (${removed} token, setting and cache row(s), plus the Trakt tables).`);
+} catch (err) {
+  await client?.query('ROLLBACK').catch(() => {});
+  console.error(`[entrypoint] Trakt data removal failed — continuing boot: ${err?.message ?? err}`);
+} finally {
+  await client?.end().catch(() => {});
+}
+TRAKT_REMOVAL_EOF
+
 echo "Syncing database schema..."
 # Schema migration policy:
 #   1. Try `prisma db push` first. If it succeeds, done.
@@ -651,7 +684,6 @@ warm-library|WARM_LIBRARY_URL|/api/cron/warm-library|WARM_LIBRARY_INTERVAL|86400
 scrub-audit-pii|SCRUB_AUDIT_PII_URL|/api/cron/scrub-audit-pii|SCRUB_AUDIT_PII_INTERVAL|86400|quiet|900|main
 trash-sync|TRASH_SYNC_URL|/api/cron/trash-sync|TRASH_SYNC_INTERVAL|86400||360|main
 sync-plex-watchlists|PLEX_WATCHLIST_SYNC_URL|/api/cron/sync-plex-watchlists|PLEX_WATCHLIST_SYNC_INTERVAL|1800|quiet|420|main
-sync-trakt|TRAKT_SYNC_URL|/api/cron/sync-trakt|TRAKT_SYNC_INTERVAL|1800|quiet|540|main
 refresh-upstream-watch|UPSTREAM_WATCH_SYNC_URL|/api/cron/refresh-upstream-watch|UPSTREAM_WATCH_SYNC_INTERVAL|86400|quiet|1020|main
 watch-sync|WATCH_SYNC_URL|/api/cron/watch-sync|WATCH_SYNC_INTERVAL|300|quiet|780|main
 arr-watch|ARR_WATCH_URL|/api/cron/arr-watch|ARR_WATCH_INTERVAL|900|quiet|660|fast

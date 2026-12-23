@@ -35,7 +35,7 @@
 // XML), and dns/promises.lookup is stubbed for the plex.tv SSRF resolve.
 // Every instance hits those SAME plex.tv origins, so multi-instance fixtures
 // dispatch on the X-Plex-Token header (plexResponderByToken), not the origin.
-// Dynamic imports keep the stubs ahead of the module graph (trakt.test pattern).
+// Dynamic imports keep the stubs ahead of the module graph (plex.test pattern).
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
@@ -44,7 +44,7 @@ process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.TOKEN_ENCRYPTION_KEY ??= "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

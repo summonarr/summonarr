@@ -110,7 +110,7 @@ if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
-const { computeRecommendationsForUser, selectSeedPlan, warmRecommendationsCache, getUserRecommendations, getRecommendationsComputedAt, summarizeRecommendationSeeds, qualityScoreOf, orderReasonSeeds, parseReasonSeeds, storedReasonSeeds, MAX_REASON_SEEDS, SEED_RECENCY_HALF_LIFE_MS, SEED_RECENCY_FLOOR, SEED_COUNT_WEIGHT, MAX_WATCH_HISTORY_SEEDS, mergeHistorySeedRows, tasteFactor, isQuitShow, TASTE_MEH_FACTOR, TASTE_LOVED_FACTOR, QUIT_SHOW_SETTLE_MS, applyCorroboration, applyLanguageProfile, applyAbandonDamp, requiredSeedSources, warmRunProblems } =
+const { computeRecommendationsForUser, selectSeedPlan, warmRecommendationsCache, getUserRecommendations, getRecommendationsComputedAt, summarizeRecommendationSeeds, qualityScoreOf, orderReasonSeeds, parseReasonSeeds, storedReasonSeeds, MAX_REASON_SEEDS, SEED_RECENCY_HALF_LIFE_MS, SEED_RECENCY_FLOOR, SEED_COUNT_WEIGHT, MAX_WATCH_HISTORY_SEEDS, mergeHistorySeedRows, isQuitShow, QUIT_SHOW_SETTLE_MS, applyCorroboration, applyLanguageProfile, applyAbandonDamp, requiredSeedSources, warmRunProblems } =
   await import("../src/lib/recommendations.ts");
 const { invalidateBlacklistCache } = await import("../src/lib/blacklist.ts");
 const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
@@ -520,33 +520,11 @@ shadowPrismaModel(prisma, "deletionVote", {
       .filter((r) => r.userId === args.where.userId)
       .map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })),
 });
-// ── prisma.traktWatchedItem (a connected user's imported Trakt history) ──────
-type TraktWatchedRow = { userId: string; tmdbId: number; mediaType: MT; title: string; plays: number; lastWatchedAt: Date };
-let traktWatchedRows: TraktWatchedRow[] = [];
-// Users whose "use my Trakt history" toggle is OFF. The seed and exclusion reads
-// must carry the toggle IN their where clause: a reader that drops it is served
-// an opted-out user's rows here and fails the opt-out test.
-let traktHistoryOff = new Set<string>();
-let traktReadTakes: Array<number | undefined> = [];
-shadowPrismaModel(prisma, "traktWatchedItem", {
-  findMany: async (args: {
-    where: { userId: string; user?: { traktConnection?: { is?: { historySeeds?: boolean } } } };
-    orderBy?: { lastWatchedAt: "desc" };
-    take?: number;
-  }) => {
-    traktReadTakes.push(args.take);
-    const gated = args.where.user?.traktConnection?.is?.historySeeds === true;
-    let rows = traktWatchedRows.filter((r) => r.userId === args.where.userId && !(gated && traktHistoryOff.has(r.userId)));
-    if (args.orderBy?.lastWatchedAt === "desc") rows = [...rows].sort((a, b) => b.lastWatchedAt.getTime() - a.lastWatchedAt.getTime());
-    if (args.take != null) rows = rows.slice(0, args.take);
-    return rows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType, title: r.title, lastWatchedAt: r.lastWatchedAt, plays: r.plays }));
-  },
-});
 shadowPrismaModel(prisma, "blacklistItem", {
   findMany: async () => blacklistItems.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType })),
 });
 
-// ── guardrail 40c inputs: the servers' own history, Trakt ratings, episodes ──
+// ── guardrail 40c inputs: the servers' own history, episodes ──
 type ServerWatchedRow = { mediaServerUserId: string; tmdbId: number; mediaType: MT; title: string; plays: number; lastWatchedAt: Date | null; favorite: boolean };
 let serverWatchedRows: ServerWatchedRow[] = [];
 shadowPrismaModel(prisma, "serverWatchedTitle", {
@@ -580,17 +558,6 @@ shadowPrismaModel(prisma, "serverWatchCursor", {
     const before = serverWatchCursorIds.length;
     serverWatchCursorIds = serverWatchCursorIds.filter((id) => !args.where.mediaServerUserId.in.includes(id));
     return { count: before - serverWatchCursorIds.length };
-  },
-});
-type TraktRatingFixture = { userId: string; tmdbId: number; mediaType: MT; title: string; rating: number; ratedAt: Date };
-let traktRatingRows: TraktRatingFixture[] = [];
-shadowPrismaModel(prisma, "traktRating", {
-  // Gated exactly like the history read: the toggle must ride in the where.
-  findMany: async (args: { where: { userId: string; user?: { traktConnection?: { is?: { historySeeds?: boolean } } } } }) => {
-    const gated = args.where.user?.traktConnection?.is?.historySeeds === true;
-    return traktRatingRows
-      .filter((r) => r.userId === args.where.userId && !(gated && traktHistoryOff.has(r.userId)))
-      .map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType, title: r.title, rating: r.rating, ratedAt: r.ratedAt }));
   },
 });
 let episodeCacheRows: { source: string; tmdbId: number; seasonNumber: number; episodeNumber: number }[] = [];
@@ -1236,12 +1203,8 @@ beforeEach(() => {
   mediaRequests = [];
   deletionVotes = [];
   blacklistItems = [];
-  traktWatchedRows = [];
-  traktHistoryOff = new Set();
-  traktReadTakes = [];
   serverWatchedRows = [];
   serverWatchCursorIds = [];
-  traktRatingRows = [];
   episodeCacheRows = [];
   coWatchRows = [];
   coWatchDeletes = 0;
@@ -2199,95 +2162,37 @@ test("request seeds: a serverless account's requests build the shelf, worded as 
   assert.ok(byId.get(111)!.score > byId.get(222)!.score, "the fresher request weighs more");
 });
 
-// ── Trakt history (src/lib/trakt-user.ts, guardrail 34c) ───────────────────
-// A connected user's imported Trakt history is WATCH HISTORY: it seeds under the
-// same weight and cap as the server's, and its titles are "already watched".
-
-test("trakt history: a serverless account's Trakt history seeds the shelf as watch history", async () => {
-  users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
-  mediaServerUsers = []; // no server identity — before Trakt, history seeded nothing
-  traktWatchedRows = [{ userId: "u1", tmdbId: 10, mediaType: "MOVIE", title: "Watched On Trakt", plays: 1, lastWatchedAt: daysAgo(1) }];
-  suggestionsFor.set("movie:10", [movieItem(111)]);
-
-  const { candidates, conclusive } = await computeSeeded("u1");
-  assert.equal(conclusive, true);
-  const c = candidates.find((x) => x.tmdbId === 111)!;
-  assert.ok(c, "the Trakt seed's suggestion is on the shelf");
-  assert.equal(c.reasonSource, "WATCH_HISTORY");
-  assert.equal(c.reasonTitle, "Watched On Trakt");
-  // History weight (1) × recency(1d) × count(1) × pos(0) × the obscurity damp.
-  assert.ok(Math.abs(c.score - recency(1) * countF(1) * OBSCURITY) < 1e-9, `got ${c.score}`);
-  // The seed read never asks for more than the history cap can keep.
-  assert.ok(traktReadTakes.includes(MAX_WATCH_HISTORY_SEEDS), `seed read take: ${JSON.stringify(traktReadTakes)}`);
-});
-
-test("trakt history: a title in BOTH histories seeds once — the later watch and the larger count, never the sum", async () => {
+test("server history: a title in BOTH histories seeds once — the later watch and the larger count, never the sum", async () => {
   users = [{ id: "u1", plexUserId: "p1", jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
   mediaServerUsers = [{ id: "msu1", source: "plex", sourceUserId: "p1", userId: "u1" }];
-  // Three server plays ten days ago; a Trakt scrobbler recorded five, the latest two days ago.
+  // Three logged plays ten days ago; the server itself counts five, the latest two days ago.
   playHistoryRows = [1, 2, 3].map((n) => ({
     mediaServerUserId: "msu1", tmdbId: 10, mediaType: "MOVIE" as MT, watched: true, startedAt: daysAgo(10 + n / 10), title: "Both Places",
   }));
-  traktWatchedRows = [{ userId: "u1", tmdbId: 10, mediaType: "MOVIE", title: "Both Places", plays: 5, lastWatchedAt: daysAgo(2) }];
+  serverWatchedRows = [{ mediaServerUserId: "msu1", tmdbId: 10, mediaType: "MOVIE", title: "Both Places", plays: 5, lastWatchedAt: daysAgo(2), favorite: false }];
   suggestionsFor.set("movie:10", [movieItem(111)]);
 
   const { candidates } = await computeSeeded("u1");
   const c = candidates.find((x) => x.tmdbId === 111)!;
   assert.equal(c.seedCount, 1, "one title, one seed");
-  // max(3, 5) plays at the later watch — summing (8) would double-count scrobbled plays.
+  // max(3, 5) plays at the later watch — summing (8) would double-count the same plays.
   assert.ok(Math.abs(c.score - recency(2) * countF(5) * OBSCURITY) < 1e-9, `got ${c.score}`);
 });
 
-test("trakt history: watched-on-Trakt titles are never recommended, and an opted-out history is neither seed nor exclusion", async () => {
-  users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
-  mediaServerUsers = [];
-  watchlistRows = [{ userId: "u1", tmdbId: 20, mediaType: "MOVIE", createdAt: daysAgo(1), title: "Listed" }];
-  suggestionsFor.set("movie:20", [movieItem(222), movieItem(333)]);
-  traktWatchedRows = [
-    // Already watched on Trakt — must not come back as a recommendation.
-    { userId: "u1", tmdbId: 222, mediaType: "MOVIE", title: "Seen On Trakt", plays: 1, lastWatchedAt: daysAgo(30) },
-    { userId: "u1", tmdbId: 10, mediaType: "MOVIE", title: "Trakt Seed", plays: 1, lastWatchedAt: daysAgo(3) },
-  ];
-  suggestionsFor.set("movie:10", [movieItem(444)]);
-  suggestionsFor.set("movie:222", [movieItem(555)]);
-
-  const on = new Set((await computeSeeded("u1")).candidates.map((c) => c.tmdbId));
-  assert.ok(!on.has(222), "a title watched on Trakt is excluded");
-  assert.ok(on.has(333) && on.has(444), "the watchlist and Trakt seeds both contribute");
-
-  traktHistoryOff = new Set(["u1"]);
-  const off = new Set((await computeSeeded("u1")).candidates.map((c) => c.tmdbId));
-  assert.ok(off.has(222), "with the toggle off the Trakt history excludes nothing");
-  assert.ok(!off.has(444) && !off.has(555), "and seeds nothing");
-});
-
-test("trakt history: a title watched on Trakt SINCE the last cron leaves the stored shelf at read time (drift filter) — unless the toggle is off", async () => {
-  // The read-time filter reads ONLY the exclusion set (collectKnownTitleKeys),
-  // never the seeds — so this is the pin on the Trakt rows being in it.
-  users = [{ id: "u1", plexUserId: null, jellyfinUserId: null, deactivatedAt: null, purgedAt: null }];
-  mediaServerUsers = [];
-  userRecRows = [storedRec("u1", 600), { ...storedRec("u1", 700), rank: 1 }];
-  traktWatchedRows = [{ userId: "u1", tmdbId: 600, mediaType: "MOVIE", title: "Watched On Trakt", plays: 1, lastWatchedAt: daysAgo(0) }];
-
-  assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id), [700]);
-  traktHistoryOff = new Set(["u1"]);
-  assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id), [600, 700]);
-});
-
-test("mergeHistorySeedRows: at most the cap, newest first across both sources; no Trakt rows ⇒ the server rows untouched", () => {
+test("mergeHistorySeedRows: at most the cap, newest first across both sources; no other rows ⇒ the logged rows untouched", () => {
   const cap = MAX_WATCH_HISTORY_SEEDS;
   const server = Array.from({ length: cap }, (_, i) => ({
     tmdbId: 1 + i, mediaType: "MOVIE" as MT, title: `S${i}`, lastAt: daysAgo(100 + i), count: 1,
   }));
-  // Identity without Trakt: same rows, same order — an instance without Trakt sees no change.
+  // No other history: same rows, same order.
   assert.deepEqual(mergeHistorySeedRows(server, [], cap), server);
 
-  const trakt = Array.from({ length: 10 }, (_, i) => ({
+  const other = Array.from({ length: 10 }, (_, i) => ({
     tmdbId: 50_000 + i, mediaType: "TV" as MT, title: `T${i}`, lastAt: daysAgo(1 + i), count: 7,
   }));
-  const merged = mergeHistorySeedRows(server, trakt, cap);
+  const merged = mergeHistorySeedRows(server, other, cap);
   assert.equal(merged.length, cap, "the per-user history ceiling (and the graph budget it sets) does not grow");
-  assert.deepEqual(merged.slice(0, 10).map((r) => r.tmdbId), trakt.map((r) => r.tmdbId), "the fresher Trakt titles take the top slots");
+  assert.deepEqual(merged.slice(0, 10).map((r) => r.tmdbId), other.map((r) => r.tmdbId), "the fresher titles take the top slots");
   assert.ok(!merged.some((r) => r.tmdbId > cap - 10 && r.tmdbId <= cap), "the ten oldest server titles fell off the end");
 });
 
@@ -2966,9 +2871,7 @@ test("getUserRecommendations asks about the STORED titles only — every user-sc
     [prisma.hiddenItem as never, "findMany", "hidden"],
     [prisma.mediaRequest as never, "findMany", "requests"],
     [prisma.deletionVote as never, "findMany", "votes"],
-    [prisma.traktWatchedItem as never, "findMany", "traktHistory"],
     [prisma.serverWatchedTitle as never, "findMany", "serverHistory"],
-    [prisma.traktRating as never, "findMany", "traktRatings"],
   ];
   const originals = spies.map(([model, method]) => model[method]);
   spies.forEach(([model, method, name], i) => {
@@ -4064,29 +3967,9 @@ test("40c server history: the READ-TIME filter drops a stored pick the viewer ha
   // A favorite with no plays is still a title the viewer knows.
   serverWatchedRows = [{ mediaServerUserId: "msu1", tmdbId: 12, mediaType: "MOVIE", title: "New", plays: 0, lastWatchedAt: null, favorite: true }];
   assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id), [11]);
-  // A Trakt rating means they have seen it too.
-  serverWatchedRows = [];
-  traktRatingRows = [{ userId: "u1", tmdbId: 11, mediaType: "MOVIE", title: "Seen Long Ago", rating: 6, ratedAt: daysAgo(10) }];
-  assert.deepEqual((await getUserRecommendations("u1")).map((m) => m.id), [12]);
 });
 
-test("40c ratings: a title rated 4 or lower never seeds — and only while the Trakt switch is on", async () => {
-  linkUser();
-  playHistoryRows = [
-    { mediaServerUserId: "msu1", tmdbId: 20, mediaType: "MOVIE", watched: true, startedAt: daysAgo(1) },
-    { mediaServerUserId: "msu1", tmdbId: 21, mediaType: "MOVIE", watched: true, startedAt: daysAgo(1) },
-  ];
-  suggestionsFor.set("movie:20", [movieItem(200)]);
-  suggestionsFor.set("movie:21", [movieItem(210)]);
-  traktRatingRows = [{ userId: "u1", tmdbId: 20, mediaType: "MOVIE", title: "Hated It", rating: 3, ratedAt: daysAgo(1) }];
-
-  assert.deepEqual(realPicks(await computeSeeded("u1")), [210], "no 'Because you watched Hated It'");
-
-  traktHistoryOff.add("u1");
-  assert.deepEqual(realPicks(await computeSeeded("u1")).sort(), [200, 210], "switch off ⇒ the rating is not read at all");
-});
-
-test("40c ratings + favorites: a LOVED title outweighs a slightly fresher ordinary one", async () => {
+test("40c favorites: a LOVED title outweighs a slightly fresher ordinary one", async () => {
   linkUser();
   playHistoryRows = [
     { mediaServerUserId: "msu1", tmdbId: 30, mediaType: "MOVIE", watched: true, startedAt: daysAgo(1) },
@@ -4096,24 +3979,25 @@ test("40c ratings + favorites: a LOVED title outweighs a slightly fresher ordina
   suggestionsFor.set("movie:31", [movieItem(310)]);
   assert.deepEqual(realPicks(await computeSeeded("u1")), [300, 310], "baseline: recency decides");
 
-  traktRatingRows = [{ userId: "u1", tmdbId: 31, mediaType: "MOVIE", title: "Loved", rating: 9, ratedAt: daysAgo(40) }];
-  assert.deepEqual(realPicks(await computeSeeded("u1")), [310, 300], "a 9/10 lifts its seed");
-
-  // A Jellyfin favorite says the same thing.
-  traktRatingRows = [];
   serverWatchedRows = [{ mediaServerUserId: "msu1", tmdbId: 31, mediaType: "MOVIE", title: "Loved", plays: 1, lastWatchedAt: daysAgo(40), favorite: true }];
   assert.deepEqual(realPicks(await computeSeeded("u1")), [310, 300], "a favorite lifts its seed");
 });
 
-test("40c loved pool: a loved title too old for the history slots still seeds, as WATCH_HISTORY; a 7/10 does not", async () => {
+test("40c loved pool: a loved title too old for the history slots still seeds, as WATCH_HISTORY; an unplayed favorite does not", async () => {
   linkUser();
   playHistoryRows = [{ mediaServerUserId: "msu1", tmdbId: 40, mediaType: "MOVIE", watched: true, startedAt: daysAgo(1) }];
   suggestionsFor.set("movie:40", [movieItem(400)]);
   suggestionsFor.set("movie:41", [movieItem(410)]);
   suggestionsFor.set("movie:42", [movieItem(420)]);
-  traktRatingRows = [
-    { userId: "u1", tmdbId: 41, mediaType: "MOVIE", title: "All-Time Great", rating: 10, ratedAt: daysAgo(2000) },
-    { userId: "u1", tmdbId: 42, mediaType: "MOVIE", title: "Fine", rating: 7, ratedAt: daysAgo(2000) },
+  // Enough recent watches to fill every history slot, so 41 can only seed from
+  // the loved pool.
+  serverWatchedRows = [
+    ...Array.from({ length: MAX_WATCH_HISTORY_SEEDS }, (_, i) => ({
+      mediaServerUserId: "msu1", tmdbId: 100_000 + i, mediaType: "MOVIE" as MT, title: `Recent ${i}`, plays: 1, lastWatchedAt: daysAgo(2), favorite: false,
+    })),
+    { mediaServerUserId: "msu1", tmdbId: 41, mediaType: "MOVIE", title: "All-Time Great", plays: 1, lastWatchedAt: daysAgo(2000), favorite: true },
+    // Never played: "Because you watched…" would be untrue.
+    { mediaServerUserId: "msu1", tmdbId: 42, mediaType: "MOVIE", title: "Someday", plays: 0, lastWatchedAt: null, favorite: true },
   ];
   const result = await computeSeeded("u1");
   assert.deepEqual(realPicks(result).sort(), [400, 410]);
@@ -4147,7 +4031,7 @@ test("40c quit shows: a series dropped after two episodes is dampened — never 
   setup({ lastDays: 5, episodes: 20 });
   assert.deepEqual(realPicks(await computeSeeded("u1")), [500, 510], "started last week is being watched, not abandoned");
   setup({ lastDays: 60, episodes: 20 });
-  traktRatingRows = [{ userId: "u1", tmdbId: 50, mediaType: "TV", title: "Loved Show", rating: 9, ratedAt: daysAgo(60) }];
+  serverWatchedRows = [{ mediaServerUserId: "msu1", tmdbId: 50, mediaType: "TV", title: "Loved Show", plays: 2, lastWatchedAt: daysAgo(60), favorite: true }];
   assert.deepEqual(realPicks(await computeSeeded("u1")), [500, 510], "a loved series is never 'quit'");
 });
 
@@ -4396,14 +4280,7 @@ test("requiredSeedSources: the cohort's union is ranked by total seed weight, so
   );
 });
 
-test("40c pure: tasteFactor tiers, and a rating outranks a favorite", () => {
-  assert.equal(tasteFactor(3, false), 0);
-  assert.equal(tasteFactor(4, true), 0, "a favorite cannot rescue a 4/10");
-  assert.equal(tasteFactor(5, false), TASTE_MEH_FACTOR);
-  assert.equal(tasteFactor(7, true), 1, "the explicit 7 wins over the heart");
-  assert.equal(tasteFactor(8, false), TASTE_LOVED_FACTOR);
-  assert.equal(tasteFactor(null, true), TASTE_LOVED_FACTOR);
-  assert.equal(tasteFactor(null, false), 1);
+test("40c pure: which series count as quit", () => {
   const now = T0;
   const old = new Date(now - QUIT_SHOW_SETTLE_MS - DAY_MS);
   assert.equal(isQuitShow(2, 20, old, now), true);

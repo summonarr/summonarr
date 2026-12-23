@@ -110,7 +110,6 @@
   "notify.account.event.step-up-locked": "Sono state inserite troppe password errate per confermare modifiche al tuo account Summonarr, quindi le conferme con password (disconnettere un dispositivo, disconnettere tutti i dispositivi, cambiare la password) sono sospese per un massimo di {minutes} minuti. Qualcuno con accesso a una sessione attiva potrebbe star cercando di indovinare la tua password.",
   "notify.account.stillLinked": "Questi sono ancora collegati al tuo account; rimuovi dal tuo profilo quelli che non riconosci: {list}.",
   "notify.account.linked.discord": "Discord (ID {id})",
-  "notify.account.linked.trakt": "Trakt ({name})",
   "notify.push.apnsTitle.new_request": "Nuova richiesta",
   "notify.push.apnsBody.new_request": "Una nuova richiesta deve essere esaminata",
   "notify.push.apnsTitle.approved": "Richiesta approvata",

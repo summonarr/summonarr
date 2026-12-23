@@ -165,8 +165,8 @@ test("a dashed authenticator code is sent as an authenticator code, exactly as t
   }
 });
 
-// The link flows behind the step-up (Discord link, Discord merge, Trakt
-// connect): the route asks a two-factor account for a fresh second factor once
+// The link flows behind the step-up (Discord link, Discord merge):
+// the route asks a two-factor account for a fresh second factor once
 // the password passed (guardrail 6g).
 test("a link route's second-factor ask is the 400 secondFactorRequired answer, and nothing else", async () => {
   const { asksSecondFactor, withSecondFactor } = await import("../src/lib/client/step-up.ts");
@@ -181,11 +181,10 @@ test("a link route's second-factor ask is the 400 secondFactorRequired answer, a
   assert.deepEqual(withSecondFactor(body, { method: "totp", code: "123456" }), { discordId: "1", secondFactor: { method: "totp", code: "123456" } });
 });
 
-test("the Discord and Trakt link flows answer a second-factor ask with the shared prompt, and send the proof only with the password", () => {
+test("the Discord link flows answer a second-factor ask with the shared prompt, and send the proof only with the password", () => {
   const post = readFileSync(new URL("../src/components/use-step-up-post.ts", import.meta.url), "utf8");
-  const trakt = readFileSync(new URL("../src/components/profile/trakt-connect.tsx", import.meta.url), "utf8");
   const discord = readFileSync(new URL("../src/components/discord-link-ui.tsx", import.meta.url), "utf8");
-  for (const [name, body] of [["use-step-up-post", post], ["trakt-connect", trakt]] as const) {
+  for (const [name, body] of [["use-step-up-post", post]] as const) {
     assert.match(body, /useSecondFactorStepUp\(\{ known: /, `${name}: the one shared second-factor hook`);
     assert.match(body, /if \(confirmPassword && factor\.needsSecondFactor\) \{\s*const r = await factor\.secondFactorProof\(\);/, `${name}: the proof rides with the password`);
     assert.match(body, /withSecondFactor\(withStepUpPassword\(/, `${name}: one request carries both`);
@@ -195,8 +194,6 @@ test("the Discord and Trakt link flows answer a second-factor ask with the share
   // Both Discord flows pass the page's knowledge on and render the shared field.
   assert.equal(discord.match(/\}, secondFactor\);/g)?.length, 2);
   assert.equal(discord.match(/<SecondFactorCodeField/g)?.length, 2);
-  assert.equal(trakt.match(/<SecondFactorCodeField/g)?.length, 1);
   const page = readFileSync(new URL("../src/app/(app)/profile/page.tsx", import.meta.url), "utf8");
   assert.match(page, /<DiscordLinkSection[\s\S]{0,200}secondFactor=\{secondFactor\}/);
-  assert.match(page, /<TraktConnect[\s\S]{0,600}secondFactor=\{secondFactor\}/);
 });

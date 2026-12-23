@@ -28,7 +28,7 @@ export function withStepUpPassword<T extends object>(body: T, confirmPassword: s
   return confirmPassword ? { ...body, confirmPassword } : body;
 }
 
-// A link route behind the step-up (Discord link, Discord merge, Trakt connect)
+// A link route behind the step-up (Discord link, Discord merge)
 // asks an account with an active second factor for a fresh one AFTER the
 // password passed: 400 { error, secondFactorRequired: true, methods? } — the
 // enrollment routes' refusal (guardrail 6d). True for the first ask and for a

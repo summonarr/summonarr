@@ -420,7 +420,6 @@ export interface AutoRequestSources {
   // The in-app (Summonarr) watchlist.
   watchlist: number;
   plexWatchlist: number;
-  traktWatchlist: number;
 }
 
 export interface RequestSources extends AutoRequestSources {
@@ -434,7 +433,6 @@ export interface RequestSources extends AutoRequestSources {
 const SOURCE_BUCKET: Record<AutoRequestSource, keyof AutoRequestSources> = {
   watchlist: "watchlist",
   "plex-watchlist": "plexWatchlist",
-  "trakt-watchlist": "traktWatchlist",
 };
 
 // Independent of the window's total, so it runs alongside the other aggregates;
@@ -454,9 +452,9 @@ export async function getAutoRequestSources(since: Date | null): Promise<AutoReq
     ) t
     GROUP BY t.source
   `);
-  const out: AutoRequestSources = { watchlist: 0, plexWatchlist: 0, traktWatchlist: 0 };
+  const out: AutoRequestSources = { watchlist: 0, plexWatchlist: 0 };
   for (const r of rows) {
-    // A value no AutoRequestSource names (none is written today) stays in `other`
+    // A value no AutoRequestSource names (the removed "trakt-watchlist") stays in `other`
     // rather than being credited to a source it isn't.
     const bucket = Object.hasOwn(SOURCE_BUCKET, r.source) ? SOURCE_BUCKET[r.source as AutoRequestSource] : null;
     if (bucket) out[bucket] += num(r.count);
@@ -466,7 +464,7 @@ export async function getAutoRequestSources(since: Date | null): Promise<AutoReq
 
 // `total` is the window's request count (getRequestOverview).
 export function requestSources(auto: AutoRequestSources, total: number): RequestSources {
-  return { ...auto, other: Math.max(0, total - auto.watchlist - auto.plexWatchlist - auto.traktWatchlist) };
+  return { ...auto, other: Math.max(0, total - auto.watchlist - auto.plexWatchlist) };
 }
 
 export interface InstanceCount {

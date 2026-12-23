@@ -770,7 +770,6 @@
   "adminManage.stats.source.manual": "Manual",
   "adminManage.stats.source.watchlist": "Solicitud automática desde la lista de seguimiento",
   "adminManage.stats.source.plexWatchlist": "Solicitud automática desde la lista de seguimiento de Plex",
-  "adminManage.stats.source.traktWatchlist": "Solicitud automática desde la lista de seguimiento de Trakt",
   "adminManage.stats.sourcesHint": "Manual incluye la web, la app de iOS, Discord y las solicitudes en bloque: no se registran por separado.",
   "adminManage.stats.byInstance": "Por instancia de Radarr/Sonarr",
   "adminManage.stats.defaultInstance": "Predeterminada",

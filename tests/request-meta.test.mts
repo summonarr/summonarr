@@ -27,7 +27,7 @@ import dns from "node:dns/promises";
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.TMDB_READ_TOKEN = "test-tmdb-read-token"; // tmdbAuth() reads this at call time
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

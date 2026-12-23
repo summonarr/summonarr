@@ -40,7 +40,7 @@ process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-
 process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "140.82.112.3", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

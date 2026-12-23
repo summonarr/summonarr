@@ -45,8 +45,6 @@ const SENSITIVE_KEYS = [
   "sonarr4kWebhookSecret",
   "omdbApiKey",
   "mdblistApiKey",
-  "traktClientId",
-  "traktClientSecret",
   "ipinfoToken",
   "resendApiKey",
   "smtpPassword",

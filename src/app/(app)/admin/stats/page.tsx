@@ -419,8 +419,6 @@ function PipelineSection({
               { label: t("adminManage.stats.source.manual"), value: sources.other, color: "var(--ds-accent)" },
               { label: t("adminManage.stats.source.watchlist"), value: sources.watchlist, color: "var(--ds-info)" },
               { label: t("adminManage.stats.source.plexWatchlist"), value: sources.plexWatchlist, color: "var(--ds-plex)" },
-              // Trakt's brand red.
-              { label: t("adminManage.stats.source.traktWatchlist"), value: sources.traktWatchlist, color: "var(--ds-danger)" },
             ]}
           />
           <StatsNote>{t("adminManage.stats.sourcesHint")}</StatsNote>

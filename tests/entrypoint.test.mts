@@ -8,7 +8,7 @@
 // servers on 127.0.0.1. No database, no outside network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
@@ -206,7 +206,7 @@ test("the database probe waits only while Postgres is not answering", async () =
 
 test("every best-effort pre-push script loads pg inside its try, so even a failed load only warns", () => {
   const withPg = heredocs().filter((h) => h.body.includes("import('pg')"));
-  assert.equal(withPg.length, 5, "the database probe and the four pre-push scripts");
+  assert.equal(withPg.length, 6, "the database probe and the five pre-push scripts");
   for (const { tag, body } of withPg) {
     const tryAt = body.indexOf("try {");
     assert.ok(tryAt >= 0 && tryAt < body.indexOf("import('pg')"), `${tag}: import('pg') must sit inside the try`);
@@ -278,6 +278,40 @@ test("the pre-upgrade dump never waits on an unanswered database", () => {
   assert.match(fn, /PGCONNECT_TIMEOUT=10 psql /, "the probe's connect is bounded");
   assert.match(fn, /PGCONNECT_TIMEOUT=10 timeout "\$_tmo" pg_dump -h postgres/, "the dump's connect is bounded");
   assert.match(fn, /_diff=\$\(timeout \d+ node node_modules\/prisma\/build\/index\.js migrate diff /, "the diff is bounded");
+});
+
+test("the retired Trakt integration's data is deleted before db push, in one transaction, and nothing else is", () => {
+  const at = ENTRY.indexOf("<<'TRAKT_REMOVAL_EOF'");
+  assert.ok(at > ENTRY.indexOf("\n_pre_upgrade_dump ||"), "after the opt-in dump, which is the only way back");
+  assert.ok(at < ENTRY.indexOf('echo "Syncing database schema..."'), "before db push, which refuses to drop a table with rows");
+  const body = heredocs().find((h) => h.tag === "TRAKT_REMOVAL_EOF")?.body ?? "";
+  const dir = tempDir();
+  try {
+    // A stand-in pg that prints each statement instead of running it.
+    mkdirSync(join(dir, "node_modules/pg"), { recursive: true });
+    writeFileSync(join(dir, "node_modules/pg/index.js"), `exports.Client = class {
+      async connect() {} async end() {}
+      async query(sql) { console.log("SQL " + sql); return { rowCount: 0, rows: [{ a: "Account", s: "Setting", c: process.env.NO_CACHE ? null : "TmdbCache" }] }; }
+    };`);
+    const run = (extra: Record<string, string>) => {
+      const r = spawnSync(process.execPath, ["--input-type=module"], { cwd: dir, input: body, env: { ...process.env, DATABASE_URL: "x", ...extra }, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr, "");
+      return r.stdout.split("\n").filter((l) => l.startsWith("SQL ")).map((l) => l.slice(4)).slice(1);
+    };
+    const full = run({});
+    assert.deepEqual(full, [
+      "BEGIN",
+      `DELETE FROM "Account" WHERE provider = 'trakt'`,
+      `DELETE FROM "Setting" WHERE key IN ('traktClientId', 'traktClientSecret', 'cron:lastRun:trakt')`,
+      `DELETE FROM "TmdbCache" WHERE key IN ('trakt:popular:movies', 'trakt:popular:tv')`,
+      'DROP TABLE IF EXISTS "TraktRating", "TraktWatchedItem", "TraktConnection"',
+      "COMMIT",
+    ]);
+    assert.deepEqual(run({ NO_CACHE: "1" }), full.filter((q) => !q.includes("TmdbCache")), "a table that doesn't exist yet is skipped");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the PlayHistory dedup scans only while no unique index enforces the key", () => {
@@ -388,7 +422,7 @@ const SHORT_CADENCE = ["arr-watch", "arr-snapshots"];
 
 test("the schedule table: one row per job, short-cadence jobs in their own loop, defaults in step with compose and Settings", () => {
   const rows = jobs();
-  assert.equal(rows.length, 19);
+  assert.equal(rows.length, 18);
   assert.equal(new Set(rows.map((j) => j.intervalVar)).size, rows.length, "interval vars are the per-job state keys — unique");
   for (const j of rows) {
     assert.match(j.intervalVar, /^[A-Z_]+_INTERVAL$/);

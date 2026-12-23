@@ -110,7 +110,6 @@
   "notify.account.event.step-up-locked": "在确认你的 Summonarr 账户上的更改时输入了过多错误的密码，因此密码确认（让某台设备退出登录、让所有设备退出登录、更改密码）已暂停，最长 {minutes} 分钟。可能有人正通过一个已登录的会话尝试猜测你的密码。",
   "notify.account.stillLinked": "以下内容仍与你的账户关联；如有不认识的，请在个人资料中移除：{list}。",
   "notify.account.linked.discord": "Discord（ID {id}）",
-  "notify.account.linked.trakt": "Trakt（{name}）",
   "notify.push.apnsTitle.new_request": "新请求",
   "notify.push.apnsBody.new_request": "有新请求需要审核",
   "notify.push.apnsTitle.approved": "请求已批准",

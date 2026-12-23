@@ -62,7 +62,6 @@ const OK_TRUE_OPS: Array<[string, string]> = [
   ["/profile/mfa/passkeys/{id}", "patch"],
   ["/profile/mfa/passkeys/{id}", "delete"],
   ["/profile/notifications", "patch"],
-  ["/profile/trakt", "delete"],
   ["/push/subscribe", "post"],
   ["/push/subscribe", "delete"],
   ["/auth/sign-out", "post"],
@@ -203,15 +202,6 @@ test("QuickConnect initiation documents the code and secret, and flowState only 
   const src = handlerSource("/auth/jellyfin/quickconnect", "post");
   assert.match(src, /NextResponse\.json\(isNative \? \{ \.\.\.result, flowState: cookieValue \} : result\)/);
   assert.match(schema.properties?.flowState.description ?? "", /X-Summonarr-Client/);
-});
-
-test("PATCH /profile/trakt answers the GET's connection state, field for field TraktProfileState", async () => {
-  const get = await responseSchema("/profile/trakt", "get", "200");
-  const patch = await responseSchema("/profile/trakt", "patch", "200");
-  assert.deepEqual(patch, get);
-  assert.deepEqual(keysOf(get), interfaceFields(libSource("trakt-user.ts"), "TraktProfileState"));
-  assert.match(handlerSource("/profile/trakt", "patch"), /return NextResponse\.json\(await getTraktProfileState\(userId, session\.user\.permissions\)\);/);
-  assert.match(handlerSource("/profile/trakt", "get"), /NextResponse\.json\(await getTraktProfileState\(/);
 });
 
 test("every profile-group 2xx documents a JSON schema", async () => {

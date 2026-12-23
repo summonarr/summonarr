@@ -8,7 +8,6 @@ import {
   getMovieGenres, getTVGenres, getWatchProviders,
   type PagedList,
 } from "@/lib/tmdb";
-import { getTraktPopularWithStatus } from "@/lib/trakt";
 import { getMdblistTopRatedWithStatus } from "@/lib/mdblist";
 
 // A cron's MDBList calls stop at the reserve kept for pages (guardrail 31b).
@@ -20,14 +19,14 @@ const BACKGROUND_MDBLIST = { background: true } as const;
 // Promise.allSettled below counts it as an error and the run is recorded as
 // not ok.
 //
-// The paged lists (TMDB, Trakt) absorb a failed page and answer with what they
+// The paged lists (TMDB) absorb a failed page and answer with what they
 // got (an empty list on an outage, a lockout or a backoff), so they are read
 // with their `complete` flag and an incomplete list rejects here. Partial
 // counts too: only a complete list is written to the cache, so a list with
 // items but a failed page was served, not warmed.
 //
 // Except a DELIBERATE stop: MDBList paused or holding the reserve kept for pages
-// (guardrail 31b), its key missing or refused, Trakt's rate-limit lockout. The
+// (guardrail 31b), or its key missing or refused. The
 // source says so (`skipped`) and has already said why once (guardrail 7b), so
 // the list is reported as skipped — no error line, not a problem for the run.
 // A list that is incomplete for any other reason still rejects.
@@ -57,8 +56,6 @@ const WARM_TASKS: ReadonlyArray<{ name: string; fn: () => Promise<WarmOutcome> }
   { name: "movieGenres", fn: getMovieGenres },
   { name: "tvGenres", fn: getTVGenres },
   { name: "watchProviders", fn: () => getWatchProviders("movie") },
-  { name: "traktPopularMovies", fn: warmed(() => getTraktPopularWithStatus("movie")) },
-  { name: "traktPopularTV", fn: warmed(() => getTraktPopularWithStatus("tv")) },
   { name: "mdblistMovies", fn: warmed(() => getMdblistTopRatedWithStatus("movie", BACKGROUND_MDBLIST)) },
   { name: "mdblistTV", fn: warmed(() => getMdblistTopRatedWithStatus("tv", BACKGROUND_MDBLIST)) },
 ];

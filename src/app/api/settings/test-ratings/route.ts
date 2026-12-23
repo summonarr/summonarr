@@ -3,13 +3,12 @@ import { readJsonCapped } from "@/lib/body-size";
 import { withAdmin } from "@/lib/api-auth";
 import { testOmdbConnection } from "@/lib/omdb";
 import { getMdblistUsageSnapshot, testMdblistConnection } from "@/lib/mdblist";
-import { testTraktConnection } from "@/lib/trakt";
 import { testIpinfoConnection } from "@/lib/ip-lookup";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { localeForRequest, translatorForRequest } from "@/lib/i18n/server-locale";
 import type { Translator } from "@/lib/i18n/translate";
 
-type RatingsService = "omdb" | "mdblist" | "trakt" | "ipinfo";
+type RatingsService = "omdb" | "mdblist" | "ipinfo";
 
 // Each provider's live test: its log label, the success message built from what
 // the test fetched, and the 422's message key when it fails.
@@ -20,11 +19,6 @@ const SERVICE_TESTS: Record<RatingsService, { label: string; failKey: string; ru
     run: async (t) => t("apiAdmin.settings.connectedFetched", { title: String(await testOmdbConnection()) }),
   },
   mdblist: { label: "MDBList", failKey: "apiAdmin.settings.mdblistTestFailed", run: mdblistMessage },
-  trakt: {
-    label: "Trakt",
-    failKey: "apiAdmin.settings.traktTestFailed",
-    run: async (t) => t("apiAdmin.settings.connectedFetched", { title: String(await testTraktConnection()) }),
-  },
   ipinfo: {
     label: "ipinfo",
     failKey: "apiAdmin.settings.ipinfoTestFailed",
@@ -48,7 +42,7 @@ async function mdblistMessage(t: Translator, req: NextRequest): Promise<string> 
 }
 
 // Admin connectivity test for the ratings/lookup providers: dispatches on the
-// requested service to the matching test helper (OMDB, MDBList, Trakt, ipinfo).
+// requested service to the matching test helper (OMDB, MDBList, ipinfo).
 export const POST = withAdmin(async (req, _ctx, session) => {
   const t = translatorForRequest(req);
   // Same 10/min per-admin budget as the settings PATCH and the notification-agent

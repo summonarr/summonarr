@@ -1,5 +1,11 @@
 # Changelog
 
+### Unreleased
+
+**Removed**
+
+- Trakt: connecting a Trakt account, auto-requests from Trakt watchlists, Trakt history and ratings in For You, and the Trakt popular lists on the Top page. Upgrading permanently deletes the stored Trakt sign-ins, watch history, ratings and app credentials. Trakt scores on titles stay; they come from MDBList. Backups made before this version can't be restored into it.
+
 ### v0.41.7
 
 v0.41.6 was tagged but never published: its arm64 image still carried a vulnerable busybox, so the release stopped at the security scan. Everything listed under v0.41.6 below ships in this release.

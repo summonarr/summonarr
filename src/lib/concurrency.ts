@@ -72,7 +72,7 @@ export async function settleLimit<T, R>(
  * List/detail helpers wrap their whole cache-check-then-fetch body in this,
  * keyed on the cache key, so a cold-cache stampede collapses to one upstream
  * fan-out plus one cache write (guardrail 31). One process-wide key namespace:
- * callers key with their cache key (`movie:603:details`, `trakt:popular:tv`),
+ * callers key with their cache key (`movie:603:details`, `tmdb:trending`),
  * which is already globally unique.
  */
 // Process-wide, not per chunk copy of this module (guardrail 27a): callers in

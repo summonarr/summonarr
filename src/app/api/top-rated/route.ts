@@ -7,7 +7,7 @@ import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { parseTopRatedQuery, runTopRatedQuery } from "@/lib/top-rated";
 
 // Native-client mirror of src/app/(app)/top/page.tsx — deduplicated top-rated
-// titles across TMDB + Trakt + MDBList, sorted by a chosen rating source. The
+// titles across TMDB + MDBList, sorted by a chosen rating source. The
 // parsing, dedupe, backfill, filters and sort are shared with that page through
 // src/lib/top-rated.ts, so the two can no longer drift.
 export const GET = withAuth(async (request, _ctx, session) => {

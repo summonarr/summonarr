@@ -110,7 +110,6 @@
   "notify.account.event.step-up-locked": "Trop de mots de passe incorrects ont été saisis pour confirmer des modifications sur votre compte Summonarr : les confirmations par mot de passe (déconnecter un appareil, déconnecter tous les appareils, changer de mot de passe) sont suspendues pendant {minutes} minutes au maximum. Quelqu'un ayant accès à une session ouverte essaie peut-être de deviner votre mot de passe.",
   "notify.account.stillLinked": "Ces éléments sont toujours connectés à votre compte ; supprimez depuis votre profil ceux que vous ne reconnaissez pas : {list}.",
   "notify.account.linked.discord": "Discord (ID {id})",
-  "notify.account.linked.trakt": "Trakt ({name})",
   "notify.push.apnsTitle.new_request": "Nouvelle demande",
   "notify.push.apnsBody.new_request": "Une nouvelle demande est à examiner",
   "notify.push.apnsTitle.approved": "Demande approuvée",

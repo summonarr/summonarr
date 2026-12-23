@@ -7,8 +7,8 @@
 //      (or passed an array as a Prisma `id`) on the raw value, so one repeated key
 //      turned the page into the error boundary.
 //   2. scripts/smoke-test.sh's plaintext-secret check carries its own copy of the
-//      sensitive Setting keys. It had dropped `traktClientSecret`, so a plaintext
-//      Trakt secret passed the "No sensitive Setting keys stored in plaintext" check.
+//      sensitive Setting keys. It had dropped one, so that secret in
+//      plaintext passed the "No sensitive Setting keys stored in plaintext" check.
 //
 // Both read SOURCE (the pages are server components that cannot be mounted here).
 import { test } from "node:test";

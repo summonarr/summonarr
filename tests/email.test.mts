@@ -24,7 +24,7 @@
 //
 // Transport seam chosen: the RESEND backend (sendOne → safeFetchTrusted →
 // api.resend.com) carries every actually-sent email, with globalThis.fetch
-// scripted and dns.lookup stubbed (the trakt.test.mts pattern) — the least-
+// scripted and dns.lookup stubbed (the plex.test.mts pattern) — the least-
 // scaffolding seam, and it makes "no transport activity" a single
 // fetchCalls.length === 0 assertion. The SMTP backend is exercised only up to
 // its pre-connect failures (they throw before any socket); net.connect and

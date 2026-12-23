@@ -46,7 +46,7 @@
 // (discord: notifyOnAvailable/discordId; push: pushOnAvailable/pushOn*; email:
 // the pref selects) — recipients stay empty so no channel ever reaches its own
 // wire except the deliberately-scripted Resend POST. Dynamic imports keep the
-// stubs ahead of the module graph (trakt.test pattern).
+// stubs ahead of the module graph (plex.test pattern).
 import { test, beforeEach, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
@@ -55,7 +55,7 @@ process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.TOKEN_ENCRYPTION_KEY ??= "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

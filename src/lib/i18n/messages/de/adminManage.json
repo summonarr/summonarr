@@ -770,7 +770,6 @@
   "adminManage.stats.source.manual": "Manuell",
   "adminManage.stats.source.watchlist": "Automatische Anfrage von der Merkliste",
   "adminManage.stats.source.plexWatchlist": "Automatische Anfrage von der Plex-Merkliste",
-  "adminManage.stats.source.traktWatchlist": "Automatische Anfrage von der Trakt-Merkliste",
   "adminManage.stats.sourcesHint": "Manuell umfasst die Web-App, die iOS-App, Discord und Sammelanfragen — diese werden nicht getrennt erfasst.",
   "adminManage.stats.byInstance": "Nach Radarr/Sonarr-Instanz",
   "adminManage.stats.defaultInstance": "Standard",

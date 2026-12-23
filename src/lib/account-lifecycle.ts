@@ -420,15 +420,8 @@ async function purgePersonalDataInTx(tx: TxClient, id: string): Promise<void> {
   // and this is not in it. Leaving it behind meant an irreversible "delete my data"
   // purge kept a per-user profile of exactly the kind erasure is meant to remove.
   await tx.userRecommendation.deleteMany({ where: { userId: id } });
-  // The Trakt connection and the watch history imported from it (guardrail 34c)
-  // are the same class of private data. The grant itself went with the Account
-  // rows above; the User row is anonymized in place, never deleted, so the
-  // schema's onDelete cascade would never reach these.
-  await tx.traktWatchedItem.deleteMany({ where: { userId: id } });
-  await tx.traktRating.deleteMany({ where: { userId: id } });
-  await tx.traktConnection.deleteMany({ where: { userId: id } });
   // The watchlist auto-request ledger (guardrail 34b) keeps one row per title
-  // that was ever on this person's Summonarr, Plex or Trakt watchlist, with
+  // that was ever on this person's Summonarr or Plex watchlist, with
   // where it came from: the same private data as the watchlist rows above. It
   // only exists to stop re-requesting in a loop, and a purged account is never
   // polled again and can't be re-enabled.

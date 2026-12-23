@@ -36,7 +36,8 @@ import type { prisma } from "./prisma";
 // Beyond the target/requester names above: `accountName` (the viewer's
 // media-server account on a session-terminate row), `serverUser` (the media
 // server username on a server-user link row) and `traktUser` (the Trakt handle
-// on a Trakt-connect row). They name a third party's account and the row
+// on a Trakt-connect row written before that integration was removed). They
+// name a third party's account and the row
 // outlives it, so the retention scrub removes them like the others; the
 // Trakt-connect row sits under `user:<id>`, so a purge reaches it too.
 // `discordId` / `previousDiscordId` (a completed Discord link) sit under

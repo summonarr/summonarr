@@ -5,7 +5,7 @@
 //
 //   • THE DEFAULT VIEW IS ONE ORDER ACROSS PAGES. With no filter and the
 //     default IMDb sort, the pool used to be sliced in source order (TMDB's
-//     top-rated lists, then Trakt POPULAR, then MDBList) and only each 36-title
+//     top-rated lists, then MDBList) and only each 36-title
 //     page sorted. A title rated 9.9 sitting 40th in source order showed on
 //     page 2 under 7s on page 1. The whole pool is now ordered by CACHED IMDb
 //     rating — a cache read only, never an upstream call — before paging.
@@ -13,7 +13,7 @@
 //     attachAllAvailability), pages came back short and totalMovies still
 //     counted them (the rule guardrail 35a states for server-hidden titles).
 //   • The posterless backfill is two `tmdbId IN` lists, never one OR clause
-//     per title (every Trakt title is posterless: ~1,000 clauses a request).
+//     per title (every MDBList title is posterless).
 //   • A junk year, mediaType or sort is "not set", and a title with no year is
 //     outside EITHER year bound (it used to fail fromYear but pass toYear).
 //
@@ -28,8 +28,8 @@ import dns from "node:dns/promises";
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.TMDB_READ_TOKEN = "test-token";
 
-// The safe-fetch resolver must never issue a real lookup (a Trakt client id is
-// configured in one test, and its pages are answered by the fetch stub below).
+// The safe-fetch resolver must never issue a real lookup (an MDBList key is
+// configured in one test, and its lists are answered by the fetch stub below).
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) throw new Error("could not stub dns.lookup");
@@ -92,7 +92,7 @@ let tmdbListMiss = false;
 const FRESH = () => new Date(Date.now() + 60 * 60 * 1000);
 shadowPrismaModel(prisma, "tmdbCache", {
   // The source lists: TMDB's movie top-rated list is the pool; every other
-  // list key is a miss (and with no Trakt/MDBList key configured, empty).
+  // list key is a miss (and with no MDBList key configured, empty).
   findUnique: async (args: { where: { key: string } }) => {
     if (throwOnKeyPrefix && args.where.key.startsWith(throwOnKeyPrefix)) throw new Error("cache read failed");
     return args.where.key === "movies:top_rated" && !tmdbListMiss
@@ -133,18 +133,14 @@ for (const m of [
   shadowPrismaModel(prisma, m, { findMany: async () => [] });
 }
 shadowPrismaModel(prisma, "user", { findUnique: async () => null });
-/** A configured Trakt client id, so the popular lists are fetched (and fail). */
-let traktClientId: string | null = null;
 /** A configured MDBList key, so the top lists are fetched (and fail). */
 let mdblistApiKey: string | null = null;
 shadowPrismaModel(prisma, "setting", {
   findMany: async () => [],
   findUnique: async (args: { where: { key: string } }) =>
-    args.where.key === "traktClientId" && traktClientId
-      ? { key: "traktClientId", value: traktClientId }
-      : args.where.key === "mdblistApiKey" && mdblistApiKey
-        ? { key: "mdblistApiKey", value: mdblistApiKey }
-        : null,
+    args.where.key === "mdblistApiKey" && mdblistApiKey
+      ? { key: "mdblistApiKey", value: mdblistApiKey }
+      : null,
 });
 
 function session(): SummonarrSession {
@@ -161,7 +157,6 @@ beforeEach(() => {
   errors.length = 0;
   throwOnKeyPrefix = null;
   tmdbListMiss = false;
-  traktClientId = null;
 });
 
 test("a source whose load throws is reported in failedSources; the others still fill the pool", async () => {
@@ -170,16 +165,6 @@ test("a source whose load throws is reported in failedSources; the others still 
   throwOnKeyPrefix = "mdblist:top-rated:";
   const r = await runTopRatedQuery({ query: MOVIES_ONLY, page: 1, session: session() });
   assert.deepEqual(r.failedSources, ["mdblist"]);
-  assert.equal(r.totalMovies, POOL_SIZE, "TMDB's list still counts");
-});
-
-test("a Trakt list served incomplete by an outage is reported in failedSources, not read as a short list", async () => {
-  traktClientId = "test-client";
-  // Every Trakt page answers 500 through the fetch stub: the helper swallows it
-  // into an empty, incomplete list instead of throwing.
-  const r = await runTopRatedQuery({ query: MOVIES_ONLY, page: 1, session: session() });
-  assert.ok(fetchCalls > 0, "the Trakt pages were asked for");
-  assert.deepEqual(r.failedSources, ["trakt"]);
   assert.equal(r.totalMovies, POOL_SIZE, "TMDB's list still counts");
 });
 

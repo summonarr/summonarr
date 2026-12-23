@@ -20,9 +20,9 @@ import { liveRegisteringSessionInTx, pushRegistrationLockQuery } from "@/lib/pus
 //     security mail from then on. An address already CONFIRMED stays bound, like
 //     a redeemed Discord link.
 //
-// A link that was already REDEEMED (User.discordId) and a Trakt connection are
-// deliberately left in place — unlinking them would make the owner reconnect
-// everything after every password change. Instead the security email lists them
+// A link that was already REDEEMED (User.discordId) is deliberately left in
+// place — unlinking it would make the owner reconnect after every password
+// change. Instead the security email lists it
 // (account-security-notify.ts) so the owner can spot one that isn't theirs.
 //
 // Typed off the EXTENDED client (the encryption extension in prisma.ts changes

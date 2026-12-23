@@ -2,7 +2,6 @@ import "server-only";
 import type { SummonarrSession } from "@/lib/api-auth";
 import type { TmdbMedia } from "@/lib/tmdb-types";
 import { getTopRatedWithStatus } from "@/lib/tmdb";
-import { getTraktPopularWithStatus } from "@/lib/trakt";
 import { getMdblistTopRatedWithStatus, mdblistCacheKey } from "@/lib/mdblist";
 import { omdbCacheKey } from "@/lib/omdb";
 import { getCacheStaleMany } from "@/lib/tmdb-cache";
@@ -15,8 +14,7 @@ import { prisma } from "@/lib/prisma";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 
 // The deduplicated top-rated pool behind /top and /api/top-rated: TMDB's
-// top-rated lists, then Trakt popular, then MDBList's top lists, ranked by a
-// chosen rating source.
+// top-rated lists, then MDBList's top lists, ranked by a chosen rating source.
 //
 // The page and the route each carried a copy of this ("keep in sync"), and the
 // copies drifted: the page still built one OR clause per posterless title and
@@ -135,9 +133,9 @@ export function dedupSources(sources: TmdbMedia[][]): TmdbMedia[] {
   return result;
 }
 
-// Fill posterless items (Trakt/MDBList entries lacking TMDB fields) from the
+// Fill posterless items (MDBList entries lacking TMDB fields) from the
 // TmdbMediaCore cache. Two `IN` lists (one per media type), never one OR clause
-// per item: every Trakt title is posterless, so on a whole pool that was ~1,000
+// per item: every MDBList title is posterless, so on a whole pool that was ~1,000
 // clauses. The table's key is [tmdbId, mediaType], so two id lists are two
 // cheap index lookups.
 export async function backfillMetadata(items: TmdbMedia[]): Promise<TmdbMedia[]> {
@@ -206,7 +204,7 @@ export function applyFilters<T extends TmdbMedia>(
   if (opts.minVotes) {
     const threshold = parseInt(opts.minVotes, 10);
     if (!isNaN(threshold)) {
-      // Unknown voteCount passes — non-TMDB sources (Trakt/MDBList) carry no vote counts; only a known count is filterable (cf. content-rating.ts exceedsCap).
+      // Unknown voteCount passes — MDBList entries carry no vote counts; only a known count is filterable (cf. content-rating.ts exceedsCap).
       result = result.filter((m) => typeof m.voteCount !== "number" || m.voteCount >= threshold);
     }
   }
@@ -255,7 +253,7 @@ export async function readCachedImdbRatings(items: TmdbMedia[]): Promise<Map<str
 
 // The default view's order: the whole pool by cached IMDb rating. The pool is
 // NOT rating-ordered by source — after TMDB's top-rated lists it continues with
-// Trakt's POPULAR lists — so sorting each page on its own let page 2 hold
+// MDBList's lists — so sorting each page on its own let page 2 hold
 // higher-rated titles than page 1.
 export function sortByCachedImdb<T extends TmdbMedia>(items: T[], imdb: ReadonlyMap<string, string>): T[] {
   return byRating(items, (m) => parseFloat(cachedImdbOf(imdb, m) ?? ""));
@@ -271,10 +269,10 @@ export interface TopRatedResult {
   totalMovies: number;
   totalTv: number;
   totalPages: number;
-  /** How many of the three sources contributed anything. */
+  /** How many of the two sources contributed anything. */
   sourceCount: number;
   /**
-   * The providers ("tmdb" | "trakt" | "mdblist") whose list load threw or came
+   * The providers ("tmdb" | "mdblist") whose list load threw or came
    * back incomplete (a failed page, a backoff or lockout), so the pool is
    * missing their titles. A cache hit and an unconfigured provider are complete.
    */
@@ -286,12 +284,11 @@ export interface TopRatedResult {
 
 type Pools = {
   tmdbMovies: TmdbMedia[]; tmdbTv: TmdbMedia[];
-  traktMovies: TmdbMedia[]; traktTv: TmdbMedia[];
   mdbMovies: TmdbMedia[]; mdbTv: TmdbMedia[];
   failed: string[];
 };
 
-// The six source lists. A single down source degrades to an empty
+// The four source lists. A single down source degrades to an empty
 // contribution rather than failing the whole list, logged so a silently
 // missing source is diagnosable. A source fails when its load throws or when
 // its answer is incomplete (an outage the helper served as a short or empty
@@ -318,15 +315,13 @@ async function loadTopRatedSources(wantMovies: boolean, wantTv: boolean): Promis
           },
         )
       : Promise.resolve([]);
-  const [tmdbMovies, tmdbTv, traktMovies, traktTv, mdbMovies, mdbTv] = await Promise.all([
+  const [tmdbMovies, tmdbTv, mdbMovies, mdbTv] = await Promise.all([
     fromSource("tmdb-movies", wantMovies, () => getTopRatedWithStatus("movie")),
     fromSource("tmdb-tv", wantTv, () => getTopRatedWithStatus("tv")),
-    fromSource("trakt-movies", wantMovies, () => getTraktPopularWithStatus("movie")),
-    fromSource("trakt-tv", wantTv, () => getTraktPopularWithStatus("tv")),
     fromSource("mdblist-movies", wantMovies, () => getMdblistTopRatedWithStatus("movie")),
     fromSource("mdblist-tv", wantTv, () => getMdblistTopRatedWithStatus("tv")),
   ]);
-  return { tmdbMovies, tmdbTv, traktMovies, traktTv, mdbMovies, mdbTv, failed: [...failed].sort() };
+  return { tmdbMovies, tmdbTv, mdbMovies, mdbTv, failed: [...failed].sort() };
 }
 
 interface RankContext {
@@ -382,7 +377,7 @@ export async function runTopRatedQuery(input: {
     isFeatureEnabled("feature.integration.jellyfin"),
     getUserHiddenSet(userId),
   ]);
-  const { tmdbMovies, tmdbTv, traktMovies, traktTv, mdbMovies, mdbTv } = sources;
+  const { tmdbMovies, tmdbTv, mdbMovies, mdbTv } = sources;
   // Integration flags passed explicitly — they default to TRUE when omitted.
   const { showPlex, showJellyfin } = getBadgeVisibility(session, { plex: plexEnabled, jellyfin: jellyfinEnabled });
 
@@ -407,8 +402,8 @@ export async function runTopRatedQuery(input: {
     enrich: (items) => attachAllAvailability(items, userId, { show4k, includeHidden: true }),
   };
   const [movies, tv] = await Promise.all([
-    rankPool(unhidden(dedupSources([tmdbMovies, traktMovies, mdbMovies])), ctx),
-    rankPool(unhidden(dedupSources([tmdbTv, traktTv, mdbTv])), ctx),
+    rankPool(unhidden(dedupSources([tmdbMovies, mdbMovies])), ctx),
+    rankPool(unhidden(dedupSources([tmdbTv, mdbTv])), ctx),
   ]);
 
   return {
@@ -419,7 +414,6 @@ export async function runTopRatedQuery(input: {
     totalPages: Math.max(1, Math.ceil(movies.total / TOP_RATED_PER_PAGE), Math.ceil(tv.total / TOP_RATED_PER_PAGE)),
     sourceCount: [
       tmdbMovies.length || tmdbTv.length,
-      traktMovies.length || traktTv.length,
       mdbMovies.length || mdbTv.length,
     ].filter(Boolean).length,
     failedSources: sources.failed,

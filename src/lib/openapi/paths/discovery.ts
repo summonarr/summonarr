@@ -264,7 +264,7 @@ export const discoveryPaths: OpenApiPaths = {
                   sortBy: { type: "string", enum: ["imdb", "letterboxd", "rt", "trakt", "mdblist"], description: "The sort actually applied" },
                   failedSources: {
                     type: "array",
-                    items: { type: "string", enum: ["tmdb", "trakt", "mdblist"] },
+                    items: { type: "string", enum: ["tmdb", "mdblist"] },
                     description: "Additive: the rating sources that failed or answered incompletely, so the lists are missing their titles (an empty list with a failed source is an outage, not an empty ranking). Empty when every source answered.",
                   },
                 },

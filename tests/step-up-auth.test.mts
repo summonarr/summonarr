@@ -3,7 +3,7 @@
 //
 // The property that matters most: every step-up PASSWORD check (sign out
 // another device, sign out everywhere, delete the account, change the password,
-// a two-factor enrollment change, link Discord, connect Trakt) draws on ONE
+// a two-factor enrollment change, link Discord) draws on ONE
 // per-account budget of failed guesses. Before, each route had its own bucket,
 // so a stolen session could test passwords at ~11 a minute across them and no
 // failure was audited. Route-level wiring is pinned in sessions-routes,
@@ -80,7 +80,7 @@ shadowPrismaModel(prisma, "user", {
   findUnique: async (args: { where: { id: string } }) => {
     userReads.push(args.where.id);
     const u = users.get(args.where.id);
-    return u ? { email: `${args.where.id}@example.com`, notificationEmail: null, locale: null, discordId: null, traktConnection: null, ...u } : null;
+    return u ? { email: `${args.where.id}@example.com`, notificationEmail: null, locale: null, discordId: null, ...u } : null;
   },
 });
 // Notification email on, through Resend.
@@ -138,14 +138,14 @@ beforeEach(() => {
 
 test("ONE failed-guess budget per account across every step-up context — the 11th guess is refused even with the right password", async () => {
   const userId = freshUser();
-  const contexts = ["session-revoke", "revoke-all", "account-delete", "password-change", "mfa-change", "discord-link", "trakt-connect"];
+  const contexts = ["session-revoke", "revoke-all", "account-delete", "password-change", "mfa-change", "discord-link", "discord-merge"];
   for (let i = 0; i < STEP_UP_PASSWORD_LIMIT; i++) {
     const verdict = await verifyStepUpPassword({
       userId, userName: "u", passwordHash: HASH, password: `wrong-${i}`, context: contexts[i % contexts.length], req: req(),
     });
     assert.equal(verdict, "invalid");
   }
-  const after = await verifyStepUpPassword({ userId, userName: "u", passwordHash: HASH, password: PASSWORD, context: "trakt-connect", req: req() });
+  const after = await verifyStepUpPassword({ userId, userName: "u", passwordHash: HASH, password: PASSWORD, context: "discord-merge", req: req() });
   assert.equal(after, "rate-limited", "the budget is shared, so no route grants extra guesses");
   // Another account is unaffected.
   assert.equal(
@@ -284,12 +284,11 @@ test("every isNativeSessionForStepUp call is awaited, and both native-exempt rou
 });
 
 test("every route that plants a link asks for a fresh second factor right after the password step-up, before anything else", () => {
-  // A redeemed Discord link and a Trakt connection survive a password change
+  // A redeemed Discord link survives a password change
   // (guardrail 6g), and the password is all a relayed sign-in holds.
   for (const route of [
     "src/app/api/discord/generate-link/route.ts",
     "src/app/api/discord/initiate-merge/route.ts",
-    "src/app/api/profile/trakt/device/route.ts",
   ]) {
     const src = readFileSync(route, "utf-8");
     assert.match(
@@ -301,12 +300,12 @@ test("every route that plants a link asks for a fresh second factor right after 
 });
 
 test("the security notice lists what is still connected — for a password change or sign-out, never for the link itself", () => {
-  const linked = { discordId: "123456789012345678", traktUsername: "alice" };
+  const linked = { discordId: "123456789012345678" };
   assert.equal(
     accountSecurityMessage(t, "password-changed", linked),
-    "notify.account.event.password-changed notify.account.stillLinked(list=notify.account.linked.discord(id=123456789012345678), notify.account.linked.trakt(name=alice))",
+    "notify.account.event.password-changed notify.account.stillLinked(list=notify.account.linked.discord(id=123456789012345678))",
   );
-  assert.equal(accountSecurityMessage(t, "signed-out-others", { discordId: null, traktUsername: null }), "notify.account.event.signed-out-others");
+  assert.equal(accountSecurityMessage(t, "signed-out-others", { discordId: null }), "notify.account.event.signed-out-others");
   assert.equal(accountSecurityMessage(t, "discord-linked", linked), "notify.account.event.discord-linked");
 });
 
@@ -433,7 +432,7 @@ test("an account with no deliverable address gets no mail and no error", async (
 
 test("the step-up lockout sentence carries the pause length and lists no linked accounts", () => {
   assert.equal(
-    accountSecurityMessage(t, "step-up-locked", { discordId: "123", traktUsername: "alice" }, { minutes: 15 }),
+    accountSecurityMessage(t, "step-up-locked", { discordId: "123" }, { minutes: 15 }),
     "notify.account.event.step-up-locked(minutes=15)",
   );
 });

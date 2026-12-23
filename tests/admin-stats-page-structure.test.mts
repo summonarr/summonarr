@@ -8,8 +8,6 @@
 //     page with the error boundary.
 //   - The auto-request source counts don't need the window's total, so they run
 //     inside the main batch rather than after it.
-//   - A Trakt watchlist auto-request is shown as its own source, never folded
-//     into the in-app watchlist.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -37,17 +35,6 @@ test("the auto-request source counts run inside the main batch; `other` is deriv
   assert.match(batch[1], /autoSources: \(\) => getAutoRequestSources\(since\),/);
   assert.match(page, /const sources = requestSources\(autoSources, overview\.total\);/);
   assert.doesNotMatch(page, /await getRequestSources\(/, "no sequential round trip after the batch");
-});
-
-test("the sources bar shows Trakt as its own part, coloured from a design token", () => {
-  assert.match(
-    page,
-    /\{ label: t\("adminManage\.stats\.source\.traktWatchlist"\), value: sources\.traktWatchlist, color: "var\(--ds-[a-z-]+\)" \}/,
-  );
-  for (const locale of ["de", "en", "es", "fr", "it", "pt", "zh"]) {
-    const messages = JSON.parse(read(`src/lib/i18n/messages/${locale}/adminManage.json`)) as Record<string, string>;
-    assert.ok(messages["adminManage.stats.source.traktWatchlist"], `${locale} names the Trakt source`);
-  }
 });
 
 test("a service with several servers lists them, whatever the other service holds", () => {

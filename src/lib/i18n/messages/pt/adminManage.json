@@ -770,7 +770,6 @@
   "adminManage.stats.source.manual": "Manual",
   "adminManage.stats.source.watchlist": "Solicitação automática da lista de interesses",
   "adminManage.stats.source.plexWatchlist": "Solicitação automática da lista de interesses do Plex",
-  "adminManage.stats.source.traktWatchlist": "Solicitação automática da lista de interesses do Trakt",
   "adminManage.stats.sourcesHint": "Manual abrange o app web, o app iOS, o Discord e as solicitações em massa — nada as registra separadamente.",
   "adminManage.stats.byInstance": "Por instância do Radarr/Sonarr",
   "adminManage.stats.defaultInstance": "Padrão",

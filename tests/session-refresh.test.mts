@@ -74,7 +74,7 @@ globalThis.fetch = (() => {
 }) as unknown as typeof fetch;
 
 // The scripted plex.tv hop resolves through safe-fetch's DNS check — stub it so
-// no real DNS query leaves the process (the trakt.test rationale).
+// no real DNS query leaves the process (the plex.test rationale).
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
@@ -89,7 +89,7 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 import type { SessionClaims } from "../src/lib/session-jwt.ts";
 
 // Dynamic imports so the env/global stubs above genuinely precede the
-// module-graph load (static imports would hoist — the trakt.test pattern).
+// module-graph load (static imports would hoist — the plex.test pattern).
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");

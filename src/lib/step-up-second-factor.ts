@@ -4,13 +4,13 @@ import type { SummonarrSession } from "@/lib/api-auth";
 import { mfaSecondFactorStepUp, type SecondFactorProof } from "@/lib/mfa/step-up";
 
 // The second half of the step-up for a route that PLANTS something which
-// outlives the account's sessions — a Discord link, a Trakt connection
+// outlives the account's sessions — a Discord link
 // (guardrail 6g). Call it AFTER requireStepUp passed, and before anything is
 // minted or sent.
 //
 // The password alone is what a phishing relay holds: a session minted by
-// relaying it plus ONE code could otherwise link the relay's own Discord or
-// Trakt account, and that link survives the owner's password change and
+// relaying it plus ONE code could otherwise link the relay's own Discord
+// account, and that link survives the owner's password change and
 // sign-out-everywhere. So an account with an active second factor must present
 // a FRESH one, exactly as a password change does (guardrail 6i): the same
 // `secondFactor` body field and the same `400 { error, secondFactorRequired,
@@ -30,7 +30,7 @@ export async function requireStepUpSecondFactor(opts: {
   session: SummonarrSession;
   secondFactor: unknown;
   // Names the action in a lockout's audit row (mfa/lockout.ts).
-  context: "discord-link" | "discord-merge" | "trakt-connect";
+  context: "discord-link" | "discord-merge";
 }): Promise<NextResponse | SecondFactorProof> {
   const { session } = opts;
   return mfaSecondFactorStepUp(

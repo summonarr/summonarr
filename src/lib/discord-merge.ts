@@ -75,7 +75,7 @@ function isGreenlit(r: { status: RequestStatus; cleanedUpAt: Date | null }): boo
 type MergeTx = PrismaTxClient;
 
 // Per-Discord-user transaction lock (two-key space, namespace 4631, beside
-// push-registration's 4620 and trakt-user's 4611): two fast clicks of the link
+// push-registration's 4620): two fast clicks of the link
 // button can't run the merge for one Discord id at once. hashtext spreads the
 // ids, where a prefix of the snowflake made every account created within
 // minutes of another wait on it. The namespace is a literal: a bound parameter

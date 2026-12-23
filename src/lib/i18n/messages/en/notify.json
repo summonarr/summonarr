@@ -110,7 +110,6 @@
   "notify.account.event.step-up-locked": "Too many wrong passwords were entered to confirm changes on your Summonarr account, so password confirmations (signing out a device, signing out everywhere, changing your password) are paused for up to {minutes} minutes. Someone with access to a signed-in session may be trying to guess your password.",
   "notify.account.stillLinked": "These are still connected to your account; remove any you don't recognize from your profile: {list}.",
   "notify.account.linked.discord": "Discord (ID {id})",
-  "notify.account.linked.trakt": "Trakt ({name})",
   "notify.push.apnsTitle.new_request": "New request",
   "notify.push.apnsBody.new_request": "A new request needs review",
   "notify.push.apnsTitle.approved": "Request approved",

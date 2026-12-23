@@ -237,16 +237,8 @@ shadowPrismaModel(prisma, "mediaServerUser", {
 
 // ── stored Plex tokens (Account rows) ───────────────────────────────────────
 const plexTokens = new Map<string, string>();
-// Trakt grants (src/lib/trakt-user.ts) — the Trakt cron files through the same
-// fileAutoRequestTitles body, so its end-to-end filing is pinned here, beside Plex's.
-type TraktAccount = { id: string; access_token: string; refresh_token: string; expires_at: number };
-const traktAccounts = new Map<string, TraktAccount>();
 shadowPrismaModel(prisma, "account", {
   findFirst: async (args: { where: { userId: string; provider: string } }) => {
-    if (args.where.provider === "trakt") {
-      const a = traktAccounts.get(args.where.userId);
-      return a ? { ...a } : null;
-    }
     const t = plexTokens.get(args.where.userId);
     return args.where.provider === "plex" && t ? { id: `acct-${args.where.userId}`, access_token: t } : null;
   },
@@ -277,29 +269,6 @@ const txQueryRaw = async (strings: TemplateStringsArray, ...values: unknown[]) =
   }
   return [];
 };
-
-// ── Trakt connections ───────────────────────────────────────────────────────
-type TraktConn = { watchlistAutoRequest: boolean; historySeeds: boolean; historyActivityAt: Date | null; historyImportedAt: Date | null };
-const traktConns = new Map<string, TraktConn>();
-shadowPrismaModel(prisma, "traktConnection", {
-  findMany: async () =>
-    [...traktConns.entries()]
-      .filter(([userId]) => {
-        const u = users.get(userId);
-        return u && !u.deactivatedAt && !u.purgedAt && traktAccounts.has(userId);
-      })
-      .map(([userId, c]) => ({ userId, ...c, user: { ...users.get(userId)! } })),
-  // The pre-filing re-read: the user's connection while they are still active.
-  findFirst: async (args: { where: { userId: string; user?: { deactivatedAt?: null; purgedAt?: null } } }) => {
-    const c = traktConns.get(args.where.userId);
-    const u = users.get(args.where.userId);
-    // Only the filter the query sends is applied, so dropping it shows.
-    const f = args.where.user;
-    const active = !!u && !(f?.deactivatedAt === null && u.deactivatedAt) && !(f?.purgedAt === null && u.purgedAt);
-    return c && u && active ? { ...c, user: { ...u } } : null;
-  },
-  updateMany: async (args: unknown) => { rec("traktConnection.updateMany", args); return { count: 1 }; },
-});
 
 // ── the ledger ───────────────────────────────────────────────────────────────
 type LedgerRow = { userId: string; tmdbId: number; mediaType: string; source: string; outcome: string; requestId: string | null; attempts: number; updatedAt: Date };
@@ -391,7 +360,6 @@ shadowPrismaModel(prisma, "watchlistItem", {
 const { POST: postWatchlist } = await import("../src/app/api/watchlist/route.ts");
 const autoRequest = await import("../src/lib/auto-request.ts");
 const plexWatchlist = await import("../src/lib/plex-watchlist.ts");
-const traktUser = await import("../src/lib/trakt-user.ts");
 
 const afterTasks: unknown[] = [];
 function inScope<T>(fn: () => Promise<T>): Promise<T> {
@@ -429,8 +397,6 @@ beforeEach(() => {
   settings.clear();
   ledger.clear();
   plexTokens.clear();
-  traktAccounts.clear();
-  traktConns.clear();
   users.clear();
   requestCount = 0;
   existingRequest = null;
@@ -685,40 +651,18 @@ test("a title an admin removed: the cron never files it again on its own, but ad
   assert.equal(opsOf("mediaRequest.create").length, 1);
 });
 
-test("trakt cron: files new Trakt watchlist titles through the chokepoint as trakt-watchlist — and the SHARED ledger never re-files a title the Plex cron already filed", async () => {
+test("cron: a title the removed Trakt source filed is never filed again — its ledger row still counts", async () => {
   settings.set(FLAG, "true");
-  settings.set("feature.page.forYou", "false");
-  settings.set("traktClientId", "trakt-client");
-  settings.set("traktClientSecret", "trakt-secret");
   const u = addUser();
-  traktAccounts.set(u.id, { id: `trakt-${u.id}`, access_token: "trakt-tok", refresh_token: "trakt-ref", expires_at: Math.floor(Date.now() / 1000) + 86_400 });
-  traktConns.set(u.id, { watchlistAutoRequest: true, historySeeds: false, historyActivityAt: null, historyImportedAt: null });
-  // The Plex cron filed The Matrix last week; it is on the Trakt watchlist too.
+  plexTokens.set(u.id, "tok-old");
   ledger.set(lkey(u.id, 603, "MOVIE"), {
-    userId: u.id, tmdbId: 603, mediaType: "MOVIE", source: "plex-watchlist", outcome: "requested", requestId: "req-plex", attempts: 1, updatedAt: new Date(),
+    userId: u.id, tmdbId: 603, mediaType: "MOVIE", source: "trakt-watchlist", outcome: "requested", requestId: "req-old", attempts: 1, updatedAt: new Date(),
   });
-  respond = (url) => {
-    if (url.hostname !== "api.trakt.tv") throw new Error(`unexpected fetch ${url}`);
-    if (url.pathname === "/sync/watchlist/movies/added/desc") {
-      return json([{ type: "movie", movie: { title: "The Matrix", ids: { tmdb: 603 } } }, { type: "movie", movie: { title: "Tron", ids: { tmdb: 20526 } } }]);
-    }
-    if (url.pathname === "/sync/watchlist/shows/added/desc") return json([{ type: "show", show: { title: "Dark", ids: { tmdb: 70523 } } }]);
-    throw new Error(`unexpected trakt path ${url.pathname}`);
-  };
-
-  const first = await inScope(() => traktUser.syncTraktUsers());
-  assert.equal(first.requested, 2);
-  assert.equal(first.alreadyHandled, 1, "603 was filed from Plex — never again from Trakt");
-  const notes = opsOf("mediaRequest.create").map((o) => (o.args as { data: { note: string } }).data.note);
-  assert.deepEqual(notes, ["Auto-requested from Trakt watchlist", "Auto-requested from Trakt watchlist"]);
-  assert.equal(ledger.get(lkey(u.id, 20526, "MOVIE"))!.source, "trakt-watchlist");
-  assert.equal(ledger.get(lkey(u.id, 70523, "TV"))!.source, "trakt-watchlist");
-
-  ops.length = 0;
-  const second = await inScope(() => traktUser.syncTraktUsers());
-  assert.equal(second.requested, 0);
-  assert.equal(second.alreadyHandled, 3);
-  assert.equal(opsOf("mediaRequest.create").length, 0, "a filed title is never re-filed");
+  respond = plexWatchlistResponder({ "tok-old": [{ ratingKey: "a", type: "movie", tmdb: 603 }] });
+  const r = await inScope(() => plexWatchlist.syncPlexWatchlists());
+  assert.equal(r.requested, 0);
+  assert.equal(r.alreadyHandled, 1);
+  assert.equal(opsOf("mediaRequest.create").length, 0);
 });
 
 test("cron: a quota-blocked title waits out the backoff, then is retried and filed", async () => {
@@ -1549,25 +1493,18 @@ test("an abort ends a watchlist request in flight, not only the loop around it",
 for (const [what, change] of [
   ["the auto-request permission was removed", (u: DbUser) => { u.permissions = Permission.REQUEST; }],
   ["the account was deactivated", (u: DbUser) => { u.deactivatedAt = new Date(); }],
-  ["the user switched the Trakt auto-request off", (u: DbUser) => { traktConns.get(u.id)!.watchlistAutoRequest = false; }],
 ] as const) {
-  test(`trakt: nothing is filed when ${what} after the run started`, async () => {
+  test(`plex: nothing is filed when ${what} after the run started`, async () => {
     settings.set(FLAG, "true");
-    settings.set("feature.page.forYou", "false");
-    settings.set("traktClientId", "trakt-client");
-    settings.set("traktClientSecret", "trakt-secret");
     const u = addUser();
-    traktAccounts.set(u.id, { id: `trakt-${u.id}`, access_token: "trakt-tok", refresh_token: "trakt-ref", expires_at: Math.floor(Date.now() / 1000) + 86_400 });
-    traktConns.set(u.id, { watchlistAutoRequest: true, historySeeds: false, historyActivityAt: null, historyImportedAt: null });
-    respond = (url) => {
-      if (url.hostname !== "api.trakt.tv") throw new Error(`unexpected fetch ${url}`);
+    plexTokens.set(u.id, "tok-mid");
+    const answer = plexWatchlistResponder({ "tok-mid": [{ ratingKey: "a", type: "movie", tmdb: 603 }] });
+    respond = (url, init) => {
       // The change lands while this user's watchlist is being read.
       change(u);
-      if (url.pathname === "/sync/watchlist/movies/added/desc") return json([{ type: "movie", movie: { title: "Tron", ids: { tmdb: 20526 } } }]);
-      if (url.pathname === "/sync/watchlist/shows/added/desc") return json([]);
-      throw new Error(`unexpected trakt path ${url.pathname}`);
+      return answer(url, init);
     };
-    const result = await inScope(() => traktUser.syncTraktUsers());
+    const result = await inScope(() => plexWatchlist.syncPlexWatchlists());
     assert.equal(result.requested, 0);
     assert.equal(opsOf("mediaRequest.create").length, 0);
     assert.equal(result.errors, 0);
@@ -1579,8 +1516,8 @@ test("fileAutoRequestTitles: the per-run cap takes never-tried titles first, the
   const u = addUser();
   const cap = autoRequest.MAX_AUTO_REQUESTS_PER_USER_PER_RUN;
   const hour = 60 * 60 * 1000;
-  // More due retries than the cap, listed first (Trakt lists every movie, then
-  // every show). Ages differ so the oldest attempts are known.
+  // More due retries than the cap, listed first (a source may list every movie,
+  // then every show). Ages differ so the oldest attempts are known.
   const movies = Array.from({ length: cap + 2 }, (_, i) => 9000 + i);
   movies.forEach((tmdbId, i) => {
     ledger.set(lkey(u.id, tmdbId, "MOVIE"), {
@@ -1595,7 +1532,7 @@ test("fileAutoRequestTitles: the per-run cap takes never-tried titles first, the
     { tmdbId: 8002, mediaType: "TV" as const },
   ];
   const tally = { requested: 0, refused: 0, alreadyHandled: 0, outcomes: {} } as Parameters<typeof autoRequest.fileAutoRequestTitles>[3];
-  await inScope(() => autoRequest.fileAutoRequestTitles(u, items, "trakt-watchlist", tally, undefined));
+  await inScope(() => autoRequest.fileAutoRequestTitles(u, items, "plex-watchlist", tally, undefined));
   const filed = opsOf("autoRequestLedger.upsert").map((o) => {
     const w = (o.args as { where: { userId_tmdbId_mediaType: { tmdbId: number; mediaType: string } } }).where.userId_tmdbId_mediaType;
     return `${w.mediaType}:${w.tmdbId}`;

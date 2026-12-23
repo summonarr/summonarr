@@ -770,7 +770,6 @@
   "adminManage.stats.source.manual": "Manual",
   "adminManage.stats.source.watchlist": "Watchlist auto-request",
   "adminManage.stats.source.plexWatchlist": "Plex watchlist auto-request",
-  "adminManage.stats.source.traktWatchlist": "Trakt watchlist auto-request",
   "adminManage.stats.sourcesHint": "Manual covers the web app, the iOS app, Discord and bulk requests — nothing records those apart.",
   "adminManage.stats.byInstance": "By Radarr/Sonarr instance",
   "adminManage.stats.defaultInstance": "Default",

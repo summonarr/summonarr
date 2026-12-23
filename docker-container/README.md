@@ -177,7 +177,6 @@ All intervals are in seconds and already have sensible defaults. The compose fil
 | `SCRUB_AUDIT_PII_INTERVAL`   | `86400` | Audit-log PII scrubber.                                            |
 | `TRASH_SYNC_INTERVAL`        | `86400` | TRaSH-Guides quality profile refresh.                              |
 | `PLEX_WATCHLIST_SYNC_INTERVAL` | `1800` | Plex watchlist auto-request (a no-op unless *Watchlist auto-request* is enabled in Features). |
-| `TRAKT_SYNC_INTERVAL` | `1800` | Per-user Trakt: watchlist auto-request and watch history for *For You* (a no-op until a Trakt client ID and secret are saved in Settings). |
 | `UPSTREAM_WATCH_SYNC_INTERVAL` | `86400` | Plex/Jellyfin's own watch records for the *Never Watched* report (a no-op while Never Watched and Library cleanup are both off). |
 | `WATCH_SYNC_INTERVAL` | `300` | *Watch sync*: keeps each admin-paired Plex and Jellyfin account's watched status in step, in the pair's direction (a no-op while the feature is off). |
 | `ARR_WATCH_INTERVAL` | `900` | Radarr/Sonarr monitor: low disk space, failed downloads and downloads newly needing attention, sent to your notification channels (skipped while no Radarr/Sonarr is configured). |
@@ -262,7 +261,6 @@ Jobs staggered after startup to avoid a thundering herd:
 | TRaSH-Guides sync      | +360s                 |
 | Plex watchlist sync    | +420s                 |
 | For You recommendations | +480s                |
-| Trakt sync             | +540s                 |
 | Auth-session purge     | +600s                 |
 | Radarr/Sonarr monitor  | +660s                 |
 | Library pre-warm       | +720s                 |
@@ -497,7 +495,7 @@ All three are **optional**, configured in **Admin → Settings** (not via enviro
 
 ### Ratings & metadata enrichment (optional)
 
-TMDB (the only required upstream) is set via the `TMDB_READ_TOKEN` env var. Additional ratings/metadata providers are **optional** and configured in **Admin → Settings** (encrypted at rest), not via env vars: **OMDb** (`omdbApiKey`), **MDBList** (`mdblistApiKey`), **Trakt** (`traktClientId`), and **ipinfo.io** (`ipinfoToken`, for play-history geolocation). Leaving them blank simply omits those ratings/columns.
+TMDB (the only required upstream) is set via the `TMDB_READ_TOKEN` env var. Additional ratings/metadata providers are **optional** and configured in **Admin → Settings** (encrypted at rest), not via env vars: **OMDb** (`omdbApiKey`), **MDBList** (`mdblistApiKey`), and **ipinfo.io** (`ipinfoToken`, for play-history geolocation). Leaving them blank simply omits those ratings/columns.
 
 ## Backups & restore
 
@@ -673,6 +671,8 @@ docker compose logs -f summonarr   # watch prisma db push apply any schema chang
 > **Upgrading a LAN/localhost deployment (`TRUST_PROXY` unset or `false`)?** Add `SUMMONARR_ALLOW_LOCAL_ONLY=true` to `.env` *before* `docker compose up -d`. Production now refuses to start in local-only mode without that explicit opt-in — see [`TRUST_PROXY` / `SUMMONARR_ALLOW_LOCAL_ONLY`](#environment-variables). The boot log names the exact variable if you hit it. Deployments already running `TRUST_PROXY=true` behind a reverse proxy are unaffected.
 
 > **Sign-in identity binding (since the 2026-10-17 auth hardening).** A Jellyfin account is now bound to the Jellyfin server it was first seen on, and signing in to it through a *different* configured Jellyfin server is refused; an OIDC account is bound to its issuer. Existing accounts are migrated automatically (at boot, or on their next sign-in) — nothing to do. If the boot log reports accounts that "carry a jellyfin-<id>@jellyfin.local address but were not bound", those rows also have a password, a Plex id or an OIDC login, and that Jellyfin user's sign-in is refused until you sort out which account is theirs.
+
+> **Trakt was removed.** The first start of this version permanently deletes the stored Trakt sign-ins, watch history, ratings and app credentials. Nothing to do; delete `TRAKT_SYNC_INTERVAL` from `.env` if you set it. A backup made before this version can't be restored into it.
 
 Schema changes are applied on every container start via `prisma db push` (no migrations directory, no manual step). Destructive schema changes (dropped columns, narrowed types) will **fail fast at boot** instead of silently clobbering data — apply those by hand with explicit intent when they come up.
 

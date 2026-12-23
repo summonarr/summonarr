@@ -110,7 +110,6 @@
   "notify.account.event.step-up-locked": "Se introdujeron demasiadas contraseñas incorrectas para confirmar cambios en tu cuenta de Summonarr, así que las confirmaciones con contraseña (cerrar la sesión de un dispositivo, cerrar la sesión en todos los dispositivos, cambiar la contraseña) quedan en pausa durante un máximo de {minutes} minutos. Es posible que alguien con acceso a una sesión iniciada esté intentando adivinar tu contraseña.",
   "notify.account.stillLinked": "Esto sigue conectado a tu cuenta; quita desde tu perfil lo que no reconozcas: {list}.",
   "notify.account.linked.discord": "Discord (ID {id})",
-  "notify.account.linked.trakt": "Trakt ({name})",
   "notify.push.apnsTitle.new_request": "Nueva solicitud",
   "notify.push.apnsBody.new_request": "Hay una nueva solicitud por revisar",
   "notify.push.apnsTitle.approved": "Solicitud aprobada",
