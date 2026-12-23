@@ -661,7 +661,7 @@ test("getMdblistListItems: TmdbMedia skeleton with tmdb_id guards, show→tv map
     { id: 6, rank: 6, title: null, year: null, mediatype: "show", imdb_id: null, tmdb_id: 300, score: 40 },
   ]);
   const items = await getMdblistListItems(77, "tv");
-  assert.equal(fetchCalls[0].url.toString(), "https://api.mdblist.com/lists/77/items?apikey=test-mdblist-key");
+  assert.equal(fetchCalls[0].url.toString(), "https://api.mdblist.com/lists/77/items?apikey=test-mdblist-key&limit=1000");
   assert.deepEqual(items, [
     {
       id: 100, mediaType: "tv", title: "Kept Show", overview: "",

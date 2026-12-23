@@ -221,6 +221,18 @@ class OmdbKeyRejectedError extends Error {
   }
 }
 
+// OMDb took the request and answered this title with an error it doesn't explain
+// ("Error getting data."). A daily refresh can meet hundreds of these, so they
+// are said once per error text a day, not per title (guardrail 7b).
+class OmdbTitleError extends Error {
+  readonly said: string;
+  constructor(message: string, said: string) {
+    super(message);
+    this.name = "OmdbTitleError";
+    this.said = said;
+  }
+}
+
 // Sentinel stored in the cache to distinguish "item not in OMDB" from "never fetched" so we don't
 // re-query OMDB on every page load for titles it genuinely doesn't know about.
 const NOT_FOUND_SENTINEL = { _notFound: true } as const;
@@ -411,6 +423,7 @@ async function lookupOmdb(imdbId: string, apiKey: string): Promise<UpstreamResul
       return upstreamMissing();
     }
     const message = `OMDB transient error for ${sanitizeForLog(imdbId)}: ${sanitizeForLog(body.error ?? "no error text")}`;
+    if (kind === "other") return upstreamFailed(new OmdbTitleError(message, sanitizeForLog(body.error ?? "no error text").slice(0, 200)));
     return failForOmdbError(apiKey, imdbId, kind, body.error, message);
   }
 
@@ -419,9 +432,17 @@ async function lookupOmdb(imdbId: string, apiKey: string): Promise<UpstreamResul
 }
 
 // Logs a failed lookup once — a refused key was logged once already, by key,
-// not per title.
+// not per title, and an unexplained per-title error once a day.
 function logLookupFailure(imdbId: string, err: unknown): void {
   if (err instanceof OmdbKeyRejectedError) return;
+  if (err instanceof OmdbTitleError) {
+    warnOnChange(
+      `omdb:title-error:${err.said}`,
+      new Date().toISOString().slice(0, 10),
+      `[omdb] OMDb answered "${err.said}" for ${sanitizeForLog(imdbId)} — it has no usable data for some titles, which are asked again later; more of these are not logged today`,
+    );
+    return;
+  }
   const reason = err instanceof SafeFetchError ? err.reason : (err instanceof Error ? err.message : String(err));
   console.error(`[omdb] fetch failed for ${sanitizeForLog(imdbId)}: ${sanitizeForLog(reason)}`);
 }

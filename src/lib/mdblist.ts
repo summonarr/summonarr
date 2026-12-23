@@ -1174,6 +1174,25 @@ export function projectListMetas(data: unknown[]): MdblistListMeta[] {
   return out;
 }
 
+// A list's rows out of the answer, or null when it is not a list answer.
+// MDBList sends `{ movies, shows, … }`, whose rows carry the TMDB id as
+// `ids.tmdb` or `id` and the year as `release_year`; it used to send one flat
+// array of `tmdb_id` / `year` rows, still read as it was. Seasons and episodes
+// are not titles and are left out. Pure.
+export function mdblistItemRows(data: unknown): unknown[] | null {
+  if (Array.isArray(data)) return data;
+  if (!isBatchRow(data)) return null;
+  const { movies, shows } = data as { movies?: unknown; shows?: unknown };
+  if (!Array.isArray(movies) && !Array.isArray(shows)) return null;
+  const rows = (list: unknown, mediatype: "movie" | "show") =>
+    (Array.isArray(list) ? list : []).filter(isBatchRow).map((raw) => {
+      const r = raw as Record<string, unknown>;
+      const ids = isBatchRow(r.ids) ? (r.ids as Record<string, unknown>) : {};
+      return { tmdb_id: positiveInt(ids.tmdb) ?? r.id, title: r.title, year: r.release_year, mediatype };
+    });
+  return [...rows(movies, "movie"), ...rows(shows, "show")];
+}
+
 // One list's items as TmdbMedia skeletons, entry by entry: an entry that is not
 // an object, or has no positive integer tmdb_id, is skipped (a string id would
 // have become a TmdbMedia id); a non-string title reads as "". Deduped on
@@ -1310,6 +1329,9 @@ async function fetchMdblistTopListsWithStatus(
   });
 }
 
+// The most items MDBList sends in one answer.
+const LIST_ITEMS_LIMIT = 1000;
+
 // Fetches one list, distinguishing a genuine empty list (ok:true, items:[]) from
 // a FAILED fetch (ok:false). The aggregate below needs that split so it never
 // caches a partial union for 12h — the exact failure mode trakt.ts's `complete`
@@ -1339,6 +1361,7 @@ async function fetchMdblistListItemsWithStatus(
   try {
     const url = new URL(`${MDBLIST_REST_BASE}lists/${listId}/items`);
     url.searchParams.set("apikey", apiKey);
+    url.searchParams.set("limit", String(LIST_ITEMS_LIMIT));
 
     const res = await mdblistRequest(url.toString());
     const statusVerdict = await classifyMdblistStatus(res, apiKey, "on list items");
@@ -1351,8 +1374,9 @@ async function fetchMdblistListItemsWithStatus(
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
     if (bodyVerdict.kind === "failed") return { items: [], ok: false, reason: listFailure(`list ${listId}`, bodyVerdict.message ?? "unknown error", apiKey) };
     if (bodyVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(bodyVerdict) };
-    if (!Array.isArray(data)) return { items: [], ok: false, reason: listFailure(`list ${listId}`, notAListText(data), apiKey) };
-    const result = projectListItems(data);
+    const rows = mdblistItemRows(data);
+    if (!rows) return { items: [], ok: false, reason: listFailure(`list ${listId}`, notAListText(data), apiKey) };
+    const result = projectListItems(rows);
 
     // A genuinely-empty list is a SUCCESS (ok:true) — just nothing to cache.
     if (result.length > 0) await setCache(key, result, TTL.DISCOVER);

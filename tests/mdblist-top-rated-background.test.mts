@@ -128,11 +128,35 @@ test("a failed list says why: the status, MDBList's own text, or the shape of th
   assert.equal(await reasonFor(() => json({ lists: [], total: 0 })), "top lists: answered an object with lists, total instead of a list");
 
   cached.set("mdblist:top-lists", [{ id: 7, name: "Top", slug: "top", items: 1, likes: 1 }]);
-  assert.equal(await reasonFor(() => json({ movies: [], shows: [] })), "list 7: answered an object with movies, shows instead of a list");
+  assert.equal(await reasonFor(() => json({ detail: "x" })), "list 7: answered an object with detail instead of a list");
 });
 
 test("a failure's reason never carries the API key", async () => {
   answer = () => new Response('{"error":"No route for apikey=test-mdblist-key"}', { status: 404 });
   const { reason } = await getMdblistTopRatedWithStatus("movie");
   assert.equal(reason, "top lists: HTTP 404 (No route for apikey=***)");
+});
+
+test("a list answered as { movies, shows } fills each type's own list", async () => {
+  cached.set("mdblist:top-lists", [{ id: 7, name: "Top", slug: "top", items: 1, likes: 1 }]);
+  answer = (url) => {
+    assert.equal(url.searchParams.get("limit"), "1000");
+    return json({
+      movies: [
+        { id: 917496, title: "Beetlejuice Beetlejuice", release_year: 2024, mediatype: "movie", ids: { tmdb: 917496 } },
+        { id: 5, title: "Ids win", release_year: 2020, ids: { tmdb: 6 } },
+        { title: "No id" }, null,
+      ],
+      shows: [{ id: 258902, title: "English Teacher", release_year: 2024, mediatype: "show" }],
+      episodes: [{ id: 99 }],
+      pagination: {},
+    });
+  };
+  const movies = await getMdblistTopRatedWithStatus("movie");
+  assert.equal(movies.complete, true);
+  assert.deepEqual(movies.items.map((m) => [m.id, m.mediaType, m.title, m.releaseYear]), [
+    [917496, "movie", "Beetlejuice Beetlejuice", "2024"], [6, "movie", "Ids win", "2020"],
+  ]);
+  const shows = await getMdblistTopRatedWithStatus("tv");
+  assert.deepEqual(shows.items.map((m) => [m.id, m.mediaType, m.releaseYear]), [[258902, "tv", "2024"]]);
 });
