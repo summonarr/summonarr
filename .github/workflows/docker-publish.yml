@@ -38,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 # Workflow-level default. Jobs override with the wider scopes they need
-# (packages: write, security-events: write for the publish job; provenance
+# (packages: write to publish, security-events: write to scan; provenance
 # and SBOM come from BuildKit, so no id-token or attestations scope — add
 # them only with an attest-build-provenance step). Scorecard's
 # TokenPermissionsID flagged the missing top-level
@@ -227,24 +227,12 @@ jobs:
     permissions:
       contents: read
       packages: write
-      security-events: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # Only for the Trivy ignore file below (no `npm ci`: the generator uses
-      # node builtins only). No cache, for the same reason as security-gate.
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
-        with:
-          node-version: '26'
-
-      # The same live exceptions the security-gate job's Trivy gates honour.
-      - name: Write Trivy ignore file from the security exceptions
-        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -278,22 +266,100 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      # Each runner scans the image it just built, but the platform MUST still
-      # be pinned. Two reasons, both of which the unpinned version got wrong:
+      # The digest is the only thing `scan` and `merge` need from this job. Written as a
+      # file named after the digest so the two platforms cannot collide on upload.
+      # The `sha256:` prefix MUST be stripped: an artifact path may not contain
+      # a colon, and the readers re-add the prefix when they rebuild the refs.
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ── Scan each pushed digest, without push rights ──────────────────────────
+  # Its own job on purpose: Trivy is third-party code, and in `build` it ran
+  # with a registry login that could push or retag the image. Here the token
+  # can only READ packages. `merge` needs this job, so a finding still stops
+  # the release before any tag exists.
+  scan:
+    needs: [build]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only for the Trivy ignore file below (no `npm ci`: the generator uses
+      # node builtins only). No cache, for the same reason as security-gate.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
+        with:
+          node-version: '26'
+
+      # The same live exceptions the security-gate job's Trivy gates honour.
+      - name: Write Trivy ignore file from the security exceptions
+        run: node scripts/trivy-ignores.mts "$RUNNER_TEMP/trivyignore"
+
+      - name: Download digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest
+
+      # Exactly one file, named after the digest; anything else fails here
+      # rather than scanning the wrong image.
+      - name: Read digest
+        id: digest
+        run: |
+          digest="$(ls "$RUNNER_TEMP/digest")"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Unexpected digest artifact: $digest" >&2; exit 1; }
+          echo "digest=sha256:$digest" >> "$GITHUB_OUTPUT"
+
+      # Read-only: this job's token has `packages: read`.
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The platform MUST be pinned:
       #   1. This digest IS an index, even though the build is single-platform
       #      — `provenance`/`sbom` push the attestation manifests alongside the
       #      image manifest, so Trivy has to resolve a child.
-      #   2. Trivy defaults that resolution to `linux/amd64`, NOT the scanning
-      #      host's platform. On the arm64 runner it looked for an amd64 child
-      #      and died: `no child with platform linux/amd64 in index`. amd64
-      #      passed only because the default happened to match.
+      #   2. Trivy defaults that resolution to `linux/amd64`, whatever the
+      #      scanning host is, so an unpinned arm64 leg dies: `no child with
+      #      platform linux/amd64 in index`.
       - name: Scan pushed image
         id: scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.digest.outputs.digest }}
           scanners: vuln
           severity: CRITICAL,HIGH
           ignore-unfixed: true
@@ -314,30 +380,12 @@ jobs:
           sarif_file: trivy-publish-${{ matrix.arch }}.sarif
           category: trivy-publish-${{ matrix.arch }}
 
-      # The digest is the only thing `merge` needs from this job. Written as a
-      # file named after the digest so the two jobs cannot collide on upload.
-      # The `sha256:` prefix MUST be stripped: an artifact path may not contain
-      # a colon, and `merge` re-adds the prefix when it rebuilds the refs.
-      - name: Export digest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
-
-      - name: Upload digest
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digest-${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
   # ── Stitch the per-platform digests into one tagged manifest list ─────────
   # This is where the image the world pulls actually comes into existence:
   # until now GHCR holds two untagged, per-platform manifests.
   merge:
-    needs: [build]
+    # `scan` too: dropping it would tag an image whose scan failed.
+    needs: [build, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

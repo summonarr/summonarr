@@ -72,6 +72,19 @@ test("every Trivy step in the publish workflow reads the generated ignore file",
   }
 });
 
+test("no job that can push the image runs Trivy, and tagging waits for the scan", () => {
+  const wf = readFileSync(join(ROOT, ".github/workflows/docker-publish.yml"), "utf8");
+  const jobs = wf.slice(wf.indexOf("\njobs:\n")).split(/\n  (?=[a-z-]+:\n)/);
+  const pushers = jobs.filter((j) => /\n      packages: write\n/.test(j));
+  assert.deepEqual(pushers.map((j) => j.slice(0, j.indexOf(":"))), ["build", "merge"]);
+  for (const job of pushers) assert.doesNotMatch(job, /aquasecurity\/trivy-action@/);
+  const scan = jobs.find((j) => j.startsWith("scan:"));
+  assert.ok(scan, "a scan job");
+  assert.match(scan, /\n      packages: read\n/);
+  assert.match(scan, /\n          TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}\n/);
+  assert.match(jobs.find((j) => j.startsWith("merge:"))!, /\n    needs: \[build, scan\]\n/);
+});
+
 test("every Trivy step in the weekly scan workflow reads the generated ignore file", () => {
   const wf = readFileSync(join(ROOT, ".github/workflows/trivy.yml"), "utf8");
   const steps = wf.split(/\n\s+- name: /).filter((s) => /uses:\s+aquasecurity\/trivy-action@/.test(s));

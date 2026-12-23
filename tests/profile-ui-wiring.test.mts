@@ -49,6 +49,8 @@ test("sign-out: the request is bounded and the redirect runs whatever it answere
   assert.match(src, /await timedFetch\(withBasePath\("\/api\/auth\/sign-out"\), \{ method: "POST", credentials: "include" \}, SIGN_OUT_TIMEOUT_MS\);/);
   assert.match(src, /if \(!res\.ok \|\| res\.redirected\)/);
   assert.doesNotMatch(src, /[^a-zA-Z]fetch\(/);
+  const push = src.indexOf("await dropPushForSignOut();");
+  assert.ok(push > 0 && push < src.indexOf("await timedFetch("), "push is dropped while the session is still live");
   const tryEnd = src.indexOf("} catch (err) {");
   const after = src.slice(tryEnd);
   assert.match(after, /console\.warn\([^)]*\);\s*\}\s*window\.location\.href = withBasePath\(callbackUrl\);/, "the redirect is after the try, not inside it");

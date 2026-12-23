@@ -33,8 +33,9 @@ export function announcePushChange(): void {
 // then drops its own subscription so the bell shows "off".
 //
 // A 409 means the endpoint is registered to ANOTHER account: someone else
-// enabled push in this browser and signed out, which removes neither the
-// browser's subscription nor their row. The bell would show "on" for an account
+// enabled push in this browser and their session ended without a sign-out here
+// (dropPushForSignOut removes both halves; an expired session removes neither).
+// The bell would show "on" for an account
 // the server sends nothing to, while the other account's notifications kept
 // arriving on this screen. So the browser's subscription is dropped there too:
 // the push service retires the endpoint, and enabling the bell again registers
@@ -214,6 +215,33 @@ export async function disablePush(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export const SIGN_OUT_PUSH_TIMEOUT_MS = 3_000;
+
+// Signing out ends push in this browser: otherwise the next person at a shared
+// computer keeps seeing the previous account's notifications. Call it BEFORE
+// the sign-out request, since removing the server row needs the session.
+//
+// Unlike disablePush(), the browser's subscription is dropped even when the
+// server can't be reached: the push service then retires the endpoint, and the
+// server deletes the row on its next send. It reads getRegistration(), not
+// `serviceWorker.ready`, which never settles in a browser with no worker. Never
+// throws, and never holds the sign-out for longer than the timeout.
+export async function dropPushForSignOut(timeoutMs = SIGN_OUT_PUSH_TIMEOUT_MS): Promise<void> {
+  try {
+    if (!("serviceWorker" in navigator)) return;
+    await withTimeout(dropPush(), timeoutMs);
+  } catch (err) {
+    console.warn("[sign-out] could not remove this browser's push subscription", err);
+  }
+}
+
+async function dropPush(): Promise<void> {
+  const reg = await navigator.serviceWorker.getRegistration(withBasePath("/"));
+  const sub = await reg?.pushManager?.getSubscription();
+  if (!sub) return;
+  await Promise.all([forgetEndpoint(sub.endpoint), sub.unsubscribe()]);
 }
 
 const TestResultsSchema = v.object({

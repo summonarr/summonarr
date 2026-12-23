@@ -30,6 +30,12 @@ const securityHeaders = [
   },
 ];
 
+// The TMDB sizes the URL builders in src/lib/tmdb-types.ts produce.
+// /_next/image runs outside src/proxy.ts, so anyone who can reach the app can
+// call it: allow only what the pages use. tests/next-config-images.test.mts
+// fails when a builder gains a size that is missing here.
+const TMDB_IMAGE_SIZES = ["w92", "w185", "w300", "w342", "w500", "w780", "original"];
+
 const nextConfig: NextConfig = {
   output: "standalone",
   // Don't advertise the framework — drops the default `X-Powered-By: Next.js`.
@@ -70,13 +76,16 @@ const nextConfig: NextConfig = {
     ],
   },
   images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "image.tmdb.org",
-        pathname: "/t/p/**",
-      },
-    ],
+    remotePatterns: TMDB_IMAGE_SIZES.map((size) => ({
+      protocol: "https" as const,
+      hostname: "image.tmdb.org",
+      // One file name, no sub-path and no query string.
+      pathname: `/t/p/${size}/*`,
+      search: "",
+    })),
+    // Next's default is half the free disk, which in Docker is usually the disk
+    // Postgres is on. Past this the least recently used images are evicted.
+    maximumDiskCacheSize: 512 * 1024 * 1024,
   },
   async headers() {
     return [

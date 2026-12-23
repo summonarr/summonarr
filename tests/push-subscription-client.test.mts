@@ -185,6 +185,43 @@ test("disable: the server row goes first; a 404 counts as gone, any other failur
   }
 });
 
+test("sign-out: this browser's push ends even when the server can't be reached", async () => {
+  const setReg = (getRegistration: () => Promise<unknown>) =>
+    Object.defineProperty(globalThis.navigator, "serviceWorker", { value: { ready: new Promise(() => {}), getRegistration }, configurable: true });
+  const quiet = console.warn;
+  let warned = 0;
+  console.warn = () => { warned++; };
+  try {
+    for (const answer of [() => json(200, { ok: true }), () => json(401, { error: "expired" }), () => { throw new TypeError("offline"); }]) {
+      const sub = fakeSub("https://push.example/x");
+      setReg(async () => fakeReg(async () => sub, sub));
+      calls = [];
+      answers = [answer];
+      await lib.dropPushForSignOut();
+      assert.deepEqual(calls.map((c) => [c.method, c.body]), [["DELETE", { endpoint: "https://push.example/x" }]]);
+      assert.equal(sub.unsubscribed, 1);
+    }
+
+    // No worker, or a worker with push off: nothing is sent and nothing waits.
+    calls = [];
+    setReg(async () => undefined);
+    await lib.dropPushForSignOut();
+    setReg(async () => fakeReg(async () => null, null));
+    await lib.dropPushForSignOut();
+    assert.equal(calls.length, 0);
+    assert.equal(warned, 0);
+
+    // A browser call that fails or never settles must not hold up the sign-out.
+    setReg(async () => { throw new Error("blocked"); });
+    await lib.dropPushForSignOut();
+    setReg(() => new Promise(() => {}));
+    await lib.dropPushForSignOut(5);
+    assert.equal(warned, 2);
+  } finally {
+    console.warn = quiet;
+  }
+});
+
 test("the test send: true only when every device's send went out", async () => {
   answers = [() => json(200, { results: [{ platform: "web", endpoint: "e", ok: true }] })];
   assert.equal(await lib.sendTestPush(), true);
