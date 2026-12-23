@@ -1246,7 +1246,24 @@ function verdictSkip(v: MdblistVerdict): MdblistListSkip | undefined {
 // call was refused (rejected key, pause), failed, or answered with an error
 // body; no key at all is ok (MDBList simply isn't configured). `skip` names a
 // deliberate refusal (MdblistListSkip).
-type TopListsStatus = { lists: MdblistListMeta[]; ok: boolean; skip?: MdblistListSkip };
+type TopListsStatus = { lists: MdblistListMeta[]; ok: boolean; skip?: MdblistListSkip; reason?: string };
+
+// Why a list read failed, for the warm job's log line: the status, MDBList's own
+// error text, or the shape of an answer that is not a list. The API key
+// is masked in case MDBList's text quotes it back.
+function listFailure(read: string, why: string, apiKey: string): string {
+  return sanitizeForLog(`${read}: ${why.replaceAll(encodeURIComponent(apiKey), "***").replaceAll(apiKey, "***")}`).slice(0, 300);
+}
+
+async function httpFailureText(res: Response): Promise<string> {
+  const said = await errorTextOf(res);
+  return `HTTP ${res.status}${said ? ` (${said})` : ""}`;
+}
+
+function notAListText(data: unknown): string {
+  if (data === null || typeof data !== "object") return `answered ${data === null ? "null" : `a ${typeof data}`} instead of a list`;
+  return `answered an object with ${Object.keys(data).slice(0, 8).join(", ") || "no fields"} instead of a list`;
+}
 
 async function fetchMdblistTopListsWithStatus(
   limit: number,
@@ -1271,6 +1288,7 @@ async function fetchMdblistTopListsWithStatus(
     const res = await mdblistRequest(url.toString());
     const statusVerdict = await classifyMdblistStatus(res, apiKey, "on top lists");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
+    if (statusVerdict.kind === "failed") return { lists: [], ok: false, reason: listFailure("top lists", await httpFailureText(res), apiKey) };
     if (statusVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(statusVerdict) };
 
     const data = await res.json() as unknown;
@@ -1280,15 +1298,14 @@ async function fetchMdblistTopListsWithStatus(
     // trip the lockout on quota messages, and only ever return an array.
     const bodyVerdict = classifyMdblistBody(res, data, apiKey, "on top lists");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
-    if (bodyVerdict.kind === "failed") console.warn(`[mdblist] top lists API error: ${sanitizeForLog(bodyVerdict.message)}`);
+    if (bodyVerdict.kind === "failed") return { lists: [], ok: false, reason: listFailure("top lists", bodyVerdict.message ?? "unknown error", apiKey) };
     if (bodyVerdict.kind !== "ok") return { lists: [], ok: false, skip: verdictSkip(bodyVerdict) };
-    if (!Array.isArray(data)) return { lists: [], ok: false };
+    if (!Array.isArray(data)) return { lists: [], ok: false, reason: listFailure("top lists", notAListText(data), apiKey) };
     const lists = projectListMetas(data);
     if (lists.length > 0) await setCache(key, lists, TTL.DISCOVER);
     return { lists, ok: true };
   } catch (err) {
-    console.error("[mdblist] Failed to fetch top lists:", err);
-    return { lists: [], ok: false };
+    return { lists: [], ok: false, reason: listFailure("top lists", err instanceof Error ? err.message : String(err), apiKey) };
   }
   });
 }
@@ -1298,7 +1315,7 @@ async function fetchMdblistTopListsWithStatus(
 // caches a partial union for 12h — the exact failure mode trakt.ts's `complete`
 // flag exists to prevent. The per-list cache row is still only written on
 // success, so a failure never poisons this list's own cache either.
-type ListItemsStatus = { items: TmdbMedia[]; ok: boolean; skip?: MdblistListSkip };
+type ListItemsStatus = { items: TmdbMedia[]; ok: boolean; skip?: MdblistListSkip; reason?: string };
 
 async function fetchMdblistListItemsWithStatus(
   listId: number,
@@ -1326,22 +1343,22 @@ async function fetchMdblistListItemsWithStatus(
     const res = await mdblistRequest(url.toString());
     const statusVerdict = await classifyMdblistStatus(res, apiKey, "on list items");
     if (statusVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
+    if (statusVerdict.kind === "failed") return { items: [], ok: false, reason: listFailure(`list ${listId}`, await httpFailureText(res), apiKey) };
     if (statusVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(statusVerdict) };
 
     const data: unknown = await res.json();
     const bodyVerdict = classifyMdblistBody(res, data, apiKey, "on list items");
     if (bodyVerdict.kind === "keyRejected") noteKeyRejected(apiKey);
-    if (bodyVerdict.kind === "failed") console.warn(`[mdblist] list items API error: ${sanitizeForLog(bodyVerdict.message)}`);
+    if (bodyVerdict.kind === "failed") return { items: [], ok: false, reason: listFailure(`list ${listId}`, bodyVerdict.message ?? "unknown error", apiKey) };
     if (bodyVerdict.kind !== "ok") return { items: [], ok: false, skip: verdictSkip(bodyVerdict) };
-    if (!Array.isArray(data)) return { items: [], ok: false };
+    if (!Array.isArray(data)) return { items: [], ok: false, reason: listFailure(`list ${listId}`, notAListText(data), apiKey) };
     const result = projectListItems(data);
 
     // A genuinely-empty list is a SUCCESS (ok:true) — just nothing to cache.
     if (result.length > 0) await setCache(key, result, TTL.DISCOVER);
     return { items: result, ok: true };
   } catch (err) {
-    console.error("[mdblist] Failed to fetch list items:", err);
-    return { items: [], ok: false };
+    return { items: [], ok: false, reason: listFailure(`list ${listId}`, err instanceof Error ? err.message : String(err), apiKey) };
   }
   });
 }
@@ -1376,6 +1393,8 @@ export interface MdblistTopRatedList {
   items: TmdbMedia[];
   complete: boolean;
   skipped?: MdblistListSkip;
+  // What failed, when something really did. The caller logs it.
+  reason?: string;
 }
 
 export async function getMdblistTopRatedWithStatus(
@@ -1405,7 +1424,7 @@ function loadMdblistTopRated(
 
   const index = await fetchMdblistTopListsWithStatus(maxLists, opts);
   const lists = index.lists;
-  if (lists.length === 0) return index.ok ? { items: [], complete: true } : { items: [], complete: false, skipped: index.skip };
+  if (lists.length === 0) return index.ok ? { items: [], complete: true } : { items: [], complete: false, skipped: index.skip, reason: index.reason };
 
   const settled = await Promise.all(
     lists.map((l) => fetchMdblistListItemsWithStatus(l.id, opts)),
@@ -1435,6 +1454,7 @@ function loadMdblistTopRated(
   // A skip only when EVERY list that did not answer was refused on purpose.
   const missed = settled.filter((st) => !st.ok);
   const skipped = missed.every((st) => st.skip !== undefined) ? missed[0].skip : undefined;
-  return { items: result, complete: false, skipped };
+  const reason = missed.find((st) => st.reason !== undefined)?.reason;
+  return { items: result, complete: false, skipped, reason };
   });
 }

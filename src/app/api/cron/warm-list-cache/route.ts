@@ -34,11 +34,11 @@ const BACKGROUND_MDBLIST = { background: true } as const;
 type WarmSkip = { skipped: string };
 type WarmOutcome = readonly unknown[] | WarmSkip;
 
-const warmed = (load: () => Promise<PagedList & { skipped?: string }>) => async (): Promise<WarmOutcome> => {
-  const { items, complete, skipped } = await load();
+const warmed = (load: () => Promise<PagedList & { skipped?: string; reason?: string }>) => async (): Promise<WarmOutcome> => {
+  const { items, complete, skipped, reason } = await load();
   if (complete) return items;
   if (skipped !== undefined) return { skipped };
-  throw new Error(`the source did not answer every page (${items.length} item(s), not cached)`);
+  throw new Error(`the source did not answer every page (${items.length} item(s), not cached)${reason ? ` — ${reason}` : ""}`);
 };
 
 const isSkip = (o: WarmOutcome): o is WarmSkip => !Array.isArray(o);

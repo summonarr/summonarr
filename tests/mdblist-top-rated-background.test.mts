@@ -31,7 +31,7 @@ console.error = (...args: unknown[]) => { warns.push(args.map(String).join(" "))
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
-const { fetchAndCacheMdblistForTmdb, getMdblistTopRated, mdblistPause } = await import("../src/lib/mdblist.ts");
+const { fetchAndCacheMdblistForTmdb, getMdblistTopRated, getMdblistTopRatedWithStatus, mdblistPause } = await import("../src/lib/mdblist.ts");
 
 shadowPrismaModel(prisma, "setting", {
   findUnique: async (args: { where: { key: string } }) =>
@@ -58,11 +58,13 @@ const usage = {
   "x-ratelimit-remaining": "25000",
   "x-ratelimit-reset": String(Math.floor(MIDNIGHT / 1000)),
 };
+let answer: ((url: URL) => Response) | null = null;
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json", ...usage } });
 globalThis.fetch = (async (input: RequestInfo | URL) => {
   const url = new URL(String(input));
   fetchCalls.push(url);
+  if (answer) return answer(url);
   if (url.pathname === "/lists/top") return json([{ id: 7, name: "Top", slug: "top", items: 1, likes: 1 }]);
   if (url.pathname === "/lists/7/items") {
     return json([{ id: 1, rank: 1, title: "Film", year: 2020, mediatype: "movie", imdb_id: null, tmdb_id: 42, score: 90 }]);
@@ -73,6 +75,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
 beforeEach(() => {
   fetchCalls.length = 0;
   cached.clear();
+  answer = null;
 });
 
 test("setup: a page read brings the account to the reserve, which stops background callers only", async () => {
@@ -107,4 +110,29 @@ test("a page's top-rated read never joins a background read of the same list in 
   ]);
   assert.deepEqual(background, []);
   assert.deepEqual(page.map((m) => m.id), [42]);
+});
+
+// The warm job and the Top page log this reason; without it every failure read
+// "did not answer every page".
+test("a failed list says why: the status, MDBList's own text, or the shape of the answer", async () => {
+  const reasonFor = async (respond: (url: URL) => Response) => {
+    answer = respond;
+    const list = await getMdblistTopRatedWithStatus("movie");
+    assert.equal(list.complete, false);
+    assert.equal(list.skipped, undefined, "a real failure is not a skip");
+    return list.reason;
+  };
+  assert.equal(await reasonFor(() => new Response("<html>", { status: 502 })), "top lists: HTTP 502");
+  assert.equal(await reasonFor(() => new Response('{"error":"Unknown route"}', { status: 404 })), "top lists: HTTP 404 (Unknown route)");
+  assert.equal(await reasonFor(() => json({ error: "backend fault" })), "top lists: backend fault");
+  assert.equal(await reasonFor(() => json({ lists: [], total: 0 })), "top lists: answered an object with lists, total instead of a list");
+
+  cached.set("mdblist:top-lists", [{ id: 7, name: "Top", slug: "top", items: 1, likes: 1 }]);
+  assert.equal(await reasonFor(() => json({ movies: [], shows: [] })), "list 7: answered an object with movies, shows instead of a list");
+});
+
+test("a failure's reason never carries the API key", async () => {
+  answer = () => new Response('{"error":"No route for apikey=test-mdblist-key"}', { status: 404 });
+  const { reason } = await getMdblistTopRatedWithStatus("movie");
+  assert.equal(reason, "top lists: HTTP 404 (No route for apikey=***)");
 });

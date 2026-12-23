@@ -12,6 +12,7 @@ import { getBadgeVisibility } from "@/lib/badge-visibility";
 import { getShow4kVisibilityByType } from "@/lib/four-k-visibility";
 import { isFeatureEnabled } from "@/lib/features";
 import { prisma } from "@/lib/prisma";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 
 // The deduplicated top-rated pool behind /top and /api/top-rated: TMDB's
 // top-rated lists, then Trakt popular, then MDBList's top lists, ranked by a
@@ -295,7 +296,7 @@ type Pools = {
 // missing source is diagnosable. A source fails when its load throws or when
 // its answer is incomplete (an outage the helper served as a short or empty
 // list).
-type SourceList = { items: TmdbMedia[]; complete: boolean };
+type SourceList = { items: TmdbMedia[]; complete: boolean; reason?: string };
 
 async function loadTopRatedSources(wantMovies: boolean, wantTv: boolean): Promise<Pools> {
   const failed = new Set<string>();
@@ -303,8 +304,11 @@ async function loadTopRatedSources(wantMovies: boolean, wantTv: boolean): Promis
   const fromSource = (name: string, want: boolean, load: () => Promise<SourceList>): Promise<TmdbMedia[]> =>
     want
       ? load().then(
-          ({ items, complete }) => {
+          ({ items, complete, reason }) => {
             if (!complete) failed.add(provider(name));
+            // Every page view re-reads a list that isn't cached: say why once.
+            if (reason !== undefined) warnOnChange(`top-rated:${name}`, reason, `[top-rated] source ${name} failed: ${reason}`);
+            else if (complete) forgetWarnOnChange(`top-rated:${name}`);
             return items;
           },
           (err: unknown) => {
