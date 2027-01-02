@@ -125,8 +125,19 @@ function result(sessionId: string, transport: "cookie" | "bearer"): SignInResult
   };
 }
 
+// For "nothing happened" checks: gives detached work a chance to run.
 async function settle(): Promise<void> {
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+}
+
+// For an EXPECTED detached effect. The old token's signature check runs off the
+// event loop, so a fixed number of turns is not enough on a busy machine.
+async function waitFor(done: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for: ${what}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
 }
 
 test("a browser sign-in revokes nothing until the new cookie comes back: a lost sign-in response leaves the old session working", async () => {
@@ -154,6 +165,7 @@ test("the new session's first verified cookie request ends the old one, marks it
   // A page's burst of sibling requests on the new cookie.
   const answers = await Promise.all([1, 2, 3].map(() => verifyAndRefreshSession(fresh, { transport: "cookie" })));
   assert.ok(answers.every(Boolean));
+  await waitFor(() => audits.length > 0, "the replaced session's audit row");
   await settle();
   assert.equal(rows.has("old-browser"), false, "the replaced session's row is deleted");
   assert.ok(rows.has("new-browser"), "the new session is untouched");
@@ -177,7 +189,7 @@ test("the DB-checked (slow-path) first request ends it too, only after the verif
   const newToken = await tokenFor("new-slow", "cookie");
   const verified = await verifyAndRefreshSession(newToken, { transport: "cookie" });
   assert.ok(verified?.refreshed, "the slow path ran");
-  await settle();
+  await waitFor(() => !rows.has("old-slow"), "the replaced session's delete");
   assert.equal(rows.has("old-slow"), false);
   assert.ok(rows.has("new-slow"));
 });
@@ -235,14 +247,16 @@ test("a failed revoke never fails the request: it is logged, and the next reques
   buildSignInResponse(signInReq({ cookie: `${COOKIE}=${old}` }), result("new-f", "cookie"));
   const fresh = await tokenFor("new-f", "cookie", { fresh: true });
   assert.ok(await verifyAndRefreshSession(fresh, { transport: "cookie" }), "the request itself is answered");
-  await settle();
-  assert.ok(warns.some((w) => w.includes("[auth] ending the replaced browser session failed")));
+  await waitFor(
+    () => warns.some((w) => w.includes("[auth] ending the replaced browser session failed")),
+    "the failed revoke's warning",
+  );
   assert.ok(rows.has("old-f"));
   assert.equal(audits.length, 0, "no audit row for a revoke that did not happen");
 
   deleteThrows = false;
   await verifyAndRefreshSession(fresh, { transport: "cookie" });
-  await settle();
+  await waitFor(() => audits.length > 0, "the retried revoke's audit row");
   assert.equal(rows.has("old-f"), false, "the next request ends it");
   assert.equal(audits.length, 1);
 });
