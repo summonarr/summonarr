@@ -31,6 +31,13 @@
 // would hoist above the assignment.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
+
+// The safe-fetch resolver must never issue a real lookup: a DNS failure on the
+// machine would stop a request before it reaches the fetch stub below.
+const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+(dns as { lookup: unknown }).lookup = fakeLookup;
+if ((dns as { lookup: unknown }).lookup !== fakeLookup) throw new Error("could not stub dns.lookup");
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.TMDB_READ_TOKEN = "test-token";
