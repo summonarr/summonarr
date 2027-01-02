@@ -20,6 +20,7 @@ import { Switch } from "@/components/ui/switch";
 import { Chip } from "@/components/ui/design";
 import { AlertTriangle, Check, CircleDashed, Clock, Loader2, XCircle } from "@/components/icons";
 import { useT } from "@/components/i18n/i18n-provider";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import type { ArrDownloadClient, ArrIndexer, ArrTag, ProviderKind } from "@/lib/arr-system";
 import { arrCallJob, isStillRunning } from "@/lib/client/arr-call";
@@ -253,8 +254,9 @@ function ProviderCard({
                   view={visibleVerdict(row?.result, against)}
                   onTest={() => onTestIndexers(ix.id)}
                   onToggle={(change) => onSaveIndexer(ix, against, change)}
-                  prompts={
+                  prompts={(returnTo) => (
                     <ProviderPrompts
+                      returnTo={returnTo}
                       name={ix.name}
                       ask={prowlarrAsk?.id === ix.id ? prowlarrAsk.change : null}
                       held={row?.held}
@@ -265,7 +267,7 @@ function ProviderCard({
                       onDropHeld={() => onDropIndexerHeld(ix.id)}
                       onAccept={(change) => onSaveIndexer(ix, against, change, { acceptWarnings: true, confirmed: true })}
                     />
-                  }
+                  )}
                 />
               );
             })}
@@ -302,8 +304,9 @@ function ProviderCard({
                   view={visibleVerdict(row?.result, against)}
                   onTest={() => onTestClients(dc.id)}
                   onToggle={(change) => onSaveClient(dc, against, change)}
-                  prompts={
+                  prompts={(returnTo) => (
                     <ProviderPrompts
+                      returnTo={returnTo}
                       name={dc.name}
                       ask={null}
                       held={row?.held}
@@ -314,7 +317,7 @@ function ProviderCard({
                       onDropHeld={() => onDropClientHeld(dc.id)}
                       onAccept={(change) => onSaveClient(dc, against, change, { acceptWarnings: true, confirmed: true })}
                     />
-                  }
+                  )}
                 />
               );
             })}
@@ -411,8 +414,15 @@ function SectionHeader({ heading, service, summary, all, busy, empty, onTestAll 
   );
 }
 
+// Where focus goes as a prompt closes: the switch it asked about (its field),
+// or the row, whose controls all wait while the save runs.
+type ReturnTo = (target: string) => void;
+const ROW = "row";
+const fieldOf = (change: Change) => Object.keys(change)[0] ?? ROW;
+
 // What stands between a switch and the arr: a Prowlarr confirm, or warnings to accept.
-function ProviderPrompts({ name, ask, held, busy, toggling, onCancelAsk, onConfirmAsk, onDropHeld, onAccept }: {
+function ProviderPrompts({ returnTo, name, ask, held, busy, toggling, onCancelAsk, onConfirmAsk, onDropHeld, onAccept }: {
+  returnTo: ReturnTo;
   name: string;
   /** The switch a Prowlarr-managed indexer is waiting to confirm. */
   ask: Change | null;
@@ -431,8 +441,8 @@ function ProviderPrompts({ name, ask, held, busy, toggling, onCancelAsk, onConfi
       {ask && (
         <span className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-300">
           {t("adminArr.system.prowlarrConfirm", { name })}
-          <Button variant="ghost" size="xs" onClick={onCancelAsk}>{t("adminArr.common.cancel")}</Button>
-          <Button size="xs" disabled={busy !== undefined} onClick={() => onConfirmAsk(ask)}>
+          <Button variant="ghost" size="xs" onClick={() => { returnTo(fieldOf(ask)); onCancelAsk(); }}>{t("adminArr.common.cancel")}</Button>
+          <Button size="xs" disabled={busy !== undefined} onClick={() => { returnTo(ROW); onConfirmAsk(ask); }}>
             {t("adminArr.system.changeAnyway")}
           </Button>
         </span>
@@ -444,8 +454,8 @@ function ProviderPrompts({ name, ask, held, busy, toggling, onCancelAsk, onConfi
             <ul className="m-0 grid list-disc gap-0.5 pl-5">{held.messages.map((m) => <li key={m} style={{ overflowWrap: "anywhere" }}>{m}</li>)}</ul>
           )}
           <span className="flex flex-wrap items-center gap-1.5">
-            <Button variant="ghost" size="xs" disabled={busy !== undefined} onClick={onDropHeld}>{t("adminArr.common.cancel")}</Button>
-            <Button size="xs" disabled={busy !== undefined} onClick={() => onAccept(held.change)}>
+            <Button variant="ghost" size="xs" disabled={busy !== undefined} onClick={() => { returnTo(fieldOf(held.change)); onDropHeld(); }}>{t("adminArr.common.cancel")}</Button>
+            <Button size="xs" disabled={busy !== undefined} onClick={() => { returnTo(ROW); onAccept(held.change); }}>
               {toggling && <Loader2 className="animate-spin" />} {t("adminArr.system.switchAnyway")}
             </Button>
           </span>
@@ -471,11 +481,12 @@ function IndexerRow({ ix, first, service, busy, tags, view, onTest, onToggle, pr
   view: TestView | undefined;
   onTest: () => void;
   onToggle: (change: Change) => void;
-  prompts: React.ReactNode;
+  prompts: (returnTo: ReturnTo) => React.ReactNode;
 }) {
   const t = useT();
+  const { returnTo, refFor } = useFocusReturn();
   return (
-    <li className="grid gap-1.5 px-3 py-2" style={!first ? { borderTop: "1px solid var(--ds-border)" } : undefined}>
+    <li ref={refFor(ROW)} tabIndex={-1} className="grid gap-1.5 px-3 py-2 outline-none" style={!first ? { borderTop: "1px solid var(--ds-border)" } : undefined}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sm font-medium text-zinc-100">{ix.name}</span>
         <span className="text-xs text-zinc-500">
@@ -498,6 +509,7 @@ function IndexerRow({ ix, first, service, busy, tags, view, onTest, onToggle, pr
           return (
             <label key={field} className="flex items-center gap-1.5" title={unsupported ? t("adminArr.system.useUnsupportedHint", { service: SERVICE_LABEL[service] }) : undefined}>
               <Switch
+                ref={refFor(field)}
                 size="sm"
                 checked={on}
                 loading={busy === `toggle:${ix.id}`}
@@ -511,7 +523,7 @@ function IndexerRow({ ix, first, service, busy, tags, view, onTest, onToggle, pr
           );
         })}
       </div>
-      {prompts}
+      {prompts(returnTo)}
       <TestResultLine view={view} service={service} />
     </li>
   );
@@ -526,13 +538,15 @@ function ClientRow({ dc, first, service, busy, tags, view, onTest, onToggle, pro
   view: TestView | undefined;
   onTest: () => void;
   onToggle: (change: Change) => void;
-  prompts: React.ReactNode;
+  prompts: (returnTo: ReturnTo) => React.ReactNode;
 }) {
   const t = useT();
+  const { returnTo, refFor } = useFocusReturn();
   return (
-    <li className="grid gap-1.5 px-3 py-2" style={!first ? { borderTop: "1px solid var(--ds-border)" } : undefined}>
+    <li ref={refFor(ROW)} tabIndex={-1} className="grid gap-1.5 px-3 py-2 outline-none" style={!first ? { borderTop: "1px solid var(--ds-border)" } : undefined}>
       <div className="flex flex-wrap items-center gap-2">
         <Switch
+          ref={refFor("enable")}
           size="sm"
           checked={dc.enable}
           loading={busy === `toggle:${dc.id}`}
@@ -557,7 +571,7 @@ function ClientRow({ dc, first, service, busy, tags, view, onTest, onToggle, pro
           {busy === `test:${dc.id}` && <Loader2 className="animate-spin" />} {t("adminArr.system.test")}
         </Button>
       </div>
-      {prompts}
+      {prompts(returnTo)}
       <TestResultLine view={view} service={service} />
     </li>
   );

@@ -6,6 +6,7 @@ import { DOWNLOAD_CHECK_DELAY_MS, scheduleDownloadChecks } from "@/lib/download-
 import { sanitizeForLog } from "@/lib/sanitize";
 import { resolveMediaMeta } from "@/lib/request-meta";
 import { getBlacklistSet } from "@/lib/blacklist";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import { getSyncableArrInstances } from "@/lib/arr-instance-registry";
 import type { ResolvedQuota } from "@/lib/quota";
 import {
@@ -354,7 +355,7 @@ async function loadItemState(
 ): Promise<ItemState> {
   const { slugOf } = routing;
   // The single route's rule: a switched-off integration's rows hold nothing.
-  const shown = await withoutDisabledIntegrations(visible);
+  const [shown, arrOn] = await Promise.all([withoutDisabledIntegrations(visible), arrIntegrationsOn()]);
   const orPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType }));
   const instPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType, arrInstance: slugOf(i) }));
   const movieItems = items.filter((i) => i.mediaType === "MOVIE");
@@ -376,13 +377,13 @@ async function loadItemState(
       where: { OR: orPairs, serverInstance: { in: shown.jellyfin } },
       select: { tmdbId: true, mediaType: true },
     }),
-    movieItems.length
+    arrOn.radarr && movieItems.length
       ? prisma.radarrAvailableItem.findMany({
           where: { OR: movieItems.map((i) => ({ tmdbId: i.tmdbId, arrInstance: slugOf(i) })) },
           select: { tmdbId: true },
         })
       : Promise.resolve([]),
-    tvItems.length
+    arrOn.sonarr && tvItems.length
       ? prisma.sonarrAvailableItem.findMany({
           where: { OR: tvItems.map((i) => ({ tmdbId: i.tmdbId, arrInstance: slugOf(i) })) },
           select: { tmdbId: true },

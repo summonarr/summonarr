@@ -63,7 +63,7 @@ for (const [label, path] of [["arr", ARR_UI], ["media", MEDIA_UI]] as const) {
     assert.match(src, /const locked = saving \|\| refreshing;/);
     assert.match(src, new RegExp(`<fieldset disabled=\\{${lock}( \\|\\| loadFailed)?\\} className="min-w-0 space-y-4">\\s*\\{drafts\\.map\\(`), "the draft cards sit in a disabled fieldset");
     assert.match(src, new RegExp(`onClick=\\{addInstance\\} disabled=\\{${lock}( \\|\\| loadFailed)?\\}`));
-    assert.match(src, new RegExp(`onClick=\\{\\(\\) => \\(dirty \\? setConfirmRefresh\\(true\\) : load\\(\\)\\)\\} disabled=\\{${lock}\\}`));
+    assert.match(src, new RegExp(`onClick=\\{\\(\\) => \\(dirty \\? setConfirmRefresh\\(true\\) : void refresh\\(\\)\\)\\} disabled=\\{${lock}\\}`));
     assert.match(src, /const clearStatus = \(\) => setStatus\(\(s\) => \(s === "saving" \? s : "idle"\)\);/);
     const editors = src.slice(src.indexOf("const update = "), src.indexOf("async function save()"));
     assert.ok(editors.length > 0);

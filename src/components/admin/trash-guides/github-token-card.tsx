@@ -1,12 +1,13 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { CheckCircle, Loader2 } from "@/components/icons";
 import { useT } from "@/components/i18n/i18n-provider";
 import { rich } from "@/components/settings/forms/rich";
 import { useSettingsSave } from "@/components/settings/forms/shared";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { StatusNote } from "./status-note";
 
 export function GithubTokenCard({
@@ -29,6 +30,8 @@ export function GithubTokenCard({
   // question, focused on the answer that changes nothing.
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const removePromptId = useId();
+  const focus = useFocusReturn();
+  const inputRef = useRef<HTMLInputElement>(null);
 
   // An empty value removes the stored token: the settings route lets this key
   // be written empty, and the GitHub client reads "" as no token.
@@ -58,6 +61,7 @@ export function GithubTokenCard({
       </div>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          ref={inputRef}
           type="password"
           aria-label={t("trash.token.inputAria")}
           value={value}
@@ -79,6 +83,7 @@ export function GithubTokenCard({
         </Button>
         {configured && !confirmingRemove && (
           <Button
+            ref={focus.refFor("remove")}
             type="button"
             onClick={() => setConfirmingRemove(true)}
             disabled={running}
@@ -93,6 +98,9 @@ export function GithubTokenCard({
             <Button
               type="button"
               onClick={() => {
+                // The question goes, and the Remove button is disabled during
+                // the save and gone after it: the field is always here.
+                inputRef.current?.focus();
                 setConfirmingRemove(false);
                 void write("");
               }}
@@ -103,7 +111,7 @@ export function GithubTokenCard({
             <Button
               type="button"
               autoFocus
-              onClick={() => setConfirmingRemove(false)}
+              onClick={() => { focus.returnTo("remove"); setConfirmingRemove(false); }}
               className="bg-zinc-800 hover:bg-zinc-700 text-zinc-100"
             >
               {t("trash.spec.cancel")}

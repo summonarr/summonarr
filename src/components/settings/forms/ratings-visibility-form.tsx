@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Loader2 } from "@/components/icons";
 import { SaveStatusMessage } from "./save-status";
 import { RATING_SOURCES } from "@/lib/ratings-visibility";
@@ -12,6 +13,7 @@ const SAVE_DELAY_MS = 600;
 
 export function RatingsVisibilityForm({ initialHidden }: { initialHidden: string[] }) {
   const t = useT();
+  const router = useRouter();
   const [hidden, setHidden] = useState<string[]>(initialHidden);
   // `error` is the route's own reason, shown in place of the bare "Failed to
   // save". Only an "ok" fades; an error stays until the next tick.
@@ -73,9 +75,11 @@ export function RatingsVisibilityForm({ initialHidden }: { initialHidden: string
       if (!timerRef.current) return;
       clearTimeout(timerRef.current);
       timerRef.current = null;
-      void patchSettings({ ratingsHiddenSources: JSON.stringify(latestRef.current) });
+      void patchSettings({ ratingsHiddenSources: JSON.stringify(latestRef.current) }).then((r) => {
+        if (r.ok) router.refresh();
+      });
     };
-  }, []);
+  }, [router]);
 
   return (
     <div>

@@ -43,3 +43,19 @@ test("a service with several servers lists them, whatever the other service hold
   assert.match(page, /\{servers\.length > 1 && \(/);
   assert.doesNotMatch(page, /multiServer/);
 });
+
+test("a link to a page behind a feature shows only while that feature is on", () => {
+  // The target calls requireFeature: switched off, the link would land on a 404.
+  for (const [href, flag, cond] of [
+    ["/admin/activity/stats", "feature.admin.activity", 'flags["feature.admin.activity"]'],
+    ["/admin/issues", "feature.page.issues", "linked"],
+    ["/votes", "feature.page.votes", "linked"],
+  ]) {
+    const target = read(`src/app/(app)${href}/page.tsx`);
+    assert.ok(target.includes(`requireFeature("${flag}")`), `${href} is behind ${flag}`);
+    assert.equal(page.split(`<AccentLink href="${href}">`).length, 2, `one link to ${href}`);
+    assert.ok(page.includes(`right={${cond} ? <AccentLink href="${href}">`), `${href} is linked only with ${flag}`);
+  }
+  assert.match(page, /<IssuesSection [^>]*linked=\{flags\["feature\.page\.issues"\]\}/);
+  assert.match(page, /<VotesSection [^>]*linked=\{flags\["feature\.page\.votes"\]\}/);
+});

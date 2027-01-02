@@ -9,9 +9,14 @@ import { promises as fs, constants, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { processSingleton } from "@/lib/process-singleton";
+import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
+
+// The image's own scratch root: a folder on the container's disk that only
+// Summonarr writes to.
+const APP_SCRATCH_ROOT = "/data/temp";
 
 // The default candidates, in preference order (RESTORE_TMP_DIR overrides them).
-const DEFAULT_SCRATCH_ROOTS = (): string[] => ["/data/temp", os.tmpdir()];
+const DEFAULT_SCRATCH_ROOTS = (): string[] => [APP_SCRATCH_ROOT, os.tmpdir()];
 
 export async function restoreScratchDir(): Promise<string> {
   const override = process.env.RESTORE_TMP_DIR?.trim();
@@ -43,7 +48,8 @@ export async function restoreScratchDir(): Promise<string> {
 // on every exit path a running process takes, but a process killed mid-restore
 // (an upgrade, an OOM kill, a host reboot) takes no exit path: the directory —
 // a decrypted copy of the whole database for the restore spool — stayed in the
-// scratch dir for good. The boot sweep removes those once they are stale.
+// scratch dir for good. The sweep, at boot and then on a timer, removes those
+// once they are stale.
 
 /** The names the restore and the chunked upload give their mkdtemp dirs. */
 export const RESTORE_SCRATCH_PREFIXES = ["summonarr-restore-", "summonarr-upload-"] as const;
@@ -54,6 +60,15 @@ export const RESTORE_SCRATCH_PREFIXES = ["summonarr-restore-", "summonarr-upload
  * live-dir registry below is what protects this process's own work.
  */
 export const RESTORE_SCRATCH_MAX_AGE_MS = 24 * 60 * 60_000;
+/** The bound for the image's own root, which no other program writes to. */
+export const APP_SCRATCH_MAX_AGE_MS = 60 * 60_000;
+/** How often the sweep runs after boot; well under the shortest bound. */
+export const RESTORE_SCRATCH_SWEEP_INTERVAL_MS = 15 * 60_000;
+
+/** How long a leftover under `root` must have been untouched to be removed. */
+export function scratchMaxAgeMs(root: string): number {
+  return path.resolve(root) === path.resolve(APP_SCRATCH_ROOT) ? APP_SCRATCH_MAX_AGE_MS : RESTORE_SCRATCH_MAX_AGE_MS;
+}
 
 // Directories a restore or upload in THIS process is using. Process-wide
 // (guardrail 27a): the spool and the upload session live in other chunks.
@@ -102,10 +117,11 @@ export async function sweepStaleRestoreScratch(opts: {
   maxAgeMs?: number;
 } = {}): Promise<{ removed: string[]; failed: string[] }> {
   const roots = opts.roots ?? restoreScratchRoots();
-  const cutoff = (opts.now ?? Date.now()) - (opts.maxAgeMs ?? RESTORE_SCRATCH_MAX_AGE_MS);
+  const now = opts.now ?? Date.now();
   const removed: string[] = [];
   const failed: string[] = [];
   for (const root of roots) {
+    const cutoff = now - (opts.maxAgeMs ?? scratchMaxAgeMs(root));
     let entries: Dirent[];
     try {
       entries = await fs.readdir(root, { withFileTypes: true });
@@ -127,4 +143,44 @@ export async function sweepStaleRestoreScratch(opts: {
     }
   }
   return { removed, failed };
+}
+
+// A restore only READS its spool for its whole second half, so a long one's
+// files grow old while in use. Dating the live dirs on every pass keeps another
+// process that shares the root (an old container still finishing) from taking
+// them for leftovers; liveDirs protects them only in this one.
+async function touchLiveScratchDirs(): Promise<void> {
+  const now = new Date();
+  for (const dir of liveDirs) await fs.utimes(dir, now, now).catch(() => {});
+}
+
+const SWEEP_WARNING = "backup:restore-scratch-sweep";
+
+/**
+ * Sweep now and then every RESTORE_SCRATCH_SWEEP_INTERVAL_MS, for the life of
+ * the process (the timer never holds it open). Resolves after the first pass,
+ * with a stop function. Called once, at boot.
+ */
+export async function startRestoreScratchSweep(): Promise<() => void> {
+  let running = false;
+  const pass = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await touchLiveScratchDirs();
+      const { failed } = await sweepStaleRestoreScratch();
+      if (failed.length === 0) {
+        forgetWarnOnChange(SWEEP_WARNING);
+      } else {
+        const dirs = failed.join(", ");
+        warnOnChange(SWEEP_WARNING, dirs, `[backup] could not remove stale restore scratch dirs: ${dirs}`);
+      }
+    } finally {
+      running = false;
+    }
+  };
+  const timer = setInterval(() => void pass(), RESTORE_SCRATCH_SWEEP_INTERVAL_MS);
+  timer.unref();
+  await pass();
+  return () => clearInterval(timer);
 }

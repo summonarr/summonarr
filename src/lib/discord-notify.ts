@@ -13,6 +13,7 @@ import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { isDiscordSnowflake } from "@/lib/discord-guild";
 import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
 import { deriveUserSource, JELLYFIN_SYNTHETIC_EMAIL_SUFFIX, type UserSourceInput } from "@/lib/user-source";
+import { clipText } from "./clip-text";
 
 // Language rule: a DM is written in the linked user's language (their stored
 // User.locale, else the instance default); anything posted to a SHARED channel
@@ -80,13 +81,8 @@ interface Embed {
 function clampEmbed<T extends { title?: unknown; description?: unknown }>(embed: T): T {
   const clamp = (s: string, max: number): string => {
     if (s.length <= max) return s;
-    let cut = s.slice(0, max - 1);
-    // Slicing on UTF-16 code units can retain a lone high surrogate whose low
-    // surrogate fell past the cut; Discord's strict JSON decoder 400s on that
-    // (dropping the notification). Drop the orphaned surrogate.
-    const last = cut.charCodeAt(cut.length - 1);
-    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
-    return cut + "…";
+    // clipText: Discord's strict JSON decoder 400s on half a surrogate pair.
+    return clipText(s, max - 1) + "…";
   };
   const out: Record<string, unknown> = { ...embed };
   if (typeof embed.title === "string") out.title = clamp(embed.title, 256);

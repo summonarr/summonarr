@@ -426,8 +426,19 @@ export async function getJellyfinUserStates(baseUrl: string, apiKey: string, use
   return out;
 }
 
-/** Set one item's resume position for a user (user data only — no session). 404 on both routes = gone. */
-export async function setJellyfinPosition(baseUrl: string, apiKey: string, userId: string, itemId: string, positionMs: number): Promise<"marked" | "missing"> {
+/**
+ * Set one item's resume position for a user (user data only — no session). 404
+ * on both routes = gone. `lastPlayed` dates the position: Jellyfin changes only
+ * the fields sent, so without it an item never played there stays undated.
+ */
+export async function setJellyfinPosition(
+  baseUrl: string,
+  apiKey: string,
+  userId: string,
+  itemId: string,
+  positionMs: number,
+  lastPlayed: Date | null,
+): Promise<"marked" | "missing"> {
   if (!Number.isFinite(positionMs) || positionMs <= 0) return "missing";
   const base = trimServerBase(baseUrl);
   const uid = encodeURIComponent(userId);
@@ -437,6 +448,9 @@ export async function setJellyfinPosition(baseUrl: string, apiKey: string, userI
     `${base}/Users/${uid}/Items/${iid}/UserData`,
     apiKey,
     "set position",
-    JSON.stringify({ PlaybackPositionTicks: Math.round(positionMs) * TICKS_PER_MS }),
+    JSON.stringify({
+      PlaybackPositionTicks: Math.round(positionMs) * TICKS_PER_MS,
+      ...(lastPlayed ? { LastPlayedDate: lastPlayed.toISOString() } : {}),
+    }),
   );
 }

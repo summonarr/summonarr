@@ -43,6 +43,12 @@ export function pruneSelection(
   return next.size === prev.size ? prev : next;
 }
 
+/** Whether taking `ids` off the selection leaves nothing selected. */
+export function untickEmpties(selected: ReadonlySet<string>, ids: readonly string[]): boolean {
+  const gone = new Set(ids);
+  return [...selected].every((id) => gone.has(id));
+}
+
 /** How many selected ids this page doesn't show (the batch bar names them). */
 export function offPageCount(selected: ReadonlySet<string>, groups: readonly Pick<GroupLike, "requesters">[]): number {
   const onPage = new Set(groups.flatMap((g) => g.requesters.map((r) => r.requestId)));

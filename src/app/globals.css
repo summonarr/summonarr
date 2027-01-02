@@ -151,6 +151,20 @@
   progress {
     accent-color: var(--ds-accent);
   }
+  /* iOS Safari zooms the whole page when a text control under 16px takes focus
+     and never zooms back. One floor for every touch device instead of a
+     `text-base md:text-*` on each control; a mouse or trackpad keeps the
+     smaller sizes. `!important` INSIDE the base layer is what makes it hold:
+     important declarations rank layers in reverse, so this beats a `text-xs`,
+     even a `!text-xs`, in the later utilities layer, and an important rule
+     beats an inline `style` font size. Unlayered, `!text-xs` would win. */
+  @media (pointer: coarse) {
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="button"], [type="submit"], [type="reset"]),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
 }
 
 /* Safe area bottom padding for iOS standalone/PWA mode. Declared as a

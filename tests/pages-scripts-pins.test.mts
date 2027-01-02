@@ -68,7 +68,7 @@ test("src/app/(app)/admin/audit-log/page.tsx reads its filter through a URLSearc
   assert.match(src, /new URLSearchParams\(\)/);
   assert.match(src, /Array\.isArray\(value\) \? value : /, "an array value must be appended item by item");
   assert.match(src, /buildAuditLogWhere\(query\)/);
-  assert.doesNotMatch(src, /sanitizeContainsSearch/, "the builder sanitizes; the page never touches a raw value");
+  assert.doesNotMatch(src, /boundSearchTerm|escapeIlike/, "the builder escapes; the page never touches a raw value");
 });
 
 test("smoke-test.sh checks every static sensitive Setting key for plaintext", () => {

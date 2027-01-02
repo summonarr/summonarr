@@ -37,12 +37,14 @@ export function IpInfo({ ip, inline = false, size = "xs" }: Props) {
     ipRef.current = ip;
   }, [ip]);
 
-  // A live session's reported address can change between polls while this
+  // The next item under one session key brings its own address while this
   // instance stays mounted; drop the previous ip's lookup so the popover never
-  // shows one ip's geolocation under another ip.
+  // shows one ip's geolocation under another ip. An open popover closes: only
+  // opening starts a lookup, so it would stay empty.
   const [prevIp, setPrevIp] = useState(ip);
   if (prevIp !== ip) {
     setPrevIp(ip);
+    setOpen(false);
     const view = cachedView(ip);
     setData(view.data);
     setError(view.error);

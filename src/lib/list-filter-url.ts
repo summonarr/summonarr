@@ -1,7 +1,7 @@
 // URL rules shared by the list-page filters (FilterPills and SearchBox in
 // src/components/user-list-filters.tsx). Pure, so tests/user-list-search-sync
 // can pin them without rendering the client components.
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm } from "@/lib/sanitize";
 
 type ParamReader = { get(key: string): string | null };
 
@@ -40,16 +40,16 @@ export function sameListHref(a: string, b: string): boolean {
 }
 
 /** What the list pages echo back as `initial` for a typed search: each runs
- *  sanitizeContainsSearch(q.trim()) before rendering. */
+ *  boundSearchTerm(q.trim()) before rendering. */
 export function searchEcho(raw: string): string {
-  return sanitizeContainsSearch(raw.trim());
+  return boundSearchTerm(raw.trim());
 }
 
 /** Whether a new `initial` from the server should replace the text in the box.
  *  Only a change from OUTSIDE does (back/forward, a pill, a link): never while
  *  the user's own search is still waiting to be sent, and never when `initial`
  *  is just the server's normalised echo of what the box last pushed ("star "
- *  comes back as "star"; `%`, `_` and `\` are stripped). */
+ *  comes back as "star"). */
 export function shouldResyncSearch(initial: string, lastPushedEcho: string, pending: boolean): boolean {
   return !pending && initial !== lastPushedEcho;
 }

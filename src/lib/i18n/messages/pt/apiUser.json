@@ -201,6 +201,7 @@
   "apiUser.common.arrTimeout": "O Radarr/Sonarr não respondeu a tempo — tente novamente mais tarde",
   "apiUser.common.arrUnreachable": "Não foi possível conectar ao Radarr/Sonarr — tente novamente mais tarde",
   "apiUser.common.arrFailed": "A requisição ao Radarr/Sonarr falhou — os detalhes estão no log do servidor",
+  "apiUser.common.arrIntegrationOff": "A integração com o {service} está desativada — um administrador pode ativá-la em Configurações → Recursos",
   "apiUser.common.arrStatusAuth": "Falha na autenticação com o Radarr/Sonarr ({status}) — verifique a chave de API",
   "apiUser.common.arrStatusNotFound": "Item não encontrado no Radarr/Sonarr ({status})",
   "apiUser.common.arrStatusBadGateway": "Gateway inválido (502) de um proxy na frente do Radarr/Sonarr — verifique o proxy reverso e o caminho de rede até o Radarr/Sonarr",

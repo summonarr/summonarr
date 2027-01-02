@@ -12,7 +12,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 const {
-  asPlexSearchResult, candidateCarriesTarget, cachedPlexTarget, classifyPlexCopy, firstPlexMetadata, judgePlexConfirmation, PlexUnmatchedError,
+  asPlexSearchResult, candidateCarriesTarget, candidateNamesOther, cachedPlexTarget, classifyPlexCopy, firstPlexMetadata, judgePlexConfirmation, PlexUnmatchedError,
 } = await import("../src/lib/fix-match-plex.ts");
 const {
   confirmAttemptsFor, fallbackSearchTerm, needsLibraryProbe, owningLibrary, parseVirtualFolders, providerTmdbId, unconfirmedDiagnosis,
@@ -119,6 +119,17 @@ test("a candidate names the target by its TMDB or IMDb id — never by a longer 
   assert.equal(candidateCarriesTarget(c({ guid: "com.plexapp.agents.themoviedb://222?lang=en" }), 222, ""), true);
   assert.equal(candidateCarriesTarget(c({ guid: "com.plexapp.agents.themoviedb://2229?lang=en" }), 222, ""), false);
   assert.equal(candidateCarriesTarget(c({ guid: "com.plexapp.agents.imdb://tt012?lang=en" }), 222, "tt01"), false);
+});
+
+test("a candidate names ANOTHER title by its TMDB id, or by its IMDb id when the target's is known", () => {
+  const c = (raw: Record<string, unknown>) => asPlexSearchResult({ guid: "plex://movie/x", ...raw })!;
+  assert.equal(candidateNamesOther(c({ Guid: [{ id: "tmdb://111" }] }), 222, ""), true);
+  assert.equal(candidateNamesOther(c({ guid: "com.plexapp.agents.themoviedb://111?lang=en" }), 222, ""), true);
+  assert.equal(candidateNamesOther(c({ Guid: [{ id: "imdb://tt02" }] }), 222, "tt01"), true);
+  assert.equal(candidateNamesOther(c({ guid: "com.plexapp.agents.imdb://tt02?lang=en" }), 222, "tt01"), true);
+  assert.equal(candidateNamesOther(c({ Guid: [{ id: "imdb://tt02" }] }), 222, ""), false, "nothing to compare it with");
+  assert.equal(candidateNamesOther(c({}), 222, "tt01"), false, "no ids at all");
+  assert.equal(candidateNamesOther(c({ Guid: [{ id: "tmdb://222" }] }), 222, "tt01"), false);
 });
 
 test("a confirmation read is judged confirmed, IMDb-confirmed, conflated or pending", () => {

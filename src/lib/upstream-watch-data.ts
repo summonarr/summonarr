@@ -57,9 +57,11 @@ import { getPlexConfig } from "./plex-config";
 import { getJellyfinConfig } from "./jellyfin-config";
 import { getPlexWatchHistory } from "./plex";
 import { getJellyfinAllUsers, getJellyfinUserPlayedItems } from "./jellyfin";
-import { parseUpstreamStatus, upstreamStatusKey } from "./never-watched-data";
+import { instanceCoverageStampKey, parseUpstreamStatus, upstreamStatusKey } from "./never-watched-data";
 import {
   isUnhealthyUpstreamCheck,
+  latestDate,
+  parseStampDate,
   upstreamEpisodesUnplaced,
   upstreamHealth,
   type NwSource,
@@ -458,9 +460,13 @@ interface SelfCheck {
 
 // The snapshot's self-check (header): how many rows land on a library title,
 // and how many of Summonarr's own recent completed plays the server reports.
+// Plays from before the slug's coverage reset were recorded on another server
+// (the slug was re-pointed, or its server replaced), so they are no sample.
 async function selfCheck(source: NwSource, slug: string, snapshot: Snapshot, now: Date): Promise<SelfCheck> {
   const matched = await countMatched(source, slug, snapshot.rows);
-  const recorded = await recordedItemKeys(source, slug, agreementSince(now, snapshot.floor));
+  const stamp = await prisma.setting.findUnique({ where: { key: instanceCoverageStampKey(source, slug) } });
+  const since = latestDate(agreementSince(now, snapshot.floor), parseStampDate(stamp?.value))!;
+  const recorded = await recordedItemKeys(source, slug, since);
   return { matched, ...computeAgreement(recorded, snapshot.rawItemKeys) };
 }
 

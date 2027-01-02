@@ -85,6 +85,7 @@ const { getSessionCookieName } = await import("../src/lib/session-cookie.ts");
 const { Permission } = await import("../src/lib/permissions.ts");
 const { ArrResponseError, arrErrorMessage, arrErrorMessageForClient } = await import("../src/lib/arr.ts");
 const { SafeFetchError } = await import("../src/lib/safe-fetch.ts");
+const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
 const { translatorFor } = await import("../src/lib/i18n/server-locale.ts");
 
 // ── auth fixture ─────────────────────────────────────────────────────────────
@@ -230,6 +231,7 @@ beforeEach(() => {
   arrCalls.length = 0;
   failure = "refused";
   settings.clear();
+  invalidateFeatureFlagCache();
   settings.set("radarrUrl", RADARR);
   settings.set("radarrApiKey", "radarr-key");
   settings.set("sonarrUrl", SONARR);
@@ -304,6 +306,43 @@ test("ArrResponseError.body reads as before but is never printed: not in util.in
 });
 
 // ── routes: what a MANAGE_REQUESTS delegate is answered ─────────────────────
+
+// These two run before the dark-arr tests: a failed push's read retries can
+// still land after its test ends, and here no call at all may be seen.
+test("Radarr switched off: approve rolls back, and approve, retry, search and batch all say why in the caller's language — nothing is sent", async () => {
+  const token = await delegate();
+  settings.set("feature.integration.radarr", "false");
+  const OFF = tEn("apiUser.common.arrIntegrationOff", { service: "Radarr" });
+  const answer = async (body: unknown, lang?: string) => (await (await patchOne(token, "r1", body, lang)).json()) as { status: string; arrError: string };
+
+  rows = [row({ id: "r1", status: "PENDING" })];
+  const approved = await answer({ status: "APPROVED" });
+  assert.deepEqual([approved.status, approved.arrError, rows[0].status], ["PENDING", OFF, "PENDING"]);
+  assert.equal((await answer({ status: "APPROVED" }, "es")).arrError, tEs("apiUser.common.arrIntegrationOff", { service: "Radarr" }));
+
+  // A picked profile can't be checked against a service that must not be called: refused before the claim.
+  const picked = await patchOne(token, "r1", { status: "APPROVED", qualityProfileId: 4 });
+  assert.equal(picked.status, 404);
+  assert.deepEqual(await picked.json(), { error: OFF });
+  assert.equal(rows[0].status, "PENDING");
+
+  const batch = (await (await patchBatch(token, { ids: ["r1"], status: "APPROVED" })).json()) as { failed: Array<{ error: string }> };
+  assert.deepEqual(batch.failed.map((f) => f.error), [OFF]);
+
+  rows = [row({ id: "r1", status: "APPROVED" })];
+  assert.equal((await answer({ retry: true })).arrError, OFF);
+  assert.equal((await answer({ search: true })).arrError, OFF);
+  assert.deepEqual(arrCalls, []);
+});
+
+test("Sonarr switched off: a TV search is refused before Sonarr is read", async () => {
+  const token = await delegate();
+  settings.set("feature.integration.sonarr", "false");
+  rows = [row({ id: "r1", status: "APPROVED", mediaType: "TV", tvdbId: 3000 })];
+  const body = (await (await patchOne(token, "r1", { search: true })).json()) as { arrError: string };
+  assert.equal(body.arrError, tEn("apiUser.common.arrIntegrationOff", { service: "Sonarr" }));
+  assert.deepEqual(arrCalls, []);
+});
 
 test("Search on a request while Radarr refuses the connection: the delegate gets the kind, the log keeps the address", async () => {
   const token = await delegate();

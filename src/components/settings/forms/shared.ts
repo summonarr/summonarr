@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { withBasePath } from "@/lib/base-path";
 import { apiErrorText } from "@/lib/client/api-error";
 import type { Translator } from "@/lib/i18n/translate";
@@ -109,8 +110,10 @@ export function createSettingsSaver(opts: {
   setMessage: (message: string) => void;
   resetMs?: number;
   patch?: (body: Record<string, unknown>) => Promise<SettingsPatchResult>;
+  /** Every save the server took, even one answered after the form unmounted. */
+  onSaved?: () => void;
 }): SettingsSaver {
-  const { setStatus, setMessage } = opts;
+  const { setStatus, setMessage, onSaved } = opts;
   const resetMs = opts.resetMs ?? 3000;
   const patch = opts.patch ?? patchSettings;
   // Bumped on every edit. A save compares it with the value it was sent at.
@@ -129,6 +132,7 @@ export function createSettingsSaver(opts: {
       const sentAt = editSeq;
       // An injected patch that throws reads as no answer, never a stuck "saving".
       const result = await patch(body).catch((): SettingsPatchResult => ({ ok: false, status: 0, data: {}, error: "" }));
+      if (result.ok) onSaved?.();
       // Unmounted meanwhile: nothing left to show the answer, and a fade armed
       // now would outlive the component.
       if (disposed) return result;
@@ -161,6 +165,12 @@ export function createSettingsSaver(opts: {
  * A settings form's save: `status` and the route's `message` for
  * SaveStatusMessage, `save(body)` for the submit, `edited()` for every field
  * change. Render the error as `message || t("settings.form.common.saveFailed")`.
+ *
+ * Every accepted save refreshes the router, so no form does it itself: the
+ * layout's copies (site title, banner, nav flags) and the page's badges follow,
+ * and browser Back can't bring back a cached tab whose form still holds — and
+ * would save again — the old values. A form reads its `initial…` props once
+ * (useState), so the refresh never touches what is being edited.
  */
 export function useSettingsSave(
   resetMs = 3000,
@@ -170,7 +180,8 @@ export function useSettingsSave(
 ) {
   const [status, setStatus] = useState<SaveStatus>("idle");
   const [message, setMessage] = useState("");
-  const [saver] = useState(() => createSettingsSaver({ setStatus, setMessage, resetMs, patch }));
+  const router = useRouter();
+  const [saver] = useState(() => createSettingsSaver({ setStatus, setMessage, resetMs, patch, onSaved: () => router.refresh() }));
   useEffect(() => {
     saver.activate();
     return saver.dispose;

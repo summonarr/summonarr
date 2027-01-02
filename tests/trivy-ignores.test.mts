@@ -44,6 +44,28 @@ test("a live exception is written, an expired one is left out", () => {
   assert.deepEqual(ids, ["GHSA-2222-3333-4444", "GHSA-cfgh-jmpq-rvwx"]);
 });
 
+test("an exception's CVE ids are written beside its GHSA id, since Trivy reports the CVE when there is one", () => {
+  const ids = trivyIgnoreLines(
+    [
+      { ...entry("GHSA-2222-3333-4444", "2026-12-31"), cve: "cve-2026-85091" },
+      { ...entry("GHSA-cfgh-jmpq-rvwx", "2026-12-31"), cve: ["CVE-2026-38753", "CVE-2026-85091"] },
+      { ...entry("GHSA-5555-6666-7777", "2026-12-18"), cve: "CVE-2026-11111" },
+    ],
+    NOW,
+  ).filter((line) => !line.startsWith("#"));
+  assert.deepEqual(ids, ["GHSA-2222-3333-4444", "CVE-2026-85091", "GHSA-cfgh-jmpq-rvwx", "CVE-2026-38753"]);
+});
+
+test("a malformed cve is a hard error, not a skipped id", () => {
+  for (const cve of ["CVE", "CVE-2026", "GHSA-2222-3333-4444", "", null, 5, ["CVE-2026-85091", "x"], "CVE-2026-85091\nCVE-2026-1"]) {
+    withExceptions({ exceptions: [{ ...entry("GHSA-2222-3333-4444", "2027-01-31"), cve }] }, (cwd) => {
+      const result = buildTrivyIgnore(cwd, NOW);
+      assert.ok("errors" in result, JSON.stringify(cve));
+      assert.match(result.errors[0], /"cve" must be a CVE id/);
+    });
+  }
+});
+
 test("the file is built from the exceptions file, and a malformed one fails", () => {
   withExceptions({ exceptions: [entry("ghsa-2222-3333-4444", "2027-01-31"), entry("GHSA-5555-6666-7777", "2026-01-01")] }, (cwd) => {
     const result = buildTrivyIgnore(cwd, NOW);

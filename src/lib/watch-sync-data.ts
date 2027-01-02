@@ -68,6 +68,7 @@ import {
   WATCH_SYNC_HISTORY_TRUNCATED_MESSAGE,
   WATCH_SYNC_MAX_ATTEMPTS,
   WATCH_SYNC_PLAN_CHUNK,
+  WATCH_SYNC_POSITION_KEEP_MS,
   WATCH_SYNC_RUN_BUDGET_MS,
   WATCH_SYNC_STOPPED_MESSAGE,
   chunkReadTo,
@@ -99,11 +100,13 @@ import {
   type MarkTargets,
   type PlannedMark,
   type PlexTitle,
+  type ProgressDecision,
   type ProgressState,
   type WatchSyncDirection,
   type WatchSyncMarkStatus,
   type WatchSyncPairInput,
   type WatchSyncPlay,
+  type WrittenPosition,
 } from "./watch-sync";
 
 export const WATCH_SYNC_FEATURE_KEY = "feature.admin.watchSync";
@@ -927,7 +930,28 @@ async function plexStatesPastRefused(
 // the Plex account's On Deck). Then each title's state is read on BOTH sides,
 // for every copy, as the user — and decideProgress picks the write, if any. A
 // position is written as user data only (Jellyfin) or with /:/progress as the
-// user (Plex); neither is a played-state change, and nothing clears one.
+// user (Plex); neither is a played-state change, and nothing clears one. Each
+// position written is remembered (WatchSyncPosition), so the next run doesn't
+// take the copy for the user's own activity.
+
+// What this pair last wrote, per title. Old rows go first, so the table holds
+// only titles copied recently.
+async function readWrittenPositions(pairId: string, unitKeys: string[]): Promise<Map<string, WrittenPosition>> {
+  await prisma.watchSyncPosition.deleteMany({ where: { pairId, updatedAt: { lt: new Date(Date.now() - WATCH_SYNC_POSITION_KEEP_MS) } } });
+  const rows = await prisma.watchSyncPosition.findMany({
+    where: { pairId, unitKey: { in: unitKeys } },
+    select: { unitKey: true, target: true, positionMs: true },
+  });
+  return new Map(rows.map((row) => [row.unitKey, row]));
+}
+
+async function rememberPosition(pairId: string, unitKey: string, { target, positionMs }: WrittenPosition): Promise<void> {
+  await prisma.watchSyncPosition.upsert({
+    where: { pairId_unitKey: { pairId, unitKey } },
+    create: { pairId, unitKey, target, positionMs },
+    update: { target, positionMs },
+  });
+}
 
 async function syncProgress(
   pair: PairRow,
@@ -1005,8 +1029,9 @@ async function syncProgress(
     ]);
     if (signal?.aborted) return;
 
-    const writes: Array<{ target: "toJellyfin" | "toPlex"; ids: readonly string[]; positionMs: number }> = [];
-    for (const p of plays) {
+    const written = await readWrittenPositions(pair.id, [...units.keys()]);
+    const writes: Array<ProgressDecision & { unitKey: string; ids: readonly string[] }> = [];
+    for (const [unitKey, p] of units) {
       const plexCopies = targetIdsFor(p, plexTargets).filter((k) => plexStates.has(k)).map((k): [string, ProgressState] => {
         const s = plexStates.get(k)!;
         return [k, { positionMs: s.viewOffset, durationMs: s.durationMs, lastActivity: s.lastViewedAt, played: s.viewCount > 0 }];
@@ -1015,12 +1040,12 @@ async function syncProgress(
         const s = jfStates.get(id)!;
         return [id, { positionMs: s.positionMs, durationMs: s.durationMs, lastActivity: s.lastPlayedAt, played: s.played }];
       });
-      const d = decideProgress(latestState(plexCopies.map(([, s]) => s)), latestState(jfCopies.map(([, s]) => s)), pair.direction);
+      const d = decideProgress(latestState(plexCopies.map(([, s]) => s)), latestState(jfCopies.map(([, s]) => s)), pair.direction, written.get(unitKey) ?? null);
       if (!d) continue;
       // The decision reads one copy per side; a sibling copy the user watched
       // still never takes the position (19e).
       const ids = (d.target === "toPlex" ? plexCopies : jfCopies).filter(([, s]) => !isWatchedWithoutResume(s)).map(([id]) => id);
-      if (ids.length > 0) writes.push({ target: d.target, ids, positionMs: d.positionMs });
+      if (ids.length > 0) writes.push({ ...d, unitKey, ids });
     }
 
     // Counted per title, like the totals beside it: a title any of whose
@@ -1034,8 +1059,16 @@ async function syncProgress(
         try {
           const res = w.target === "toPlex"
             ? await setPlexProgress(plexUrl, userToken, id, w.positionMs)
-            : await setJellyfinPosition(jfCfg.url, jfCfg.apiKey, jfUser, id, w.positionMs);
+            : await setJellyfinPosition(jfCfg.url, jfCfg.apiKey, jfUser, id, w.positionMs, w.activity);
           if (res === "marked") ok = true;
+        } catch (err) {
+          failed = true;
+          fail(err);
+        }
+      }
+      if (ok) {
+        try {
+          await rememberPosition(pair.id, w.unitKey, w);
         } catch (err) {
           failed = true;
           fail(err);

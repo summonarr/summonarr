@@ -98,6 +98,15 @@ function decodeCredential(value) {
   }
 }
 
+// The TLS settings in DATABASE_URL's query string (`?sslmode=require`, …), read
+// by pg's own URL parser so this connects exactly as the app does. Only the query
+// goes through it: the credentials are parsed by hand in the DATABASE_URL branch.
+// Undefined without any, which leaves pg's PGSSLMODE default in charge.
+function sslFromUrlQuery(query) {
+  if (!/[?&](?:ssl|uselibpqcompat)/.test(query)) return undefined;
+  return new Client({ connectionString: `postgres://localhost/db${query}` }).connectionParameters.ssl;
+}
+
 // docker-entrypoint.sh reads the bundled Postgres password from this Docker
 // secret when it is mounted (it wins over the env var), and a `docker compose
 // exec` process never sees the entrypoint's export — so read it the same way.
@@ -128,7 +137,7 @@ async function main() {
 
   // Prefer explicit PG* env vars when set (lets the operator override the
   // host without re-encoding the password). Fall back to parsing DATABASE_URL.
-  let user, password, host, port, database;
+  let user, password, host, port, database, ssl;
   loadPostgresPasswordFile();
   if (process.env.PGHOST && process.env.PGUSER && process.env.PGPASSWORD && process.env.PGDATABASE) {
     user = process.env.PGUSER;
@@ -158,11 +167,12 @@ async function main() {
     user = decodeCredential(user);
     password = decodeCredential(password);
     port = port ? parseInt(port, 10) : 5432;
+    ssl = sslFromUrlQuery(process.env.DATABASE_URL.slice(m[0].length));
   } else {
     throw new Error("Set POSTGRES_PASSWORD (bundled Postgres), DATABASE_URL, or PGHOST/PGUSER/PGPASSWORD/PGDATABASE");
   }
 
-  const client = new Client({ user, password, host, port, database });
+  const client = new Client({ user, password, host, port, database, ssl });
   await client.connect();
 
   try {

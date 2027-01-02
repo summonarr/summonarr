@@ -1,6 +1,11 @@
 # ── Secrets (never bake into an image) ────────────────────────────────────────
-.env
-.env.*
+# `**/`: a pattern without it matches the context root only, and
+# docker-container/.env holds the same secrets.
+**/.env
+**/.env.*
+# Where the docs put file-mounted secrets, beside the compose file.
+secrets
+docker-container/secrets
 
 # ── Dependencies (rebuilt inside Docker) ──────────────────────────────────────
 node_modules
@@ -24,7 +29,6 @@ Dockerfile
 
 # ── Docs and examples ─────────────────────────────────────────────────────────
 *.md
-.env.example
 
 # ── Generated / build artifacts ───────────────────────────────────────────────
 *.tsbuildinfo

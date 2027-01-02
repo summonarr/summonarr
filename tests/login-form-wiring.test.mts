@@ -16,6 +16,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { mountComponent, settle, unmountAll } from "./_component-harness.mts";
 
 const read = (file: string) => readFileSync(join(process.cwd(), "src/app/login", file), "utf-8");
 const SRC = read("login-form.tsx");
@@ -67,7 +68,7 @@ test("QuickConnect: the disabled marker and repeated 5xx stop the poll with the 
 });
 
 test("QuickConnect: 'Use password instead' clears the run through the hook, not by hand", () => {
-  assert.match(topLevel("JellyfinPanel"), /quickConnect\.resetQuickConnect\(\); setJellyfinMode\("password"\);/);
+  assert.match(topLevel("JellyfinPanel"), /quickConnect\.resetQuickConnect\(\); dropPasswordSignIn\(\); setJellyfinMode\("password"\);/);
   assert.doesNotMatch(QC, /return \{[^}]*setQcCode/, "the hook does not hand out its setter");
 });
 
@@ -96,7 +97,7 @@ test("Password sign-in: a tab click drops the answer of a sign-in still in fligh
   for (const effect of ["setMfaChallenge(res.mfa)", "setError(signInFailureMessage(", "await completeSignIn()"]) {
     assert.ok(guard < signIn.indexOf(effect), `${effect} sits behind the check`);
   }
-  assert.match(form, /function switchProvider\(next: Provider\) \{\s*signInRunRef\.current \+= 1;/);
+  assert.match(form, /function switchProvider\(next: Provider\) \{\s*dropPasswordSignIn\(\);/);
 });
 
 test("OIDC: the remember-me choice is sent to /api/auth/oidc/start", () => {
@@ -173,4 +174,38 @@ test("Second factor: the passkey button is busy for the whole ceremony, and miss
   assert.match(passkey, /if \(!challenge\.webauthn\) \{[\s\S]*?setError\(t\("auth\.mfa\.error\.passkeyFailed"\)\);/);
   const busyAt = passkey.indexOf("setBusy(true);");
   assert.ok(busyAt >= 0 && busyAt < passkey.indexOf("getPasskeyAssertion("), "busy before the ceremony starts");
+});
+
+// The mode switch inside the Jellyfin panel shares the form's busy state and
+// error with the password sign-in, so it has to drop that sign-in as a tab does.
+test("Password sign-in: switching to Quick Connect, or back, drops a Jellyfin sign-in still in flight", async (t) => {
+  const page = globalThis as { window?: unknown };
+  page.window = { addEventListener() {}, removeEventListener() {} };
+  t.after(() => { unmountAll(); delete page.window; });
+  const answers: Array<(r: unknown) => void> = [];
+  const form = mountComponent("app/login/login-form.tsx", "LoginForm", {
+    plexEnabled: false, jellyfinEnabled: true, jellyfinInstances: [{ slug: "", name: "Jellyfin" }],
+    oidcEnabled: false, oidcName: "", localLoginDisabled: true, siteUrl: "",
+  }, {
+    "next/navigation": { useRouter: () => ({ refresh() {}, push() {} }), useSearchParams: () => new URLSearchParams() },
+    "@/components/auth/summonarr-session-provider": { useSummonarrSession: () => ({ refresh: async () => {} }) },
+    "./sign-in-request": { signInWithFetch: () => new Promise((resolve) => { answers.push(resolve); }) },
+  });
+  const submit = () => (form.get((n) => n.type === "form").props.onSubmit as (e: unknown) => void)({ preventDefault() {} });
+  const click = (label: string) => (form.button(label).props.onClick as () => void)();
+  const invalid = "auth.login.error.jellyfinInvalid";
+
+  submit();
+  click("auth.login.quickConnect.useInstead");
+  const generate = form.button("auth.login.quickConnect.generate");
+  assert.equal(generate.props.disabled, false, "nothing is starting");
+  answers[0]({ ok: false, status: 401 });
+  await settle();
+  assert.equal(form.text().includes(invalid), false, "the late refusal is not printed under Quick Connect");
+
+  click("auth.login.quickConnect.usePassword");
+  submit();
+  answers[1]({ ok: false, status: 401 });
+  await settle();
+  assert.ok(form.text().includes(invalid), "a sign-in the user stayed on still answers");
 });

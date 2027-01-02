@@ -14,13 +14,15 @@ function normaliseBasePath(basePath: string): string {
  * site URL, else AUTH_URL), else this page's origin, with the base path on the
  * end. The app is served only under BASE_PATH, and AUTH_URL and the origin are
  * bare origins, so a bare base sent Plex back to a 404 on a sub-path install.
- * A configured URL that already ends in the base path is used as is (the same
- * rule email.ts applies to AUTH_URL).
+ * A configured URL whose PATH already ends in the base path is used as is. Only
+ * the path counts: a host named like the base path (http://summonarr with
+ * /summonarr) does not carry it. email.ts builds its AUTH_URL fallback here too.
  */
 export function plexReturnBase(configured: string, origin: string, basePath: string): string {
   const base = (configured.trim() || origin).replace(/\/+$/, "");
   const bp = normaliseBasePath(basePath);
-  return bp && !base.endsWith(bp) ? `${base}${bp}` : base;
+  const path = base.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "");
+  return bp && !path.endsWith(bp) ? `${base}${bp}` : base;
 }
 
 /** Where Plex sends the browser once the PIN is approved. */

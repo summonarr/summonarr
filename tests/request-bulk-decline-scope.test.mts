@@ -24,11 +24,13 @@ const { permanentDeclineBlocks } = await import("../src/lib/request-availability
 
 type Row = { id: string; tmdbId: number; mediaType: string; arrInstance: string; status: string; permanentlyDeclined: boolean; cleanedUpAt?: Date | null };
 let rows: Row[] = [];
+let arrAvailable: Array<{ tmdbId: number }> = [];
 let flagRows: Array<{ key: string; value: string }> = [];
 let plexRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string }> = [];
 
 beforeEach(() => {
   rows = [];
+  arrAvailable = [];
   flagRows = [];
   plexRows = [];
   invalidateBlacklistCache();
@@ -51,8 +53,9 @@ shadowPrismaModel(prisma, "setting", { findMany: async () => flagRows });
 shadowPrismaModel(prisma, "plexLibraryItem", {
   findMany: async ({ where }: { where: { serverInstance: { in: string[] } } }) => plexRows.filter((r) => where.serverInstance.in.includes(r.serverInstance)),
 });
-for (const model of ["jellyfinLibraryItem", "radarrAvailableItem", "sonarrAvailableItem"]) {
-  shadowPrismaModel(prisma, model, { findMany: async () => [] });
+shadowPrismaModel(prisma, "jellyfinLibraryItem", { findMany: async () => [] });
+for (const model of ["radarrAvailableItem", "sonarrAvailableItem"]) {
+  shadowPrismaModel(prisma, model, { findMany: async () => arrAvailable });
 }
 
 const ctx = {
@@ -128,4 +131,19 @@ test("bulk: a switched-off Plex integration's leftover rows never answer already
   flagRows = [{ key: "feature.integration.plex", value: "false" }];
   invalidateFeatureFlagCache();
   assert.equal(await verdict("", visible), "create");
+});
+
+test("bulk: a switched-off Radarr or Sonarr's leftover available row neither answers already-available nor vouches for a peer", async () => {
+  arrAvailable = [{ tmdbId: 550 }];
+  const auto = { ...ctx, targetPerms: Permission.REQUEST | Permission.AUTO_APPROVE } as typeof ctx;
+  for (const [mediaType, service] of [["MOVIE", "radarr"], ["TV", "sonarr"]] as const) {
+    const item = { tmdbId: 550, mediaType };
+    flagRows = [];
+    invalidateFeatureFlagCache();
+    assert.equal((await classifyItems(auto, [item], routingTo(""), NO_SERVERS)).skipped[0]?.result, "already-available");
+    flagRows = [{ key: `feature.integration.${service}`, value: "false" }];
+    invalidateFeatureFlagCache();
+    const off = await classifyItems(auto, [item], routingTo(""), NO_SERVERS);
+    assert.deepEqual([off.skipped, off.toCreate, [...off.arrAvailSet]], [[], [item], []]);
+  }
 });

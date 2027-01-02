@@ -76,6 +76,19 @@ function scriptPosts(): Array<{ command: string; path: string }> {
   return posts;
 }
 
+// Any local user can read a process's arguments, so a secret goes to curl on stdin.
+test("smoke-test.sh never passes CRON_SECRET or the admin cookie as a curl argument", () => {
+  const joined = script.replace(/\\\n/g, " ").split("\n").filter((l) => !/^\s*#/.test(l));
+  const secret = joined.filter((l) => /\bcurl\b/.test(l) && /\$\{?(?:CRON_SECRET|ADMIN_COOKIE)\b/.test(l));
+  assert.equal(secret.length, 5);
+  for (const line of secret) {
+    const [producer, curl] = [line.slice(0, line.indexOf("| curl")), line.slice(line.indexOf("| curl"))];
+    assert.match(producer, /printf '(?:Authorization: Bearer|Cookie:) %s\\n' "\$(?:CRON_SECRET|ADMIN_COOKIE)" $/, line);
+    assert.doesNotMatch(curl, /CRON_SECRET|ADMIN_COOKIE/, line);
+    assert.match(curl, / -H @- /, line);
+  }
+});
+
 test("smoke-test.sh sends an Origin on every POST the proxy origin-checks", () => {
   // The proxy answers 403 to a mutating /api request with no bearer token and
   // no Origin/Referer before it resolves the session, so such a POST can never

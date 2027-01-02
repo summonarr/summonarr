@@ -287,10 +287,7 @@ export async function GET(request: NextRequest) {
 
   // Raw fragments, not a Prisma `where`, and shared with the list route the
   // admin table exports FROM — so "export what I'm looking at" holds for every
-  // filter, `search` included. Prisma's `contains` emits an ILIKE with no
-  // ESCAPE clause, so a term carrying a `%`/`_` could only be made safe there
-  // by stripping the character, which silently exported the wrong rows (a
-  // `john_doe` export searched for `johndoe`). See src/lib/play-history-filters.ts.
+  // filter, `search` included. See src/lib/play-history-filters.ts.
   const filters = normalizePlayHistoryFilters(params, await getStatsTimeZone());
   const where: ExportWhere = composeWhere(playHistoryFilterFragments(filters));
 

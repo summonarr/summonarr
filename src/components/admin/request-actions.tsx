@@ -23,7 +23,7 @@ import { withBasePath } from "@/lib/base-path";
 import { ADMIN_NOTE_MAX } from "@/lib/request-limits";
 import { useT } from "@/components/i18n/i18n-provider";
 import { useAsyncAction } from "@/hooks/use-async-action";
-import { useFocusReturn } from "@/hooks/use-focus-return";
+import { focusIfLost, useFocusReturn } from "@/hooks/use-focus-return";
 import { fetchJson, ARR_WRITE_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { fetchFailureText } from "@/lib/client/fetch-failure-text";
 import { REQUEST_STATUS_LABEL_KEY } from "@/lib/status-labels";
@@ -388,10 +388,15 @@ function RequestActionForms({ requestId, currentStatus, mediaType, arrInstance, 
   const [showReply, setShowReply] = useState(false);
   const [replyText, setReplyText] = useState(existingAdminNote ?? "");
   const [replySaved, setReplySaved] = useState(false);
+  const replyFormRef = useRef<HTMLDivElement>(null);
 
   async function submitReply() {
     setReplySaved(false);
     if (await m.saveReply(replyText.trim())) {
+      // Closing the form drops the focus it holds, and Save was disabled while
+      // it ran, which can already have dropped it.
+      if (replyFormRef.current?.contains(document.activeElement)) focus.returnTo("reply");
+      else focus.returnToIfLost("reply");
       setShowReply(false);
       setReplySaved(true);
     }
@@ -405,7 +410,9 @@ function RequestActionForms({ requestId, currentStatus, mediaType, arrInstance, 
       // that bring a newer note (another admin, a decline reason), and a stale
       // draft saved over it would overwrite — or, blank, clear — it.
       onOpen={() => { setReplyText(existingAdminNote ?? ""); setShowReply(true); setReplySaved(false); }}
-      onCancel={() => setShowReply(false)}
+      onCancel={() => { focus.returnTo("reply"); setShowReply(false); }}
+      triggerRef={focus.refFor("reply")}
+      formRef={replyFormRef}
       text={replyText}
       onText={setReplyText}
       onSave={submitReply}
@@ -483,7 +490,18 @@ function RequestActionForms({ requestId, currentStatus, mediaType, arrInstance, 
       );
 
     case "PENDING":
-      return <PendingActions m={m} forms={forms} allowProfilePick={groupDecisionIds(currentStatus, groupPendingIds) === null} reply={reply} />;
+      return (
+        <PendingActions
+          m={m}
+          forms={forms}
+          allowProfilePick={groupDecisionIds(currentStatus, groupPendingIds) === null}
+          reply={reply}
+          declineRef={focus.refFor("decline")}
+          onCancelDecline={() => { focus.returnTo("decline"); forms.cancelDecline(); }}
+          approveAsRef={focus.refFor("approveAs")}
+          onClosePicker={() => { focus.returnTo("approveAs"); forms.closePicker(); }}
+        />
+      );
 
     case null:
       // A status this row doesn't know: no decision controls, only the reply.
@@ -501,11 +519,20 @@ function PendingActions({
   forms,
   allowProfilePick,
   reply,
+  declineRef,
+  onCancelDecline,
+  approveAsRef,
+  onClosePicker,
 }: {
   m: RequestMutations;
   forms: ReturnType<typeof usePendingForms>;
   allowProfilePick: boolean;
   reply: ReactNode;
+  /** Focus comes back to the button whose form was cancelled. */
+  declineRef: Ref<HTMLButtonElement>;
+  onCancelDecline: () => void;
+  approveAsRef: Ref<HTMLButtonElement>;
+  onClosePicker: () => void;
 }) {
   const t = useT();
   if (forms.showDeclineNote) {
@@ -515,7 +542,7 @@ function PendingActions({
         onNote={forms.setDeclineNote}
         declining={m.busy("DECLINED")}
         disabled={m.anyBusy}
-        onCancel={forms.cancelDecline}
+        onCancel={onCancelDecline}
         onDeny={(permanent) => forms.decide("DECLINED", forms.declineNote.trim() || undefined, permanent)}
         arrError={m.arrError}
       />
@@ -531,7 +558,7 @@ function PendingActions({
         disabled={m.anyBusy}
         approvingProfileId={forms.approvingProfileId}
         onPick={forms.pickProfile}
-        onCancel={forms.closePicker}
+        onCancel={onClosePicker}
         arrError={m.arrError}
       />
     );
@@ -554,6 +581,7 @@ function PendingActions({
         </Button>
         {allowProfilePick && (
           <Button
+            ref={approveAsRef}
             size="sm"
             variant="outline"
             onClick={() => void forms.openProfilePicker()}
@@ -566,6 +594,7 @@ function PendingActions({
           </Button>
         )}
         <Button
+          ref={declineRef}
           size="sm"
           variant="outline"
           onClick={forms.openDecline}
@@ -603,6 +632,8 @@ function ReplyBlock({
   saving,
   disabled,
   saved,
+  triggerRef,
+  formRef,
 }: {
   open: boolean;
   hasNote: boolean;
@@ -616,12 +647,16 @@ function ReplyBlock({
   /** Any of the row's calls is out: one at a time. */
   disabled: boolean;
   saved: boolean;
+  /** Focus comes back to the Reply button when its form closes. */
+  triggerRef: Ref<HTMLButtonElement>;
+  formRef: Ref<HTMLDivElement>;
 }) {
   const t = useT();
   return (
     <div className="flex flex-col items-end gap-1 mt-1">
       {!open ? (
         <button
+          ref={triggerRef}
           type="button"
           onClick={onOpen}
           className="flex items-center gap-1 rounded px-1.5 py-1 -mr-1.5 text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
@@ -630,7 +665,7 @@ function ReplyBlock({
           {hasNote ? t("adminQueue.actions.editReply") : t("adminQueue.actions.reply")}
         </button>
       ) : (
-        <div className="flex flex-col items-end gap-1.5 w-48">
+        <div ref={formRef} className="flex flex-col items-end gap-1.5 w-48">
           {/* The routes' own cap: a longer note is refused (400) after submit. */}
           <textarea
             value={text}
@@ -865,6 +900,7 @@ function DeclineNoteForm({
     <div className="flex flex-col items-end gap-2 w-52">
       {/* The routes' own cap: a longer reason is refused (400) after submit. */}
       <textarea
+        ref={focusIfLost}
         value={note}
         onChange={(e) => onNote(e.target.value)}
         maxLength={ADMIN_NOTE_MAX}
@@ -938,9 +974,10 @@ function ProfilePicker({
   const t = useT();
   const list = profiles?.phase === "ready" ? profiles.profiles : [];
   const defaultId = profiles?.phase === "ready" ? profiles.defaultId : null;
+  const promptId = useId();
   return (
-    <div className="flex flex-col items-end gap-2 w-56">
-      <span className="text-xs text-zinc-400">{t("adminQueue.actions.approveWithProfile")}</span>
+    <div role="group" aria-labelledby={promptId} className="flex flex-col items-end gap-2 w-56">
+      <span id={promptId} className="text-xs text-zinc-400">{t("adminQueue.actions.approveWithProfile")}</span>
       {profiles?.phase === "loading" ? (
         // The spinner alone is silent to a screen reader.
         <span role="status" aria-live="polite" className="flex items-center">
@@ -972,6 +1009,8 @@ function ProfilePicker({
         </div>
       )}
       <Button
+        // The list loads later, so focus lands on the one button always here.
+        ref={focusIfLost}
         size="sm"
         variant="outline"
         onClick={onCancel}

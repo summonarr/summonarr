@@ -16,6 +16,7 @@ import { hasPlexItemByTmdbId } from "./plex";
 import { hasJellyfinItemByTmdbId } from "./jellyfin";
 import { jellyfinSettingKey, plexSettingKey, type MediaServerService } from "./media-instances";
 import { parseLibrarySelection } from "./library-resync";
+import { clipText } from "./clip-text";
 
 const SERVICE_NAME: Record<ArrService, "Radarr" | "Sonarr"> = { radarr: "Radarr", sonarr: "Sonarr" };
 
@@ -35,7 +36,7 @@ export const MAX_MANUAL_INTERACTION_TITLE = 200;
  */
 export function manualInteractionTitle(raw: string): string {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
-  return cleaned.length > MAX_MANUAL_INTERACTION_TITLE ? `${cleaned.slice(0, MAX_MANUAL_INTERACTION_TITLE - 1)}…` : cleaned;
+  return cleaned.length > MAX_MANUAL_INTERACTION_TITLE ? `${clipText(cleaned, MAX_MANUAL_INTERACTION_TITLE - 1)}…` : cleaned;
 }
 
 /**

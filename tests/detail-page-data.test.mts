@@ -299,6 +299,25 @@ test("a switched-off integration's stale library rows hold nothing: not availabl
   assert.deepEqual(await integrationEpisodeSources(["plex", "jellyfin"]), ["plex"]);
 });
 
+test("a switched-off Radarr or Sonarr's stale queue and 4K rows say nothing; the other service's still do", async () => {
+  const on = {
+    radarr4kUrl: "http://radarr4k:7878", radarr4kApiKey: "key", sonarr4kUrl: "http://sonarr4k:8989", sonarr4kApiKey: "key", request4kAll: "true",
+  };
+  for (const service of ["radarr", "sonarr"] as const) {
+    wanted.push({ service, tmdbId: 550, arrInstance: "" }, { service, tmdbId: 550, arrInstance: "4k" });
+    available.push({ service, tmdbId: 550, arrInstance: "4k" });
+  }
+  const state = async (mediaType: "MOVIE" | "TV") => {
+    const s = await loadDetailPageState(USER, MOVIE, mediaType);
+    return [s.show4k, s.arrPending, s.arr4kPending, s.arr4kAvailable];
+  };
+  settings = { ...on, "feature.integration.radarr": "false" };
+  assert.deepEqual([await state("MOVIE"), await state("TV")], [[true, false, false, false], [true, true, true, true]]);
+  invalidateFeatureFlagCache();
+  settings = { ...on, "feature.integration.sonarr": "false" };
+  assert.deepEqual([await state("MOVIE"), await state("TV")], [[true, true, true, true], [true, false, false, false]]);
+});
+
 test("one request token, valid for this title and viewer only", async () => {
   const state = await loadDetailPageState(USER, MOVIE, "MOVIE");
   assert.equal(verifyRequestToken(state.requestToken, 550, "MOVIE", "u_1"), true);

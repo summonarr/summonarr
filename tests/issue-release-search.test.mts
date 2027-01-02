@@ -489,7 +489,7 @@ test("structural: the Fix file window's release list searches through the backgr
   // The grab's wait is bounded and dropped with the window.
   const grab = functionBody(src, "async function grabRelease(");
   assert.match(grab, /await writes\.run\("grab", \(signal\) =>/);
-  assert.match(grab, /signal,\s*timeoutMs: GRAB_TIMEOUT_MS,/);
+  assert.match(grab, /signal,\s*timeoutMs: ARR_GRAB_TIMEOUT_MS,/);
 });
 
 test("structural: the release list is offered only for a searchable TV scope", () => {

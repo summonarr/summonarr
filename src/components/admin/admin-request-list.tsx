@@ -40,6 +40,7 @@ import {
   recordChunk,
   settledIds,
   titlesFor,
+  untickEmpties,
   type BatchProgress,
 } from "./request-batch";
 
@@ -302,7 +303,12 @@ function useListRefresh() {
 
 // The batch selection: request ids, kept across pages (the bar names those on
 // other pages), checked live while a batch runs.
-function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRunning: boolean) {
+//
+// `onAdminEmptied` is told when the ADMIN leaves nothing selected (Clear,
+// unticking the last box, a new filter), never when the prune below does: a
+// run that got no answer leaves its reason on screen, and the refresh that
+// follows it prunes the very rows it was about.
+function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRunning: boolean, onAdminEmptied: () => void) {
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   // Read by the prune below. Declared (and so run) before it, so a list that
   // arrives in the same commit a run starts is already judged as mid-run.
@@ -319,6 +325,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
   if (filterKey !== prevFilterKey) {
     setPrevFilterKey(filterKey);
     if (selected.size > 0) setSelected(new Set());
+    onAdminEmptied();
   }
 
   const allPendingIds = pendingIdsOf(requests);
@@ -344,8 +351,14 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     setSelected((prev) => pruneSelection(prev, requests));
   }, [requests]);
 
+  function clearSelection() {
+    setSelected(new Set());
+    onAdminEmptied();
+  }
+
   function toggleAll() {
     if (allPendingSelected) {
+      if (untickEmpties(selected, allPendingIds)) onAdminEmptied();
       setSelected((prev) => {
         const next = new Set(prev);
         allPendingIds.forEach((id) => next.delete(id));
@@ -360,6 +373,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     const ids = pendingIdsFor(group);
     if (ids.length === 0) return;
     const allSelected = ids.every((id) => selected.has(id));
+    if (allSelected && untickEmpties(selected, ids)) onAdminEmptied();
     setSelected((prev) => {
       const next = new Set(prev);
       if (allSelected) ids.forEach((id) => next.delete(id));
@@ -379,7 +393,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     });
   }
 
-  return { selected, setSelected, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled };
+  return { selected, clearSelection, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled };
 }
 
 // Admin request queue: groups requests by title, drives per-group + batch
@@ -388,25 +402,28 @@ export function AdminRequestList({ requests, empty, page, total, pageSize, statu
   const t = useT();
   const batchRun = useAsyncAction();
   const batchLoading = batchRun.busy("batch");
-  const { selected, setSelected, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled } =
-    useSelection(requests, `${statusFilter ?? ""}|${typeFilter ?? ""}`, batchLoading);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const { selected, clearSelection, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled } =
+    useSelection(requests, `${statusFilter ?? ""}|${typeFilter ?? ""}`, batchLoading, () => setBatchError(null));
   const instanceLabel = (slug: string) =>
     instanceNames?.[slug] ?? (slug === "4k" ? "4K" : slug);
   const { refreshNow, onManagerActive } = useListRefresh();
   const [batchNote, setBatchNote] = useState("");
   const [showBatchNote, setShowBatchNote] = useState<"APPROVED" | "DECLINED" | null>(null);
-  const [batchError, setBatchError] = useState<string | null>(null);
   // A batch's adds that got no answer: shown above the list, not in the bar —
   // those requests stay APPROVED, so they leave the selection and the bar. Also
   // a row's own answer that its row can't keep (onDecisionMessage).
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [confirmingApprove, setConfirmingApprove] = useState(false);
 
-  // The batch bar hides (but keeps its state) when the selection empties by
-  // unchecking boxes or Clear. Reset the armed approve-confirm, the decline
-  // note and any error then, so the NEXT selection opens in the neutral state
-  // rather than one click away from a batch approve. Adjusted during render
-  // (React's "store the previous value" pattern) instead of in an effect.
+  // The batch bar hides (but keeps its state) when the selection empties.
+  // Reset the armed approve-confirm and the decline note then, and an old error
+  // when the next selection starts, so that one opens in the neutral state
+  // rather than one click away from a batch approve. The error is NOT dropped
+  // on emptying: the prune after an unanswered run empties the selection, and
+  // the line above the list is then the only place its reason shows. Adjusted
+  // during render (React's "store the previous value" pattern) instead of in
+  // an effect.
   const selectionEmpty = selected.size === 0;
   const [prevSelectionEmpty, setPrevSelectionEmpty] = useState(selectionEmpty);
   if (selectionEmpty !== prevSelectionEmpty) {
@@ -415,6 +432,7 @@ export function AdminRequestList({ requests, empty, page, total, pageSize, statu
       setConfirmingApprove(false);
       setShowBatchNote(null);
       setBatchNote("");
+    } else {
       setBatchError(null);
     }
   }
@@ -557,7 +575,7 @@ export function AdminRequestList({ requests, empty, page, total, pageSize, statu
           onConfirmingApprove={setConfirmingApprove}
           onApprove={() => batchAction("APPROVED")}
           onDecline={() => batchAction("DECLINED", batchNote)}
-          onClear={() => setSelected(new Set())}
+          onClear={clearSelection}
         />
       )}
 

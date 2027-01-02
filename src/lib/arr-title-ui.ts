@@ -17,7 +17,9 @@ export type CloseVerdict = "close" | "confirm" | "wait";
  * - "wait": a Settings save is in flight. Its PATCH is already sent and the arr
  *   applies it (a root-folder move included), so offering to "discard" the
  *   edits would describe the opposite of what happens. The close is refused
- *   until the save answers (bounded by arrFetch's timeout).
+ *   until the save answers (bounded by arrFetch's timeout). A Remove in flight
+ *   counts as `saving` too: the arr finishes it either way, and closing would
+ *   lose whether it worked.
  */
 export function closeVerdict(s: { removed: boolean; saving: boolean; dirty: boolean; confirming: boolean }): CloseVerdict {
   // A removed title has no edits left to lose (its form is gone with it).

@@ -73,8 +73,14 @@ export interface FetchJsonOptions {
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 /** For a route that legitimately runs for minutes (a sync, a resync, an apply): finite, so a hung request still ends. */
 export const LONG_RUN_TIMEOUT_MS = 30 * 60_000;
-/** For a write that waits on Radarr/Sonarr (an approval push, a release grab): longer than a plain write, still finite. */
+/** For a write that waits on Radarr/Sonarr (an approval push, a search): longer than a plain write, still finite. */
 export const ARR_WRITE_TIMEOUT_MS = 2 * 60_000;
+/**
+ * For a release grab: the arr fetches the .torrent/.nzb before it answers and
+ * the route waits up to 120 s for that (RELEASE_GRAB_TIMEOUT_MS), after its own
+ * lookups. Longer than both, or a slow success reads as a network failure.
+ */
+export const ARR_GRAB_TIMEOUT_MS = 150_000;
 // setTimeout fires at once past this (a 32-bit delay).
 const MAX_TIMER_MS = 2_147_483_647;
 

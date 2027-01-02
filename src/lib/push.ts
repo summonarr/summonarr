@@ -15,6 +15,7 @@ import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import { v, check } from "@/lib/validate";
 import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
+import { clipText } from "./clip-text";
 
 type VapidKeys = { publicKey: string; privateKey: string; contact: string };
 
@@ -395,8 +396,9 @@ function buildApnsPayload(subscription: PushRow, payload: PushPayload): Record<s
       const blob = encryptForDevice(
         subscription.publicKey,
         // `u` (the item deep link) rides INSIDE the encrypted blob — it can carry
-        // a tmdbId, which must never reach the relay in cleartext.
-        JSON.stringify({ t: payload.title, b: payload.body, ...(payload.deepLink ? { u: payload.deepLink } : {}) }),
+        // a tmdbId, which must never reach the relay in cleartext. The text is made
+        // well-formed: the app drops a whole blob holding half a surrogate pair.
+        JSON.stringify({ t: payload.title.toWellFormed(), b: payload.body.toWellFormed(), ...(payload.deepLink ? { u: payload.deepLink } : {}) }),
       );
       (apnsPayload.aps as Record<string, unknown>)["mutable-content"] = 1;
       apnsPayload.e2e = blob;
@@ -709,7 +711,7 @@ async function sendPushOutcome(
 // Clips free text (a message, a resolution) to a push-sized line: at most `max`
 // characters, the last three of a longer one replaced by an ellipsis.
 function truncate(text: string, max: number): string {
-  return text.length > max ? text.slice(0, max - 3) + "…" : text;
+  return text.length > max ? clipText(text, max - 3) + "…" : text;
 }
 
 // Builds the encrypted-only media deep link (/media/<type>/<tmdbId>). Undefined

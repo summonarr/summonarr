@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { PRESETS, parsePermissions } from "@/lib/permissions";
+import { PRESETS, effectivePermissions, parsePermissions } from "@/lib/permissions";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useT } from "@/components/i18n/i18n-provider";
@@ -72,7 +72,7 @@ export function permissionRowsDelivered(users: readonly User[]): void {
 /** What the server holds for every edited field, in the row's own shapes. */
 function savedFields(s: Savers): EditedFields {
   return {
-    permissions: s.permissions.saved.toString(),
+    permissions: s.storedPermissions().toString(),
     instanceGrants: s.instanceGrants.saved,
     mediaServerGrants: s.mediaServerGrants.saved,
     maxContentRating: s.maxContentRating.saved === "" ? null : s.maxContentRating.saved,
@@ -85,6 +85,8 @@ function savedFields(s: Savers): EditedFields {
 
 interface Savers {
   permissions: FieldSave<bigint>;
+  /** The raw mask the server holds: 0 for a never-seeded account, whose switches show its role's preset. */
+  storedPermissions: () => bigint;
   instanceGrants: FieldSave<InstanceGrantMap>;
   mediaServerGrants: FieldSave<MediaServerGrants>;
   maxContentRating: FieldSave<string>;
@@ -102,7 +104,7 @@ interface SaverSetters {
 // One FieldSave per editable field, starting from what the server holds. A
 // refusal puts the shown value back (`revert`); a quota field's text only
 // while it still shows the refused value, so newer typing is kept.
-function createSavers(u: EditedFields, send: (body: Record<string, unknown>) => Promise<boolean>, set: SaverSetters): Savers {
+function createSavers(u: EditedFields, role: User["role"], send: (body: Record<string, unknown>) => Promise<boolean>, set: SaverSetters): Savers {
   const quotaSave = (field: QuotaField, initial: number | null) =>
     createFieldSave<number | null>({
       initial,
@@ -114,13 +116,21 @@ function createSavers(u: EditedFields, send: (body: Record<string, unknown>) => 
   // another admin's change. Each save names the mask it was built on (what the
   // server last held, as far as this editor knows): the route refuses it when
   // the stored mask has moved on, rather than put back a revoked permission.
-  const permissions: FieldSave<bigint> = createFieldSave({
-    initial: parsePermissions(u.permissions),
-    send: (mask) => send({ permissions: mask.toString(), expectedPermissions: permissions.saved.toString() }),
+  // That is the RAW stored mask; the edits start from the effective one, or the
+  // first switch on a never-seeded account (0) would drop its role's preset.
+  let stored = parsePermissions(u.permissions);
+  const permissions = createFieldSave<bigint>({
+    initial: effectivePermissions(role, stored),
+    send: async (mask) => {
+      const accepted = await send({ permissions: mask.toString(), expectedPermissions: stored.toString() });
+      if (accepted) stored = mask;
+      return accepted;
+    },
     revert: (_sent, saved) => set.setPerms(saved),
   });
   return {
     permissions,
+    storedPermissions: () => stored,
     instanceGrants: createFieldSave({
       initial: u.instanceGrants,
       send: (map) => send({ instanceGrants: map }),
@@ -152,7 +162,7 @@ export function usePermissionEdits(u: User) {
   // moment ago while the row is still the copy from before that save. Every
   // field below starts from it, and so does each FieldSave — never from `u`.
   const [start] = useState<EditedFields>(() => savedByUser.seed(u.id, editedFields(u)));
-  const [perms, setPerms] = useState<bigint>(() => parsePermissions(start.permissions));
+  const [perms, setPerms] = useState<bigint>(() => effectivePermissions(u.role, parsePermissions(start.permissions)));
   const [grants, setGrants] = useState<InstanceGrantMap>(start.instanceGrants);
   const [mediaGrants, setMediaGrants] = useState<MediaServerGrants>(start.mediaServerGrants);
   const [maxRating, setMaxRating] = useState<string>(start.maxContentRating ?? "");
@@ -209,7 +219,7 @@ export function usePermissionEdits(u: User) {
   // through patchRef.
   const saversRef = useRef<Savers | null>(null);
   function savers(): Savers {
-    saversRef.current ??= createSavers(start, (body) => patchRef.current(body), { setPerms, setGrants, setMediaGrants, setMaxRating, setQuota });
+    saversRef.current ??= createSavers(start, u.role, (body) => patchRef.current(body), { setPerms, setGrants, setMediaGrants, setMaxRating, setQuota });
     return saversRef.current;
   }
 

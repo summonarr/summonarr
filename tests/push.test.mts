@@ -1294,6 +1294,21 @@ test("issue-reply push to the reporter: notifyOnIssue where-shape, 100-char body
   assert.equal(rich.b, "y".repeat(97) + "…"); // 100-char cap: 97 + ellipsis
 });
 
+test("push text never carries half an emoji: the app drops a whole blob it cannot decode", async () => {
+  const device = makeDevice();
+  subRows = [iosSub("u-rep", "token-reporter", { e2e: device, user: { role: "USER", permissions: 0n, notifyOnIssue: true } })];
+  // The cut at 97 falls inside the pair; the title arrives already broken.
+  await notifyUserIssueMessagePush({ userId: "u-rep", title: "Dune \ud83d", body: "y".repeat(96) + "\u{1F600}" + "y".repeat(20), issueId: "iss-9" });
+
+  const rich = decryptE2e(device, relayCalls[0].body.payload.e2e!);
+  assert.equal(rich.b, "y".repeat(96) + "…");
+  assert.equal(rich.t, "Admin replied on: Dune \ufffd");
+
+  // A body short enough not to be cut is repaired too.
+  await notifyUserIssueMessagePush({ userId: "u-rep", title: "Dune", body: "short \ud83d", issueId: "iss-9" });
+  assert.equal(decryptE2e(device, relayCalls[1].body.payload.e2e!).b, "short \ufffd");
+});
+
 // ── batch fan-out ───────────────────────────────────────────────────────────
 
 test("available batch: deduped pref query, ALL of an eligible user's devices per request, exact rich payloads + deep links", async () => {

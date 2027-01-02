@@ -171,6 +171,7 @@ const libStub = (rows: () => LibRow[]) => ({
 shadowPrismaModel(prisma, "plexLibraryItem", libStub(() => plexRows));
 shadowPrismaModel(prisma, "jellyfinLibraryItem", libStub(() => jellyfinRows));
 
+const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
 const statusRoute = await import("../src/app/api/requests/[id]/arr-status/route.ts");
 
 // ── request scope ────────────────────────────────────────────────────────────
@@ -230,6 +231,7 @@ beforeEach(() => {
   jellyfinRows = [];
   requests = [];
   settings.clear();
+  invalidateFeatureFlagCache();
   for (const [k, v] of Object.entries({
     radarrUrl: RADARR, radarrApiKey: "radarr-key",
     radarr4kUrl: RADARR_4K, radarr4kApiKey: "radarr4k-key",
@@ -407,6 +409,16 @@ test("only APPROVED/AVAILABLE (409); unknown 404; an unconfigured or invalid ins
   assert.equal((await get(token, "bad")).status, 400);
   assert.deepEqual(arrCalls(), []);
   assert.equal((await get(token, "available")).status, 200);
+});
+
+test("a switched-off integration is refused BEFORE any upstream call, with the reason", async () => {
+  settings.set("feature.integration.radarr", "false");
+  requests = [approvedMovie({ id: "available", status: "AVAILABLE" })];
+  responder = radarrResponder(movieRow({ hasFile: true }));
+  const res = await get(await mintSession(), "available");
+  assert.equal(res.status, 404);
+  assert.match(((await res.json()) as { error: string }).error, /Radarr integration is switched off/);
+  assert.deepEqual(arrCalls(), []);
 });
 
 test("bound to the request's own title and instance: a 4K request reads only the 4K Radarr, by the request's tmdbId — URL params change nothing", async () => {

@@ -10,6 +10,7 @@ import { translatorForUser } from "./i18n/server-locale";
 import { effectivePermissions, hasPermission, parsePermissions, Permission } from "./permissions";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, holdOutboxLock, settleOutbox } from "./outbox";
 import type { AnnounceOptions } from "./request-comment-notify";
+import { clipText } from "./clip-text";
 
 // A channel that fails must not stop the others, but it should leave a line.
 const warnChannel = (channel: string) => (err: unknown) =>
@@ -126,8 +127,11 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
   let restrictToUserId: string | undefined;
   if (issue.claimedBy) {
     if (issue.claimedBy === a.authorId) {
-      // The claimer's own reply: the other admins stay out, as before.
-      restrictToUserId = issue.claimedBy;
+      // The claimer's own reply as an issue admin: the other admins stay out.
+      // A reporter who claimed their issue and has since lost MANAGE_ISSUES
+      // writes as the reporter; restricted to them (the excluded author), the
+      // reply would reach nobody.
+      if (a.fromIssueAdmin) restrictToUserId = issue.claimedBy;
     } else {
       const claimer = await readClaimer(issue.claimedBy);
       if (!claimer) return true;
@@ -140,7 +144,7 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
     media: { type: issue.mediaType === "MOVIE" ? "MOVIE" : "TV", tmdbId: issue.tmdbId, title: issue.title, posterPath: issue.posterPath ?? null },
     issue: { id: issue.id, type: issue.issueType },
     actor: { name: a.authorName },
-    text: text.slice(0, 1_000),
+    text: clipText(text, 1_000),
   });
 
   if (reporter) notifyReporter(a, reporter, sends);
@@ -218,12 +222,12 @@ function notifyReporter(a: IssueReplyAnnouncement, reporter: ReporterRow, sends:
   sends.push(createInAppNotification(issue.reportedBy, {
     type: "ISSUE_REPLY",
     title: issue.title,
-    body: `${author} replied: ${text.slice(0, 400)}`,
+    body: `${author} replied: ${clipText(text, 400)}`,
     tmdbId: issue.tmdbId,
     mediaType: issue.mediaType,
     posterPath: issue.posterPath,
     // Re-rendered in the reader's language at read time (notification-render.ts).
-    data: { v: 1, author, text: text.slice(0, 400) },
+    data: { v: 1, author, text: clipText(text, 400) },
   }));
   if (reporter.notifyOnIssue) {
     const toEmail = resolveUserNotificationEmail(reporter);

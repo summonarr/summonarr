@@ -31,6 +31,16 @@ export class ArrResponseError extends Error {
 // request release search: "re-push it first") tests for it.
 export class ArrItemNotFoundError extends Error {}
 
+// The admin switched this service's integration off (feature.integration.*).
+// Raised before anything is sent, so the caller may treat it like "not configured".
+export class ArrIntegrationDisabledError extends Error {
+  public readonly service: "Radarr" | "Sonarr";
+  constructor(service: "Radarr" | "Sonarr") {
+    super(`${service} integration is switched off`);
+    this.service = service;
+  }
+}
+
 /**
  * Might a WRITE that threw have happened anyway? A timeout or a dropped
  * connection fails AFTER the request went out, and a gateway's 502/504 is a
@@ -251,6 +261,7 @@ export function arrErrorMessageForClient(err: unknown, t: Translator): string {
     if (status >= 500) return t("apiUser.common.arrStatusServer", { status });
     return t("apiUser.common.arrStatusOther", { status });
   }
+  if (err instanceof ArrIntegrationDisabledError) return t("apiUser.common.arrIntegrationOff", { service: err.service });
   switch (arrErrorKind(err)) {
     case "timeout":
       return t("apiUser.common.arrTimeout");

@@ -68,6 +68,7 @@ export const BACKUP_TABLES = [
   "WatchSyncPair",
   "WatchSyncMark",
   "WatchSyncPlexMark",
+  "WatchSyncPosition",
   "ActiveSession",
   "TrashSpec",
   "TrashApplication",

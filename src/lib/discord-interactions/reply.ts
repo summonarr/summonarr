@@ -10,6 +10,7 @@ import { instanceDefaultLocale, localeForUser, translatorFor } from "@/lib/i18n/
 import type { Translator } from "@/lib/i18n/translate";
 import { cachedLocalizedTitles } from "@/lib/tmdb-localize";
 import type { TmdbResult } from "./types";
+import { clipText } from "@/lib/clip-text";
 
 export const TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w185";
 export const DISCORD_API = "https://discord.com/api/v10";
@@ -94,12 +95,7 @@ export function quotaWindowLabel(t: Translator, label: string | undefined): stri
 
 export function truncateText(text: string, max: number): string {
   if (text.length <= max) return text;
-  let cut = max - 1;
-  // Lengths are UTF-16 code units: never keep the high half of a surrogate pair
-  // (an emoji) without its low half, which Discord shows as a replacement mark.
-  const last = text.charCodeAt(cut - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut--;
-  return `${text.slice(0, cut)}…`;
+  return `${clipText(text, max - 1)}…`;
 }
 
 // Discord answers a message with content over 2000 characters with a 400 and

@@ -14,6 +14,7 @@ import type { ArrErrorKind } from "@/lib/arr-error-kind";
 import { createLoadGate, type LoadKind } from "@/lib/arr-system";
 import { useArrSnapshot } from "@/components/admin/use-arr-snapshot";
 import { readApiError } from "@/lib/client/api-error";
+import { ARR_READ_TIMEOUT_MS } from "@/lib/client/arr-call";
 import { timedFetch } from "@/lib/client/fetch-json";
 
 export type Service = "radarr" | "sonarr";
@@ -60,8 +61,8 @@ export function useQueueData({
   const [error, setError] = useState("");
   // Only the newest load may write state — a slow poll must not overwrite the
   // result of a refresh the admin clicked after it started. And a poll tick is
-  // skipped while a load is out: a dark instance holds its page read for the
-  // whole 30 s request timeout, past POLL_MS, and a tick that superseded it
+  // skipped while a load is out: a slow instance holds the answer for up to the
+  // server's 45 s listing budget, past POLL_MS, and a tick that superseded it
   // would discard every answer (createLoadGate).
   const [gate] = useState(createLoadGate);
   // The snapshot only paints an EMPTY page: it never replaces rows already on
@@ -86,7 +87,9 @@ export function useQueueData({
     if (kind !== "poll") setLoading(true);
     let next: { report: QueueReport } | { error: string };
     try {
-      const res = await timedFetch(queueUrl());
+      // Longer than the server's own budget per instance, so a slow one is
+      // named in the report instead of failing the whole page here.
+      const res = await timedFetch(queueUrl(), {}, ARR_READ_TIMEOUT_MS);
       next = res.ok && !res.redirected ? queueAnswer(await res.json().catch(() => null), t("adminManage.queue.error.load")) : { error: await readApiError(res, t("adminManage.queue.error.load")) };
     } catch {
       next = { error: t("adminManage.queue.error.loadNetwork") };

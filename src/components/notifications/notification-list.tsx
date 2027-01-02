@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Film, Tv2, Check, X, Bell, Trash2 } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { posterUrl } from "@/lib/tmdb-types";
 import { withBasePath } from "@/lib/base-path";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useMinuteTick } from "@/hooks/use-minute-tick";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
@@ -49,12 +50,16 @@ async function sent(url: string, init: RequestInit): Promise<boolean> {
 function NotificationRow({
   n,
   when,
+  linkRef,
+  removeRef,
   onMarkRead,
   onRemove,
   t,
 }: {
   n: NotificationListItem;
   when: string;
+  linkRef: Ref<HTMLAnchorElement>;
+  removeRef: Ref<HTMLButtonElement>;
   onMarkRead: (id: string) => void;
   onRemove: (id: string) => void;
   t: Translator;
@@ -67,7 +72,7 @@ function NotificationRow({
       }`}
       style={{ gap: 14, padding: 14, borderRadius: 8 }}
     >
-      <Link href={notificationHref(n)} className="flex items-start flex-1 min-w-0 group" style={{ gap: 14 }}>
+      <Link ref={linkRef} href={notificationHref(n)} className="flex items-start flex-1 min-w-0 group" style={{ gap: 14 }}>
         <span
           className="relative shrink-0 overflow-hidden"
           style={{ width: 44, height: 66, borderRadius: 4, background: "var(--ds-bg-3)", border: "1px solid var(--ds-border)" }}
@@ -105,6 +110,7 @@ function NotificationRow({
           </button>
         )}
         <button
+          ref={removeRef}
           type="button"
           onClick={() => onRemove(n.id)}
           aria-label={t("personal.notifications.removeAria")}
@@ -128,6 +134,9 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   // Two-step "Clear all": the first click swaps the link for a confirm + Cancel
   // pair (mirrors vote-actions' dismiss) — it deletes every notification.
   const [confirmingClear, setConfirmingClear] = useState(false);
+  // Every control that acts on the list goes away with what it did (a row, its
+  // check mark, "Mark all read", the confirm): focus moves to what is left.
+  const focus = useFocusReturn();
   const mounted = useHasMounted();
   // Keeps "2 minutes ago" moving on a page left open.
   useMinuteTick();
@@ -228,6 +237,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     // restores their read state alone: a whole-list snapshot repaints rows a
     // concurrent remove or clear-all already deleted server-side.
     const flipped = new Set(items.filter((n) => !n.readAt).map((n) => n.id));
+    focus.returnTo("list");
     setItems((cur) => withReadAt(cur, flipped, new Date().toISOString()));
     // Roll back on a clean 4xx/5xx too (not just a network error) so the list
     // can't show read locally while the server still has them unread.
@@ -240,6 +250,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   async function markOneRead(id: string) {
     const flipped = new Set(items.some((n) => n.id === id && !n.readAt) ? [id] : []);
     const readAllBefore = readAllConfirmed.current;
+    focus.returnTo(`row:${id}`);
     setItems((cur) => withReadAt(cur, flipped, new Date().toISOString()));
     if (!(await sent("/api/notifications", jsonInit("POST", { ids: [id] })))) {
       // A "mark all read" confirmed meanwhile read this row on the server too.
@@ -256,6 +267,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     const index = items.findIndex((n) => n.id === id);
     if (index === -1) return;
     const removed = items[index];
+    const neighbour = items[index + 1] ?? items[index - 1];
+    focus.returnTo(neighbour ? `remove:${neighbour.id}` : "list");
     gone.current.add(id);
     setItems((cur) => cur.filter((n) => n.id !== id));
     setTotal((n) => Math.max(0, n - 1));
@@ -277,6 +290,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     }
   }
   async function clearAll() {
+    focus.returnTo("list");
     setConfirmingClear(false);
     listGen.current += 1;
     const prevItems = items;
@@ -352,17 +366,19 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   // on the server, and the "Load more" button below must stay reachable.
   if (items.length === 0 && !hasMore) {
     return (
-      <EmptyState
-        icon={Bell}
-        title={t("personal.notifications.emptyTitle")}
-        description={t("personal.notifications.emptyDescription")}
-        cta={{ href: "/requests", label: t("personal.notifications.viewRequests") }}
-      />
+      <div ref={focus.refFor("list")} tabIndex={-1} className="outline-none">
+        <EmptyState
+          icon={Bell}
+          title={t("personal.notifications.emptyTitle")}
+          description={t("personal.notifications.emptyDescription")}
+          cta={{ href: "/requests", label: t("personal.notifications.viewRequests") }}
+        />
+      </div>
     );
   }
 
   return (
-    <div>
+    <div ref={focus.refFor("list")} tabIndex={-1} className="outline-none">
       <div className="flex items-center justify-end gap-3 flex-wrap" style={{ marginBottom: 10 }}>
         {anyUnread && (
           <Button type="button" variant="link" size="xs" onClick={markAllRead}>
@@ -382,14 +398,14 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
             </button>
             <button
               type="button"
-              onClick={() => setConfirmingClear(false)}
+              onClick={() => { focus.returnTo("clear"); setConfirmingClear(false); }}
               className="text-xs px-2 py-1.5 text-zinc-400 hover:text-zinc-100 transition-colors"
             >
               {t("personal.common.cancel")}
             </button>
           </div>
         ) : (
-          <Button type="button" variant="link" size="xs" disabled={loading} onClick={() => setConfirmingClear(true)}>
+          <Button ref={focus.refFor("clear")} type="button" variant="link" size="xs" disabled={loading} onClick={() => setConfirmingClear(true)}>
             {t("personal.notifications.clearAll")}
           </Button>
         )}
@@ -401,6 +417,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
             key={n.id}
             n={n}
             when={mounted ? formatRelativeTimeLocalized(n.createdAt, locale) : ""}
+            linkRef={focus.refFor(`row:${n.id}`)}
+            removeRef={focus.refFor(`remove:${n.id}`)}
             onMarkRead={markOneRead}
             onRemove={removeOne}
             t={t}

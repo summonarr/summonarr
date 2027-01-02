@@ -156,6 +156,78 @@ test("Radarr/Sonarr: a connection saved before the page loaded has its options r
   assert.equal(net.calls.length, 1);
 });
 
+// ── every save ───────────────────────────────────────────────────────────────
+
+// The layout's copies and the router's cached tabs hold the old value until a
+// refresh: browser Back then showed it, and a second Save wrote it back.
+test("a form's accepted save refreshes once, a refused one doesn't, and new props never replace what is being typed", async () => {
+  for (const [ok, refreshes] of [[true, 1], [false, 0]] as const) {
+    const form = mountComponent(`${FORMS}site-title-form.tsx`, "SiteTitleForm", { initialTitle: "Old" });
+    const field = () => form.get((el) => el.props.value !== undefined && typeof el.props.onChange === "function").props;
+    (field().onChange as (e: unknown) => void)({ target: { value: "New" } });
+    submit(form);
+    net.calls.at(-1)!.answer(ok ? { ok: true } : { error: "no" }, ok ? 200 : 400);
+    await settle();
+    assert.equal(form.refreshes.length, refreshes);
+    (field().onChange as (e: unknown) => void)({ target: { value: "Newer" } });
+    form.setProps({ initialTitle: "New" });
+    await settle();
+    assert.equal(field().value, "Newer");
+    assert.equal(form.refreshes.length, refreshes, "the refreshed props start no save or refresh");
+  }
+});
+
+test("a save answered after the form is gone still refreshes", async () => {
+  const form = mountComponent(`${FORMS}site-title-form.tsx`, "SiteTitleForm", { initialTitle: "Old" });
+  submit(form);
+  unmountAll();
+  net.calls[0].answer({ ok: true });
+  await settle();
+  assert.equal(form.refreshes.length, 1);
+});
+
+test("Plex and Jellyfin: Save & Test refreshes once the values are stored, whatever the test then says", async () => {
+  const form = mountComponent(`${FORMS}media-server-library.tsx`, (m) => function Host() {
+    const server = (m.useServerSaveAndTest as (s: string, load: () => Promise<unknown>) => { saveAndTest: (b: object, r: () => string) => Promise<boolean> })("plex", async () => ({ ok: false, count: 0 }));
+    return { type: "button", props: { children: "go", onClick: () => server.saveAndTest({ plexServerUrl: "http://p" }, () => "no") } };
+  }, {});
+  click(form, "go");
+  net.calls[0].answer({ error: "no" }, 422);
+  await settle();
+  assert.equal(form.refreshes.length, 0);
+  click(form, "go");
+  net.calls[1].answer({ ok: true });
+  await settle();
+  assert.equal(form.refreshes.length, 1);
+});
+
+const FLAG = { key: "feature.page.top", label: "Top", description: "", defaultEnabled: true };
+const featuresForm = () => mountComponent("components/settings/features-form.tsx", "FeaturesForm", { initialFlags: {}, groups: [{ id: "g", title: "G", label: "G", description: "", features: [FLAG] }] }, { "@/components/ui/switch": { Switch: "Switch" } });
+const flip = (form: ReturnType<typeof mountComponent>) => (form.get((el) => el.type === "Switch").props.onCheckedChange as (v: boolean) => void)(false);
+
+test("Features: an accepted flip refreshes the nav, sent by the timer or on the way out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const leave of [false, true]) {
+    const form = featuresForm();
+    flip(form);
+    if (leave) unmountAll();
+    else t.mock.timers.tick(5_000);
+    await settle();
+    net.calls.at(-1)!.answer({ ok: true });
+    await settle();
+    assert.equal(form.refreshes.length, 1, `left: ${leave}`);
+  }
+});
+
+test("Ratings visibility: a tick still waiting when the page is left refreshes once it is stored", async () => {
+  const form = mountComponent(`${FORMS}ratings-visibility-form.tsx`, "RatingsVisibilityForm", { initialHidden: [] });
+  (form.get((el) => el.props.type === "checkbox").props.onChange as () => void)();
+  unmountAll();
+  net.calls[0].answer({ ok: true });
+  await settle();
+  assert.equal(form.refreshes.length, 1);
+});
+
 // ── watch grades ─────────────────────────────────────────────────────────────
 
 test("Watch grades: a preview still running when a save lands never shows the replaced settings", async () => {

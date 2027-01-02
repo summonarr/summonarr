@@ -1242,6 +1242,24 @@ test("a reporter told as the reporter is left out of the issue-admin side; the a
   for (const w of userFindManyWheres.filter((x) => x.notifyOnIssue === true)) assert.deepEqual(w.id, { not: "u-admin" });
 });
 
+test("a reporter who claimed their issue and lost the permission still reaches the issue admins", async () => {
+  setSettings({ discordBotToken: BOT, discordNotifyChannelId: CHANNEL });
+  const reply = (fromIssueAdmin: boolean) => announceIssueReply({
+    issue: { id: "i1", title: "Dune", mediaType: "MOVIE", tmdbId: 438631, issueType: "VIDEO", posterPath: null, reportedBy: "u-rep", claimedBy: "u-rep" },
+    authorId: "u-rep", authorName: "rep", authorDisplayName: "rep", fromIssueAdmin, text: "still broken",
+  } as Parameters<typeof announceIssueReply>[0], { awaitChannels: true });
+  const adminReads = () => userFindManyWheres.filter((w) => w.notifyOnIssue === true);
+
+  await reply(false);
+  assert.ok(adminReads().length >= 1);
+  for (const w of adminReads()) assert.deepEqual(w.id, { not: "u-rep" });
+
+  // Still an issue admin: their own reply stays between them and the thread.
+  userFindManyWheres.length = 0;
+  await reply(true);
+  assert.equal(adminReads().length, 0);
+});
+
 test("the issue-admin filter: one exclusion, several, the claimer alone, and the claimer left out", () => {
   assert.deepEqual(issueAdminIdFilter({}), {});
   assert.deepEqual(issueAdminIdFilter({ excludeUserId: "a" }), { id: { not: "a" } });

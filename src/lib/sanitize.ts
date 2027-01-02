@@ -19,42 +19,34 @@ export function sanitizeText(input: string): string {
     .trim();
 }
 
-// Two ways to make user-supplied search text safe for a LIKE/ILIKE match. Pick
-// by HOW the query is built, not by taste:
+// User-supplied search text for a LIKE/ILIKE match goes through two steps, in
+// this order:
 //
-//   raw SQL you control → escapeIlike, paired with `ESCAPE '\'` on EVERY ILIKE
-//                         clause the escaped bind feeds.
-//   Prisma `contains`   → sanitizeContainsSearch.
+//   boundSearchTerm → the term as typed, cut to SEARCH_TERM_MAX_LEN. This is
+//                     what a page echoes into its search box and URLs.
+//   escapeIlike     → applied where the query is built, never to the echo.
 //
-// The shared hazard is the same either way: `%` and `_` are LIKE wildcards, and
-// a wildcard-laden term expands into an unindexable pattern scan, so any search
-// box becomes an expensive query on demand (a wildcard-scan DoS). Neither
-// helper is an injection defence — search terms ride BOUND parameters on both
-// paths; only whitelisted identifiers ever reach SQL text.
-//
-// Length is bounded separately: `sanitizeContainsSearch` slices, `escapeIlike`
-// does not (escaping can lengthen the string, so the cap belongs on the term
-// BEFORE it, where the limit means what it says). Raw callers slice to
-// SEARCH_TERM_MAX_LEN themselves.
+// `%` and `_` are LIKE wildcards: left live, a wildcard-laden term expands into
+// an unindexable pattern scan, so any search box becomes an expensive query on
+// demand (a wildcard-scan DoS). Neither helper is an injection defence — search
+// terms ride BOUND parameters on every path; only whitelisted identifiers ever
+// reach SQL text.
 export const SEARCH_TERM_MAX_LEN = 100;
 
-// Escape the LIKE/ILIKE metacharacters (`%`, `_`) and the escape character
-// itself so the term matches LITERALLY. This ONLY works when the ILIKE clause
-// consuming the bind carries an explicit `ESCAPE '\'` — that clause is what
-// tells Postgres the backslashes we inserted are escapes rather than data.
-// Without it the term is matched with the backslashes still in it and a search
-// for `john_doe` silently matches nothing.
-export function escapeIlike(input: string): string {
-  return input.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+// Bounds the length only. Before escapeIlike, never after: a cut after escaping
+// could end the pattern on a lone backslash, which Postgres rejects.
+export function boundSearchTerm(input: string): string {
+  return input.slice(0, SEARCH_TERM_MAX_LEN);
 }
 
-// The Prisma `contains` filter emits an ILIKE with NO ESCAPE clause and gives
-// callers no way to add one, so escaping is not available on that path — the
-// metacharacters have to be dropped instead. That is lossy (a search for
-// `john_doe` degrades to `johndoe`, which over-matches), which is exactly why
-// the raw-SQL paths are worth the extra `ESCAPE '\'` ceremony.
-export function sanitizeContainsSearch(input: string): string {
-  return input.replace(/[%_\\]/g, "").slice(0, SEARCH_TERM_MAX_LEN);
+// Escape the LIKE/ILIKE metacharacters (`%`, `_`) and the escape character
+// itself so the term matches LITERALLY. A backslash is Postgres's DEFAULT LIKE
+// escape, so this works for Prisma's `contains` (which binds the term as given
+// and emits no ESCAPE clause) as well as for raw SQL; raw clauses still spell
+// out `ESCAPE '\'`. Never DELETE the characters instead: a search for
+// `john_doe` then runs as `johndoe`, which misses the stored `john_doe`.
+export function escapeIlike(input: string): string {
+  return input.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
 }
 
 export function sanitizeOptional(input: string | undefined | null): string | null {

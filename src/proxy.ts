@@ -34,6 +34,7 @@ import { effectivePermissions, parsePermissions } from "@/lib/permissions";
 import { isAuthRouteExemptFromCsrf, isMachinePath, isPublicPath } from "@/lib/proxy-paths";
 import { proxyAccessDecision } from "@/lib/admin-access";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
+import { SESSION_UNAVAILABLE_HEADER } from "@/lib/gateway-status";
 
 const trustProxy = process.env.TRUST_PROXY === "true";
 
@@ -256,7 +257,10 @@ const SESSION_UNAVAILABLE_MESSAGE = "Summonarr can't check your session right no
 function sessionUnavailableResponse(isApi: boolean): Response {
   const headers = { "Retry-After": "5", "Cache-Control": "no-store" };
   if (isApi) {
-    return NextResponse.json({ error: SESSION_UNAVAILABLE_MESSAGE }, { status: 503, headers });
+    return NextResponse.json(
+      { error: SESSION_UNAVAILABLE_MESSAGE },
+      { status: 503, headers: { ...headers, [SESSION_UNAVAILABLE_HEADER]: "1" } },
+    );
   }
   return new Response(SESSION_UNAVAILABLE_MESSAGE, {
     status: 503,

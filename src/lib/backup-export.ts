@@ -321,7 +321,7 @@ export function buildSqlStream(
     normalizedFingerprint: computeNormalizedSchemaFingerprint(),
   };
   let cancelled = false;
-  let neverRead = false;
+  let stop = null as { reason: "timeout" | "neverRead"; error: Error } | null;
   // `cancel` runs when the reader cancels (Streams spec; Node 21+), synchronously
   // with it, so the caller's slot frees at once. The TS lib doesn't declare it yet.
   const transformer: Transformer<Uint8Array, Uint8Array> & { cancel: (reason: unknown) => void } = {
@@ -332,7 +332,23 @@ export function buildSqlStream(
   };
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(transformer);
   const writer = writable.getWriter();
-  const write: Write = (s) => writer.write(encoder.encode(s));
+  // writer.abort() waits for the write in flight, and that write waits for the
+  // reader: on a stalled download neither ever settles. So a cut-off rejects the
+  // producer's pending wait itself, and the abort is never awaited.
+  let rejectPending: (err: Error) => void = () => {};
+  const untilStopped = (op: () => Promise<void>) =>
+    new Promise<void>((resolve, reject) => {
+      if (stop) return reject(stop.error);
+      rejectPending = reject;
+      op().then(resolve, reject);
+    });
+  const cutOff = (reason: "timeout" | "neverRead", message: string) => {
+    if (cancelled || stop) return;
+    stop = { reason, error: new Error(message) };
+    rejectPending(stop.error);
+    void writer.abort(stop.error).catch(() => {});
+  };
+  const write: Write = (s) => untilStopped(() => writer.write(encoder.encode(s)));
 
   void (async () => {
     // .unref() because the producer SUSPENDS on the first write until a
@@ -341,30 +357,29 @@ export function buildSqlStream(
     // open (it stalled `npm test` for 20 minutes). The server's HTTP listener
     // keeps the loop alive on its own, so the timeout still fires exactly as
     // before for a real export; `finally` still clears it on every exit path.
-    const timeout = setTimeout(
-      () => void writer.abort(new Error("Backup export timed out")).catch(() => {}),
-      EXPORT_TIMEOUT_MS,
+    const timeout = setTimeout(() => cutOff("timeout", "Backup export timed out"), EXPORT_TIMEOUT_MS).unref();
+    const firstRead = setTimeout(
+      () => cutOff("neverRead", "Backup export was never read"),
+      FIRST_READ_TIMEOUT_MS,
     ).unref();
-    const firstRead = setTimeout(() => {
-      neverRead = true;
-      void writer.abort(new Error("Backup export was never read")).catch(() => {});
-    }, FIRST_READ_TIMEOUT_MS).unref();
     let rows = 0;
     let status: ExportOutcome["status"] = "failed";
     try {
       await writeHeader(write, header, () => clearTimeout(firstRead));
       await dumpDatabase(write, () => { rows++; });
-      await writer.close();
+      await untilStopped(() => writer.close());
       status = "completed";
     } catch (err) {
-      if (cancelled || neverRead) {
+      // Our own abort also runs the transformer's cancel hook, so a time-out is
+      // recognised first or it would be recorded as the client's cancel.
+      if (stop?.reason !== "timeout" && (cancelled || stop)) {
         status = "aborted";
       } else {
         console.error("[db-export] export failed:", err);
       }
       // Abort the stream with the error so the download fails loudly
       // instead of ending early and looking like a complete (but truncated) file.
-      await writer.abort(err).catch(() => {});
+      void writer.abort(err).catch(() => {});
     } finally {
       clearTimeout(timeout);
       clearTimeout(firstRead);

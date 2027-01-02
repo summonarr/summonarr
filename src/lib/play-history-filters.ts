@@ -9,13 +9,10 @@ import { isTmdbIdInRange, parseTmdbIdParam } from "@/lib/tmdb-id";
 // to both endpoints (src/components/admin/activity-history/helpers.ts) — so
 // they must agree on what each param means.
 //
-// Why raw fragments instead of a Prisma `where`: the `search` filter. Prisma's
-// `contains` emits an ILIKE with no ESCAPE clause, so the only way to make a
-// term containing `%`/`_` match literally there is to STRIP those characters —
-// which silently drops rows (a search for `john_doe` becomes `johndoe`). An
-// escaped bind paired with an explicit `ESCAPE '\'` matches the term the user
-// actually typed, and that pairing requires SQL we control. See escapeIlike in
-// src/lib/sanitize.ts for the full escape-vs-strip rule.
+// Why raw fragments instead of a Prisma `where`: the grouped path is raw SQL,
+// and one set of fragments serves all three readers. `search` is escaped, never
+// stripped (a search for `john_doe` must not run as `johndoe`) — see escapeIlike
+// in src/lib/sanitize.ts.
 //
 // Injection discipline (unchanged from the grouped path this was extracted
 // from): every user-influenced value is either whitelisted to a literal, run
@@ -156,10 +153,9 @@ export function playHistoryFilterFragments(v: PlayHistoryFilterValues): SqlFragm
     // emitting an EXISTS subquery test instead, so it composes cleanly with the
     // other fragments and with any caller's FROM clause.
     // Escape `%`/`_`/`\` in the search term so it matches literally, and append
-    // `ESCAPE '\'` to every ILIKE clause so Postgres honors those escapes. Both
-    // halves are load-bearing: the escape without the clause matches nothing,
-    // the clause without the escape lets a wildcard-laden search string force an
-    // expensive, unindexable scan across title / ipAddress / username.
+    // `ESCAPE '\'` to every ILIKE clause (Postgres's default escape, spelled out). Without
+    // the escape a wildcard-laden search string forces an expensive,
+    // unindexable scan across title / ipAddress / username.
     const like = `%${escapeIlike(search)}%`;
     fragments.push({
       sql: `(h."title" ILIKE ? ESCAPE '\\' OR h."ipAddress" ILIKE ? ESCAPE '\\' OR EXISTS (

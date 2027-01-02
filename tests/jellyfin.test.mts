@@ -1101,7 +1101,7 @@ test("episodes with a provided series map: exact fields query, SeriesId→tmdbId
   const episodes = await getJellyfinTVEpisodes(B, "k", undefined, seriesMap);
   assert.equal(
     sent[0].url,
-    `${B}/Items?IncludeItemTypes=Episode&Recursive=true&Fields=SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1001`,
+    `${B}/Items?IncludeItemTypes=Episode&ExcludeLocationTypes=Virtual&Recursive=true&Fields=SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1001`,
   );
   assert.deepEqual(
     episodes.sort((a, b) => a.tmdbId - b.tmdbId),
@@ -1443,7 +1443,7 @@ test("episodes-for-show scopes to ParentId=<seriesId>, stamps the caller's tmdbI
   // the boundary check of a whole-listing walk.
   assert.equal(
     sent[0].url,
-    `${B}/Items?ParentId=ser-77&IncludeItemTypes=Episode&Recursive=true&Fields=ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1001`,
+    `${B}/Items?ParentId=ser-77&IncludeItemTypes=Episode&ExcludeLocationTypes=Virtual&Recursive=true&Fields=ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated&EnableImages=false&ImageTypeLimit=0&SortBy=DateCreated,SortName&SortOrder=Ascending&StartIndex=0&Limit=1001`,
   );
   assert.deepEqual(episodes, [
     { tmdbId: 4242, seasonNumber: 1, episodeNumber: 1, addedAt: new Date("2024-03-01T12:00:00Z") },
@@ -2196,13 +2196,33 @@ test("getJellyfinEpisodeIds: keeps each episode's Id, season (specials included)
     TotalRecordCount: 6,
   });
   const eps = await getJellyfinEpisodeIds(B, "k", "series 1");
-  assert.ok(sent[0].url.startsWith(`${B}/Items?ParentId=series%201&IncludeItemTypes=Episode&Recursive=true&Fields=ParentIndexNumber,IndexNumber,IndexNumberEnd`));
+  assert.ok(sent[0].url.startsWith(`${B}/Items?ParentId=series%201&IncludeItemTypes=Episode&ExcludeLocationTypes=Virtual&Recursive=true&Fields=ParentIndexNumber,IndexNumber,IndexNumberEnd`));
   assert.deepEqual(eps, [
     { seasonNumber: 1, episodeNumber: 1, episodeNumberEnd: null, itemId: "e1" },
     { seasonNumber: 1, episodeNumber: 2, episodeNumberEnd: 3, itemId: "e2" },
     { seasonNumber: 0, episodeNumber: 4, episodeNumberEnd: null, itemId: "s0" },
     { seasonNumber: 2, episodeNumber: 5, episodeNumberEnd: null, itemId: "e5" },
   ]);
+});
+
+test("placeholder episodes (LocationType Virtual) are skipped by every episode reader, and never read as a shortfall", async () => {
+  const listing = () => okJson({
+    Items: [
+      { Id: "e1", SeriesId: "s", ParentIndexNumber: 1, IndexNumber: 1, LocationType: "FileSystem" },
+      { Id: "e2", SeriesId: "s", ParentIndexNumber: 1, IndexNumber: 2, LocationType: "Virtual" },
+      { Id: "e3", SeriesId: "s", ParentIndexNumber: 1, IndexNumber: 3, LocationType: "Remote" }, // a .strm file
+      { Id: "e4", SeriesId: "s", ParentIndexNumber: 1, IndexNumber: 4 },
+    ],
+    TotalRecordCount: 4,
+  });
+  const onDisk = [1, 3, 4];
+  const B = nextBase();
+  respond = listing;
+  assert.deepEqual((await getJellyfinTVEpisodes(B, "k", undefined, new Map([["s", 7]]))).map((e) => e.episodeNumber), onDisk);
+  assert.deepEqual((await getJellyfinEpisodesForShow(B, "k", "s", 7)).map((e) => e.episodeNumber), onDisk);
+  assert.deepEqual((await getJellyfinEpisodeIds(B, "k", "s")).map((e) => e.episodeNumber), onDisk);
+  assert.equal(sent.length, 3, "one read each: a skipped placeholder is not a short listing");
+  assert.ok(sent.every((r) => r.url.includes("ExcludeLocationTypes=Virtual")));
 });
 
 test("getJellyfinEpisodeIds: a listing that serves fewer episodes than it counted is refused", async () => {

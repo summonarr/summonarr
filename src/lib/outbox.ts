@@ -36,6 +36,7 @@
 
 import { Prisma } from "@/generated/prisma";
 import { prisma, type PrismaTxClient } from "./prisma";
+import { wellFormedJson } from "./clip-text";
 
 export const OUTBOX_AVAILABLE_KIND = "request.available";
 export const OUTBOX_APPROVED_KIND = "request.approved";
@@ -113,9 +114,9 @@ export function availableOutboxInsert(claimed: Prisma.Sql, opts: { exceptRequest
              'arrInstance', c."arrInstance"
            ),
            0,
-           NOW() + make_interval(mins => ${lockMinutes}),
-           NOW(),
-           NOW() + make_interval(hours => ${ttlHours})
+           (NOW() AT TIME ZONE 'UTC') + make_interval(mins => ${lockMinutes}),
+           NOW() AT TIME ZONE 'UTC',
+           (NOW() AT TIME ZONE 'UTC') + make_interval(hours => ${ttlHours})
     FROM ${claimed} c
     JOIN "User" u ON u.id = c."requestedBy" AND u."deactivatedAt" IS NULL
     CROSS JOIN unnest(ARRAY[${channels}]) AS ch
@@ -165,9 +166,9 @@ export async function queueDecisionNotices(
              'adminNote', m."adminNote"
            ),
            0,
-           NOW() + make_interval(mins => ${lockMinutes}),
-           NOW(),
-           NOW() + make_interval(hours => ${ttlHours})
+           (NOW() AT TIME ZONE 'UTC') + make_interval(mins => ${lockMinutes}),
+           NOW() AT TIME ZONE 'UTC',
+           (NOW() AT TIME ZONE 'UTC') + make_interval(hours => ${ttlHours})
     FROM "MediaRequest" m
     JOIN "User" u ON u.id = m."requestedBy" AND u."deactivatedAt" IS NULL
     CROSS JOIN unnest(ARRAY[${channels}]) AS ch
@@ -203,7 +204,8 @@ export async function queueAnnouncement(
       channel: OUTBOX_ALL_CHANNELS,
       dedupeKey: outboxKey(kind, subjectId, OUTBOX_ALL_CHANNELS),
       userId: authorId,
-      payload,
+      // jsonb refuses half a surrogate pair, which would roll the post itself back.
+      payload: wellFormedJson(payload),
       ...freshRowTimes(),
     },
   });

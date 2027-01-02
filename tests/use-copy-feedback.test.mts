@@ -44,6 +44,18 @@ test("no navigator.clipboard (an insecure origin): the legacy copy runs and its 
   assert.equal(await writeClipboardText("y", { navigator: {}, document: refused.doc }), false);
 });
 
+test("the legacy copy hands focus back to the button it was started from", async () => {
+  for (const result of [true, "throw"] as const) {
+    const { doc, log } = fakeDocument(result);
+    const button = { isConnected: true, focus: (o?: { preventScroll?: boolean }) => { log.push(`focus:${o?.preventScroll}`); } };
+    await writeClipboardText("x", { navigator: {}, document: Object.assign(doc, { activeElement: button }) });
+    assert.deepEqual(log.slice(-2), ["remove", "focus:true"], "after the hidden field is gone, without scrolling");
+    button.isConnected = false;
+    await writeClipboardText("x", { navigator: {}, document: doc });
+    assert.equal(log.at(-1), "remove", "a button that left the page is left alone");
+  }
+});
+
 test("a refused Clipboard API falls back, and a failure everywhere is false, never a throw", async () => {
   const { doc, log } = fakeDocument("throw");
   const ok = await writeClipboardText("z", {

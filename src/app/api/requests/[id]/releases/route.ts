@@ -14,7 +14,7 @@ import {
   type GrabProgress,
 } from "@/lib/arr";
 import { isValidInstanceSlug } from "@/lib/arr-instances";
-import { arrNotConfiguredResponse } from "@/lib/arr-not-configured";
+import { arrIntegrationOffRefusal, arrNotConfiguredResponse } from "@/lib/arr-not-configured";
 import { auditContext, logAudit } from "@/lib/audit";
 import { readJsonCapped } from "@/lib/body-size";
 import { crossSiteRefusal } from "@/lib/cross-site";
@@ -93,6 +93,8 @@ async function loadRequest(id: string, t: Translator): Promise<LoadedRequest | N
   if (!isValidInstanceSlug(req.arrInstance)) {
     return NextResponse.json({ error: t("apiUser.common.invalidInstance") }, { status: 400 });
   }
+  const off = await arrIntegrationOffRefusal(t, service);
+  if (off) return off;
   if (!(await isArrConfigured(service, req.arrInstance))) return arrNotConfiguredResponse(t, service, req.arrInstance);
   // No cast: a field dropped from the select above must fail to compile here.
   return req;

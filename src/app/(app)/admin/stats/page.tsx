@@ -3,7 +3,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { authActive } from "@/lib/auth";
 import { hasPermission, Permission } from "@/lib/permissions";
-import { requireFeature } from "@/lib/features";
+import { getFeatureFlags, requireFeature } from "@/lib/features";
 import { PageHeader, StatCard } from "@/components/ui/design";
 import { getLocale, getTranslator } from "@/lib/i18n/server";
 import type { Translator } from "@/lib/i18n/translate";
@@ -147,7 +147,7 @@ export default async function StatsPage({
   const now = new Date();
   const since = statsRangeSince(range, now);
 
-  const [t, locale] = await Promise.all([getTranslator(), getLocale()]);
+  const [t, locale, flags] = await Promise.all([getTranslator(), getLocale(), getFeatureFlags()]);
   const f = makeFormatters(t, locale, now);
 
   // Three loaders at a time, each issuing its statements in turn (inTurn in
@@ -225,7 +225,8 @@ export default async function StatsPage({
       <PageHeader
         title={t("adminManage.stats.title")}
         subtitle={t("adminManage.stats.subtitle")}
-        right={<AccentLink href="/admin/activity/stats">{t("adminManage.stats.playbackLink")}</AccentLink>}
+        // A page behind a switched-off feature answers 404, so its link goes with it.
+        right={flags["feature.admin.activity"] ? <AccentLink href="/admin/activity/stats">{t("adminManage.stats.playbackLink")}</AccentLink> : undefined}
       />
 
       <StatsRangeFilter active={range} />
@@ -267,9 +268,9 @@ export default async function StatsPage({
 
       <LibrarySection f={f} library={library} growth={growth} currentMonth={currentMonth} />
 
-      <IssuesSection f={f} issues={issues} oldestIssueDays={oldestIssueDays} unresolved={unresolvedIssues} rangeLabel={rangeLabel} />
+      <IssuesSection f={f} issues={issues} oldestIssueDays={oldestIssueDays} unresolved={unresolvedIssues} rangeLabel={rangeLabel} linked={flags["feature.page.issues"]} />
 
-      <VotesSection f={f} votes={votes} />
+      <VotesSection f={f} votes={votes} linked={flags["feature.page.votes"]} />
 
       <Suspense fallback={<SlowSectionFallback title={t("adminManage.stats.storage")} label={t("adminManage.stats.loadingStorage")} />}>
         <StorageSection f={f} />
@@ -638,20 +639,22 @@ function ServiceLibraryCard({
 }
 
 function IssuesSection({
-  f, issues, oldestIssueDays, unresolved, rangeLabel,
+  f, issues, oldestIssueDays, unresolved, rangeLabel, linked,
 }: {
   f: Fmt;
   issues: Awaited<ReturnType<typeof getIssueStats>>;
   oldestIssueDays: number | null;
   unresolved: number;
   rangeLabel: string;
+  /** The issues page is switched on. */
+  linked: boolean;
 }) {
   const { t } = f;
   return (
     <StatsSection
       id="stats-issues"
       title={t("adminManage.stats.issues")}
-      right={<AccentLink href="/admin/issues">{t("adminManage.stats.openIssuesLink")}</AccentLink>}
+      right={linked ? <AccentLink href="/admin/issues">{t("adminManage.stats.openIssuesLink")}</AccentLink> : undefined}
     >
       <MetricGrid
         columns="grid-cols-2 sm:grid-cols-3 lg:grid-cols-6"
@@ -706,7 +709,12 @@ function IssuesSection({
 
 const ISSUE_COLORS = ["var(--ds-danger)", "var(--ds-warning)", "var(--ds-info)", "var(--ds-accent)", "var(--ds-success)"];
 
-function VotesSection({ f, votes }: { f: Fmt; votes: Awaited<ReturnType<typeof getTopDeletionVotes>> }) {
+function VotesSection({ f, votes, linked }: {
+  f: Fmt;
+  votes: Awaited<ReturnType<typeof getTopDeletionVotes>>;
+  /** The votes page is switched on. */
+  linked: boolean;
+}) {
   const { t } = f;
   if (votes.total === 0) return null;
   return (
@@ -718,7 +726,7 @@ function VotesSection({ f, votes }: { f: Fmt; votes: Awaited<ReturnType<typeof g
           ? t("adminManage.stats.voteThreshold", { count: votes.threshold })
           : t("adminManage.stats.noVoteThreshold")
       }
-      right={<AccentLink href="/votes">{t("adminManage.stats.allVotesLink")}</AccentLink>}
+      right={linked ? <AccentLink href="/votes">{t("adminManage.stats.allVotesLink")}</AccentLink> : undefined}
     >
       <RankList
         emptyLabel=""

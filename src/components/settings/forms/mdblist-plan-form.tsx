@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { Label } from "@/components/ui/label";
 import { StyledSelect } from "@/components/ui/styled-select";
 import { SaveButtonRow } from "./save-status";
@@ -31,7 +30,6 @@ export interface MdblistPlanUsage {
 export function MdblistPlanForm({ initialPlan, usage }: { initialPlan: MdblistPlanSetting; usage: MdblistPlanUsage }) {
   const t = useT();
   const locale = useLocale();
-  const router = useRouter();
   const [plan, setPlan] = useState<MdblistPlanSetting>(initialPlan);
   const [savedPlan, setSavedPlan] = useState<MdblistPlanSetting>(initialPlan);
   const { status, message: error, save, edited } = useSettingsSave();
@@ -45,11 +43,7 @@ export function MdblistPlanForm({ initialPlan, usage }: { initialPlan: MdblistPl
     if (!dirty) return;
     const sent = plan;
     const result = await save({ [MDBLIST_PLAN_SETTING_KEY]: sent });
-    if (result.ok) {
-      setSavedPlan(sent);
-      // The usage line below is rendered by the server from the saved plan.
-      router.refresh();
-    }
+    if (result.ok) setSavedPlan(sent);
   }
 
   // What MDBList last said about the account.

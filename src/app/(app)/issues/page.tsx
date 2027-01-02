@@ -19,7 +19,7 @@ import { Chip, EmptyState, PageHeader } from "@/components/ui/design";
 import { ISSUE_STATUS_LABEL_KEY, ISSUE_STATUS_TONE, ISSUE_TYPE_LABEL_KEY, issueDateFormat } from "@/lib/status-labels";
 import { getLocale, getTranslator } from "@/lib/i18n/server";
 import type { Translator } from "@/lib/i18n/translate";
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm, escapeIlike } from "@/lib/sanitize";
 import { parsePageNumber } from "@/lib/pagination";
 import { first, type PageSearchParams } from "@/lib/search-params";
 
@@ -112,16 +112,15 @@ export default async function IssuesPage({
 
   const status = pickKey(STATUS_PILL_KEY, first(sp.status));
   const issueType = pickKey(TYPE_PILL_KEY, first(sp.type));
-  // Prisma's `contains` becomes a SQL ILIKE, where % and _ are wildcards.
-  // sanitizeContainsSearch strips those and caps the length so a crafted
-  // search can't make the query slow (same as /api/votes).
-  const q = sanitizeContainsSearch((qParam ?? "").trim());
+  // Prisma's `contains` becomes a SQL ILIKE, where % and _ are wildcards: the
+  // term is capped here (and echoed as typed) and escaped in the query below.
+  const q = boundSearchTerm((qParam ?? "").trim());
 
   // The list and the pills' counts share this, so they cannot disagree.
   const baseWhere: Prisma.IssueWhereInput = {
     reportedBy: session.user.id,
     ...(issueType ? { issueType } : {}),
-    ...(q ? { title: { contains: q, mode: "insensitive" } } : {}),
+    ...(q ? { title: { contains: escapeIlike(q), mode: "insensitive" } } : {}),
   };
   const where: Prisma.IssueWhereInput = { ...baseWhere, ...(status ? { status } : {}) };
 

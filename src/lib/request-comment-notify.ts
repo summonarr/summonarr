@@ -10,6 +10,7 @@ import { notifyUserRequestCommentEmail, notifyAdminsRequestCommentEmail } from "
 import { translatorForUser } from "./i18n/server-locale";
 import { requesterLabel } from "./request-policy";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_COMMENT_KIND, holdOutboxLock, settleOutbox } from "./outbox";
+import { clipText } from "./clip-text";
 
 export interface AnnounceOptions {
   /**
@@ -114,7 +115,7 @@ export async function announceRequestComment(a: RequestCommentAnnouncement, opts
 async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promise<unknown>>): Promise<boolean> {
   {
     const { request } = a;
-    const text = a.text.slice(0, 1_000);
+    const text = clipText(a.text, 1_000);
     const media = { tmdbId: request.tmdbId, mediaType: request.mediaType };
 
     // Outbound channels (webhook / ntfy / Gotify) hear about every comment —
@@ -165,12 +166,12 @@ async function announceComment(a: RequestCommentAnnouncement, sends: Array<Promi
       sends.push(createInAppNotification(request.requestedBy, {
         type: "REQUEST_COMMENT",
         title: request.title,
-        body: `${author} commented: ${text.slice(0, 400)}`,
+        body: `${author} commented: ${clipText(text, 400)}`,
         tmdbId: request.tmdbId,
         mediaType: request.mediaType,
         posterPath: request.posterPath,
         // Re-rendered in the reader's language at read time (notification-render.ts).
-        data: { v: 1, author, text: text.slice(0, 400) },
+        data: { v: 1, author, text: clipText(text, 400) },
       }));
       if (who.emailOnComment) {
         const toEmail = resolveUserNotificationEmail(who);

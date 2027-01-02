@@ -20,6 +20,7 @@ import Link from "next/link";
 import { withBasePath } from "@/lib/base-path";
 import { ARR_WRITE_TIMEOUT_MS, fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { v } from "@/lib/validate";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
 import { SLOT } from "@/lib/i18n/slot";
@@ -376,7 +377,8 @@ function ConfirmPanel({
           <Check style={ICON} />
           {t("request.confirm")}
         </DetailActionButton>
-        <DetailActionButton variant="ghost" onClick={onCancel}>
+        {/* Not Confirm: it is off while the profile list loads. */}
+        <DetailActionButton variant="ghost" autoFocus onClick={onCancel}>
           <X style={ICON} />
           {t("request.cancel")}
         </DetailActionButton>
@@ -520,6 +522,7 @@ function OnBehalfPanel({
       ) : (
         <StyledSelect
           compact
+          autoFocus
           value={obUserId}
           onChange={(e) => setObUserId(e.target.value)}
           aria-label={t("request.selectUserLabel")}
@@ -607,6 +610,8 @@ export function RequestButton({
   // Its own flag, not `state`: that may be holding a "requested" the page has
   // not refreshed into the `requested` prop yet.
   const [soloOnBehalfOpen, setSoloOnBehalfOpen] = useState(false);
+  // Each panel stands in for the button that opened it, which takes focus back.
+  const focus = useFocusReturn();
   // The route answers 200 { alreadyAvailable: true } and creates NOTHING when
   // the title is already in a library this viewer can see (or, for
   // auto-approvers, already downloaded by Radarr/Sonarr). Same handling as
@@ -646,6 +651,8 @@ export function RequestButton({
       { ifBusy: "skip" },
     );
     if (outcome === undefined) return;
+    // The button was off while it ran; one that filed a request is now the link.
+    focus.returnToIfLost(outcome === "duplicate" || outcome === "created" ? "view" : "request");
     if (outcome === "duplicate") {
       setState("duplicate");
     } else if (outcome === "alreadyAvailable") {
@@ -712,6 +719,7 @@ export function RequestButton({
 
       {showViewRequest && (
         <Link
+          ref={focus.refFor("view")}
           href="/requests"
           className={DETAIL_ACTION_CLASS}
           style={{ ...detailActionStyle("accent-soft"), width: "fit-content" }}
@@ -735,11 +743,12 @@ export function RequestButton({
             mediaType={mediaType}
             obUsers={obUsers}
             obUsersState={obUsersState}
-            onClose={() => setSoloOnBehalfOpen(false)}
+            onClose={() => { focus.returnTo("onbehalf"); setSoloOnBehalfOpen(false); }}
             t={t}
           />
         ) : (
           <DetailActionButton
+            ref={focus.refFor("onbehalf")}
             variant="ghost"
             onClick={() => {
               setSoloOnBehalfOpen(true);
@@ -762,7 +771,7 @@ export function RequestButton({
               profileSelect={profileSelect}
               profilesLoading={profilesLoading}
               onConfirm={submitRequest}
-              onCancel={() => setState("idle")}
+              onCancel={() => { focus.returnTo("request"); setState("idle"); }}
               t={t}
             />
           )}
@@ -776,6 +785,7 @@ export function RequestButton({
               profilesLoading={profilesLoading}
               onSubmit={submitRequest}
               onCancel={() => {
+                focus.returnTo("note");
                 setState("idle");
                 setNote("");
               }}
@@ -789,7 +799,7 @@ export function RequestButton({
               mediaType={mediaType}
               obUsers={obUsers}
               obUsersState={obUsersState}
-              onClose={() => setState("idle")}
+              onClose={() => { focus.returnTo("onbehalf"); setState("idle"); }}
               t={t}
             />
           )}
@@ -797,6 +807,7 @@ export function RequestButton({
           {state !== "note" && state !== "confirm" && state !== "onbehalf" && (
             <div className="flex items-center gap-2 flex-wrap">
               <DetailActionButton
+                ref={focus.refFor("request")}
                 variant="primary"
                 onClick={() => { void loadProfiles(); setState("confirm"); }}
                 disabled={state === "loading"}
@@ -816,6 +827,7 @@ export function RequestButton({
               {(state === "idle" || state === "error") && (
                 <>
                   <DetailActionButton
+                    ref={focus.refFor("note")}
                     variant="secondary"
                     onClick={() => { void loadProfiles(); setState("note"); }}
                     title={t("request.addNoteTitle")}
@@ -825,6 +837,7 @@ export function RequestButton({
                   </DetailActionButton>
                   {canRequestOnBehalf && (
                     <DetailActionButton
+                      ref={focus.refFor("onbehalf")}
                       variant="ghost"
                       onClick={startOnBehalf}
                       title={t("request.requestForAnotherUser")}

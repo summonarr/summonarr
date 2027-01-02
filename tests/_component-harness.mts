@@ -59,6 +59,7 @@ export function mountComponent(file: string, exportName: string | ((exports: Rec
       },
       useRef: (current: unknown) => slot(() => ({ value: { current } })).value,
       useMemo: memo,
+      useDeferredValue: (value: unknown) => value,
       useCallback: (fn: unknown, deps?: unknown[]) => memo(() => fn, deps),
       useEffect: (run: () => void | (() => void), deps?: unknown[]) => {
         const s = slot(() => ({}));

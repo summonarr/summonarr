@@ -6,7 +6,7 @@ import { readJsonCapped } from "@/lib/body-size";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@/generated/prisma";
 import { checkRateLimit } from "@/lib/rate-limit";
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm, escapeIlike } from "@/lib/sanitize";
 import { addToWatchlist, takeWatchlistAddToken, WATCHLIST_ITEM_SELECT } from "@/lib/watchlist-add";
 import { isTmdbIdInRange } from "@/lib/tmdb-id";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
@@ -25,12 +25,12 @@ export const GET = withAuth(async (req, _ctx, session) => {
   const page = parsePageParam(sp);
   const typeParam = sp.get("type");
   const mediaType = typeParam === "MOVIE" || typeParam === "TV" ? typeParam : undefined;
-  const q = sanitizeContainsSearch((sp.get("q") ?? "").trim());
+  const q = boundSearchTerm((sp.get("q") ?? "").trim());
 
   const where: Prisma.WatchlistItemWhereInput = {
     userId: session.user.id,
     ...(mediaType ? { mediaType } : {}),
-    ...(q ? { title: { contains: q, mode: "insensitive" } } : {}),
+    ...(q ? { title: { contains: escapeIlike(q), mode: "insensitive" } } : {}),
   };
 
   const [items, total] = await Promise.all([

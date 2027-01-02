@@ -6,7 +6,8 @@
 // arr.ts.
 import { prisma } from "./prisma";
 import { arrRequesterTagLabel } from "./arr-tags";
-import { arrFetch, arrErrorMessage, ArrResponseError, asRecord, singleFlight, strictRecordList, unusableAnswer, type ArrRecord } from "./arr-client";
+import { arrIntegrationsOn } from "./arr-availability";
+import { arrFetch, arrErrorMessage, ArrIntegrationDisabledError, ArrResponseError, asRecord, singleFlight, strictRecordList, unusableAnswer, type ArrRecord } from "./arr-client";
 import { getCfg, instanceLabel, normaliseVariant, type ArrCfgFull, type ArrVariant } from "./arr-config";
 import { pickSeriesByTmdbId, resolveSonarrSeries } from "./arr-id-map";
 import { findRadarrMovie, findSonarrSeries } from "./arr-lookup";
@@ -220,6 +221,8 @@ async function addToArr<Row>(
   requesterUserId: string | null | undefined,
   progress: AddProgress | undefined,
 ): Promise<Row> {
+  // A switched-off integration keeps its URL and key, but nothing is added to it.
+  if (!(await arrIntegrationsOn())[plan.service]) throw new ArrIntegrationDisabledError(plan.label);
   const cfg = await getCfg(plan.service, variant);
   if (!cfg) throw new Error(instanceLabel(plan.label, variant) + " is not configured");
 

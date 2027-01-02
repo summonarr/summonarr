@@ -3,8 +3,9 @@
 // the two tables that mirror their own filters with history.replaceState.
 import { afterEach, beforeEach, mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { mountComponent, unmountAll, type Node } from "./_component-harness.mts";
+import { heldFetch, mountComponent, unmountAll, type Node } from "./_component-harness.mts";
 import { PendingListQuery } from "../src/lib/list-filter-url.ts";
+import { CLEANUP_VIEW_DEFAULTS } from "../src/lib/library-cleanup-view.ts";
 
 type Component = (props: Record<string, unknown>) => unknown;
 
@@ -43,11 +44,12 @@ beforeEach(() => {
   onPop = [];
   mock.timers.enable({ apis: ["setTimeout"] });
   (globalThis as { window?: unknown }).window = {
-    get location() { return { href: `https://app.test${PATH}${search ? `?${search}` : ""}` }; },
+    get location() { return new URL(`https://app.test${PATH}${search ? `?${search}` : ""}`); },
     history: {
       state: { __NA: true },
       // Next's own patch: a state carrying its marker never reaches the router.
-      replaceState: (state: { __NA?: boolean } | null, _unused: string, url: URL) => {
+      replaceState: (state: { __NA?: boolean } | null, _unused: string, to: URL | string) => {
+        const url = new URL(to, `https://app.test${PATH}`);
         replaced.push({ state, url: url.search });
         if (!state?.__NA) search = url.search.slice(1);
       },
@@ -170,6 +172,11 @@ test("the watch history tells Next about its filters, so a refresh can't bring t
   );
   assert.deepEqual(replaced, [{ state: null, url: "?type=TV" }]);
   assert.equal(search, "type=TV", "the router's own query followed");
+  ui.text();
+  assert.equal(replaced.length, 1, "in step: nothing written again");
+  search = ""; // the nav's own bare link, under a list that stays mounted
+  ui.text();
+  assert.equal(search, "type=TV", "the filters it still applies go back into the URL");
 
   const box = ui.get((n) => n.type === "input");
   assert.equal((box.props.style as { fontSize?: unknown }).fontSize, undefined, "an inline size would beat the classes");
@@ -195,4 +202,82 @@ test("the admin history table puts its filters back when a link strips them from
   ui.text();
   assert.equal(search, "days=7&search=foo&userId=abc");
   assert.equal(replaced.length, 1, "written once, then in step again");
+});
+
+// ── views that outlive their query ──────────────────────────────────────────
+
+// The nav's own bare link strips the query under a page that stays mounted.
+const DESIGN = Object.fromEntries(["Chip", "EmptyState", "FilterBar", "PageHeader", "SectionHeader", "StatCard"].map((n) => [n, n]));
+const PARTS = {
+  ...navigation,
+  "@/components/ui/design": DESIGN,
+  "@/components/ui/input": { Input: "Input" },
+  "@/components/ui/styled-select": { StyledSelect: "StyledSelect" },
+  "@/components/ui/switch": { Switch: "Switch" },
+  "@/components/admin/activity-ui": { Poster: "Poster" },
+  "@/components/admin/activity-history/pagination": { HistoryPagination: "HistoryPagination" },
+  "@/components/admin/arr-title/title-manager": { ManageTitleButton: "ManageTitleButton" },
+  "@/components/ui/dialog": Object.fromEntries(["Dialog", "DialogBackdrop", "DialogClose", "DialogPopup", "DialogPortal", "DialogTitle"].map((n) => [n, n])),
+  "@/hooks/use-has-mounted": { useHasMounted: () => true },
+};
+const VIEWS: Array<{ file: string; name: string; props: Record<string, unknown>; query: string }> = [
+  { file: "missing-report", name: "MissingReport", props: { initialService: "radarr", initialMode: "cutoff", configured: { sonarr: true, radarr: true } }, query: "service=radarr&mode=cutoff" },
+  { file: "never-watched-report", name: "NeverWatchedReport", props: { initialLevel: "season", initialState: "never" }, query: "level=season" },
+  { file: "library-cleanup", name: "LibraryCleanup", props: { initialView: { ...CLEANUP_VIEW_DEFAULTS, sort: "title", dir: "asc" } }, query: "sort=title&dir=asc" },
+  { file: "arr-calendar", name: "ArrCalendar", props: { instances: [{ service: "radarr", slug: "", name: "Radarr" }], today: "2026-01-01T00:00:00.000Z", initialView: { week: null, filter: "all", type: "all", instance: "all", unmonitored: true } }, query: "unmonitored=1" },
+  { file: "arr-download-history", name: "ArrDownloadHistory", props: { instances: [{ service: "radarr", slug: "", name: "Radarr" }], initialTab: "blocklist" }, query: "tab=blocklist&service=radarr" },
+];
+for (const view of VIEWS) {
+  test(`${view.file}: the view still on screen goes back into a stripped URL, written once`, () => {
+    const net = heldFetch();
+    try {
+      search = view.query;
+      const ui = mountComponent(`components/admin/${view.file}.tsx`, view.name, view.props, PARTS);
+      const step = () => { ui.text(); mock.timers.tick(1_000); ui.text(); mock.timers.tick(1_000); };
+      step();
+      const own = search;
+      assert.notEqual(own, "");
+      const before = replaced.length;
+      step();
+      assert.equal(replaced.length, before, "in step: nothing written again");
+      search = "";
+      step();
+      assert.equal(search, own);
+    } finally {
+      net.restore();
+    }
+  });
+}
+
+test("Missing: a bare URL stays bare, and a tab click is written", () => {
+  const net = heldFetch();
+  try {
+    const props = { initialService: "sonarr", initialMode: "missing", configured: { sonarr: true, radarr: true } };
+    const ui = mountComponent("components/admin/missing-report.tsx", "MissingReport", props, PARTS);
+    ui.text();
+    assert.equal(search, "");
+    const bar = ui.get((n) => n.type === "FilterBar" && (n.props.segments as Array<{ value: string }>).some((s) => s.value === "radarr"));
+    (bar.props.onChange as (v: string) => void)("radarr");
+    ui.text();
+    assert.equal(search, "service=radarr");
+  } finally {
+    net.restore();
+  }
+});
+
+test("Arr System: the tab is the URL's, so a bare link and an alert's deep link both move it", () => {
+  const tabs = Object.fromEntries(["tasks", "providers", "storage"].map((n) => [`./arr-system-${n}`, { [`${n[0].toUpperCase()}${n.slice(1)}Tab`]: n }]));
+  search = "tab=providers";
+  const ui = mountComponent("components/admin/arr-system.tsx", "ArrSystem", { configured: true }, {
+    ...PARTS, ...tabs, "@/components/admin/arr-health-panel": { ArrHealthPanel: "Health" },
+  });
+  const shown = () => ["tasks", "providers", "storage"].filter((n) => ui.all((el) => el.type === n).length > 0);
+  assert.deepEqual(shown(), ["providers"]);
+  (ui.get((n) => n.type === "FilterBar").props.onChange as (v: string) => void)("storage");
+  assert.equal(search, "tab=storage");
+  assert.deepEqual(shown(), ["storage"]);
+  search = "";
+  assert.deepEqual(shown(), ["tasks"]);
+  search = "tab=storage";
+  assert.deepEqual(shown(), ["storage"]);
 });

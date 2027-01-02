@@ -99,9 +99,27 @@ test("short admin writes keep a finite, modest bound", () => {
   assert.ok(longRuns.some((l) => l.includes("syncFailed")) && longRuns.some((l) => l.includes("bulk:")), longRuns.join(" | "));
   for (const rel of ["request-actions.tsx", "release-search-dialog.tsx", "use-queue-actions.ts"]) {
     const text = readFileSync(join(ROOT, "src/components/admin", rel), "utf8");
-    assert.ok(!/LONG_RUN_TIMEOUT_MS/.test(text), `${rel} waits on an arr push: ARR_WRITE_TIMEOUT_MS, not the long-run bound`);
-    assert.ok(/ARR_WRITE_TIMEOUT_MS/.test(text), rel);
+    assert.ok(!/LONG_RUN_TIMEOUT_MS/.test(text), `${rel} waits on an arr push, not the long-run bound`);
+    assert.ok(/ARR_(?:WRITE|GRAB)_TIMEOUT_MS/.test(text), rel);
   }
+});
+
+test("the browser outwaits the server: a release grab and the queue report", async () => {
+  const { ARR_GRAB_TIMEOUT_MS } = await import("../src/lib/client/fetch-json.ts");
+  const { ARR_READ_TIMEOUT_MS } = await import("../src/lib/client/arr-call.ts");
+  const read = (rel: string) => readFileSync(join(ROOT, rel), "utf8");
+  const serverMs = (rel: string, name: string) => {
+    const m = new RegExp(`${name} = ([\\d_]+);`).exec(read(rel));
+    assert.ok(m, `${name} in ${rel}`);
+    return Number(m[1].replaceAll("_", ""));
+  };
+  // The route looks the title up before the grab's own wait starts.
+  assert.ok(ARR_GRAB_TIMEOUT_MS >= serverMs("src/lib/arr-releases.ts", "RELEASE_GRAB_TIMEOUT_MS") + 30_000);
+  const dialog = read("src/components/admin/release-search-dialog.tsx");
+  assert.equal(dialog.match(/timeoutMs: ARR_GRAB_TIMEOUT_MS,/g)?.length, 2, "both of the dialog's grabs");
+  assert.match(read("src/components/admin/issue-actions.tsx"), /timeoutMs: ARR_GRAB_TIMEOUT_MS,/);
+  assert.ok(ARR_READ_TIMEOUT_MS > serverMs("src/lib/arr-queue-data.ts", "QUEUE_LISTING_BUDGET_MS"));
+  assert.match(read("src/components/admin/use-queue-data.ts"), /timedFetch\(queueUrl\(\), \{\}, ARR_READ_TIMEOUT_MS\)/);
 });
 
 test("single-flight submits run through useAsyncAction with their abort signal", () => {

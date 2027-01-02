@@ -2,7 +2,9 @@ import { NextResponse } from "next/server";
 import { withAuth, withPermission, type SummonarrSession } from "@/lib/api-auth";
 import { Permission, hasPermission } from "@/lib/permissions";
 import { prisma } from "@/lib/prisma";
-import { searchMovieInRadarr, arrErrorMessage, arrErrorMessageForClient, ArrItemNotFoundError, listQualityProfiles } from "@/lib/arr";
+import { searchMovieInRadarr, arrErrorMessage, arrErrorMessageForClient, ArrIntegrationDisabledError, ArrItemNotFoundError, listQualityProfiles } from "@/lib/arr";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
+import { arrIntegrationOffRefusal } from "@/lib/arr-not-configured";
 import { MissingInstanceError, NothingMissingError, SeriesNotOnInstanceError, findSeriesIdOnInstance, searchMissing } from "@/lib/arr-missing-data";
 import { emitSSE } from "@/lib/sse-emitter";
 import { logAudit, auditContext } from "@/lib/audit";
@@ -210,10 +212,13 @@ function searchTargetOf(existing: ExistingRequest): SearchTarget | null {
 // Queues the search on the request's own instance (guardrail 32) and answers the
 // translated arrError, or null when everything queued.
 async function queueSearch(target: SearchTarget, variant: string, t: Translator): Promise<string | null> {
+  const on = await arrIntegrationsOn();
   if (target.kind === "movie") {
+    if (!on.radarr) throw new ArrIntegrationDisabledError("Radarr");
     await searchMovieInRadarr(target.tmdbId, variant);
     return null;
   }
+  if (!on.sonarr) throw new ArrIntegrationDisabledError("Sonarr");
   // NEVER SeriesSearch: it searches every monitored season, files on disk
   // included, so a partly downloaded series also gets upgrade grabs and a
   // season search per COMPLETE season. Queue the Missing page's plan
@@ -346,6 +351,8 @@ async function transitionRequest(pc: PatchContext, body: PatchBody): Promise<Nex
 async function refuseUnlistedProfile(pc: PatchContext, qualityProfileId: number): Promise<NextResponse | null> {
   const { t, existing } = pc;
   const service = existing.mediaType === "MOVIE" ? "radarr" : "sonarr";
+  const off = await arrIntegrationOffRefusal(t, service);
+  if (off) return off;
   let profileList: Awaited<ReturnType<typeof listQualityProfiles>>;
   try {
     profileList = await listQualityProfiles(service, existing.arrInstance);

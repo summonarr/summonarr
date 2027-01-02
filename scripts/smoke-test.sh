@@ -191,9 +191,13 @@ esac
 # ─────────────────────────────────────────────────────────────────────────────
 section "Bearer auth (CRON_SECRET)"
 
+# The secret headers go to curl on stdin (`-H @-`, curl 7.55+), never as an
+# argument: any local user can read a process's arguments, and /api/sync can run
+# for minutes. printf is a shell builtin, so it shows in no process list.
+
 # 4. CRON_SECRET works on a cron route
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/cron/scrub-audit-pii")
 case "$code" in
   200|204) pass "POST /api/cron/scrub-audit-pii (Bearer) → $code" ;;
@@ -210,8 +214,8 @@ case "$code" in
 esac
 
 # 6. Sync orchestrator (advisory-locked, returns 200 even if skipped)
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/sync")
 case "$code" in
   200) pass "POST /api/sync (Bearer) → 200" ;;
@@ -379,8 +383,8 @@ fi
 section "Behaviour"
 
 # 21. machine-session is opt-in (returns 403 by default unless feature enabled)
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/auth/machine-session")
 case "$code" in
   403) pass "POST /api/auth/machine-session → 403 (opt-in flag respected, default OFF)" ;;
@@ -429,8 +433,8 @@ section "Behaviour (admin cookie)"
 
 if [ -n "${ADMIN_COOKIE:-}" ]; then
   # 24. /api/sessions GET works with cookie
-  resp=$(curl -s -w '\n%{http_code}' \
-    -H "Cookie: $ADMIN_COOKIE" "$URL/api/sessions")
+  resp=$(printf 'Cookie: %s\n' "$ADMIN_COOKIE" | curl -s -w '\n%{http_code}' \
+    -H @- "$URL/api/sessions")
   code="${resp##*$'\n'}"
   sessions_body="${resp%$'\n'*}"
   [ "$code" = "200" ] && pass "GET /api/sessions (with cookie) → 200" \
@@ -452,8 +456,8 @@ if [ -n "${ADMIN_COOKIE:-}" ]; then
   else
     # Body and status in one capture, never a file: a fixed /tmp path is
     # world-readable and follows a planted symlink.
-    resp=$(curl -s -w '\n%{http_code}' -X POST \
-      -H "Cookie: $ADMIN_COOKIE" -H "Origin: $ORIGIN" \
+    resp=$(printf 'Cookie: %s\n' "$ADMIN_COOKIE" | curl -s -w '\n%{http_code}' -X POST \
+      -H @- -H "Origin: $ORIGIN" \
       -H "Content-Type: application/json" -d '{}' \
       "$URL/api/sessions/revoke-all")
     code="${resp##*$'\n'}"

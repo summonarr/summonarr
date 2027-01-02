@@ -72,7 +72,9 @@ test("SettingsTab reports a save in flight, and stops on its answer or its unmou
 test("the manager closes only through closeVerdict, fed the in-flight save", () => {
   const mgr = src("title-manager.tsx");
   const leave = body(mgr, "function leave(): boolean {");
-  assert.match(leave, /closeVerdict\(\{ removed, saving: settingsSaving, dirty: settingsDirty, confirming: confirmDiscard \}\)/);
+  assert.match(mgr, /const writing = settingsSaving \|\| removing;/);
+  assert.match(mgr, /onRemovingChange=\{setRemoving\}/);
+  assert.match(leave, /closeVerdict\(\{ removed, saving: writing, dirty: settingsDirty, confirming: confirmDiscard \}\)/);
   assert.match(leave, /if \(verdict === "close"\) \{\s*onOpenChange\(false\);\s*return true;\s*\}/);
   assert.match(leave, /if \(verdict === "confirm"\) \{[\s\S]*?setConfirmDiscard\(true\);\s*\}/);
   assert.match(leave, /return false;/);
@@ -80,7 +82,7 @@ test("the manager closes only through closeVerdict, fed the in-flight save", () 
   assert.match(close, /if \(nextOpen\) return onOpenChange\(true\);\s*leave\(\);/, "Escape / X / backdrop go through leave()");
   assert.doesNotMatch(close, /settingsDirty/, "no second copy of the rule");
   assert.match(mgr, /onSavingChange=\{setSettingsSaving\}/, "SettingsTab is told where to report its save");
-  assert.match(mgr, /<DiscardBanner saving=\{settingsSaving\} keepRef=\{keepEditingRef\} onKeep=\{\(\) => setConfirmDiscard\(false\)\} onDiscard=\{\(\) => onOpenChange\(false\)\} \/>/);
+  assert.match(mgr, /<DiscardBanner saving=\{writing\} keepRef=\{keepEditingRef\} onKeep=\{\(\) => setConfirmDiscard\(false\)\} onDiscard=\{\(\) => onOpenChange\(false\)\} \/>/);
   assert.match(src("manager-parts.tsx"), /<Button size="sm" disabled=\{saving\}[^>]*onClick=\{onDiscard\}>\s*\{t\("adminArr\.settings\.discard"\)\}/, "Discard is off while the save is in flight");
   assert.match(mgr, /setSettingsDirty\(false\);\s*setSettingsSaving\(false\);/, "the open-time reset clears it");
 });

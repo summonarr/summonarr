@@ -3,6 +3,7 @@
 import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/components/i18n/i18n-provider";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { SettingToggleRow, useSettingToggle } from "./setting-toggle";
 
 // Turning local login OFF refuses every password sign-in, registration and 2FA
@@ -23,6 +24,7 @@ export function DisableLocalLoginToggle({
   const disabled = toggle.value;
   const [confirming, setConfirming] = useState(false);
   const titleId = useId();
+  const focus = useFocusReturn();
 
   // The switch only ever asks: enabling waits for the confirmation below.
   function onSwitch() {
@@ -30,9 +32,11 @@ export function DisableLocalLoginToggle({
     else setConfirming(true);
   }
 
-  function save(next: boolean) {
+  async function save(next: boolean) {
     setConfirming(false);
-    return toggle.set(next);
+    await toggle.set(next);
+    // The switch is disabled while it saves, and the confirm is gone.
+    focus.returnToIfLost("switch");
   }
 
   // A row of the Authentication card's divide-y stack: the row owns its padding.
@@ -50,6 +54,7 @@ export function DisableLocalLoginToggle({
       message={toggle.message}
       className="py-3 first:pt-0 last:pb-0"
       titleId={titleId}
+      switchRef={focus.refFor("switch")}
     >
       {confirming && (
         <div role="alertdialog" aria-labelledby={titleId} className="basis-full flex flex-wrap items-center gap-2">
@@ -60,7 +65,7 @@ export function DisableLocalLoginToggle({
             {t("settings.form.disableLocalLogin.title")}
           </Button>
           {/* The switch is disabled while this asks, so focus moves here. */}
-          <Button type="button" variant="ghost" autoFocus onClick={() => setConfirming(false)}>
+          <Button type="button" variant="ghost" autoFocus onClick={() => { focus.returnTo("switch"); setConfirming(false); }}>
             {t("settings.form.common.cancel")}
           </Button>
         </div>

@@ -69,7 +69,7 @@ test("adds that got no answer are named above the list, outside the bar their ro
 
 test("a new status or type filter clears the selection; the bar names what is selected on other pages", () => {
   const src = list();
-  assert.match(src, /useSelection\(requests, `\$\{statusFilter \?\? ""\}\|\$\{typeFilter \?\? ""\}`, batchLoading\)/);
+  assert.match(src, /useSelection\(requests, `\$\{statusFilter \?\? ""\}\|\$\{typeFilter \?\? ""\}`, batchLoading,/);
   assert.match(src, /if \(filterKey !== prevFilterKey\) \{\s*setPrevFilterKey\(filterKey\);\s*if \(selected\.size > 0\) setSelected\(new Set\(\)\);/);
   assert.match(src, /offPage=\{offPageCount\(selected, requests\)\}/);
   assert.match(src, /\{offPage > 0 && \(/);
@@ -216,7 +216,7 @@ test("the selection is not pruned while a batch runs, and a run's error shows wi
   const hook = between(src, "function useSelection(", "function toggleAll()");
   assert.match(hook, /useEffect\(\(\) => \{\s*if \(batchRunningRef\.current\) return;\s*setSelected\(\(prev\) => pruneSelection\(prev, requests\)\);\s*\}, \[requests\]\);/);
   assert.ok(hook.indexOf("batchRunningRef.current = batchRunning;") < hook.indexOf("if (batchRunningRef.current) return;"), "the flag is synced before the prune reads it");
-  assert.match(src, /useSelection\(requests, `\$\{statusFilter \?\? ""\}\|\$\{typeFilter \?\? ""\}`, batchLoading\);/);
+  assert.match(src, /useSelection\(requests, `\$\{statusFilter \?\? ""\}\|\$\{typeFilter \?\? ""\}`, batchLoading,/);
   // The bar is the error's usual home, but it only exists while something is selected.
   assert.match(src, /\{selected\.size === 0 && batchError && \(\s*<div\s*role="alert"/);
 });

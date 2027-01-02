@@ -80,6 +80,8 @@ interface CliOptions {
 /** One accepted advisory from .github/security-exceptions.json. */
 export interface SecurityException {
   id: string;
+  /** The advisory's CVE id(s), if it has any. Trivy reports those, not the GHSA id. */
+  cve?: string | string[];
   package: string;
   owner: string;
   /** ISO date (YYYY-MM-DD), UTC. */
@@ -111,6 +113,20 @@ export function normalizeExceptionId(raw: string): string | null {
     ? (trimmed.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop() ?? "")
     : trimmed;
   return GHSA_ID_RE.test(candidate) ? candidate.toLowerCase() : null;
+}
+
+/**
+ * An exception's CVE ids, upper-cased: `[]` when the field is absent, `null`
+ * when any value isn't a full CVE id.
+ */
+export function normalizeCveIds(raw: unknown): string[] | null {
+  if (raw === undefined) return [];
+  const ids: string[] = [];
+  for (const value of Array.isArray(raw) ? raw : [raw]) {
+    if (typeof value !== "string" || !/^CVE-\d{4}-\d{4,}$/i.test(value.trim())) return null;
+    ids.push(value.trim().toUpperCase());
+  }
+  return ids;
 }
 
 export interface AdvisoryFinding {
@@ -508,6 +524,10 @@ export function loadExceptions(cwd: string): { exceptions: SecurityException[]; 
       errors.push(
         `${where}: "id" must be a full GHSA id (GHSA-xxxx-xxxx-xxxx) or a github.com/advisories URL, got "${id}"`,
       );
+      return;
+    }
+    if (normalizeCveIds(record.cve) === null) {
+      errors.push(`${where}: "cve" must be a CVE id (CVE-YYYY-NNNN) or a list of them, got ${JSON.stringify(record.cve)}`);
       return;
     }
     exceptions.push(entry as unknown as SecurityException);

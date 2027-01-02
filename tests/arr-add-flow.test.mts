@@ -109,7 +109,8 @@ shadowPrismaModel(prisma, "tmdbCache", {
   deleteMany: async () => ({ count: 0 }),
 });
 
-const { addMovieToRadarr, addSeriesToSonarr, ArrResponseError } = await import("../src/lib/arr.ts");
+const { invalidateFeatureFlagCache } = await import("../src/lib/features.ts");
+const { addMovieToRadarr, addSeriesToSonarr, ArrIntegrationDisabledError, ArrResponseError } = await import("../src/lib/arr.ts");
 const { arrRequesterTagLabel } = await import("../src/lib/arr-tags.ts");
 
 const LABEL = arrRequesterTagLabel("Chris Burton", "chris@example.com", "user-0001");
@@ -125,6 +126,7 @@ beforeEach(() => {
   movieLookup = null;
   existingSeries = null;
   settings.clear();
+  invalidateFeatureFlagCache();
   // A fresh Radarr per test: the tag find-or-create is keyed by the instance URL.
   instance += 1;
   settings.set("radarrUrl", `http://10.0.8.${instance}:7878`);
@@ -301,4 +303,27 @@ test("lookup: a Radarr lookup answer that is not a list is an unusable answer, n
   movieLookup = { message: "something else" };
   await assert.rejects(addMovieToRadarr(603), /Radarr sent an unusable movie lookup answer/);
   assert.equal(posts("/api/v3/movie").length, 0);
+});
+
+// ═══ the integration switch ══════════════════════════════════════════════════
+
+test("switched off: a service with its URL and key still stored is sent nothing; the other one still adds", async () => {
+  settings.set("feature.integration.radarr", "false");
+  const progress = { sent: false };
+  await assert.rejects(
+    addMovieToRadarr(603, "", undefined, null, progress),
+    (e: unknown) => e instanceof ArrIntegrationDisabledError && e.service === "Radarr",
+  );
+  assert.equal(progress.sent, false, "a pre-send refusal, so the approval rolls back");
+  assert.deepEqual(calls, []);
+  assert.equal(await addSeriesToSonarr(1399), 121361);
+
+  invalidateFeatureFlagCache();
+  settings.delete("feature.integration.radarr");
+  settings.set("feature.integration.sonarr", "false");
+  calls.length = 0;
+  await assert.rejects(addSeriesToSonarr(1399), (e: unknown) => e instanceof ArrIntegrationDisabledError && e.service === "Sonarr");
+  assert.deepEqual(calls, []);
+  await addMovieToRadarr(603);
+  assert.equal(posts("/api/v3/movie").length, 1, "no flag row means on");
 });

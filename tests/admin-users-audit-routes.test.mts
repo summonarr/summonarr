@@ -27,7 +27,7 @@
 //      past a 90-day cutoff; it must never delete them, must stay cutoff-bounded,
 //      and must clear `details` only on the auth events (a USER_DELETE record's
 //      details are the deletion evidence and are deliberately preserved).
-//   5. ILIKE wildcard stripping on both search boxes (Prisma `contains` emits an
+//   5. ILIKE wildcard escaping on both search boxes (Prisma `contains` emits an
 //      ILIKE with no ESCAPE clause), and the action-beats-group filter precedence
 //      shared by the list and the export.
 //   6. The user list must not serialize passwordHash, which it selects only to
@@ -760,14 +760,12 @@ test("audit-log: a group filter expands to that group's action list", async () =
   assert.ok(where.action.in.includes("AUTH_LOGIN"));
 });
 
-test("audit-log: the user and target search terms are wildcard-stripped", async () => {
+test("audit-log: the user and target search terms reach the query with their wildcards escaped", async () => {
   const t = await mintSession();
   await listAudit(t, "?user=%25%5F%5C&target=%25%5F%5C");
   const where = (opsOf("auditLog.findMany")[0].args as { where: { userName: { contains: string }; target: { contains: string } } }).where;
-  for (const ch of ["%", "_", "\\"]) {
-    assert.ok(!where.userName.contains.includes(ch), `wildcard ${ch} reached userName`);
-    assert.ok(!where.target.contains.includes(ch), `wildcard ${ch} reached target`);
-  }
+  assert.equal(where.userName.contains, "\\%\\_\\\\");
+  assert.equal(where.target.contains, "\\%\\_\\\\");
 });
 
 test("audit-log: an invalid date is a 400, as on the export twin — never a silently UNFILTERED page", async () => {
@@ -811,7 +809,7 @@ test("audit-log: the list and the export hand Prisma the SAME filter for one que
   assert.deepEqual(listWhere, {
     action: "AUTH_LOGIN",
     createdAt: { gte: new Date("2026-06-01T07:00:00.000Z"), lt: new Date("2026-07-01T07:00:00.000Z") },
-    userName: { contains: "alice", mode: "insensitive" },
+    userName: { contains: "al\\%ice", mode: "insensitive" },
     target: { contains: "user:", mode: "insensitive" },
     AND: [{ OR: [{ userId: null }, { userId: { not: "system" } }] }],
   });
@@ -1236,16 +1234,10 @@ test("export: the filters actually applied are recorded on the audit row", async
   assert.equal(started.filters.user, "alice");
 });
 
-test("export: applies the same wildcard stripping as the list", async () => {
+test("export: escapes wildcards like the list", async () => {
   const t = await mintSession();
-  // Real letters around the wildcards, so the filter survives stripping and the
-  // assertions below always run (an all-wildcard term could be dropped entirely).
   const res = await exportAudit(t, "?user=al%25%5F%5Cice");
   await readAll(res);
-  const read = opsOf("auditLog.findMany")[0];
-  const where = (read.args as { where: { userName?: { contains: string } } }).where;
-  assert.ok(where.userName, "the user filter should reach the export query");
-  for (const ch of ["%", "_", "\\"]) {
-    assert.ok(!where.userName.contains.includes(ch), `wildcard ${ch} reached the export query`);
-  }
+  const where = (opsOf("auditLog.findMany")[0].args as { where: { userName?: { contains: string } } }).where;
+  assert.equal(where.userName?.contains, "al\\%\\_\\\\ice");
 });

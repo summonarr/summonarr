@@ -8,6 +8,7 @@ import { emitSSE } from "@/lib/sse-emitter";
 import { DOWNLOAD_CHECK_DELAY_MS, scheduleDownloadCheck } from "@/lib/download-check";
 import { sanitizeForLog, sanitizeOptional } from "@/lib/sanitize";
 import { parseInstanceGrants, hasPermission, Permission, type InstanceGrants } from "@/lib/permissions";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import { getArrInstancesWithConfigured } from "@/lib/arr-instance-registry";
 import type { ArrInstanceConfig } from "@/lib/arr-instances";
 import { getVisibleServerInstances, withoutDisabledIntegrations } from "@/lib/media-visibility";
@@ -477,7 +478,8 @@ interface Availability {
 // a title is "already available" when they cannot watch it leaves them no path forward,
 // which is the whole reason visibility is per-user rather than global. Same shape as
 // skipLibraryCheck above — an instance the requester can't reach doesn't block them.
-// Nor does a switched-off integration's (withoutDisabledIntegrations).
+// Nor does a switched-off integration's (withoutDisabledIntegrations), nor the
+// *arr cache of a switched-off Radarr/Sonarr, which the sync no longer refreshes.
 async function availabilityFor(
   session: SummonarrSession,
   instance: ArrInstanceConfig,
@@ -487,7 +489,7 @@ async function availabilityFor(
 ): Promise<Availability> {
   const skipLibraryCheck = instance.skipLibraryCheck;
   const instanceSlug = instance.slug;
-  const visible = await withoutDisabledIntegrations(await getVisibleServerInstances(session));
+  const [visible, arrOn] = await Promise.all([getVisibleServerInstances(session).then(withoutDisabledIntegrations), arrIntegrationsOn()]);
   // The instance's *arr-available cache is read for every requester: an auto-approver
   // treats a hit as already-here, and the mirror branch needs it as the only
   // evidence (short of a visible library copy, which already returned) that an AVAILABLE
@@ -499,7 +501,9 @@ async function availabilityFor(
     skipLibraryCheck
       ? Promise.resolve(null)
       : prisma.jellyfinLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.jellyfin } } }),
-    mediaType === "MOVIE"
+    !(mediaType === "MOVIE" ? arrOn.radarr : arrOn.sonarr)
+      ? Promise.resolve(false)
+      : mediaType === "MOVIE"
       ? prisma.radarrAvailableItem.findUnique({ where: { tmdbId_arrInstance: { tmdbId, arrInstance: instanceSlug } } }).then(r => r !== null)
       : prisma.sonarrAvailableItem.findUnique({ where: { tmdbId_arrInstance: { tmdbId, arrInstance: instanceSlug } } }).then(r => r !== null),
   ]);

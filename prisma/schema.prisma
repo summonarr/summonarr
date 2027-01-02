@@ -1155,6 +1155,7 @@ model WatchSyncPair {
 
   marks     WatchSyncMark[]
   plexMarks WatchSyncPlexMark[]
+  positions WatchSyncPosition[]
 
   @@unique([plexUserId, jellyfinUserId])
 }
@@ -1198,6 +1199,24 @@ model WatchSyncPlexMark {
 
   @@id([pairId, plexRatingKey])
   @@index([pairId, status, createdAt])
+}
+
+// The last resume position watch sync itself wrote for a title (syncProgress),
+// so its own copy is never read back as the user's activity. One row per pair
+// and title: a write to one side replaces the row, because its source had just
+// shown activity of its own. Rows nothing has written for 90 days are pruned.
+model WatchSyncPosition {
+  pairId     String
+  pair       WatchSyncPair @relation(fields: [pairId], references: [id], onDelete: Cascade)
+  // progressUnitKey: "m:<tmdbId>" or "e:<tmdbId>:<season>:<episode>".
+  unitKey    String        @db.VarChar(64)
+  // The side written: "toJellyfin" | "toPlex".
+  target     String        @db.VarChar(16)
+  positionMs Int
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  @@id([pairId, unitKey])
 }
 
 enum AuditAction {

@@ -1,0 +1,8 @@
+# Snyk (https://snyk.io) policy file
+#
+# tests/ holds made-up passwords, keys and tokens that Snyk Code reports as
+# hardcoded credentials. `code` (not `global`) keeps Snyk Secrets scanning on
+# for tests/, so a real key committed there can still be caught.
+exclude:
+  code:
+    - tests/**

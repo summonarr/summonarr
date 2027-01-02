@@ -20,7 +20,7 @@ import { REQUEST_STATUS_TONE } from "@/lib/status-labels";
 import { RequestThread } from "@/components/requests/request-thread";
 import { getTranslator } from "@/lib/i18n/server";
 import type { Translator } from "@/lib/i18n/translate";
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm, escapeIlike } from "@/lib/sanitize";
 import { redirect } from "next/navigation";
 import { commentLinkToLocate, ownRequestCommentPage, ownRequestsOrderBy } from "@/lib/request-comment-deep-link";
 import { parsePageNumber } from "@/lib/pagination";
@@ -88,15 +88,14 @@ export default async function RequestsPage({
 
   const status = parseStatus(first(sp.status));
   const sort = parseSort(first(sp.sort));
-  // Prisma's `contains` becomes a SQL ILIKE, where % and _ are wildcards.
-  // sanitizeContainsSearch strips those and caps the length so a crafted
-  // search can't make the query slow (same as /api/votes).
-  const q = sanitizeContainsSearch((qParam ?? "").trim());
+  // Prisma's `contains` becomes a SQL ILIKE, where % and _ are wildcards: the
+  // term is capped here (and echoed as typed) and escaped in the query below.
+  const q = boundSearchTerm((qParam ?? "").trim());
 
   // The list and the pills' counts share this, so they cannot disagree.
   const baseWhere: Prisma.MediaRequestWhereInput = {
     requestedBy: session.user.id,
-    ...(q ? { title: { contains: q, mode: "insensitive" } } : {}),
+    ...(q ? { title: { contains: escapeIlike(q), mode: "insensitive" } } : {}),
   };
   const where: Prisma.MediaRequestWhereInput = { ...baseWhere, ...(status ? { status } : {}) };
 

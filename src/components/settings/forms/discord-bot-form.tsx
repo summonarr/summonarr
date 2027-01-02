@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +9,7 @@ import { SaveStatusMessage } from "./save-status";
 import { withBasePath } from "@/lib/base-path";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useDelayed } from "@/hooks/use-delayed";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useSettingsSave } from "./shared";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
@@ -25,12 +25,11 @@ const SNOWFLAKE_PLACEHOLDER = "123456789012345678";
 
 export function DiscordBotForm(props: DiscordBotFormProps) {
   const t = useT();
-  const router = useRouter();
   const [values, setValues] = useState<DiscordValues>(props.values);
   // The last values we know the server has saved, one entry per setting key.
   // It starts as the page-load values and is updated after every successful
-  // save. We can't just compare against the props: they never refresh, so
-  // after one save an already-saved field would be sent again (and hit the
+  // save. We can't just compare against the props: they follow a save only
+  // once the page's refresh lands, so until then an already-saved field would be sent again (and hit the
   // route's 10s per-key cooldown, a 429), and changing a field back to its
   // page-load value would look like "no change" and never be saved.
   const [saved, setSaved] = useState<DiscordValues>(props.values);
@@ -39,6 +38,7 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
   // (after its confirm) sends one.
   const [tokenSaved, setTokenSaved] = useState(props.tokenSaved);
   const [confirmingRemove, setConfirmingRemove] = useState(false);
+  const focus = useFocusReturn();
   // Only a success fades (after 5 s); an error (a bad snowflake, the 10s write
   // cooldown) stays until the next edit or attempt, and an edit during a save
   // keeps Save locked until the answer arrives (useSettingsSave).
@@ -71,9 +71,6 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
     setNoChanges(false);
     const result = await save(changed);
     if (!result.ok) return;
-    // The card's "Connected" badge is drawn by the server page from the stored
-    // settings; this form's own state is kept.
-    router.refresh();
     setSaved((prev) => ({ ...prev, ...changed }));
     if (changed.discordBotToken) {
       // Saved: the field goes back to empty-over-a-saved-token.
@@ -87,8 +84,9 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
     setConfirmingRemove(false);
     setNoChanges(false);
     const result = await save({ discordBotToken: "" });
+    // A removed token takes the Remove button with it: the field is next.
+    focus.returnToIfLost(result.ok ? "token" : "remove");
     if (!result.ok) return;
-    router.refresh();
     setTokenSaved(false);
     setValues((prev) => ({ ...prev, discordBotToken: "" }));
     setSaved((prev) => ({ ...prev, discordBotToken: "" }));
@@ -187,6 +185,7 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
             <div className="space-y-1.5">
               <Label htmlFor="discord-token">{t("settings.form.discord.botToken")}</Label>
               <Input
+                ref={focus.refFor("token")}
                 id="discord-token"
                 type="password"
                 autoComplete="new-password"
@@ -203,6 +202,7 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
               )}
               {tokenSaved && !confirmingRemove && (
                 <Button
+                  ref={focus.refFor("remove")}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -219,7 +219,7 @@ export function DiscordBotForm(props: DiscordBotFormProps) {
                   <Button type="button" variant="destructive" size="sm" autoFocus disabled={status === "saving"} onClick={() => void handleRemoveToken()}>
                     {t("settings.form.common.remove")}
                   </Button>
-                  <Button type="button" variant="ghost" size="sm" onClick={() => setConfirmingRemove(false)}>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => { focus.returnTo("remove"); setConfirmingRemove(false); }}>
                     {t("settings.form.common.cancel")}
                   </Button>
                 </div>

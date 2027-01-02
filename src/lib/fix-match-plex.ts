@@ -31,7 +31,7 @@ import {
 
 // Fallback candidates applied live after the first match did not confirm. Each
 // costs an apply, a refresh and a 30 s poll on the item, and holds a job slot
-// while it does; the legacy-agent apply still runs after these.
+// while it does; the raw tmdb:// and legacy-agent applies still run after these.
 export const MAX_FALLBACK_ATTEMPTS = 3;
 
 // Thrown by fixPlexMatch when the unmatch PUT succeeded but no re-match was ever
@@ -82,6 +82,15 @@ export function candidateCarriesTarget(c: PlexSearchResult, correctTmdbId: numbe
   return /^tt\d+$/.test(imdbId) && new RegExp(`imdb://${imdbId}(?![0-9])`).test(c.guid);
 }
 
+// Whether a /matches result names some OTHER title: a TMDB id that isn't the
+// target's, or an IMDb id that isn't the target's known one. A result that names
+// no id we can compare is not shown to be another title.
+export function candidateNamesOther(c: PlexSearchResult, correctTmdbId: number, imdbId: string): boolean {
+  if (candidateCarriesTarget(c, correctTmdbId, imdbId)) return false;
+  if (tmdbIdsIn(c.guid, c.guidIds).length > 0) return true;
+  return !!imdbId && (/imdb:\/\/tt\d+/.test(c.guid) || c.guidIds.some((id) => id.startsWith("imdb://")));
+}
+
 /** Whether a Plex item names `tmdbId`, in its Guid list or its legacy agent guid. */
 export function guidCarriesTmdb(item: unknown, tmdbId: number): boolean {
   const id = String(tmdbId);
@@ -117,12 +126,15 @@ export function classifyPlexCopy(item: unknown, oldTmdbId: number, correctTmdbId
 
 // Every TMDB id a Plex item names, in its Guid list or its legacy agent guid.
 function tmdbIdsOf(item: unknown): string[] {
+  return tmdbIdsIn(isRecord(item) ? stringOr(item.guid) : "", plexGuidIds(item));
+}
+
+function tmdbIdsIn(guid: string, guidIds: string[]): string[] {
   const ids: string[] = [];
-  for (const id of plexGuidIds(item)) {
+  for (const id of guidIds) {
     const m = /^tmdb:\/\/(\d+)/.exec(id);
     if (m) ids.push(m[1]);
   }
-  const guid = isRecord(item) ? stringOr(item.guid) : "";
   const legacy = /themoviedb:\/\/(\d+)/.exec(guid);
   if (legacy) ids.push(legacy[1]);
   return ids;
@@ -201,8 +213,9 @@ const itemUrl = (s: PlexSession, suffix = "") => `${s.serverUrl}/library/metadat
 const legacyTmdbGuid = (tmdbId: number) => `com.plexapp.agents.themoviedb://${tmdbId}?lang=en`;
 const refreshItem = (s: PlexSession) => refreshBestEffort(itemUrl(s, "/refresh?force=1"), { method: "PUT", headers: s.headers }, s.tag);
 
-// The item's own title and year, when the TMDB cache had none. Null leaves the
-// cached values alone (the read failed).
+// The item's own title and year, when neither the TMDB cache nor TMDB gave one:
+// on a wrongly matched item this is the WRONG title, so it is the last resort.
+// Null leaves the target's values alone (the read failed).
 async function plexItemTitle(s: PlexSession): Promise<{ title: string; year: string } | null> {
   // Optional input: a timeout or DNS failure reads as "no title", like the
   // other best-effort reads here, and never fails the whole remap.
@@ -218,31 +231,44 @@ async function plexItemTitle(s: PlexSession): Promise<{ title: string; year: str
   return { title: meta ? stringOr(meta.title) : "", year: year ? String(year) : "" };
 }
 
-async function tmdbImdbId(mediaType: "MOVIE" | "TV", correctTmdbId: number, tag: string): Promise<string> {
+// The target's English title, year and IMDb id from TMDB, in one request;
+// blanks when it can't be read.
+async function tmdbPlexTarget(mediaType: "MOVIE" | "TV", correctTmdbId: number, tag: string): Promise<PlexTarget> {
+  const blank = { title: "", year: "", imdbId: "" };
   const tAuth = tmdbAuth();
   if (!tAuth) {
-    console.warn("[fix-match]", `${tag} No TMDB credentials set (TMDB_READ_TOKEN) — cannot fetch IMDB ID`);
-    return "";
+    console.warn("[fix-match]", `${tag} No TMDB credentials set (TMDB_READ_TOKEN) — cannot fetch the title and IMDB ID`);
+    return blank;
   }
-  const extUrl = new URL(`https://api.themoviedb.org/3/${mediaType === "MOVIE" ? "movie" : "tv"}/${correctTmdbId}/external_ids`);
-  const res = await safeFetchTrusted(extUrl.toString(), {
+  const url = new URL(`https://api.themoviedb.org/3/${mediaType === "MOVIE" ? "movie" : "tv"}/${correctTmdbId}`);
+  url.searchParams.set("append_to_response", "external_ids");
+  const res = await safeFetchTrusted(url.toString(), {
     allowedHosts: TMDB_HOSTS,
     headers: tAuth.headers,
     timeoutMs: 10_000,
   }).catch(() => null);
   if (!res?.ok) {
-    console.warn("[fix-match]", `${tag} TMDB external_ids fetch failed: ${res?.status ?? "network error"}`);
-    return "";
+    console.warn("[fix-match]", `${tag} TMDB details fetch failed: ${res?.status ?? "network error"}`);
+    return blank;
   }
-  const ext = await readJsonOrNull(res);
-  return isRecord(ext) ? imdbIdOr(ext.imdb_id) : "";
+  const details = await readJsonOrNull(res);
+  if (!isRecord(details)) return blank;
+  return {
+    title: stringOr(mediaType === "MOVIE" ? details.title : details.name),
+    year: stringOr(mediaType === "MOVIE" ? details.release_date : details.first_air_date).slice(0, 4),
+    imdbId: isRecord(details.external_ids) ? imdbIdOr(details.external_ids.imdb_id) : "",
+  };
 }
 
 async function resolvePlexTarget(s: PlexSession, mediaType: "MOVIE" | "TV", correctTmdbId: number): Promise<PlexTarget> {
   const row = await prisma.tmdbCache.findUnique({ where: { key: tmdbDetailsCacheKey(mediaType, correctTmdbId) }, select: { data: true } });
   const target = cachedPlexTarget(row?.data);
+  if (!target.title || !target.imdbId) {
+    const live = await tmdbPlexTarget(mediaType, correctTmdbId, s.tag);
+    if (!target.title) Object.assign(target, { title: live.title, year: live.year });
+    if (!target.imdbId) target.imdbId = live.imdbId;
+  }
   if (!target.title) Object.assign(target, await plexItemTitle(s));
-  if (!target.imdbId) target.imdbId = await tmdbImdbId(mediaType, correctTmdbId, s.tag);
   return target;
 }
 
@@ -263,17 +289,27 @@ async function plexMatchSearch(s: PlexSession, params: Record<string, string>): 
 type ChosenMatch = { guid: string; name: string; year: string };
 
 // A GUID search across the imdb and tmdb agents, then by title. The first
-// search to answer wins: its top result, and the name/year it reports. Null
-// leaves the apply to the raw tmdb:// guid.
+// result that NAMES the target wins, with the name/year it reports; one that
+// names another title is never picked (a title search's top hit can be the very
+// match being fixed). Failing that, the first result that names no comparable
+// id. Null leaves the apply to the raw tmdb:// guid.
 async function findCanonicalMatch(s: PlexSession, target: PlexTarget, correctTmdbId: number): Promise<ChosenMatch | null> {
   const searches: Array<Record<string, string>> = [];
   if (target.imdbId) searches.push(plexImdbGuidSearch(target.imdbId), plexImdbAgentSearch(target.imdbId));
   searches.push(plexTmdbAgentSearch(correctTmdbId), plexTitleYearSearch(target.title, target.year));
+  const chosen = (hit: PlexSearchResult): ChosenMatch =>
+    ({ guid: hit.guid, name: hit.name ?? target.title, year: hit.year ? String(hit.year) : target.year });
+  let unnamed: PlexSearchResult | null = null;
   for (const params of searches) {
-    const hit = asPlexSearchResult((await plexMatchSearch(s, params))[0]);
-    if (hit) return { guid: hit.guid, name: hit.name ?? target.title, year: hit.year ? String(hit.year) : target.year };
+    for (const raw of await plexMatchSearch(s, params)) {
+      const hit = asPlexSearchResult(raw);
+      if (!hit) continue;
+      if (candidateCarriesTarget(hit, correctTmdbId, target.imdbId)) return chosen(hit);
+      if (!unnamed && !candidateNamesOther(hit, correctTmdbId, target.imdbId)) unnamed = hit;
+    }
   }
-  console.warn("[fix-match]", `${s.tag} all search strategies found no candidates — will use raw tmdb:// fallback`);
+  if (unnamed) return chosen(unnamed);
+  console.warn("[fix-match]", `${s.tag} no search returned a candidate for the target — will use raw tmdb:// fallback`);
   return null;
 }
 
@@ -397,8 +433,8 @@ async function applyAndPoll(run: PlexRun, guid: string, name: string, year: stri
 
 // The first match did not confirm and was not conflated: try the agent searches'
 // results that NAME the target (at most MAX_FALLBACK_ATTEMPTS of them — each is
-// applied live to the item and polled), then the legacy agent guid. Stops at the
-// first poll that confirms or reports a conflation.
+// applied live to the item and polled), then the target's raw tmdb:// guid, then
+// the legacy agent guid. Stops at the first poll that confirms or reports a conflation.
 async function retryWithFallbacks(run: PlexRun, firstGuid: string | null, first: PlexPoll): Promise<PlexPoll> {
   const { correctTmdbId, target } = run;
   const searches = [
@@ -421,6 +457,15 @@ async function retryWithFallbacks(run: PlexRun, firstGuid: string | null, first:
       last = poll;
       if (poll.confirmed || poll.conflated) return last;
     }
+  }
+  // With a first guid the raw tmdb:// one was never applied. A picked result
+  // that named no id may have been another title, so the target's own id is
+  // still worth asking for.
+  const rawGuid = `tmdb://${correctTmdbId}`;
+  if (firstGuid && !tried.has(rawGuid)) {
+    const poll = await applyAndPoll(run, rawGuid, target.title, target.year);
+    if (poll) last = poll;
+    if (last.confirmed || last.conflated) return last;
   }
   return (await applyAndPoll(run, legacyTmdbGuid(correctTmdbId), target.title, target.year)) ?? last;
 }

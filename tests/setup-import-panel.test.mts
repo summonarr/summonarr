@@ -75,3 +75,27 @@ test("the keep-sessions warning uses only status text shades the themes retarget
   assert.ok(shades.includes("red-400"));
   for (const shade of shades) assert.match(css, new RegExp(`--color-${shade}:\\s+var\\(--ds-`), `text-${shade} looks the same in both themes`);
 });
+
+test("choosing the same file again fires a change: the native input is emptied after each pick", async () => {
+  answer = { ok: true, summary: SUMMARY };
+  const panel = await picked();
+  const input = panel.get((n) => n.type === "input" && n.props.type === "file");
+  const target = { files: [{ name: "again.sql.enc", size: 10 }], value: "C:\\fakepath\\again.sql.enc" };
+  (input.props.onChange as (e: unknown) => void)({ target });
+  await settle();
+  assert.equal(target.value, "");
+  assert.ok(panel.text().includes("again.sql.enc"), "the picked file is read before the input is emptied");
+});
+
+test("a refused restore is announced", async () => {
+  const panel = mountComponent("app/setup/setup-import-panel.tsx", "SetupImportPanel", { onBusyChange: () => {} }, {
+    "@/lib/client/backup-file": { ENCRYPTED_BACKUP_MAGIC: "MAGIC", isEncryptedBackupFile: async () => true },
+    "@/lib/chunked-upload": { uploadInChunks: async () => ({ kind: "error", status: 400, code: "server" }), chunkedUploadErrorMessage: () => "wrong password" },
+  });
+  const input = panel.get((n) => n.type === "input" && n.props.type === "file");
+  (input.props.onChange as (e: unknown) => void)({ target: { files: [{ name: "old.sql.enc", size: 10 }] } });
+  await settle();
+  (panel.button("auth.restore.submit").props.onClick as () => void)();
+  await settle();
+  assert.equal(panel.get((n) => n.props.role === "alert").text, "wrong password");
+});

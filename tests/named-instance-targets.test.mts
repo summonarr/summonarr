@@ -18,11 +18,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { prisma } from "../src/lib/prisma.ts";
 import { resolveNamedInstanceTargets } from "../src/lib/named-instance-targets.ts";
+import { invalidateFeatureFlagCache } from "../src/lib/features.ts";
 import { Permission } from "../src/lib/permissions.ts";
 import { shadowPrismaModel } from "./_helpers.mts";
 
 const registryValues = new Map<string, string>();
 let configuredKeys = new Set<string>();
+const flags = new Map<string, string>();
 // Rows the two existence queries should return, as arrInstance slugs.
 let requestSlugs: string[] = [];
 let availableSlugs: string[] = [];
@@ -37,7 +39,9 @@ shadowPrismaModel(prisma, "setting", {
     return v !== undefined ? { key: args.where.key, value: v } : null;
   },
   findMany: async (args: { where: { key: { in: string[] } } }) =>
-    args.where.key.in.filter((k) => configuredKeys.has(k)).map((k) => ({ key: k, value: "set" })),
+    args.where.key.in
+      .filter((k) => configuredKeys.has(k) || flags.has(k))
+      .map((k) => ({ key: k, value: flags.get(k) ?? "set" })),
 });
 
 shadowPrismaModel(prisma, "user", {
@@ -66,6 +70,8 @@ function reset() {
   availableSlugs = [];
   grants = null;
   inLists.length = 0;
+  flags.clear();
+  invalidateFeatureFlagCache();
 }
 
 // An open (non-restricted) named instance in the Radarr registry.
@@ -207,4 +213,15 @@ test("TV resolves against Sonarr's registry, not Radarr's", async () => {
     permissions: USER_PERMS,
   });
   assert.deepEqual(found.map((t) => t.name), ["Anime TV"]);
+});
+
+test("a switched-off service's leftover rows never read as available; the button and the viewer's request stay", async () => {
+  reset();
+  registerAnime({ configured: true });
+  requestSlugs = ["anime"];
+  availableSlugs = ["anime"];
+  flags.set("feature.integration.radarr", "false");
+  assert.deepEqual(await resolveNamedInstanceTargets({ ...requester, permissions: USER_PERMS }), [
+    { slug: "anime", name: "Anime", requested: true, available: false },
+  ]);
 });

@@ -15,9 +15,9 @@ import { lockBusyResponse } from "./lock-http";
 export async function claimCooldownSlot(key: string, cooldownMs: number, now: number): Promise<boolean> {
   const claimed = await prisma.$executeRaw`
     INSERT INTO "Setting" (key, value, "updatedAt")
-    VALUES (${key}, ${String(now)}, NOW())
+    VALUES (${key}, ${String(now)}, NOW() AT TIME ZONE 'UTC')
     ON CONFLICT (key) DO UPDATE
-      SET value = EXCLUDED.value, "updatedAt" = NOW()
+      SET value = EXCLUDED.value, "updatedAt" = NOW() AT TIME ZONE 'UTC'
     WHERE CASE WHEN "Setting".value ~ '^[0-9]{1,15}$'
                THEN CAST("Setting".value AS BIGINT) + ${cooldownMs}::bigint <= ${now}::bigint
                ELSE TRUE END
@@ -31,7 +31,7 @@ export async function claimCooldownSlot(key: string, cooldownMs: number, now: nu
 // a failed FORCED run puts back the cooldown it overwrote instead of erasing it.
 export async function releaseCooldownSlot(key: string, claimedAt: number, restoreTo = "0"): Promise<void> {
   await prisma.$executeRaw`
-    UPDATE "Setting" SET value = ${restoreTo}, "updatedAt" = NOW()
+    UPDATE "Setting" SET value = ${restoreTo}, "updatedAt" = NOW() AT TIME ZONE 'UTC'
     WHERE key = ${key} AND value = ${String(claimedAt)}
   `;
 }

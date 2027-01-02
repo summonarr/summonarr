@@ -185,15 +185,15 @@ export async function drainOutbox(logScope = "outbox"): Promise<OutboxDrainResul
     const raw = await prisma.$queryRaw<unknown[]>(Prisma.sql`
       UPDATE "Outbox"
       SET attempts = attempts + 1,
-          "lockedUntil" = NOW() + make_interval(mins => ${OUTBOX_LOCK_MINUTES}::int)
+          "lockedUntil" = (NOW() AT TIME ZONE 'UTC') + make_interval(mins => ${OUTBOX_LOCK_MINUTES}::int)
       WHERE id IN (
         SELECT id FROM "Outbox"
-        WHERE "lockedUntil" < NOW()
+        WHERE "lockedUntil" < NOW() AT TIME ZONE 'UTC'
         ORDER BY "createdAt"
         LIMIT ${OUTBOX_DRAIN_BATCH}
         FOR UPDATE SKIP LOCKED
       )
-      RETURNING id, kind, channel, "dedupeKey", "userId", payload, attempts, ("expiresAt" < NOW()) AS expired, "createdAt"
+      RETURNING id, kind, channel, "dedupeKey", "userId", payload, attempts, ("expiresAt" < NOW() AT TIME ZONE 'UTC') AS expired, "createdAt"
     `);
     if (!Array.isArray(raw) || raw.length === 0) return result;
 

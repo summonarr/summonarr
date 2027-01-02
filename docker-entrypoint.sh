@@ -768,7 +768,9 @@ EOF
 _play_history_loop() {
   # Routed through _cron_int like every other interval knob (see its comment): a
   # bad value must not stop play-history/Now Playing polling. At least 1s — "0"
-  # would poll the server back to back.
+  # would poll the server back to back. The milliseconds are appended as text:
+  # shell arithmetic wraps a huge value negative, and the poller would read that
+  # as its one-second minimum.
   INTERVAL=$(_cron_int "${PLAY_HISTORY_SYNC_INTERVAL:-5}" 5)
   if [ "$INTERVAL" -lt 1 ]; then INTERVAL=1; fi
   echo "Play history polling started (every ${INTERVAL}s)"
@@ -776,13 +778,15 @@ _play_history_loop() {
   while true; do
     PH_URL="${PLAY_HISTORY_SYNC_URL:-${CRON_BASE}/api/sync/play-history}" \
     PH_HEALTH_URL="http://127.0.0.1:${PORT:-3000}${BASE_PATH}/api/health" \
-    PH_INTERVAL_MS="$((INTERVAL * 1000))" \
+    PH_INTERVAL_MS="${INTERVAL}000" \
     PH_TIMEOUT_MS="$(( $(_cron_int "${CRON_CALL_TIMEOUT:-2100}" 2100) * 1000 ))" \
       node --input-type=module <<'JSEOF' || true
 import http from 'node:http';
 import https from 'node:https';
 const { PH_URL: url, PH_HEALTH_URL: healthUrl, CRON_SECRET } = process.env;
-const intervalMs = Math.max(1000, Number(process.env.PH_INTERVAL_MS) || 5000);
+// Capped at the longest delay setTimeout takes (~24.8 days): past it Node fires
+// after 1ms, so a huge interval would poll back to back.
+const intervalMs = Math.min(2_147_483_647, Math.max(1000, Number(process.env.PH_INTERVAL_MS) || 5000));
 const timeoutMs = Number(process.env.PH_TIMEOUT_MS) > 0 ? Number(process.env.PH_TIMEOUT_MS) : 2100000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

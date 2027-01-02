@@ -346,11 +346,10 @@ function startBackgroundJobs(): void {
 
   // A restore or chunked upload killed mid-run leaves its scratch dir (for a
   // restore, a decrypted copy of the database) behind; nothing else removes it.
+  // Swept now and again on a timer: a crash followed by an immediate restart
+  // leaves a dir still too young for the boot pass.
   import("@/lib/restore-scratch")
-    .then(({ sweepStaleRestoreScratch }) => sweepStaleRestoreScratch())
-    .then(({ failed }) => {
-      if (failed.length > 0) console.warn("[backup] could not remove stale restore scratch dirs:", failed.join(", "));
-    })
+    .then(({ startRestoreScratchSweep }) => startRestoreScratchSweep())
     .catch((err) => console.warn("[backup] restore scratch sweep failed:", err));
 
   // From here on a Radarr/Sonarr webhook may schedule a monitor run, so the

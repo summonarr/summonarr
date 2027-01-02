@@ -184,7 +184,7 @@ export const listsPaths: OpenApiPaths = {
       parameters: [
         { name: "page", in: "query", schema: { type: "integer", default: 1 } },
         { name: "type", in: "query", schema: { $ref: "#/components/schemas/MediaType" }, description: "Filter by media type; any other value is ignored" },
-        { name: "q", in: "query", schema: { type: "string" }, description: "Case-insensitive substring match on the title (wildcard characters stripped)" },
+        { name: "q", in: "query", schema: { type: "string" }, description: "Case-insensitive substring match on the title, matched literally (length bounded)" },
       ],
       responses: {
         "200": {

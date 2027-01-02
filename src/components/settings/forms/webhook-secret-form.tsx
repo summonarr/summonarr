@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -33,7 +32,6 @@ function WebhookSecretField({
   initialSecret: string;
 }) {
   const t = useT();
-  const router = useRouter();
   // The field starts EMPTY even when a secret is saved: the mask is only its
   // placeholder. As the field's value, a secret pasted with the caret after it
   // was refused, and select-all, delete, Save removed the stored one. An empty
@@ -67,11 +65,6 @@ function WebhookSecretField({
     // it changed while the save was in flight (typed, or a new Generate),
     // which is a newer edit and stays.
     setSecret((s) => (s === value ? "" : s));
-    // The webhook URL list below is server-rendered from "does a secret
-    // exist" flags; re-render it so the ?token= mask, the 4K copy row and
-    // the "no secret" warning follow the save instead of waiting for a
-    // reload.
-    router.refresh();
     return true;
   }
 

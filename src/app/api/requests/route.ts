@@ -8,7 +8,7 @@ import { Prisma } from "@/generated/prisma";
 import { checkRateLimit, parseRateLimit } from "@/lib/rate-limit";
 import { tooManyRequests } from "@/lib/http";
 import { maintenanceGuard } from "@/lib/maintenance";
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm, escapeIlike } from "@/lib/sanitize";
 import { hasPermission, Permission } from "@/lib/permissions";
 import { verifyRequestToken } from "@/lib/request-token";
 import { createMediaRequest, loadRequestContext } from "@/lib/request-create";
@@ -39,9 +39,8 @@ export const GET = withAuth(async (req, _ctx, session) => {
     sortParam && (VALID_SORTS as readonly string[]).includes(sortParam)
       ? (sortParam as (typeof VALID_SORTS)[number])
       : "newest";
-  // Prisma `contains` → ILIKE with no ESCAPE clause; strip wildcard
-  // metacharacters and bound the length (search-box DoS, matches /api/votes).
-  const q = sanitizeContainsSearch((sp.get("q") ?? "").trim());
+  // Bounded here, escaped in the ILIKE below (search-box DoS).
+  const q = boundSearchTerm((sp.get("q") ?? "").trim());
 
   // MANAGE_REQUESTS sees every request (admins included via the ADMIN superbit);
   // everyone else sees only their own.
@@ -51,7 +50,7 @@ export const GET = withAuth(async (req, _ctx, session) => {
   // the selected `status` but honor the search `q`, mirroring the web /requests page.
   const scope: Prisma.MediaRequestWhereInput = canManage ? {} : { requestedBy: session.user.id };
   const qWhere: Prisma.MediaRequestWhereInput = q
-    ? { title: { contains: q, mode: "insensitive" } }
+    ? { title: { contains: escapeIlike(q), mode: "insensitive" } }
     : {};
   const where: Prisma.MediaRequestWhereInput = { ...scope, ...qWhere, ...(status ? { status } : {}) };
   // createdAt alone is not a total order: a collection "Request all" inserts

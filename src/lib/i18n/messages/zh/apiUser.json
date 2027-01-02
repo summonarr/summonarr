@@ -201,6 +201,7 @@
   "apiUser.common.arrTimeout": "Radarr/Sonarr 未能及时响应——请稍后重试",
   "apiUser.common.arrUnreachable": "无法连接 Radarr/Sonarr——请稍后重试",
   "apiUser.common.arrFailed": "Radarr/Sonarr 请求失败——详细信息见服务器日志",
+  "apiUser.common.arrIntegrationOff": "{service} 集成已停用——管理员可在“设置 → 功能”中启用",
   "apiUser.common.arrStatusAuth": "Radarr/Sonarr 身份验证失败（{status}）——请检查 API 密钥",
   "apiUser.common.arrStatusNotFound": "在 Radarr/Sonarr 中找不到该项目（{status}）",
   "apiUser.common.arrStatusBadGateway": "Radarr/Sonarr 前面的代理返回网关错误（502）——请检查反向代理以及到 Radarr/Sonarr 的网络路径",

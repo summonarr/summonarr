@@ -1,12 +1,13 @@
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode, type Ref } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, Check, Copy, Download, KeyRound, Plus, ShieldCheck, Smartphone, Trash2, AlertTriangle } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
+import { focusIfLost, useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { apiErrorText } from "@/lib/client/api-error";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
@@ -34,6 +35,10 @@ interface Props {
   // The admin enrollment policy sent this user here (see src/lib/mfa/policy.ts).
   required: boolean;
 }
+
+// The section's focus targets, by key (useFocusReturn): an action's own button
+// goes by its busy key, a control that opens a form or a confirm by `ask-…`.
+type FocusRef = ReturnType<typeof useFocusReturn>["refFor"];
 
 type ApiResult = { ok: true; data: Record<string, unknown> } | { ok: false; error: string };
 
@@ -123,7 +128,7 @@ function RecoveryCodes({ codes, onDone }: { codes: string[]; onDone: () => void 
   const t = useT();
   const text = codes.join("\n");
   return (
-    <div className="space-y-3" role="region" aria-label={t("auth.mfa.recoveryCodes")}>
+    <div ref={focusIfLost} tabIndex={-1} className="space-y-3 outline-none" role="region" aria-label={t("auth.mfa.recoveryCodes")}>
       <p className="text-sm text-amber-400 flex items-start gap-2">
         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
         {t("profile.mfa.codes.saveWarning")}
@@ -186,6 +191,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     },
     failedMessage: t("profile.mfa.stepUp.passkeyFailed"),
   });
+  const focus = useFocusReturn();
 
   async function refresh() {
     const r = await call(t, "/api/profile/mfa", "GET");
@@ -220,13 +226,18 @@ export function TwoFactorSettings({ initial, required }: Props) {
     call(t, path, method, body, (res, data, fallback) =>
       stepUpFactor.refusalMessage(res, data, body.secondFactor !== undefined, fallback));
 
-  async function run(key: string, fn: () => Promise<void>) {
+  // Every button is off while a change runs, so the one pressed loses focus.
+  // It gets it back at the end, unless `fn` answers another key: where focus
+  // goes when the change took that button away.
+  async function run(key: string, fn: () => Promise<string | void>) {
+    let next: string | void = undefined;
     setBusy(key);
     setError(null);
     setNotice(null);
     try {
-      await fn();
+      next = await fn();
     } finally {
+      focus.returnToIfLost(next ?? key);
       setBusy(null);
     }
   }
@@ -236,7 +247,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
   // `precheck` refuses early with a message, before a passkey prompt is shown.
   const stepUpRun = (
     key: string,
-    fn: (stepUp: StepUp) => Promise<void>,
+    fn: (stepUp: StepUp) => Promise<string | void>,
     precheck?: () => string | null,
   ) => run(key, async () => {
     if (needPassword()) return;
@@ -244,7 +255,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     if (refused) return setError(refused);
     const sf = await secondFactorBody();
     if (!sf) return;
-    await fn({ password, ...sf });
+    return await fn({ password, ...sf });
   });
 
   const startTotp = () => stepUpRun("totp-setup", async (stepUp) => {
@@ -257,6 +268,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     if (!next) return setError(t("profile.mfa.error.requestFailed", { status: 200 }));
     setSetup(next);
     setSetupCode("");
+    return "setup-code";
   });
 
   const confirmTotp = () => run("totp-enable", async () => {
@@ -268,6 +280,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     if (issued) setCodes(issued);
     setNotice(t("profile.mfa.notice.totpOn"));
     await refresh();
+    return "status";
   });
 
   const removeTotp = () => stepUpRun("totp-remove", async (stepUp) => {
@@ -277,6 +290,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     setConfirmingRemove(null);
     setNotice(t("profile.mfa.notice.totpRemoved"));
     await refresh();
+    return "status";
   });
 
   const addPasskey = () => stepUpRun("passkey-add", async (stepUp) => {
@@ -314,6 +328,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     setPassword("");
     setRenaming(null);
     await refresh();
+    return `ask-rename-${id}`;
   });
 
   const removePasskey = (id: string) => stepUpRun(`remove-${id}`, async (stepUp) => {
@@ -323,6 +338,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
     setConfirmingRemove(null);
     setNotice(t("profile.mfa.notice.passkeyRemoved"));
     await refresh();
+    return "status";
   });
 
   const regenerateCodes = () => stepUpRun("codes", async (stepUp) => {
@@ -348,9 +364,10 @@ export function TwoFactorSettings({ initial, required }: Props) {
     setSetup(null);
     setNotice(t("profile.mfa.notice.disabled"));
     await refresh();
+    return "status";
   });
 
-  if (codes) return <RecoveryCodes codes={codes} onDone={() => setCodes(null)} />;
+  if (codes) return <RecoveryCodes codes={codes} onDone={() => { focus.returnTo("status"); setCodes(null); }} />;
 
   const removeConfirmPanel = (
     <RemoveConfirmPanel
@@ -361,7 +378,11 @@ export function TwoFactorSettings({ initial, required }: Props) {
         if (target.kind === "totp") void removeTotp();
         else void removePasskey(target.id);
       }}
-      onCancel={() => setConfirmingRemove(null)}
+      confirmRef={focus.refFor(confirmingRemove?.kind === "passkey" ? `remove-${confirmingRemove.id}` : "totp-remove")}
+      onCancel={() => {
+        focus.returnTo(confirmingRemove?.kind === "passkey" ? `ask-remove-${confirmingRemove.id}` : "ask-totp-remove");
+        setConfirmingRemove(null);
+      }}
     />
   );
 
@@ -374,7 +395,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
         </p>
       )}
 
-      <p className="text-sm flex items-center gap-2" style={{ color: state.enabled ? "var(--ds-success)" : "var(--ds-fg-muted)" }}>
+      <p ref={focus.refFor("status")} tabIndex={-1} className="text-sm flex items-center gap-2 outline-none" style={{ color: state.enabled ? "var(--ds-success)" : "var(--ds-fg-muted)" }}>
         <ShieldCheck className="w-4 h-4 shrink-0" />
         {state.enabled ? t("profile.mfa.statusOn") : t("profile.mfa.statusOff")}
       </p>
@@ -418,7 +439,8 @@ export function TwoFactorSettings({ initial, required }: Props) {
         onAskRemove={() => setConfirmingRemove({ kind: "totp" })}
         onStart={startTotp}
         onConfirm={() => void confirmTotp()}
-        onCancelSetup={() => setSetup(null)}
+        onCancelSetup={() => { focus.returnTo("totp-setup"); setSetup(null); }}
+        focusRef={focus.refFor}
       />
 
       <PasskeySection
@@ -428,6 +450,8 @@ export function TwoFactorSettings({ initial, required }: Props) {
         removeConfirmPanel={removeConfirmPanel}
         renaming={renaming}
         onRenaming={setRenaming}
+        onCancelRename={(id) => { focus.returnTo(`ask-rename-${id}`); setRenaming(null); }}
+        focusRef={focus.refFor}
         onRename={(id, name) => void renamePasskey(id, name)}
         onAskRemove={(id) => setConfirmingRemove({ kind: "passkey", id })}
         passkeyName={passkeyName}
@@ -442,7 +466,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
             <span className="text-sm text-zinc-400">
               {t("profile.mfa.codes.remaining", { count: state.recoveryCodesRemaining })}
             </span>
-            <Button type="button" variant="outline" disabled={busy !== null} onClick={regenerateCodes}>
+            <Button ref={focus.refFor("codes")} type="button" variant="outline" disabled={busy !== null} onClick={regenerateCodes}>
               {busy === "codes" ? <Loader2 className="w-4 h-4 animate-spin" /> : t("profile.mfa.codes.regenerate")}
             </Button>
           </div>
@@ -455,6 +479,7 @@ export function TwoFactorSettings({ initial, required }: Props) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm text-zinc-400">{t("profile.mfa.confirmDisable")}</span>
               <Button
+                ref={focus.refFor("disable")}
                 type="button"
                 variant="destructive"
                 disabled={busy !== null}
@@ -462,10 +487,10 @@ export function TwoFactorSettings({ initial, required }: Props) {
               >
                 {busy === "disable" ? <Loader2 className="w-4 h-4 animate-spin" /> : t("profile.calendar.turnOff")}
               </Button>
-              <Button type="button" variant="outline" onClick={() => setConfirmDisable(false)}>{t("profile.common.cancel")}</Button>
+              <Button type="button" variant="outline" autoFocus onClick={() => { focus.returnTo("ask-disable"); setConfirmDisable(false); }}>{t("profile.common.cancel")}</Button>
             </div>
           ) : (
-            <Button type="button" variant="outline" onClick={() => setConfirmDisable(true)}>
+            <Button ref={focus.refFor("ask-disable")} type="button" variant="outline" onClick={() => setConfirmDisable(true)}>
               {t("profile.mfa.disable")}
             </Button>
           )}
@@ -477,10 +502,11 @@ export function TwoFactorSettings({ initial, required }: Props) {
 
 type RemoveTarget = { kind: "totp" } | { kind: "passkey"; id: string };
 
-function RemoveConfirmPanel({ target, state, busy, onConfirm, onCancel }: {
+function RemoveConfirmPanel({ target, state, busy, confirmRef, onConfirm, onCancel }: {
   target: RemoveTarget | null;
   state: TwoFactorState;
   busy: string | null;
+  confirmRef: Ref<HTMLButtonElement>;
   onConfirm: (target: RemoveTarget) => void;
   onCancel: () => void;
 }) {
@@ -497,6 +523,7 @@ function RemoveConfirmPanel({ target, state, busy, onConfirm, onCancel }: {
     <div className="flex flex-wrap items-center gap-2" role="group">
       <span className="text-sm text-zinc-400 basis-full sm:basis-auto sm:flex-1">{copy}</span>
       <Button
+        ref={confirmRef}
         type="button"
         variant="destructive"
         disabled={busy !== null}
@@ -515,7 +542,7 @@ function RemoveConfirmPanel({ target, state, busy, onConfirm, onCancel }: {
 }
 
 // Authenticator app: on (with Remove), the setup (QR, key, code), or Set up.
-function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm, onAskRemove, onStart, onConfirm, onCancelSetup }: {
+function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm, onAskRemove, onStart, onConfirm, onCancelSetup, focusRef }: {
   state: TwoFactorState;
   busy: string | null;
   setup: { secret: string; otpauthUri: string } | null;
@@ -526,6 +553,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
   onStart: () => void;
   onConfirm: () => void;
   onCancelSetup: () => void;
+  focusRef: FocusRef;
 }) {
   const t = useT();
   let content: ReactNode;
@@ -533,7 +561,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
     content = removeConfirm ?? (
       <div className="flex items-center justify-between gap-3">
         <span className="text-sm text-zinc-400">{t("profile.mfa.totp.on")}</span>
-        <Button type="button" variant="outline" disabled={busy !== null} onClick={onAskRemove}>
+        <Button ref={focusRef("ask-totp-remove")} type="button" variant="outline" disabled={busy !== null} onClick={onAskRemove}>
           {busy === "totp-remove" ? <Loader2 className="w-4 h-4 animate-spin" /> : t("profile.common.remove")}
         </Button>
       </div>
@@ -564,6 +592,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
           <div>
             <label className="block text-sm text-zinc-400 mb-1" htmlFor="mfa-setup-code">{t("profile.mfa.totp.code")}</label>
             <Input
+              ref={focusRef("setup-code")}
               id="mfa-setup-code"
               inputMode="numeric"
               autoComplete="one-time-code"
@@ -574,7 +603,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
               className="w-32"
             />
           </div>
-          <Button type="submit" disabled={busy !== null || setupCode.replace(/\s/g, "").length !== 6}>
+          <Button ref={focusRef("totp-enable")} type="submit" disabled={busy !== null || setupCode.replace(/\s/g, "").length !== 6}>
             {busy === "totp-enable" ? <Loader2 className="w-4 h-4 animate-spin" /> : t("profile.mfa.turnOn")}
           </Button>
           <Button type="button" variant="outline" onClick={onCancelSetup}>{t("profile.common.cancel")}</Button>
@@ -583,7 +612,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
     );
   } else {
     content = (
-      <Button type="button" variant="outline" disabled={busy !== null} onClick={onStart}>
+      <Button ref={focusRef("totp-setup")} type="button" variant="outline" disabled={busy !== null} onClick={onStart}>
         {busy === "totp-setup" ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Plus className="w-4 h-4 mr-1.5" />}
         {t("profile.mfa.totp.setup")}
       </Button>
@@ -600,7 +629,7 @@ function TotpSection({ state, busy, setup, setupCode, onSetupCode, removeConfirm
 }
 
 function PasskeySection({
-  state, busy, confirmingRemove, removeConfirmPanel, renaming, onRenaming, onRename, onAskRemove, passkeyName, onPasskeyName, onAdd,
+  state, busy, confirmingRemove, removeConfirmPanel, renaming, onRenaming, onCancelRename, onRename, onAskRemove, passkeyName, onPasskeyName, onAdd, focusRef,
 }: {
   state: TwoFactorState;
   busy: string | null;
@@ -608,11 +637,13 @@ function PasskeySection({
   removeConfirmPanel: ReactNode;
   renaming: { id: string; name: string } | null;
   onRenaming: (next: { id: string; name: string } | null) => void;
+  onCancelRename: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onAskRemove: (id: string) => void;
   passkeyName: string;
   onPasskeyName: (name: string) => void;
   onAdd: () => void;
+  focusRef: FocusRef;
 }) {
   const t = useT();
   return (
@@ -645,16 +676,17 @@ function PasskeySection({
                   }}
                 >
                   <Input
+                    autoFocus
                     aria-label={t("profile.mfa.passkey.nameLabel")}
                     value={renaming.name}
                     maxLength={64}
                     onChange={(e) => onRenaming({ id: p.id, name: e.target.value })}
                   />
-                  <Button type="submit" disabled={busy !== null || renaming.name.trim() === ""}>{t("profile.common.save")}</Button>
-                  <Button type="button" variant="outline" onClick={() => onRenaming(null)}>{t("profile.common.cancel")}</Button>
+                  <Button ref={focusRef(`rename-${p.id}`)} type="submit" disabled={busy !== null || renaming.name.trim() === ""}>{t("profile.common.save")}</Button>
+                  <Button type="button" variant="outline" onClick={() => onCancelRename(p.id)}>{t("profile.common.cancel")}</Button>
                 </form>
               ) : (
-                <PasskeyRow passkey={p} busy={busy} onRename={() => onRenaming({ id: p.id, name: p.name })} onAskRemove={() => onAskRemove(p.id)} />
+                <PasskeyRow passkey={p} busy={busy} focusRef={focusRef} onRename={() => onRenaming({ id: p.id, name: p.name })} onAskRemove={() => onAskRemove(p.id)} />
               )}
             </li>
           ))}
@@ -673,7 +705,7 @@ function PasskeySection({
               className="w-56"
             />
           </div>
-          <Button type="button" variant="outline" disabled={busy !== null} onClick={onAdd}>
+          <Button ref={focusRef("passkey-add")} type="button" variant="outline" disabled={busy !== null} onClick={onAdd}>
             {busy === "passkey-add" ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Plus className="w-4 h-4 mr-1.5" />}
             {t("profile.mfa.passkey.add")}
           </Button>
@@ -685,9 +717,10 @@ function PasskeySection({
   );
 }
 
-function PasskeyRow({ passkey: p, busy, onRename, onAskRemove }: {
+function PasskeyRow({ passkey: p, busy, focusRef, onRename, onAskRemove }: {
   passkey: TwoFactorPasskey;
   busy: string | null;
+  focusRef: FocusRef;
   onRename: () => void;
   onAskRemove: () => void;
 }) {
@@ -710,10 +743,11 @@ function PasskeyRow({ passkey: p, busy, onRename, onAskRemove }: {
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
-        <Button type="button" variant="outline" size="sm" disabled={busy !== null} onClick={onRename}>
+        <Button ref={focusRef(`ask-rename-${p.id}`)} type="button" variant="outline" size="sm" disabled={busy !== null} onClick={onRename}>
           {t("profile.mfa.passkey.rename")}
         </Button>
         <Button
+          ref={focusRef(`ask-remove-${p.id}`)}
           type="button"
           variant="ghost"
           aria-label={t("profile.mfa.passkey.removeNamed", { name: p.name })}

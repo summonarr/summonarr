@@ -16,9 +16,12 @@
 // retried, and `failLimit` of them in a row end the wait as "no answer"
 // (status 0), exactly like running out of polls. The job keeps running on the
 // server either way, so neither is ever reported as its failure. Every answer
-// of the job itself is JSON — the route's 404 "gone", its own 502/504, the
-// JSON `null` 500 a thrown job answers with — and is returned as it came.
+// of the job itself is JSON — the route's 404 "gone", its own 502/503/504, the
+// JSON `null` 500 a thrown job answers with — and is returned as it came. One
+// JSON answer is NOT the job's: proxy.ts's 503 for a session it could not check,
+// told apart by its header and counted as a failed poll like the others.
 import { JOB_MAX_FAILED_POLLS } from "../arr-system";
+import { SESSION_UNAVAILABLE_HEADER } from "../gateway-status";
 import { requestTimeoutSignal } from "./plex-redirect-auth";
 
 export interface JobPollAnswer {
@@ -131,6 +134,8 @@ async function pollOnce(
     return { status: 0, data: null, reachedJob: false };
   }
   if (res.status === 202) return { status: 202, data: null, reachedJob: true };
+  // The proxy could not check the session, so the job route was never asked.
+  if (res.status === 503 && res.headers.has(SESSION_UNAVAILABLE_HEADER)) return { status: 503, data: null, reachedJob: false };
   let data: unknown = null;
   let isJson = false;
   try {

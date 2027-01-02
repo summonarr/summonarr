@@ -9,6 +9,7 @@ import { useT } from "@/components/i18n/i18n-provider";
 import { requestPageRefresh } from "@/lib/client/refresh-hold";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { v } from "@/lib/validate";
 
 // POST /api/issues/[id]/claim answers the updated row; only its claim is read.
@@ -28,6 +29,7 @@ export function IssueClaimButton({ issueId, claimedBy, claimerName, currentUserI
   const busy = action.busy("claim");
   const [error, setError] = useState<string | null>(null);
   const [confirmingTakeover, setConfirmingTakeover] = useState(false);
+  const focus = useFocusReturn();
   // The claim as this button last knew it. The page's refresh is debounced
   // (and deferred while a dialog holds it), so after a toggle the prop stays
   // stale for a while; a second click sent the OLD expectation and drew a 409
@@ -57,6 +59,7 @@ export function IssueClaimButton({ issueId, claimedBy, claimerName, currentUserI
         fallbackError: t("adminQueue.claim.failed"),
       }), { ifBusy: "skip" });
     if (!res) return;
+    focus.returnToIfLost("claim");
     // A 2xx whose body can't be read still claimed: only a failure stops here.
     if (!res.ok && res.kind !== "invalid") {
       // The route's own reason (`message` first — a claim CAS miss answers {
@@ -103,6 +106,7 @@ export function IssueClaimButton({ issueId, claimedBy, claimerName, currentUserI
     <div className="flex flex-col gap-1">
       {!confirmingTakeover && (
         <Button
+          ref={focus.refFor("claim")}
           type="button"
           size="sm"
           variant={isClaimedByMe ? "secondary" : "default"}
@@ -134,7 +138,7 @@ export function IssueClaimButton({ issueId, claimedBy, claimerName, currentUserI
             variant="ghost"
             aria-label={t("adminQueue.claim.cancelAria")}
             className="h-7 w-7 px-0 text-zinc-400 hover:text-zinc-200"
-            onClick={() => setConfirmingTakeover(false)}
+            onClick={() => { focus.returnTo("claim"); setConfirmingTakeover(false); }}
             disabled={busy}
           >
             <X className="w-3.5 h-3.5" />

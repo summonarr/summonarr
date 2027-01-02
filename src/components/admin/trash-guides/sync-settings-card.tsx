@@ -75,7 +75,6 @@ export function SyncSettingsCard({ initialSettings, lastRefreshAt = null, onAfte
     const result = await saver.save(trashSettingsPatch(change));
     if (!result.ok) return;
     setSettings((prev) => ({ ...prev, ...change }));
-    router.refresh();
   }
 
   async function handleSyncNow() {

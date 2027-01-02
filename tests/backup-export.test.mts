@@ -2,11 +2,11 @@
 // for a table with a primary key, OFFSET pages for one without, the INSERT
 // shape backup-import's allowlist pins, and a row count that says how far a
 // dump got even when it stops part-way.
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
-const { dumpTable, escapeSQL, writeEnumTypes, EXPORT_WRITE_CHARS } = await import("../src/lib/backup-export.ts");
+const { buildSqlStream, dumpTable, escapeSQL, writeEnumTypes, EXPORT_WRITE_CHARS } = await import("../src/lib/backup-export.ts");
 const { BACKUP_ENUMS } = await import("../src/lib/backup-schema.ts");
 
 type Row = Record<string, unknown>;
@@ -146,4 +146,39 @@ test("dumpTable reads each column's type and writes Json and array columns by it
   const insert = out.find((l) => l.startsWith("INSERT")) ?? "";
   assert.ok(insert.includes(`'["x","y"]'`), insert);
   assert.ok(insert.includes(`'{"1","2"}'`), insert);
+});
+
+// A paused download: the reader keeps its connection open but stops reading, so
+// the write in flight never settles, and neither does an abort queued behind it.
+async function stalledExport(reads: number, limitMs: number) {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const errors = mock.method(console, "error", () => {});
+  const outcomes: Array<{ status: string }> = [];
+  const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
+  try {
+    const stream = buildSqlStream("admin", { onCancel: () => {}, onSettled: async (o) => { outcomes.push(o); } });
+    const reader = stream.getReader();
+    for (let i = 0; i < reads; i++) await reader.read();
+    await flush();
+    assert.equal(outcomes.length, 0, "still producing");
+    mock.timers.tick(limitMs);
+    await flush();
+    return { outcomes: outcomes.map((o) => o.status), logged: errors.mock.callCount(), reader };
+  } finally {
+    errors.mock.restore();
+    mock.timers.reset();
+  }
+}
+
+test("an export whose reader stalls settles at the time limit, recorded as failed, and the download errors", async () => {
+  const { outcomes, logged, reader } = await stalledExport(1, 20 * 60_000);
+  assert.deepEqual(outcomes, ["failed"], "the slot is freed without another read");
+  assert.equal(logged, 1);
+  await assert.rejects(async () => { for (;;) if ((await reader.read()).done) return; }, /timed out/, "never a clean end");
+});
+
+test("an export nobody reads settles after a minute, as aborted", async () => {
+  const { outcomes, logged } = await stalledExport(0, 60_000);
+  assert.deepEqual(outcomes, ["aborted"]);
+  assert.equal(logged, 0);
 });

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { CheckCircle, XCircle, Loader2 } from "@/components/icons";
 import { withBasePath } from "@/lib/base-path";
 import { patchSettings } from "@/components/settings/forms/shared";
@@ -87,6 +88,7 @@ function bodyFor(batch: [string, boolean][]): Record<string, string> {
 
 export function FeaturesForm({ initialFlags, groups }: FeaturesFormProps) {
   const t = useT();
+  const router = useRouter();
   const [seeded] = useState(() => seedFlags(initialFlags, groups));
   const [flags, setFlags] = useState<FeatureFlags>(seeded);
   const [statusByKey, setStatusByKey] = useState<Record<string, SaveStatus>>({});
@@ -159,6 +161,9 @@ export function FeaturesForm({ initialFlags, groups }: FeaturesFormProps) {
   async function sendBatch(batch: [string, boolean][]) {
     for (const [key, target] of batch) inFlightKeys.current.set(key, target);
     const result = await patchSettings(bodyFor(batch));
+    // The nav and the router's cached tabs are rendered from these flags; the
+    // switches keep their own state (as in useSettingsSave).
+    if (result.ok) router.refresh();
     for (const [key] of batch) inFlightKeys.current.delete(key);
     if (result.status === 0) return { reply: null, message: t("settings.common.networkError") };
     return {
@@ -274,10 +279,13 @@ export function FeaturesForm({ initialFlags, groups }: FeaturesFormProps) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyFor(pending)),
         keepalive: true,
-      }).catch(() => {});
+      }).then((res) => {
+        if (res.ok) router.refresh();
+      }, () => {});
     };
-    // Runs once: the refs it reads are stable and always hold the latest intent.
-  }, []);
+    // Runs once: the router and the refs it reads are stable, and the refs
+    // always hold the latest intent.
+  }, [router]);
 
   function toggle(key: string) {
     // Work out the new value from the latest intent, not from React state,

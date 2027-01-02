@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -64,8 +63,7 @@ export function ArrForm({
   const [options, setOptions] = useState<ArrOptions | null>(null);
   const [optionsStatus, setOptionsStatus] = useState<LoadStatus>("idle");
   const action = useAsyncAction();
-  const router = useRouter();
-  // Decided once: the refresh after a save changes these props, and
+  // Decided once: the refresh after a save (useSettingsSave) changes these props, and
   // onConnected has already read the options.
   const [readOnMount] = useState(Boolean(initialUrl && initialApiKey));
 
@@ -106,9 +104,6 @@ export function ArrForm({
         onConnected={() => {
           setConnected(true);
           void fetchOptions();
-          // The card's "Connected" badge is drawn by the server page from the
-          // stored settings; this form's own state is kept.
-          router.refresh();
         }}
       />
 

@@ -11,6 +11,7 @@
 import { memo, useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { useSearchParams } from "next/navigation";
 import { Check, Clock, Film, Tv2 } from "@/components/icons";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { formatRelativeTimeLocalized } from "@/lib/relative-time";
@@ -87,9 +88,13 @@ export function WatchHistoryList({
   const history = useWatchHistory({ initial, initialType, initialSearch, typeFilter, search });
   // Stable for HistoryFilters' debounce effect, which lists it as a dependency.
   const [onSearch] = useState(() => (next: string) => setSearch(next));
+  // `searchParams` is a dependency because the nav's bare link strips the query
+  // under a list that stays mounted: it still applies its filters, so they go
+  // back into the URL.
+  const searchParams = useSearchParams();
   useEffect(() => {
     syncFilterUrl(typeFilter, search);
-  }, [typeFilter, search]);
+  }, [typeFilter, search, searchParams]);
 
   if (!initial.linked) {
     return (

@@ -9,6 +9,7 @@ import {
 import { Permission } from "@/lib/permissions";
 import { mediaInstanceLabel } from "@/lib/media-instances";
 import { CONTENT_RATING_CAPS } from "@/lib/content-rating";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useModalA11y } from "@/hooks/use-modal-a11y";
 import { Input } from "@/components/ui/input";
 import { StyledSelect } from "@/components/ui/styled-select";
@@ -130,8 +131,9 @@ function QuotaRow({
     <div className="flex items-center gap-2 py-1.5">
       <span className="text-xs text-zinc-300 w-10 shrink-0">{label}</span>
       <Input
-        type="number"
-        min={0}
+        // Not type="number": that reports junk ("5-", "1e") as "", which would
+        // clear the user's limit instead of being refused.
+        type="text"
         inputMode="numeric"
         placeholder={t("adminManage.perm.quota.limitPlaceholder")}
         aria-label={t("adminManage.perm.quota.limitAria", { noun })}
@@ -143,9 +145,8 @@ function QuotaRow({
       />
       <span className="text-[10px] text-zinc-500">{t("adminManage.perm.quota.per")}</span>
       <Input
-        type="number"
         // 0 is a valid window: the route reads it as the 7-day default.
-        min={0}
+        type="text"
         inputMode="numeric"
         placeholder={t("adminManage.perm.quota.daysPlaceholder")}
         aria-label={t("adminManage.perm.quota.daysAria", { noun })}
@@ -165,6 +166,9 @@ function QuotaRow({
 function ResetToPreset({ role, onReset }: { role: User["role"]; onReset: () => void }) {
   const t = useT();
   const [confirming, setConfirming] = useState(false);
+  const focus = useFocusReturn();
+  // Either answer brings the button that asked back.
+  const close = () => { focus.returnTo("reset"); setConfirming(false); };
   return (
     <div className="flex items-center justify-end gap-1.5 mb-2">
       {confirming ? (
@@ -172,7 +176,7 @@ function ResetToPreset({ role, onReset }: { role: User["role"]; onReset: () => v
           <span className="text-[11px] text-zinc-400">{t("adminManage.perm.reset.confirm")}</span>
           <button
             type="button"
-            onClick={() => { setConfirming(false); onReset(); }}
+            onClick={() => { close(); onReset(); }}
             autoFocus
             className="rounded-md px-2 py-1 text-[11px] font-medium bg-red-600 text-[var(--ds-on-status)] hover:bg-[var(--ds-danger-hover)] transition-colors disabled:opacity-50"
           >
@@ -180,7 +184,7 @@ function ResetToPreset({ role, onReset }: { role: User["role"]; onReset: () => v
           </button>
           <button
             type="button"
-            onClick={() => setConfirming(false)}
+            onClick={close}
             className="rounded-md px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors"
           >
             {t("adminManage.common.cancel")}
@@ -188,6 +192,7 @@ function ResetToPreset({ role, onReset }: { role: User["role"]; onReset: () => v
         </>
       ) : (
         <button
+          ref={focus.refFor("reset")}
           type="button"
           onClick={() => setConfirming(true)}
           className="rounded-md px-2 py-1 text-[11px] text-indigo-400 hover:text-indigo-300 disabled:opacity-50"

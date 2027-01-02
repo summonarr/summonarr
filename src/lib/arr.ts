@@ -25,6 +25,7 @@ import { lookupSeriesByTmdbId, lookupSeriesIdsCached, resolveTmdbToTvdbChecked, 
 import { findEpisodeId, findRadarrMovie, findSonarrSeries, requireRadarrMovie, requireSonarrSeries } from "./arr-lookup";
 
 export {
+  ArrIntegrationDisabledError,
   ArrItemNotFoundError,
   ArrResponseError,
   arrErrorKind,

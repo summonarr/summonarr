@@ -11,7 +11,7 @@ import {
   sanitizeText,
   sanitizeOptional,
   sanitizeForLog,
-  sanitizeContainsSearch,
+  boundSearchTerm,
   escapeIlike,
   SEARCH_TERM_MAX_LEN,
 } from "../src/lib/sanitize.ts";
@@ -160,24 +160,19 @@ test("sanitizeForLog stringifies undefined and plain objects", () => {
   assert.equal(sanitizeForLog({}), "[object Object]");
 });
 
-// Prisma `contains` emits ILIKE with NO ESCAPE clause, so %/_ left in a search
-// term stay live wildcards — an unindexable pattern-scan DoS. This is the
-// shared helper every `contains:`-filtered search box now routes through.
-test("sanitizeContainsSearch strips LIKE wildcard metacharacters and the escape char", () => {
-  assert.equal(sanitizeContainsSearch("50% off_the_wall\\path"), "50 offthewallpath");
-  assert.equal(sanitizeContainsSearch("normal title"), "normal title");
+test("boundSearchTerm keeps the term as typed — it is what the search box shows again", () => {
+  assert.equal(boundSearchTerm("50% off_the_wall\\path"), "50% off_the_wall\\path");
 });
 
-test("sanitizeContainsSearch bounds the length at 100 chars", () => {
+test("boundSearchTerm bounds the length at 100 chars", () => {
   const long = "a".repeat(150);
-  assert.equal(sanitizeContainsSearch(long).length, SEARCH_TERM_MAX_LEN);
-  assert.equal(sanitizeContainsSearch(long), "a".repeat(SEARCH_TERM_MAX_LEN));
+  assert.equal(boundSearchTerm(long).length, SEARCH_TERM_MAX_LEN);
+  assert.equal(boundSearchTerm(long), "a".repeat(SEARCH_TERM_MAX_LEN));
 });
 
-// The raw-SQL counterpart: PRESERVES the term instead of degrading it, at the
-// cost of requiring `ESCAPE '\'` on the ILIKE clause that consumes the bind.
-// Behaviour against a real Postgres is pinned in tests/play-history-search.test.mts
-// (all three admin play-history paths) and tests/watch-history-mine-route.test.mts.
+// Used by every search: raw SQL and Prisma's `contains` alike (a backslash is
+// Postgres's default LIKE escape). tests/db/search-escape.test.mts runs the
+// Prisma form against a real Postgres.
 test("escapeIlike neutralises LIKE metacharacters without deleting them", () => {
   assert.equal(escapeIlike("john_doe"), "john\\_doe");
   assert.equal(escapeIlike("50% off"), "50\\% off");
@@ -216,4 +211,20 @@ test("sanitizeOptional runtime-guards non-strings instead of throwing", () => {
   assert.equal(sanitizeOptional("   "), null);
   assert.equal(sanitizeOptional(null), null);
   assert.equal(sanitizeOptional(undefined), null);
+});
+
+test("every title search box escapes its term where the query is built", () => {
+  const files = [
+    "src/app/(app)/requests/page.tsx",
+    "src/app/(app)/issues/page.tsx",
+    "src/app/api/requests/route.ts",
+    "src/app/api/watchlist/route.ts",
+    "src/lib/votes-list-data.ts",
+  ];
+  for (const file of files) {
+    const src = readFileSync(file, "utf8");
+    const terms = [...src.matchAll(/title: \{ contains: ([^,]+),|ILIKE \$\{(.+?)\} ESCAPE/g)].map((m) => m[1] ?? m[2]);
+    assert.ok(terms.length >= 1, `${file}: no title search found`);
+    for (const term of terms) assert.match(term, /escapeIlike\(/, `${file} sends a raw term: ${term}`);
+  }
 });

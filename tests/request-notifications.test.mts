@@ -1072,8 +1072,8 @@ test("outbox drain: a row left by an earlier run is sent through its own channel
   await quiesce();
 
   assert.deepEqual(res, { delivered: 2, dropped: 0 });
-  assert.match(norm(claims[0].sql), /^UPDATE "Outbox" SET attempts = attempts \+ 1, "lockedUntil" = NOW\(\) \+ make_interval/);
-  assert.match(norm(claims[0].sql), /WHERE "lockedUntil" < NOW\(\) ORDER BY "createdAt" LIMIT \? FOR UPDATE SKIP LOCKED/, "only rows whose lock lapsed, never a live claimer's");
+  assert.match(norm(claims[0].sql), /^UPDATE "Outbox" SET attempts = attempts \+ 1, "lockedUntil" = \(NOW\(\) AT TIME ZONE 'UTC'\) \+ make_interval/);
+  assert.match(norm(claims[0].sql), /WHERE "lockedUntil" < NOW\(\) AT TIME ZONE 'UTC' ORDER BY "createdAt" LIMIT \? FOR UPDATE SKIP LOCKED/, "only rows whose lock lapsed, never a live claimer's");
   assert.equal(createManyCalls.length, 1, "ONE inbox write for the channel's rows");
   assert.deepEqual(createManyCalls[0].data.map((d) => d.userId), ["user-a", "user-b"]);
   assert.deepEqual(settledKeys(), ["request.available:a:inbox", "request.available:b:inbox"]);

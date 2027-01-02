@@ -15,7 +15,7 @@ import { loadVotesList, VOTES_PAGE_SIZE, type VoteListItem, type VoteListSort } 
 import { parsePageNumber } from "@/lib/pagination";
 import { hasPermission, Permission } from "@/lib/permissions";
 import { EmptyState, PageHeader } from "@/components/ui/design";
-import { sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm } from "@/lib/sanitize";
 import { getTranslator } from "@/lib/i18n/server";
 import type { Translator } from "@/lib/i18n/translate";
 // A repeated query key (?q=a&q=b) arrives as an array; every read takes the
@@ -39,9 +39,8 @@ export default async function VotesPage({
   const mine = first(sp.mine) === "1";
   const sortParam = first(sp.sort);
   const sort: VoteListSort = VALID_SORTS.find((s) => s === sortParam) ?? "votes";
-  // Feeds an ILIKE with no ESCAPE clause: strip wildcard metacharacters and
-  // bound the length (search-box DoS, matches /api/votes).
-  const q = sanitizeContainsSearch((first(sp.q) ?? "").trim());
+  // Bounded here and echoed as typed; loadVotesList escapes it for the query.
+  const q = boundSearchTerm((first(sp.q) ?? "").trim());
 
   // The same list GET /api/votes answers (votes-list-data.ts): the paging
   // scope hides titles held only on servers this viewer holds no grant for

@@ -7,7 +7,7 @@ import { checkRateLimit, parseRateLimit } from "@/lib/rate-limit";
 import { tooManyRequests } from "@/lib/http";
 import { maintenanceGuard } from "@/lib/maintenance";
 import { resolveMediaMeta } from "@/lib/request-meta";
-import { sanitizeOptional, sanitizeContainsSearch } from "@/lib/sanitize";
+import { boundSearchTerm, sanitizeOptional } from "@/lib/sanitize";
 import { verifyRequestToken } from "@/lib/request-token";
 import { alertIfVoteThresholdReached } from "@/lib/deletion-vote-threshold";
 import { isFeatureEnabled } from "@/lib/features";
@@ -45,7 +45,7 @@ export const GET = withAuth(async (req, _ctx, session) => {
     page,
     mine: sp.get("mine") === "1",
     sort,
-    q: sanitizeContainsSearch((sp.get("q") ?? "").trim()),
+    q: boundSearchTerm((sp.get("q") ?? "").trim()),
   });
   return NextResponse.json({ items, total, page, pageSize: VOTES_PAGE_SIZE });
 });

@@ -1400,6 +1400,22 @@ test("an AVAILABLE peer with no *arr-available row is NOT a greenlight: the requ
   assert.equal(afterTasks.length, 1, "a request nobody approved goes to the admins for review");
 });
 
+test("a switched-off Radarr's leftover available row counts for nothing: an AVAILABLE peer is not mirrored, an auto-approver is not told 'already available'", async () => {
+  settings.set("feature.integration.radarr", "false");
+  radarrHas = true;
+  greenlitRow = { status: "AVAILABLE" };
+  const a = await mintSession();
+  assert.equal((await post(a.token, requestBody(a.userId))).status, 201);
+  assert.equal(createdData().status, undefined, "filed for review");
+  assert.equal(opsOf("radarrAvailableItem.findUnique").length, 0);
+
+  greenlitRow = null;
+  const b = await mintSession({ permissions: String(Permission.REQUEST | Permission.AUTO_APPROVE) });
+  const res = await post(b.token, requestBody(b.userId));
+  assert.equal(res.status, 201);
+  assert.equal(((await res.json()) as { status: string }).status, "PENDING", "the push is refused, so the approval goes back to review");
+});
+
 test("an APPROVED peer is still a greenlight without an *arr-available row", async () => {
   greenlitRow = { status: "APPROVED" };
   radarrHas = false;

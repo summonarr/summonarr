@@ -279,8 +279,8 @@ export async function getPendingQueue(): Promise<PendingQueue> {
     SELECT COUNT(*)::bigint AS requests,
            COUNT(DISTINCT (r."tmdbId", r."mediaType"))::bigint AS titles,
            MIN(r."createdAt") AS oldest,
-           COUNT(*) FILTER (WHERE r."createdAt" < NOW() - make_interval(days => ${PENDING_AGE_WARN_DAYS}::int))::bigint AS warn,
-           COUNT(*) FILTER (WHERE r."createdAt" < NOW() - make_interval(days => ${PENDING_AGE_ALERT_DAYS}::int))::bigint AS alert
+           COUNT(*) FILTER (WHERE r."createdAt" < (NOW() AT TIME ZONE 'UTC') - make_interval(days => ${PENDING_AGE_WARN_DAYS}::int))::bigint AS warn,
+           COUNT(*) FILTER (WHERE r."createdAt" < (NOW() AT TIME ZONE 'UTC') - make_interval(days => ${PENDING_AGE_ALERT_DAYS}::int))::bigint AS alert
     FROM "MediaRequest" r
     WHERE r.status = 'PENDING' AND r."approvedAt" IS NULL
   `);
@@ -367,10 +367,10 @@ export async function getStuckRequests(limit = 10): Promise<StuckRequests> {
           WHEN NOT (CASE WHEN r."mediaType" = 'MOVIE' THEN ${radarrOn}::boolean ELSE ${sonarrOn}::boolean END) THEN NULL
           WHEN r."mediaType" = 'MOVIE' AND EXISTS (
                  SELECT 1 FROM "RadarrWantedItem" w WHERE w."tmdbId" = r."tmdbId" AND w."arrInstance" = r."arrInstance")
-            THEN CASE WHEN r."approvedAt" < NOW() - make_interval(days => ${STUCK_DOWNLOAD_DAYS}::int) THEN 'slow-download' END
+            THEN CASE WHEN r."approvedAt" < (NOW() AT TIME ZONE 'UTC') - make_interval(days => ${STUCK_DOWNLOAD_DAYS}::int) THEN 'slow-download' END
           WHEN r."mediaType" = 'TV' AND EXISTS (
                  SELECT 1 FROM "SonarrWantedItem" w WHERE w."tmdbId" = r."tmdbId" AND w."arrInstance" = r."arrInstance")
-            THEN CASE WHEN r."approvedAt" < NOW() - make_interval(days => ${STUCK_DOWNLOAD_DAYS}::int) THEN 'slow-download' END
+            THEN CASE WHEN r."approvedAt" < (NOW() AT TIME ZONE 'UTC') - make_interval(days => ${STUCK_DOWNLOAD_DAYS}::int) THEN 'slow-download' END
           WHEN r."lastArrPushAt" IS NOT NULL AND NOT EXISTS (
                  SELECT 1 FROM "RadarrAvailableItem" a WHERE r."mediaType" = 'MOVIE' AND a."tmdbId" = r."tmdbId" AND a."arrInstance" = r."arrInstance"
                  UNION ALL
@@ -517,7 +517,7 @@ export async function getUserStats(since: Date | null): Promise<UserStats> {
     () => queryRows<{ n: bigint }>(Prisma.sql`
       SELECT COUNT(DISTINCT s."userId")::bigint AS n
       FROM "AuthSession" s JOIN "User" u ON u.id = s."userId"
-      WHERE s."lastSeenAt" >= NOW() - INTERVAL '30 days' AND u."deactivatedAt" IS NULL
+      WHERE s."lastSeenAt" >= (NOW() AT TIME ZONE 'UTC') - INTERVAL '30 days' AND u."deactivatedAt" IS NULL
     `),
     () => queryRows<{ n: bigint }>(Prisma.sql`
       SELECT COUNT(DISTINCT r."requestedBy")::bigint AS n FROM "MediaRequest" r WHERE TRUE ${sinceClause(since)}

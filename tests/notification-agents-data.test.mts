@@ -46,7 +46,7 @@ test("the manager sequences reloads, locks the form while saving and announces i
   assert.match(src, /<fieldset disabled=\{saving\} className="min-w-0 space-y-4">\s*<AgentFormFields/);
   // Nothing may close or replace the form a save is out for: its answer would
   // land on whichever form is open next.
-  assert.match(src, /disabled=\{saving\} onClick=\{closeDraft\}>/);
+  assert.match(src, /disabled=\{saving\} onClick=\{cancelDraft\}>/);
   assert.match(src, /formLocked=\{saving\}/);
   assert.match(src, /disabled=\{formLocked\} onClick=\{onEdit\}>/);
   assert.match(src, /onClick=\{\(\) => onDiscardAndEdit\(pendingDraft\)\}\s*disabled=\{formLocked\}/);

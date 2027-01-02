@@ -18,7 +18,7 @@
 // spinner or the setup form forever) and a shape check on the answer, the
 // painted snapshot's included.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,6 +32,7 @@ import { arrCall } from "@/lib/client/arr-call";
 import { HEALTH_REPORT, WEBHOOK_SETUP, type HealthReport, type InstanceHealth } from "@/lib/client/arr-answers";
 import { check } from "@/lib/validate";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useArrSnapshot } from "@/components/admin/use-arr-snapshot";
 import { ArrSnapshotNote } from "@/components/admin/arr-snapshot-note";
 import { arrInstanceKey, SERVICE_LABEL, useTRef } from "@/components/admin/arr-title/shared";
@@ -68,6 +69,10 @@ export function ArrHealthPanel({ variant }: { variant: "full" | "webhooks" }) {
   // instance's setup (key "setup:<instance>").
   const action = useAsyncAction();
   const loading = action.busy("load");
+  // The setup button gives way to its form. After a setup that went through it
+  // doesn't come back (the webhook is fine now): the instance's name takes focus.
+  const { returnTo, returnToIfLost, refFor } = useFocusReturn();
+  const setupForm = useRef<HTMLFormElement>(null);
   // The snapshot only paints an EMPTY panel: it never replaces a report already
   // on screen, and leaves the load error and any open setup form alone.
   const { staleAt: snapshotAt, markLive } = useArrSnapshot<unknown>(healthUrl(), (data) => {
@@ -100,6 +105,7 @@ export function ArrHealthPanel({ variant }: { variant: "full" | "webhooks" }) {
 
   async function runSetup(inst: InstanceHealth) {
     const k = arrInstanceKey(inst);
+    const openForm = setupForm.current;
     setSetup((m) => ({ ...m, [k]: { message: "", error: "", detail: null } }));
     const res = await action.run(
       `setup:${k}`,
@@ -119,6 +125,7 @@ export function ArrHealthPanel({ variant }: { variant: "full" | "webhooks" }) {
       setSetup((m) => ({ ...m, [k]: { message: "", error: res.error, detail } }));
       return;
     }
+    returnToIfLost(`name:${k}`, openForm);
     const message =
       res.data.outcome === "created"
         ? t("adminManage.arrHealth.setupCreated", { service: SERVICE_LABEL[inst.service] })
@@ -173,7 +180,10 @@ export function ArrHealthPanel({ variant }: { variant: "full" | "webhooks" }) {
               base={base}
               onBaseChange={setBase}
               onOpenForm={() => setOpenSetup(k)}
-              onCloseForm={() => setOpenSetup(null)}
+              onCloseForm={() => { returnTo(`setup:${k}`); setOpenSetup(null); }}
+              nameRef={refFor(`name:${k}`)}
+              setupRef={refFor(`setup:${k}`)}
+              formRef={setupForm}
               onSubmit={() => void runSetup(inst)}
             />
           );
@@ -192,7 +202,7 @@ export function ArrHealthPanel({ variant }: { variant: "full" | "webhooks" }) {
 }
 
 /** One instance: its reachability and version, its checks, the webhook verdict and its setup. */
-function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, onBaseChange, onOpenForm, onCloseForm, onSubmit }: {
+function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, onBaseChange, onOpenForm, onCloseForm, onSubmit, nameRef, setupRef, formRef }: {
   inst: InstanceHealth;
   variant: "full" | "webhooks";
   setup: SetupState | undefined;
@@ -203,6 +213,9 @@ function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, o
   onOpenForm: () => void;
   onCloseForm: () => void;
   onSubmit: () => void;
+  nameRef: Ref<HTMLSpanElement>;
+  setupRef: Ref<HTMLButtonElement>;
+  formRef: Ref<HTMLFormElement>;
 }) {
   const t = useT();
   const k = arrInstanceKey(inst);
@@ -215,7 +228,7 @@ function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, o
       style={{ padding: 12, border: "1px solid var(--ds-border)", borderRadius: 8, background: "var(--ds-bg-2)" }}
     >
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="font-medium text-zinc-100" style={{ fontSize: 13 }}>{label}</span>
+        <span ref={nameRef} tabIndex={-1} className="font-medium text-zinc-100 outline-none" style={{ fontSize: 13 }}>{label}</span>
         {inst.version && <span className="ds-mono text-zinc-500" style={{ fontSize: 11 }}>v{inst.version}</span>}
         {!inst.reachable && (
           <Chip tone="declined">
@@ -232,7 +245,7 @@ function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, o
           <LinkIcon style={{ width: 11, height: 11 }} aria-hidden /> {t(`adminManage.arrHealth.webhook.${wh}`)}
         </Chip>
         {needsSetup && !formOpen && (
-          <Button size="xs" variant="outline" onClick={onOpenForm}>
+          <Button ref={setupRef} size="xs" variant="outline" onClick={onOpenForm}>
             {wh === "missing" ? t("adminManage.arrHealth.setup") : t("adminManage.arrHealth.repair")}
           </Button>
         )}
@@ -277,6 +290,7 @@ function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, o
 
       {formOpen && (
         <form
+          ref={formRef}
           className="flex flex-col gap-2"
           style={{ borderTop: "1px solid var(--ds-border)", paddingTop: 10 }}
           onSubmit={(e) => {
@@ -286,6 +300,7 @@ function InstanceHealthCard({ inst, variant, setup, setupBusy, formOpen, base, o
         >
           <Label htmlFor={`webhook-base-${k}`}>{t("adminManage.arrHealth.baseLabel", { service: SERVICE_LABEL[inst.service] })}</Label>
           <Input
+            autoFocus
             id={`webhook-base-${k}`}
             type="url"
             value={base}

@@ -257,8 +257,8 @@ export async function markLegacyPurgedAccounts(): Promise<void> {
   try {
     const healed = await prisma.$executeRaw`
       UPDATE "User"
-      SET "purgedAt" = COALESCE("deactivatedAt", NOW()),
-          "deactivatedAt" = COALESCE("deactivatedAt", NOW())
+      SET "purgedAt" = COALESCE("deactivatedAt", NOW() AT TIME ZONE 'UTC'),
+          "deactivatedAt" = COALESCE("deactivatedAt", NOW() AT TIME ZONE 'UTC')
       WHERE "purgedAt" IS NULL
         AND email = ${PURGED_EMAIL_PREFIX} || id || ${PURGED_EMAIL_SUFFIX}
     `;

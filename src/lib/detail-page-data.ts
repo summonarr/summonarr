@@ -151,17 +151,20 @@ export async function integrationEpisodeSources(
   return sources.filter((source) => flagOn(f, `feature.integration.${source}`));
 }
 
-// The default and 4K queue rows in one read, and the 4K copy on disk.
-function arrQueueReads(isMovie: boolean, tmdbId: number) {
+// The default and 4K queue rows in one read, and the 4K copy on disk. A
+// switched-off Radarr/Sonarr tracks nothing (attachArrPending's rule): the sync
+// no longer refreshes its rows, so they would read "queued" forever.
+function arrQueueReads(isMovie: boolean, tmdbId: number, flags: Promise<FeatureFlags>) {
+  const on = flags.then((f) => flagOn(f, isMovie ? "feature.integration.radarr" : "feature.integration.sonarr"));
   const queueSlugs = { in: [DEFAULT_ARR_INSTANCE, FOURK_ARR_INSTANCE] };
   const available4kKey = { tmdbId_arrInstance: { tmdbId, arrInstance: FOURK_ARR_INSTANCE } };
   return {
-    wanted: isMovie
+    wanted: on.then((enabled) => !enabled ? [] : isMovie
       ? prisma.radarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } })
-      : prisma.sonarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } }),
-    available4k: isMovie
+      : prisma.sonarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } })),
+    available4k: on.then((enabled) => !enabled ? null : isMovie
       ? prisma.radarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } })
-      : prisma.sonarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } }),
+      : prisma.sonarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } })),
   };
 }
 
@@ -281,7 +284,7 @@ export async function loadDetailPageState(
 
   const reads = await allNamed({
     ...libraryReads(visible, flags, tmdbId, mediaType),
-    ...arrQueueReads(isMovie, tmdbId),
+    ...arrQueueReads(isMovie, tmdbId, flags),
     ...viewerRequestReads(media, mediaType, userId, titleRequests),
     ...viewerMarkReads(tmdbId, mediaType, userId, titleRequests),
     blacklisted,

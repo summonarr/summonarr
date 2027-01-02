@@ -646,6 +646,70 @@ test("the poller is serial, waits the interval after each answer, and survives f
   }
 });
 
+test("an interval past setTimeout's 32-bit limit still waits instead of polling back to back", async () => {
+  const fn = shFunction("_play_history_loop");
+  const body = heredocs().find((h) => h.tag === "JSEOF" && fn.includes(h.body));
+  assert.ok(body, "the poller's heredoc");
+  let polls = 0;
+  const server = createHttpServer((req, res) => {
+    if (req.url !== "/api/health") polls++;
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const stderr = await new Promise<string>((resolve) => {
+      const child = spawn(process.execPath, ["--input-type=module"], {
+        cwd: REPO,
+        env: {
+          ...process.env,
+          PH_URL: `http://127.0.0.1:${port}/api/sync/play-history`,
+          PH_HEALTH_URL: `http://127.0.0.1:${port}/api/health`,
+          PH_INTERVAL_MS: "99999999000",
+          PH_TIMEOUT_MS: "5000",
+          CRON_SECRET: "cron-secret-under-test",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let err = "";
+      child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+      const deadline = Date.now() + 10_000;
+      const timer = setInterval(() => {
+        if (polls === 0 && Date.now() < deadline) return;
+        clearInterval(timer);
+        setTimeout(() => child.kill(), 300); // time for a back-to-back poll to show
+      }, 20);
+      child.on("close", () => resolve(err));
+      child.stdin.end(body.body);
+    });
+    assert.equal(polls, 1);
+    assert.doesNotMatch(stderr, /TimeoutOverflowWarning/);
+  } finally {
+    server.close();
+  }
+});
+
+test("the poller gets the interval in milliseconds however large it is", () => {
+  const intervalMs = (interval: string): string => {
+    const script = [
+      shFunction("_cron_int"),
+      shFunction("_play_history_loop"),
+      'node() { echo "ms=$PH_INTERVAL_MS"; exit 0; }',
+      "_play_history_loop",
+    ].join("\n");
+    const r = spawnSync("sh", ["-c", script], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "", PLAY_HISTORY_SYNC_INTERVAL: interval } as unknown as NodeJS.ProcessEnv,
+    });
+    return r.stdout.match(/^ms=(.*)$/m)?.[1] ?? r.stderr;
+  };
+  assert.equal(intervalMs("5"), "5000");
+  assert.equal(intervalMs("0"), "1000");
+  assert.equal(intervalMs("1h"), "5000");
+  // Past 2^63 as milliseconds: shell arithmetic would wrap it negative.
+  assert.equal(intervalMs("9999999999999999"), "9999999999999999000");
+});
+
 // ── run phase and shutdown ───────────────────────────────────────────────────
 
 function tailHarness(dir: string, serverScript: string): string {
@@ -720,6 +784,16 @@ test("the runner stage's app tree is root-owned; only /data and the Next cache a
   assert.ok(copies.every((c) => c.at < chownAt), "after the last COPY, so no copy resets them");
   assert.equal((runner.match(/chown/g) ?? []).length, 1, "no other ownership change in the runner");
   assert.ok(runner.indexOf("\nUSER nextjs\n") > chownAt);
+});
+
+test("no env or secret file reaches the build context, docker-container's included", () => {
+  // A pattern without `**/` matches the context root only.
+  const patterns = read(".dockerignore").split("\n").filter((l) => l && !l.startsWith("#"));
+  assert.ok(patterns.includes("**/.env"));
+  assert.ok(patterns.includes("**/.env.*"));
+  assert.ok(patterns.includes("secrets"));
+  assert.ok(patterns.includes("docker-container/secrets"));
+  assert.ok(!patterns.some((p) => p.startsWith("!")), "nothing is re-included");
 });
 
 test("the env templates never set BASE_PATH, so the image's build value reaches the cron loop and the health probe", () => {

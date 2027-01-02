@@ -34,7 +34,7 @@ export type AvailableNotificationClaim<T> = {
  *
  * When `opts.markAvailable=true` (used by sync paths that also need to flip
  * status), the same UPDATE additionally writes `status='AVAILABLE'` and
- * `availableAt=NOW()`. Without it, only `notifiedAvailable` flips (used by
+ * `availableAt` = now. Without it, only `notifiedAvailable` flips (used by
  * the webhook path where status was already set upstream).
  *
  * Requesters whose account is DISABLED are dropped from `deliverable`. This
@@ -85,7 +85,7 @@ export async function claimAvailableNotifications<T extends { id: string; reques
         UPDATE "MediaRequest"
         SET "notifiedAvailable" = true,
             "status" = 'AVAILABLE',
-            "availableAt" = NOW(),
+            "availableAt" = NOW() AT TIME ZONE 'UTC',
             "pendingNotifyAt" = NULL
         WHERE id IN (${Prisma.join(ids)})
           AND "notifiedAvailable" = false

@@ -26,6 +26,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "no
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Client } from "pg";
 
 import {
   SETTINGS_SENSITIVE_KEYS,
@@ -284,4 +285,32 @@ test("migrate-legacy-passwords never tells the operator a bcrypt account can sig
   assert.doesNotMatch(src, /bcryptjs/, "no advice about a dependency that is gone");
   assert.match(src, /CANNOT sign in/);
   assert.match(src, /reset-password\.mjs/);
+});
+
+// The app hands the whole DATABASE_URL to pg, `?sslmode=…` included. A script
+// that dropped the query connected in plaintext, which a Postgres that requires
+// TLS refuses.
+test("every operator script takes its TLS settings from DATABASE_URL's query, as the app does", () => {
+  const appSsl = (url: string): unknown =>
+    (new Client({ connectionString: url }) as unknown as { connectionParameters: { ssl: unknown } }).connectionParameters.ssl;
+  for (const rel of SCRIPTS) {
+    const src = source(rel);
+    const re = extractUrlRegex(rel, src);
+    const helper = src.match(/function sslFromUrlQuery\(query\) \{[\s\S]*?\n\}/);
+    assert.ok(helper, `${rel}: sslFromUrlQuery not found`);
+    const ssl = new Function("Client", `${helper[0]}; return sslFromUrlQuery;`)(Client) as (q: string) => unknown;
+    for (const query of ["?sslmode=require", "?schema=public&sslmode=no-verify", "?sslmode=disable", "?sslmode=require&uselibpqcompat=true"]) {
+      // A hand-written password may hold a "?": only what follows the database name is the query.
+      const m = `postgres://u:p?sslmode=x@db/summonarr${query}`.match(re);
+      assert.ok(m, rel);
+      const rest = `postgres://u:p?sslmode=x@db/summonarr${query}`.slice(m[0].length);
+      assert.equal(rest, query, rel);
+      assert.deepEqual(ssl(rest), appSsl(`postgres://u:p@db/summonarr${query}`), `${rel} ${query}`);
+    }
+    assert.equal(ssl(""), undefined, rel);
+    assert.equal(ssl("?schema=public"), undefined, `${rel}: PGSSLMODE stays in charge`);
+    // Read, then routed into the connection.
+    assert.match(src, /ssl(?: =|:) sslFromUrlQuery\(process\.env\.DATABASE_URL\.slice\(m\[0\]\.length\)\)/, rel);
+    assert.match(src, /new Client\(\{ user, password, host, port, database, ssl \}\)|new Client\(connectionParams\(\)\)/, rel);
+  }
 });

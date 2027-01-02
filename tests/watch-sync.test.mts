@@ -167,17 +167,36 @@ test("isResumePoint: at least 60 s in and short of 95% of the runtime", () => {
 });
 
 test("decideProgress: the newer resume point wins and is copied to the other side", () => {
-  assert.deepEqual(W.decideProgress(st(720_000, 1), st(0, 24), "both"), { target: "toJellyfin", positionMs: 720_000 });
-  assert.deepEqual(W.decideProgress(st(0, 24), st(1_800_000, 1), "both"), { target: "toPlex", positionMs: 1_800_000 });
-  assert.deepEqual(W.decideProgress(st(720_000, 5), st(1_800_000, 1), "both"), { target: "toPlex", positionMs: 1_800_000 }, "both in progress: newer wins");
-  assert.deepEqual(W.decideProgress(st(720_000, 1), st(1_800_000, 5), "both"), { target: "toJellyfin", positionMs: 720_000 });
+  assert.deepEqual(W.decideProgress(st(720_000, 1), st(0, 24), "both"), { target: "toJellyfin", positionMs: 720_000, activity: T(99) });
+  assert.deepEqual(W.decideProgress(st(0, 24), st(1_800_000, 1), "both"), { target: "toPlex", positionMs: 1_800_000, activity: T(99) });
+  assert.deepEqual(W.decideProgress(st(720_000, 5), st(1_800_000, 1), "both"), { target: "toPlex", positionMs: 1_800_000, activity: T(99) }, "both in progress: newer wins");
+  assert.deepEqual(W.decideProgress(st(720_000, 1), st(1_800_000, 5), "both"), { target: "toJellyfin", positionMs: 720_000, activity: T(99) });
 });
 
 test("decideProgress: no write within the tolerance, on a tie, without a target, or against the direction", () => {
   assert.equal(W.decideProgress(st(720_000, 1), st(740_000, 24), "both"), null, "20 s apart");
   assert.equal(W.decideProgress(st(720_000, 1), st(1_800_000, 1), "both"), null, "same instant: can't tell");
   assert.equal(W.decideProgress(st(720_000, null), st(1_800_000, 1), "both"), null, "both in progress, one undated: can't tell which is newer");
-  assert.deepEqual(W.decideProgress(st(720_000, null), st(0, null), "both"), { target: "toJellyfin", positionMs: 720_000 }, "one side in progress and neither dated: copy it");
+  assert.deepEqual(W.decideProgress(st(720_000, null), st(0, null), "both"), { target: "toJellyfin", positionMs: 720_000, activity: null }, "one side in progress and neither dated: copy it");
+});
+
+test("decideProgress: an undated Jellyfin resume point is older than a dated Plex one, never the reverse", () => {
+  assert.deepEqual(W.decideProgress(st(2_400_000, 1), st(300_000, null), "both"), { target: "toJellyfin", positionMs: 2_400_000, activity: T(99) });
+  assert.equal(W.decideProgress(st(2_400_000, null), st(300_000, null), "both"), null);
+});
+
+test("decideProgress: a side still where this sync put it is never the source and its date never blocks the other", () => {
+  const written = { target: "toPlex", positionMs: 300_000 };
+  // Plex's copy is stamped later than the Jellyfin play it came from; the
+  // target's date is not moved back.
+  assert.deepEqual(W.decideProgress(st(300_000, 1), st(2_400_000, 2), "both", written), { target: "toPlex", positionMs: 2_400_000, activity: null });
+  assert.deepEqual(W.decideProgress(st(2_400_000, 2), st(300_000, 1), "both", { ...written, target: "toJellyfin" }),
+    { target: "toJellyfin", positionMs: 2_400_000, activity: null }, "the same for a copy on Jellyfin");
+  assert.equal(W.decideProgress(st(330_000, 1), st(0, 2), "both", written), null, "within the tolerance: still the copy");
+  assert.deepEqual(W.decideProgress(st(331_000, 1), st(0, 2), "both", written), { target: "toJellyfin", positionMs: 331_000, activity: T(99) }, "moved past it: the user's own");
+  assert.deepEqual(W.decideProgress(st(300_000, 1), st(2_400_000, 2), "both", { ...written, target: "toJellyfin" }),
+    { target: "toJellyfin", positionMs: 300_000, activity: T(99) }, "written to the other side: says nothing about this one");
+  assert.equal(W.decideProgress(st(300_000, 1, { played: true, durationMs: 310_000 }), st(2_400_000, 2), "both", written), null, "watched still wins");
 });
 
 test("decideProgress: the target moved on, or is watched ⇒ left alone; an unknown direction writes nothing", () => {

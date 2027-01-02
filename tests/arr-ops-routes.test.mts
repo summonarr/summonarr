@@ -279,6 +279,20 @@ test("request releases: a plain USER is 403, and a MANAGE_REQUESTS delegate is l
   assert.equal((await call(releasesRoute.GET, manager, "/requests/r1/releases", { ctx: idCtx("r1") })).status, 200);
 });
 
+test("request releases: neither the search nor the grab reaches a switched-off Radarr", async () => {
+  requests = [{ id: "r1", mediaType: "MOVIE", tmdbId: 603, tvdbId: null, status: "APPROVED", arrInstance: "", user: { name: "A", email: "a@x" } }];
+  settings.set("feature.integration.radarr", "false");
+  invalidateFeatureFlagCache();
+  const token = await mintSession();
+  const search = await call(releasesRoute.GET, token, "/requests/r1/releases", { ctx: idCtx("r1") });
+  const grab = await call(releasesRoute.POST, token, "/requests/r1/releases", { method: "POST", body: { release: "ab".repeat(16) }, ctx: idCtx("r1") });
+  for (const res of [search, grab]) {
+    assert.equal(res.status, 404);
+    assert.match(((await res.json()) as { error: string }).error, /Radarr integration is switched off/);
+  }
+  assert.deepEqual(arrCalls(), []);
+});
+
 // ── 2: queue ─────────────────────────────────────────────────────────────────
 
 const sonarrPackRecord = (id: number, ep: number) => ({

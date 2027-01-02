@@ -692,17 +692,13 @@ test("watchlist POST returns 422 when TMDB cannot verify the item, and writes no
   assert.equal(opsOf("watchlistItem.create").length, 0);
 });
 
-test("watchlist GET's search term is wildcard-stripped before it reaches `contains`", async () => {
-  // Prisma's `contains` emits an ILIKE with no ESCAPE clause, so raw %/_ stay
-  // wildcards and force an unindexable scan (a search-box DoS).
+test("watchlist GET's search term is escaped before it reaches `contains`, never stripped", async () => {
+  // A raw %/_ stays a wildcard and forces an unindexable scan (a search-box
+  // DoS); a deleted one makes the search miss the title that holds it.
   const me = await mintSession();
-  await inScope(() => watchlist.GET(mk("/api/watchlist", me.token, { method: "GET", query: "?q=%25%25%25_%5C" }), undefined));
+  await inScope(() => watchlist.GET(mk("/api/watchlist", me.token, { method: "GET", query: "?q=a%25b_c%5Cd" }), undefined));
   const where = opsOf("watchlistItem.findMany")[0].args as { title?: { contains: string } };
-  if (where.title) {
-    for (const ch of ["%", "_", "\\"]) {
-      assert.ok(!where.title.contains.includes(ch), `wildcard ${ch} reached the contains filter`);
-    }
-  }
+  assert.equal(where.title?.contains, "a\\%b\\_c\\\\d");
 });
 
 test("watchlist GET's type filter is whitelisted to the two enum literals", async () => {
