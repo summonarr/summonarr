@@ -21,7 +21,6 @@ export { CacheManagementPanel } from "./forms/cache-management-panel";
 export { ActivityWarmButton } from "./forms/activity-warm-button";
 export { OmdbForm } from "./forms/omdb-form";
 export { MdblistForm } from "./forms/mdblist-form";
-export { TraktForm } from "./forms/trakt-form";
 export { IpinfoForm } from "./forms/ipinfo-form";
 export { LibraryMatchForm } from "./forms/library-match-form";
 export { QuotaForm } from "./forms/quota-form";

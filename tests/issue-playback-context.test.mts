@@ -73,3 +73,8 @@ test("formatBitrate", () => {
   assert.equal(formatBitrate(8200), "8.2 Mbps");
   assert.equal(formatBitrate(640), "640 kbps");
 });
+
+test("a device name cut inside an emoji stays well-formed, or the jsonb column refuses the issue", () => {
+  const ctx = buildPlaybackContext(row({ player: "p".repeat(63) + "\u{1F600}" }), true);
+  assert.equal(ctx.player, "p".repeat(63));
+});

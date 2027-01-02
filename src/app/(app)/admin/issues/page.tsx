@@ -26,6 +26,7 @@ import type { Translator } from "@/lib/i18n/translate";
 import type { CSSProperties, ReactNode } from "react";
 import { groupIssues } from "@/lib/issue-groups";
 import { nameOrEmail } from "@/lib/display-name";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 // The TV scope chip ("Season 2", "Episode S02E05"). Only called for a non-FULL
 // scope; the number tails are omitted when the column is null, as before.
@@ -232,7 +233,7 @@ async function loadIssuesPageData({ filter, selectedId, isAdmin }: {
 export default async function AdminIssuesPage({
   searchParams,
 }: {
-  searchParams: Promise<{ filter?: string; selected?: string | string[] }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   await requireFeature("feature.page.issues");
   const session = await authActive();
@@ -249,10 +250,10 @@ export default async function AdminIssuesPage({
   const isAdmin = hasRole(session.user.role, "ADMIN");
   const t = await getTranslator();
 
-  const { filter: rawFilter, selected: selectedRaw } = await searchParams;
-  // A repeated ?selected= arrives as an array at runtime, and an array `id` is a
-  // Prisma validation error (a 500) in the findUnique fallback below.
-  const selectedId = Array.isArray(selectedRaw) ? selectedRaw[0] : selectedRaw;
+  const sp = await searchParams;
+  // A repeated key arrives as an array at runtime; take the first value.
+  const selectedId = first(sp.selected);
+  const rawFilter = first(sp.filter);
   const filter: FilterValue = VALID_FILTERS.includes(rawFilter as FilterValue)
     ? (rawFilter as FilterValue)
     : "OPEN";
@@ -362,6 +363,7 @@ export default async function AdminIssuesPage({
               </p>
               <StatusChip t={t} status={sel.status} />
               <Chip>{issueTypeLabel(t, sel.issueType)}</Chip>
+              {sel.mediaType === "TV" && sel.scope !== "FULL" && <Chip>{scopeLabel(t, sel)}</Chip>}
             </div>
             <ReportedByLine t={t} issue={sel} style={{ marginTop: 4, fontSize: 10.5, color: "var(--ds-fg-subtle)" }} />
             {sel.note && (
@@ -379,6 +381,7 @@ export default async function AdminIssuesPage({
                 {sel.note}
               </p>
             )}
+            <IssuePlaybackContext value={sel.playbackContext} t={t} />
             {sel.resolution && (
               <IssueResolution
                 t={t}
@@ -638,7 +641,7 @@ function IssueSidePanel({
   selectedIssue: {
     id: string; title: string; posterPath: string | null; mediaType: string; status: string; issueType: string;
     scope: string; seasonNumber: number | null; episodeNumber: number | null; note: string | null; resolution: string | null;
-    claimedBy: string | null; createdAt: Date;
+    playbackContext: unknown; claimedBy: string | null; createdAt: Date;
     user: { name: string | null; email: string }; claimedUser: { name: string | null; email: string } | null;
   };
   actions: ReactNode;
@@ -743,6 +746,7 @@ function IssueSidePanel({
             {selectedIssue.note}
           </p>
         )}
+        <IssuePlaybackContext value={selectedIssue.playbackContext} t={t} />
         {selectedIssue.resolution && (
           <IssueResolution
             t={t}

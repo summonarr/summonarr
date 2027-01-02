@@ -271,7 +271,7 @@ test("past the hourly cold-lookup budget the route answers from the cache only: 
 test("the body's releaseDate never picks a shared ratings row's lifetime: the stored release year does, and a title with none gets the shortest", async () => {
   const token = await mintSession();
   const DAY = 24 * 60 * 60 * 1000;
-  const thisYear = new Date().getFullYear();
+  const thisYear = new Date().getUTCFullYear();
   coreYears.set(41_001, String(thisYear)); // a new release the server knows
   coreYears.set(41_002, "1990"); // a back-catalog title the server knows
   // 41_003 has no stored TMDB row.

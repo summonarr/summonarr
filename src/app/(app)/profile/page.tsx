@@ -13,13 +13,11 @@ import { AuthSessions } from "@/components/profile/auth-sessions";
 import { ChangePassword } from "@/components/profile/change-password";
 import { DeleteAccount } from "@/components/profile/delete-account";
 import { AutoRequestPrefs } from "@/components/profile/auto-request-prefs";
-import { TraktConnect } from "@/components/profile/trakt-connect";
 import { CalendarFeed } from "@/components/profile/calendar-feed";
 import { isFeatureEnabled } from "@/lib/features";
 import { canAutoRequest, hasPermission, Permission } from "@/lib/permissions";
 import { WATCHLIST_AUTO_REQUEST_FEATURE_KEY } from "@/lib/auto-request";
 import { getPlexWatchlistConnection } from "@/lib/plex-watchlist";
-import { getTraktProfileState } from "@/lib/trakt-user";
 import { CALENDAR_FEATURE_KEY } from "@/lib/calendar-feed";
 import { TwoFactorSettings } from "@/components/profile/two-factor";
 import { getMfaState } from "@/lib/mfa/mfa-store";
@@ -134,16 +132,11 @@ export default async function ProfilePage() {
   // The sections below read independently of each other, so they load together.
   const [
     { autoRequestEnabled, plexConnected, plexWatchlistConnection },
-    trakt,
     pendingVerification,
     [mfaState, requireMfaRow],
     t,
   ] = await Promise.all([
     loadAutoRequest(),
-    // The Trakt card: shown while the admin's Trakt app is configured and the
-    // user has a use for it — or while they are connected, so they can always
-    // disconnect even after the admin switched the uses off.
-    getTraktProfileState(session.user.id, session.user.permissions),
     isJellyfinUser && emailEnabled
       ? prisma.verificationToken.findFirst({
           where: {
@@ -161,7 +154,6 @@ export default async function ProfilePage() {
       : ([null, null] as const),
     getTranslator(),
   ]);
-  const showTrakt = trakt.available || trakt.connected || trakt.status === "reauth";
   const pendingEmail = pendingVerification ? (parseVerifyIdentifier(pendingVerification.identifier)?.email ?? null) : null;
   const mfaRequired =
     !!mfaState &&
@@ -169,8 +161,8 @@ export default async function ProfilePage() {
     adminMfaPolicyApplies({ role: session.user.role, provider: session.user.provider, settingValue: requireMfaRow?.value });
   const currentSessionId = session.sessionId;
   const webauthnAvailable = webAuthnConfigFromEnv() !== null;
-  // The step-up the password change, the account deletion and the Discord and
-  // Trakt link flows ask for.
+  // The step-up the password change, the account deletion and the Discord
+  // link flows ask for.
   const secondFactor = mfaState
     ? { enabled: mfaState.enabled, hasPasskeys: mfaState.passkeys.length > 0, webauthnAvailable }
     : undefined;
@@ -301,26 +293,6 @@ export default async function ProfilePage() {
                 serverSource={plexWatchlistConnection?.serverSource ?? false}
                 serverOptedIn={plexWatchlistConnection?.serverOptedIn ?? false}
                 serverStatus={plexWatchlistConnection?.serverStatus ?? null}
-              />
-            </ProfileCard>
-          )}
-
-          {showTrakt && (
-            <ProfileCard
-              id="trakt"
-              title={t("profile.trakt.title")}
-              description={t("profile.trakt.description")}
-            >
-              <TraktConnect
-                connected={trakt.connected}
-                username={trakt.username}
-                watchlistAutoRequest={trakt.watchlistAutoRequest}
-                historySeeds={trakt.historySeeds}
-                status={trakt.status}
-                syncedAt={trakt.syncedAt}
-                uses={trakt.uses}
-                isJellyfin={isJellyfinUser || user.mediaServer === "jellyfin"}
-                secondFactor={secondFactor}
               />
             </ProfileCard>
           )}

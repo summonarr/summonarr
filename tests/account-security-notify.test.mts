@@ -14,7 +14,7 @@ const { accountSecurityMessage } = await import("../src/lib/account-security-not
 
 const t = (key: string, vars?: Record<string, string | number>) =>
   vars ? `${key}(${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(",")})` : key;
-const linked = { discordId: "123456789012345678", traktUsername: "alice" };
+const linked = { discordId: "123456789012345678" };
 
 test("app-signed-in names the device the session signed in on", () => {
   assert.equal(

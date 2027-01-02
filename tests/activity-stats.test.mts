@@ -382,6 +382,7 @@ test("the per-day series and the totals come from one daily and one summary stat
       rows: [{
         plays: 7n, hours: 12.34, unique_viewers: 2n, unique_titles: 3n, avg_session_s: 600,
         longest_session_s: 3600, pause_ratio: 0.1, avg_mbps: 8.04, total_gb: 1.26,
+        platforms: 15n, devices: 40n,
       }],
     },
   ];
@@ -391,6 +392,9 @@ test("the per-day series and the totals come from one daily and one summary stat
     assert.equal(stats.totalWatchTimeHours, 12.3);
     assert.equal(stats.uniqueViewers, 2);
     assert.equal(stats.uniqueTitles, 3);
+    // The platform and device lists stop at their top ten; these don't.
+    assert.equal(stats.platformTotal, 15);
+    assert.equal(stats.deviceTotal, 40);
     assert.equal(stats.avgBitrateMbps, 8);
     assert.equal(stats.totalBandwidthGB, 1.3);
     const last = <T,>(xs: T[]) => xs[xs.length - 1];

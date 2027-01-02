@@ -6,11 +6,12 @@
 // made only here; a suggestion (both identities linked to one Summonarr
 // account) is a button, never an automatic pair.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type Ref } from "react";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { apiErrorText } from "@/lib/client/api-error";
 import { useAsyncAction, type AsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/styled-select";
@@ -76,7 +77,9 @@ function DirectionIcon({ direction, label }: { direction: Direction | null; labe
 function useWatchSyncOverview(action: AsyncAction) {
   const t = useT();
   const [data, setData] = useState<Overview | null>(null);
-  const [error, setError] = useState("");
+  // Only the read's own failure: a successful background read clears it, and
+  // must not take away the message of a change or a run that failed.
+  const [loadError, setLoadError] = useState("");
   // Bumped after every background re-read, so the next one is armed whatever
   // the last one returned (a failed load leaves `data` as it was).
   const [pollTick, setPollTick] = useState(0);
@@ -88,11 +91,11 @@ function useWatchSyncOverview(action: AsyncAction) {
     if (!res) return true;
     if (!res.ok) {
       const text = requestFailureText(res, t, { status: "adminManage.watchSync.error.load", network: "adminManage.watchSync.error.loadNetwork" });
-      if (text !== null) setError(text);
+      if (text !== null) setLoadError(text);
       return false;
     }
     setData(toOverview(res.data));
-    setError("");
+    setLoadError("");
     return true;
   }, [action, t]);
 
@@ -107,7 +110,7 @@ function useWatchSyncOverview(action: AsyncAction) {
     return () => clearTimeout(id);
   }, [serverRunning, pollTick, load]);
 
-  return { data, error, setError, load, serverRunning };
+  return { data, loadError, load, serverRunning };
 }
 
 function DirectionStats({ pair, dir }: { pair: Pair; dir: SyncTarget }) {
@@ -151,6 +154,8 @@ function PairCard({
   syncing,
   confirming,
   setConfirming,
+  onCancelConfirm,
+  triggerRef,
   onChange,
   onRescan,
   onFullSync,
@@ -164,6 +169,9 @@ function PairCard({
   // The Remove / Re-scan waiting for the inline confirmation (one pair at a time).
   confirming: ConfirmKind | null;
   setConfirming: (kind: ConfirmKind | null) => void;
+  // Closes the confirmation and hands focus back to the button that opened it.
+  onCancelConfirm: (kind: ConfirmKind) => void;
+  triggerRef: (kind: ConfirmKind) => Ref<HTMLButtonElement>;
   onChange: (change: PairChange) => void;
   onRescan: () => void;
   onFullSync: () => void;
@@ -228,6 +236,7 @@ function PairCard({
             {p.enabled ? t("adminManage.watchSync.enabled") : t("adminManage.watchSync.paused")}
           </label>
           <Button
+            ref={triggerRef("rescan")}
             variant="ghost"
             size="sm"
             disabled={busy}
@@ -237,6 +246,7 @@ function PairCard({
             {t("adminManage.watchSync.rescan")}
           </Button>
           <Button
+            ref={triggerRef("full")}
             variant="ghost"
             size="sm"
             disabled={busy || runBusy || !p.enabled}
@@ -246,6 +256,7 @@ function PairCard({
             {t("adminManage.watchSync.fullSync")}
           </Button>
           <Button
+            ref={triggerRef("remove")}
             variant="ghost"
             size="icon-sm"
             disabled={busy}
@@ -282,7 +293,7 @@ function PairCard({
               {confirming === "remove" ? <Trash2 className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" />}
               {t(confirming === "remove" ? "adminManage.watchSync.remove" : confirming === "full" ? "adminManage.watchSync.fullSync" : "adminManage.watchSync.rescan")}
             </Button>
-            <Button variant="ghost" size="xs" onClick={() => setConfirming(null)}>
+            <Button variant="ghost" size="xs" onClick={() => onCancelConfirm(confirming)}>
               {t("adminManage.common.cancel")}
             </Button>
           </div>
@@ -389,11 +400,14 @@ export function WatchSyncPanel() {
   const t = useT();
   const locale = useLocale();
   const action = useAsyncAction();
-  const { data, error, setError, load, serverRunning } = useWatchSyncOverview(action);
+  const { data, loadError, load, serverRunning } = useWatchSyncOverview(action);
+  // The last change's or run's own failure, kept until the next one starts.
+  const [error, setError] = useState("");
   const [note, setNote] = useState("");
   // Pairs added: the add form's key, so it starts empty after each one.
   const [added, setAdded] = useState(0);
   const [confirming, setConfirming] = useState<{ id: string; kind: ConfirmKind } | null>(null);
+  const focus = useFocusReturn();
   const busy = action.busy(MUTATE);
   const running = action.busy(RUN);
 
@@ -470,10 +484,10 @@ export function WatchSyncPanel() {
   if (!data) {
     // A failed FIRST load hides every control that would reload, so this
     // one is the way back without a page reload.
-    return error
+    return loadError
       ? (
         <div className="flex flex-col items-start gap-2">
-          <p role="alert" className="m-0 text-sm text-[var(--ds-danger)]">{error}</p>
+          <p role="alert" className="m-0 text-sm text-[var(--ds-danger)]">{loadError}</p>
           <Button size="xs" variant="outline" onClick={() => void load()} disabled={action.busy(LOAD)}>
             {action.busy(LOAD) ? <Loader2 className="animate-spin" /> : <RefreshCw />}
             {t("adminManage.common.retry")}
@@ -497,15 +511,15 @@ export function WatchSyncPanel() {
       )}
 
       {/* A failure is announced at once (alert); a note waits its turn (status). */}
-      {error ? (
-        <p role="alert" className="text-sm text-[var(--ds-danger)]">{error}</p>
-      ) : note ? (
+      {error && <p role="alert" className="text-sm text-[var(--ds-danger)]">{error}</p>}
+      {loadError && <p role="alert" className="text-sm text-[var(--ds-danger)]">{loadError}</p>}
+      {!error && !loadError && note ? (
         <p role="status" className="text-sm text-[var(--ds-fg-muted)]">{note}</p>
       ) : null}
 
       <section>
         <SectionHeader
-          title={t("adminManage.watchSync.pairs.title")}
+          title={<span ref={focus.refFor("pairs")} tabIndex={-1} className="outline-none">{t("adminManage.watchSync.pairs.title")}</span>}
           subtitle={t("adminManage.watchSync.pairs.subtitle")}
           right={
             // Off while a run is already going (the cron's or another
@@ -528,13 +542,20 @@ export function WatchSyncPanel() {
                 syncing={serverRunning && data.run?.pairId === p.id}
                 confirming={confirming?.id === p.id ? confirming.kind : null}
                 setConfirming={(kind) => setConfirming(kind ? { id: p.id, kind } : null)}
+                onCancelConfirm={(kind) => { focus.returnTo(`${p.id}:${kind}`); setConfirming(null); }}
+                triggerRef={(kind) => focus.refFor(`${p.id}:${kind}`)}
                 onChange={(change) => void send(pairUrl(p.id), jsonInit("PATCH", change))}
                 onRescan={() => void send(pairUrl(p.id), jsonInit("PATCH", { rescan: true })).then((ok) => {
+                  focus.returnToIfLost(`${p.id}:rescan`);
                   if (ok) setNote(t("adminManage.watchSync.rescanQueued"));
                 })}
-                onFullSync={() => void runNow({ pairId: p.id, full: true })}
+                // Its button stays off for the whole run, which can take
+                // minutes: focus waits on the list's heading, not on <body>.
+                onFullSync={() => { focus.returnTo("pairs"); void runNow({ pairId: p.id, full: true }); }}
                 runBusy={running || serverRunning}
-                onRemove={() => void send(pairUrl(p.id), { method: "DELETE" })}
+                onRemove={() => void send(pairUrl(p.id), { method: "DELETE" }).then((ok) => {
+                  focus.returnToIfLost(ok ? "pairs" : `${p.id}:remove`);
+                })}
               />
             ))}
           </ul>

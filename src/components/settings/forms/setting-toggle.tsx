@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode, type Ref } from "react";
 import { Loader2 } from "@/components/icons";
 import { Switch } from "@/components/ui/switch";
 import { useT } from "@/components/i18n/i18n-provider";
@@ -59,6 +59,7 @@ export function SettingToggleRow({
   message,
   className,
   titleId: givenTitleId,
+  switchRef,
   children,
 }: {
   title: ReactNode;
@@ -74,6 +75,8 @@ export function SettingToggleRow({
   className?: string;
   /** For a caller whose own markup (`children`) names the row's title. */
   titleId?: string;
+  /** For a caller that sends focus back to the switch (useFocusReturn). */
+  switchRef?: Ref<HTMLButtonElement>;
   /** Rendered under the row, above the error line. */
   children?: ReactNode;
 }) {
@@ -92,6 +95,7 @@ export function SettingToggleRow({
         {status === "saving" && <Loader2 className="w-3.5 h-3.5 animate-spin text-zinc-500" aria-hidden />}
         {status === "ok" && <SaveStatusMessage status="ok" />}
         <Switch
+          ref={switchRef}
           checked={checked}
           onCheckedChange={onCheckedChange}
           disabled={disabled ?? status === "saving"}

@@ -451,7 +451,7 @@ async function postIssue(body: Record<string, unknown>, signal: AbortSignal, t: 
       body: JSON.stringify(body),
       signal,
     });
-    if (res.ok) return null;
+    if (res.ok && !res.redirected) return null;
     return { error: rateLimitMessage(res, t) ?? (await readApiError(res, t("request.somethingWrong"))) };
   } catch {
     return { error: t("request.networkError") };

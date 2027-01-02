@@ -161,9 +161,9 @@ export const settingsPaths: OpenApiPaths = {
   "/settings/test-ratings": {
     post: {
       tags: ["Settings"],
-      summary: "Test MDBList / OMDB / Trakt / ipinfo connectivity with stored keys (ADMIN)",
+      summary: "Test MDBList / OMDB / ipinfo connectivity with stored keys (ADMIN)",
       description: "A live upstream request per call. 10 per minute per admin.",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["service"], properties: { service: { type: "string", enum: ["omdb", "mdblist", "trakt", "ipinfo"] } } } } } },
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", required: ["service"], properties: { service: { type: "string", enum: ["omdb", "mdblist", "ipinfo"] } } } } } },
       responses: {
         "403": forbiddenAnswer("the ADMIN role"),
         "200": {

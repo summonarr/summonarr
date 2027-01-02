@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useId, useState, type Ref } from "react";
 import { Loader2 } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,18 +20,22 @@ export function StepUpPasswordForm({
   onSubmit,
   onCancel,
   children,
+  formRef,
 }: {
   busy: boolean;
   error: string | null;
   onSubmit: (password: string) => void;
   onCancel: () => void;
   children?: React.ReactNode;
+  // For the parent's focus return: the form it closes (useFocusReturn).
+  formRef?: Ref<HTMLFormElement>;
 }) {
   const t = useT();
   const id = useId();
   const [password, setPassword] = useState("");
   return (
     <form
+      ref={formRef}
       className="space-y-2"
       onSubmit={(e) => {
         e.preventDefault();

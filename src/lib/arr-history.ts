@@ -478,6 +478,32 @@ export function grabStatesFor(rows: readonly HistoryRow[], events: readonly ArrH
   return out;
 }
 
+// The download a Mark failed failed — the whole of it, whichever grab was
+// marked — or the one record of a grab with no download id.
+const failedMarkKey = (e: ArrHistoryEvent) => `${e.instance}\u0000${e.downloadId !== null ? `d:${e.downloadId}` : `h:${e.id}`}`;
+
+/**
+ * The marks a page keeps for grabs it marked failed, until the list's own
+ * records say so: each download with the newest record id the list held then.
+ */
+export type FailedMarks = ReadonlyMap<string, number>;
+
+/** `marks` with `grab`'s download marked failed on a list showing `events`. */
+export function withFailedMark(marks: FailedMarks, grab: ArrHistoryEvent, events: readonly ArrHistoryEvent[]): FailedMarks {
+  let newest = grab.id;
+  for (const e of events) if (e.instance === grab.instance && e.id > newest) newest = e.id;
+  return new Map(marks).set(failedMarkKey(grab), newest);
+}
+
+/**
+ * Whether a mark covers this grab. Only a grab the list could hold when it was
+ * made: a torrent grabbed again after a failure keeps its info hash, and that
+ * newer grab has not failed.
+ */
+export function isMarkedFailed(marks: FailedMarks, grab: ArrHistoryEvent): boolean {
+  return grab.id <= (marks.get(failedMarkKey(grab)) ?? -Infinity);
+}
+
 /**
  * Whether a grab's `grabStateOf` is the whole story. A failure or import found
  * on the list is proof on any list; NOT finding one proves nothing on a list

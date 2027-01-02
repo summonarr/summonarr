@@ -15,6 +15,9 @@ import {
 import { queueFormatters } from "../src/components/admin/queue-format.ts";
 import { check } from "../src/lib/validate.ts";
 
+// Dates are worded in the process zone; the fixtures are UTC.
+process.env.TZ = "UTC";
+
 const t = (key: string, vars?: Readonly<Record<string, string | number>>) => (vars ? `${key} ${JSON.stringify(vars)}` : key);
 const ctx: VerdictTextContext = {
   t,

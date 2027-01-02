@@ -56,3 +56,13 @@ test("a grouped card's \"+N more\" counts the reporter names it cut, not the rep
   assert.match(page, /reporterNames\.slice\(0, 2\)\.join\(", "\)\}\$\{reporterNames\.length > 2 \? t\("adminQueue\.issues\.more", \{ count: reporterNames\.length - 2 \}\) : ""\}/);
   assert.doesNotMatch(page, /count: count - 2/);
 });
+
+test("the reporter's last play and the scope show wherever one issue is opened: card, side panel, linked issue on a phone", () => {
+  assert.match(page, /\{selectedIssue && !selectedInList && renderMobileDetail\(true\)\}/);
+  const mobile = page.slice(page.indexOf("function renderMobileDetail("), page.indexOf('<div className="ds-page-enter">'));
+  assert.match(mobile, /<IssuePlaybackContext value=\{sel\.playbackContext\} t=\{t\} \/>/);
+  assert.match(mobile, /\{sel\.mediaType === "TV" && sel\.scope !== "FULL" && <Chip>\{scopeLabel\(t, sel\)\}<\/Chip>\}/);
+  const panel = page.slice(page.indexOf("function IssueSidePanel("));
+  assert.match(panel, /<IssuePlaybackContext value=\{selectedIssue\.playbackContext\} t=\{t\} \/>/);
+  assert.match(page, /<IssuePlaybackContext value=\{issue\.playbackContext\} t=\{t\} \/>/);
+});

@@ -319,6 +319,33 @@ test("agreement: samples are Summonarr's completed plays on THIS server since th
   assert.ok(Math.abs(gte.getTime() - ago(10).getTime()) < 5_000, "the window starts at Plex's earliest returned view, not 90 days back");
 });
 
+test("agreement: plays recorded before the server's coverage reset are no sample — they were another server's", async () => {
+  configurePlex();
+  settings.set("playHistoryTrackedSince:plex:", ago(5).toISOString());
+  respond = () => plexPage(plexHistory());
+  plays = [
+    { source: "plex", serverInstance: "", completed: true, startedAt: ago(4), sourceItemId: "100" },
+    { source: "plex", serverInstance: "", completed: true, startedAt: ago(6), sourceItemId: "777" }, // the old server's
+  ];
+  await refreshUpstreamWatch();
+  const s = status("plex", "");
+  assert.deepEqual([s.samples, s.agreed], [1, 1]);
+
+  // A replacement server nobody has watched anything on yet is not a failed one.
+  respond = () => plexPage([]);
+  plays = [{ source: "plex", serverInstance: "", completed: true, startedAt: ago(6), sourceItemId: "777" }];
+  const { servers } = await refreshUpstreamWatch() as { servers: Array<{ ok: boolean }> };
+  assert.equal(servers[0].ok, true);
+
+  // A stamp older than Plex's reach (10 days) leaves the window at that reach.
+  settings.set("playHistoryTrackedSince:plex:", ago(40).toISOString());
+  respond = () => plexPage(plexHistory());
+  historyWheres.length = 0;
+  await refreshUpstreamWatch();
+  const gte = (historyWheres[0].startedAt as { gte: Date }).gte;
+  assert.ok(Math.abs(gte.getTime() - ago(10).getTime()) < 5_000);
+});
+
 // ── 2: a failed server keeps its rows ────────────────────────────────────────
 
 test("a failed fetch keeps the previous rows and records ok:false with the previous fetchedAt and counts preserved — the error is safe", async () => {

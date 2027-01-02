@@ -5,13 +5,14 @@ import { readJsonCapped } from "@/lib/body-size";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { logAudit, auditContext } from "@/lib/audit";
-import { footholdDeletes } from "@/lib/session-footholds";
+import { clearSessionFootholdsInTx } from "@/lib/session-footholds";
 import { notifyAccountSecurityEvent } from "@/lib/account-security-notify";
 import { invalidateUserSession } from "@/lib/auth";
 import { hashPassword } from "@/lib/password-hash";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/password-policy";
 import { verifyStepUpPassword } from "@/lib/step-up-auth";
-import { mfaSecondFactorStepUp } from "@/lib/mfa/step-up";
+import { mfaSecondFactorStepUp, secondFactorRequiredResponse } from "@/lib/mfa/step-up";
+import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { tooManyRequests } from "@/lib/http";
 
@@ -118,7 +119,11 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
   const newHash = await hashPassword(newPassword);
   const now = new Date();
 
-  await prisma.$transaction([
+  const gained = await prisma.$transaction(async (tx) => {
+    // A first factor enabled after the password-only step-up revoked other
+    // sessions; this in-flight change must not land on the password alone.
+    const gainedFactor = await passwordOnlyFactorGainedInTx(tx, session.user.id, proof.proved);
+    if (gainedFactor) return gainedFactor;
     // Stamp passwordChangedAt + sessionsRevokedAt so that any still-valid session
     // JWT issued before this change is invalidated everywhere: the session-refresh
     // path (session-refresh.ts) treats a token whose issue time predates these cutoffs as
@@ -126,8 +131,12 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
     // server-local session state. The deleteMany below removes the per-device
     // AuthSession rows; the cutoffs are the DB-checked backstop for any JWT that
     // hasn't yet hit a refresh.
-    prisma.user.update({
-      where: { id: session.user.id },
+    //
+    // Conditional on the hash the current password was verified against: a
+    // change (or a CLI reset) that committed meanwhile made that password the
+    // old one, and this request must not overwrite the owner's new password.
+    const { count } = await tx.user.updateMany({
+      where: { id: session.user.id, passwordHash: user.passwordHash },
       data: {
         passwordHash: newHash,
         passwordChangedAt: now,
@@ -137,19 +146,27 @@ export const PATCH = withAuth(async (req, _ctx, session) => {
         calendarTokenHash: null,
         calendarTokenCreatedAt: null,
       },
-    }),
-    prisma.authSession.deleteMany({
+    });
+    if (count === 0) return "stale-password" as const;
+    await tx.authSession.deleteMany({
       where: { userId: session.user.id },
-    }),
+    });
     // Anything a session holder could have planted that would outlive the
     // sessions (guardrail 6g): push registrations, pending Discord links and
     // pending notification-email verifications (session-footholds.ts).
-    ...footholdDeletes(prisma, session.user.id),
-  ]);
+    await clearSessionFootholdsInTx(tx, session.user.id);
+    return null;
+  });
+  if (gained === "stale-password") {
+    return NextResponse.json({ error: t("apiAuth.common.invalidPassword") }, { status: 400 });
+  }
+  if (gained) {
+    return secondFactorRequiredResponse(t, gained, t("apiAuth.profile.secondFactorRequired"));
+  }
 
   invalidateUserSession(session.user.id);
-  // Best-effort owner email, listing what is still connected (a Discord link, a
-  // Trakt connection) — the password change is the usual compromise response.
+  // Best-effort owner email, listing what is still connected (a Discord
+  // link) — the password change is the usual compromise response.
   void notifyAccountSecurityEvent(session.user.id, "password-changed");
 
   void logAudit({

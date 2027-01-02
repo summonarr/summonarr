@@ -2,13 +2,13 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { PRESETS, parsePermissions } from "@/lib/permissions";
+import { PRESETS, effectivePermissions, parsePermissions } from "@/lib/permissions";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useT } from "@/components/i18n/i18n-provider";
 import { requestFailureText } from "../request-failure-text";
 import { createFieldSave, type FieldSave } from "./field-save";
-import { createSavedFields } from "./saved-fields";
+import { createSavedFields, withoutRefused } from "./saved-fields";
 import type { InstanceGrantMap, MediaServerGrants, User } from "./shared";
 
 // The permissions editor's state and saves. Every change works the same way:
@@ -64,10 +64,15 @@ function editedFields(u: EditedFields): EditedFields {
 // before then starts from these, not from the row's older copy (saved-fields.ts).
 const savedByUser = createSavedFields<EditedFields>();
 
+/** The users table was handed these rows: remembered saves they outdate are dropped. */
+export function permissionRowsDelivered(users: readonly User[]): void {
+  for (const u of users) savedByUser.delivered(u.id, editedFields(u));
+}
+
 /** What the server holds for every edited field, in the row's own shapes. */
 function savedFields(s: Savers): EditedFields {
   return {
-    permissions: s.permissions.saved.toString(),
+    permissions: s.storedPermissions().toString(),
     instanceGrants: s.instanceGrants.saved,
     mediaServerGrants: s.mediaServerGrants.saved,
     maxContentRating: s.maxContentRating.saved === "" ? null : s.maxContentRating.saved,
@@ -80,6 +85,8 @@ function savedFields(s: Savers): EditedFields {
 
 interface Savers {
   permissions: FieldSave<bigint>;
+  /** The raw mask the server holds: 0 for a never-seeded account, whose switches show its role's preset. */
+  storedPermissions: () => bigint;
   instanceGrants: FieldSave<InstanceGrantMap>;
   mediaServerGrants: FieldSave<MediaServerGrants>;
   maxContentRating: FieldSave<string>;
@@ -97,7 +104,7 @@ interface SaverSetters {
 // One FieldSave per editable field, starting from what the server holds. A
 // refusal puts the shown value back (`revert`); a quota field's text only
 // while it still shows the refused value, so newer typing is kept.
-function createSavers(u: EditedFields, send: (body: Record<string, unknown>) => Promise<boolean>, set: SaverSetters): Savers {
+function createSavers(u: EditedFields, role: User["role"], send: (body: Record<string, unknown>) => Promise<boolean>, set: SaverSetters): Savers {
   const quotaSave = (field: QuotaField, initial: number | null) =>
     createFieldSave<number | null>({
       initial,
@@ -109,13 +116,21 @@ function createSavers(u: EditedFields, send: (body: Record<string, unknown>) => 
   // another admin's change. Each save names the mask it was built on (what the
   // server last held, as far as this editor knows): the route refuses it when
   // the stored mask has moved on, rather than put back a revoked permission.
-  const permissions: FieldSave<bigint> = createFieldSave({
-    initial: parsePermissions(u.permissions),
-    send: (mask) => send({ permissions: mask.toString(), expectedPermissions: permissions.saved.toString() }),
+  // That is the RAW stored mask; the edits start from the effective one, or the
+  // first switch on a never-seeded account (0) would drop its role's preset.
+  let stored = parsePermissions(u.permissions);
+  const permissions = createFieldSave<bigint>({
+    initial: effectivePermissions(role, stored),
+    send: async (mask) => {
+      const accepted = await send({ permissions: mask.toString(), expectedPermissions: stored.toString() });
+      if (accepted) stored = mask;
+      return accepted;
+    },
     revert: (_sent, saved) => set.setPerms(saved),
   });
   return {
     permissions,
+    storedPermissions: () => stored,
     instanceGrants: createFieldSave({
       initial: u.instanceGrants,
       send: (map) => send({ instanceGrants: map }),
@@ -147,7 +162,7 @@ export function usePermissionEdits(u: User) {
   // moment ago while the row is still the copy from before that save. Every
   // field below starts from it, and so does each FieldSave — never from `u`.
   const [start] = useState<EditedFields>(() => savedByUser.seed(u.id, editedFields(u)));
-  const [perms, setPerms] = useState<bigint>(() => parsePermissions(start.permissions));
+  const [perms, setPerms] = useState<bigint>(() => effectivePermissions(u.role, parsePermissions(start.permissions)));
   const [grants, setGrants] = useState<InstanceGrantMap>(start.instanceGrants);
   const [mediaGrants, setMediaGrants] = useState<MediaServerGrants>(start.mediaServerGrants);
   const [maxRating, setMaxRating] = useState<string>(start.maxContentRating ?? "");
@@ -167,6 +182,8 @@ export function usePermissionEdits(u: User) {
   const error = failure?.text ?? null;
   // Something was saved since the editor opened: the page is re-read on close.
   const savedAny = useRef(false);
+  // The permission mask this editor builds on was refused as out of date.
+  const staleMask = useRef(false);
 
   // One PATCH of one field. Resolves true when the server took it; a refusal
   // shows the route's own reason (fetchJson's apiErrorText) or its status.
@@ -177,12 +194,17 @@ export function usePermissionEdits(u: User) {
     setPending((n) => n - 1);
     if (res.ok) {
       savedAny.current = true;
+      if (field === "permissions") staleMask.current = false;
       setFailure((f) => (f?.field === field ? null : f));
       return true;
     }
     // The user changed under this editor: closing re-reads the page, so a
-    // reopen starts from what the server holds now.
-    if (res.kind === "http" && res.status === 409) savedAny.current = true;
+    // reopen starts from what the server holds now. Only a permission save
+    // names what it was built on, so only that one is refused this way.
+    if (res.kind === "http" && res.status === 409) {
+      savedAny.current = true;
+      if (field === "permissions") staleMask.current = true;
+    }
     const text = requestFailureText(res, t, { status: "adminManage.notif.failed", network: "adminManage.users.error.network" });
     if (text !== null) setFailure({ field, text });
     return false;
@@ -197,7 +219,7 @@ export function usePermissionEdits(u: User) {
   // through patchRef.
   const saversRef = useRef<Savers | null>(null);
   function savers(): Savers {
-    saversRef.current ??= createSavers(start, (body) => patchRef.current(body), { setPerms, setGrants, setMediaGrants, setMaxRating, setQuota });
+    saversRef.current ??= createSavers(start, u.role, (body) => patchRef.current(body), { setPerms, setGrants, setMediaGrants, setMaxRating, setQuota });
     return saversRef.current;
   }
 
@@ -283,7 +305,9 @@ export function usePermissionEdits(u: User) {
       savedAny.current = false;
       // The row keeps its old copy until the re-read lands; a reopen before
       // then must start from what was just saved.
-      savedByUser.remember(u.id, editedFields(u), savedFields(savers()));
+      const row = editedFields(u);
+      const held = savedFields(savers());
+      savedByUser.remember(u.id, row, staleMask.current ? withoutRefused(held, row, new Set(["permissions"])) : held);
       router.refresh();
     }
     return true;

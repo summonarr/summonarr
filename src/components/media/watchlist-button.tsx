@@ -102,7 +102,7 @@ export function WatchlistButton({
               )
             : await timedFetch(withBasePath(`/api/watchlist?tmdbId=${tmdbId}&mediaType=${mediaType}`), { method: "DELETE", signal });
           // 409 on add means it's already there — the desired end state is still "on".
-          if (!res.ok && res.status !== 409) {
+          if (res.redirected || (!res.ok && res.status !== 409)) {
             return { kind: "failed", message: rateLimitMessage(res, t) ?? (await readApiError(res, t("request.somethingWrong"))) };
           }
           return { kind: "done", added: next && res.status === 201 ? await res.json().catch(() => null) : undefined };

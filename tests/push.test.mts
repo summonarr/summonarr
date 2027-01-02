@@ -51,7 +51,7 @@
 // REAL encryptToken (the same call the push routes make, since the prisma
 // extension does not cover that table — guardrail 7a) so the decrypt-at-send
 // contract is exercised for real. Dynamic imports keep the stubs ahead of the module graph (the
-// trakt.test pattern).
+// plex.test pattern).
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
@@ -61,7 +61,7 @@ process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.TOKEN_ENCRYPTION_KEY ??= "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
@@ -1292,6 +1292,21 @@ test("issue-reply push to the reporter: notifyOnIssue where-shape, 100-char body
   const rich = decryptE2e(device, relayCalls[0].body.payload.e2e!);
   assert.equal(rich.t, "Admin replied on: Stutter on Dune");
   assert.equal(rich.b, "y".repeat(97) + "…"); // 100-char cap: 97 + ellipsis
+});
+
+test("push text never carries half an emoji: the app drops a whole blob it cannot decode", async () => {
+  const device = makeDevice();
+  subRows = [iosSub("u-rep", "token-reporter", { e2e: device, user: { role: "USER", permissions: 0n, notifyOnIssue: true } })];
+  // The cut at 97 falls inside the pair; the title arrives already broken.
+  await notifyUserIssueMessagePush({ userId: "u-rep", title: "Dune \ud83d", body: "y".repeat(96) + "\u{1F600}" + "y".repeat(20), issueId: "iss-9" });
+
+  const rich = decryptE2e(device, relayCalls[0].body.payload.e2e!);
+  assert.equal(rich.b, "y".repeat(96) + "…");
+  assert.equal(rich.t, "Admin replied on: Dune \ufffd");
+
+  // A body short enough not to be cut is repaired too.
+  await notifyUserIssueMessagePush({ userId: "u-rep", title: "Dune", body: "short \ud83d", issueId: "iss-9" });
+  assert.equal(decryptE2e(device, relayCalls[1].body.payload.e2e!).b, "short \ufffd");
 });
 
 // ── batch fan-out ───────────────────────────────────────────────────────────

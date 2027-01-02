@@ -1336,8 +1336,40 @@ test("PATCH: mdblistPlan accepts only auto or a known plan, and a save applies a
   );
 });
 
+test("PATCH: saving a new OMDb or MDBList key ends a quota stop the old key earned, at once", async () => {
+  const mdblist = await import("../src/lib/mdblist.ts");
+  const omdb = await import("../src/lib/omdb.ts");
+  const dns = (await import("node:dns/promises")).default as { lookup: unknown };
+  const realLookup = dns.lookup;
+  dns.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  settings.set("mdblistApiKey", "spent-mdblist-key");
+  settings.set("omdbApiKey", "spent-omdb-key");
+  respond = () => okJson({ error: "Daily API limit exceeded!" }, 429);
+  try {
+    mdblist.reloadMdblistApiKey();
+    omdb.reloadOmdbApiKey();
+    await new Promise((r) => setImmediate(r));
+    await mdblist.fetchAndCacheMdblistForTmdb(603, "movie", "mdblist:tmdb:movie:603");
+    await omdb.getOmdbRatings("tt0133093").catch(() => {});
+  } finally {
+    dns.lookup = realLookup;
+  }
+  assert.equal(mdblist.isMdblistQuotaLocked(), true, "precondition");
+  assert.equal(omdb.isOmdbQuotaLocked(), true, "precondition");
+
+  const admin = await mintSession("ADMIN");
+  const res = await PATCH(
+    patchReq(JSON.stringify({ mdblistApiKey: "new-mdblist-key", omdbApiKey: "new-omdb-key" }), admin.header),
+    undefined,
+  );
+  assert.equal(res.status, 200);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(mdblist.isMdblistQuotaLocked(), false);
+  assert.equal(omdb.isOmdbQuotaLocked(), false);
+});
+
 // ════════════════════════════════════════════════════════════════════════════
-// PATCH — the Trakt Client ID Remove, and audit details that always fit
+// PATCH — clearing a stored key, and audit details that always fit
 // ════════════════════════════════════════════════════════════════════════════
 
 // Steps past the route's 10s per-key cooldown left by any earlier test,
@@ -1354,24 +1386,6 @@ async function patchLater(body: Record<string, string>, header: Record<string, s
     Date.now = realNow;
   }
 }
-
-test("PATCH: an empty traktClientId is WRITTEN — the Trakt form's Remove must clear the id, like the secret", async () => {
-  // ApiKeySettingForm's Remove sends "" and shows "Removed" on any 2xx. The id
-  // was missing from CLEARABLE_KEYS, so the blank was dropped, the route said
-  // ok with no write, and the old app id kept driving Trakt.
-  settings.set("traktClientId", "live-client-id");
-  settings.set("traktClientSecret", "live-client-secret");
-  const admin = await mintSession("ADMIN");
-  const res = await patchLater({ traktClientId: "", traktClientSecret: "" }, admin.header);
-  assert.equal(res.status, 200);
-  for (const key of ["traktClientId", "traktClientSecret"]) {
-    assert.equal(upsertFor(key)[0]?.create.value, "", `clearing ${key} must reach the database`);
-    assert.equal(settings.get(key), "");
-  }
-  const details = JSON.parse(auditRows[0].details as string);
-  assert.deepEqual(details.keys, ["traktClientId", "traktClientSecret"]);
-  assert.equal(details.before.traktClientId, "[redacted]", "a secret never reaches the audit row");
-});
 
 test("PATCH: an empty trashGithubToken is WRITTEN — the TRaSH token card's Remove must clear the stored token", async () => {
   // The card had no way to remove a token, and a blank for this key was

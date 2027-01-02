@@ -24,7 +24,7 @@
 //
 // Transport seam chosen: the RESEND backend (sendOne → safeFetchTrusted →
 // api.resend.com) carries every actually-sent email, with globalThis.fetch
-// scripted and dns.lookup stubbed (the trakt.test.mts pattern) — the least-
+// scripted and dns.lookup stubbed (the plex.test.mts pattern) — the least-
 // scaffolding seam, and it makes "no transport activity" a single
 // fetchCalls.length === 0 assertion. The SMTP backend is exercised only up to
 // its pre-connect failures (they throw before any socket); net.connect and
@@ -320,6 +320,16 @@ test("notifyAdminsNewRequest: MANAGE_REQUESTS bitmask selects recipients; exclus
     assert.ok(e.html.includes("please and thank you"), "the note block renders");
   }
   assert.deepEqual(errors, []);
+});
+
+test("a multi-line note keeps its line breaks, and stays escaped", async () => {
+  configureResend();
+  userRows = [adminUser("alpha@example.com")];
+  await notifyAdminsNewIssue({
+    title: "Dune", mediaType: "MOVIE", issueType: "WRONG_AUDIO", reportedBy: "Paul",
+    note: "1. play\n2. <b>stop</b>\r\n3. report", issueId: "iss-1", excludeUserId: "u-rep",
+  });
+  assert.ok(sentEmails()[0].html.includes("1. play<br/>2. &lt;b&gt;stop&lt;/b&gt;<br/>3. report"));
 });
 
 test("notifyAdminsNewIssue: notifyOnIssue filters DB-side, MANAGE_ISSUES filters client-side", async () => {
@@ -618,6 +628,10 @@ test("verification email: the AUTH_URL fallback carries BASE_PATH so the confirm
     assert.ok(
       sentEmails()[0].html.includes("https://auth.example.com/request/api/profile/notification-email/confirm?token=tok9"),
     );
+    // A host named like the base path still needs it on the end.
+    process.env.AUTH_URL = "http://request";
+    await sendNotificationEmailVerification("x@example.com", "tok10");
+    assert.ok(sentEmails()[1].html.includes("http://request/request/api/profile/notification-email/confirm?token=tok10"));
   } finally {
     if (prevAuth === undefined) delete process.env.AUTH_URL; else process.env.AUTH_URL = prevAuth;
     if (prevBase === undefined) delete process.env.BASE_PATH; else process.env.BASE_PATH = prevBase;

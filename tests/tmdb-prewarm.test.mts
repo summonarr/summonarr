@@ -68,6 +68,8 @@ const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { LIBRARY_PAGE_SIZE } = await import("../src/lib/library-iterator.ts");
 const { prewarmLibraryCache } = await import("../src/lib/tmdb-prewarm.ts");
+const { mdblistCacheKey } = await import("../src/lib/mdblist.ts");
+const { omdbCacheKey } = await import("../src/lib/omdb.ts");
 const { getMovieDetails, getTVDetails } = await import("../src/lib/tmdb.ts");
 
 // No MDBList/OMDb key: the details path's ratings tiers stay off the wire.
@@ -381,6 +383,47 @@ test("a stale row's unified-ratings fields survive the :details rewrite — carr
   const blob43 = JSON.parse(cacheUpserts.find((u) => u.key === "movie:43:details")!.data) as Record<string, unknown>;
   assert.equal(blob43.trailerKey, "real-key");
   assert.equal("trailerUrl" in blob43, false); // a real trailerKey displaces the carried URL
+});
+
+test("a rewrite takes the ratings the provider rows hold now, not the ones copied from the previous blob", async () => {
+  // A library title's row is rewritten before it ever expires, so a score that
+  // was only copied from blob to blob stayed as it was on the first fetch.
+  tables.plex = [44, 45, 46, 47].map((tmdbId) => ({ tmdbId, mediaType: "MOVIE" as const }));
+  const NO_SCORES = {
+    imdbId: null, imdbRating: null, imdbVotes: null, rottenTomatoes: null, rtAudienceScore: null, metacritic: null,
+    traktRating: null, letterboxdRating: null, mdblistScore: null, malRating: null, rogerEbertRating: null,
+    releasedDigital: null, trailerUrl: null,
+  };
+  const prior = (id: number, extra: Record<string, unknown>) =>
+    seedCacheRow(`movie:${id}:details`, 1 * HOUR_MS, JSON.stringify({ id, mediaType: "movie", title: `Old ${id}`, ...extra }));
+  // 44: an old score, and a newer MDBList row (expired rows still count).
+  prior(44, { imdbRating: "6.0", mdblistScore: "50", rottenTomatoes: "40%" });
+  seedCacheRow(mdblistCacheKey("movie", 44), -1 * HOUR_MS, JSON.stringify({ ...NO_SCORES, imdbRating: "8.1", mdblistScore: "82" }));
+  // 45: "nobody rates this" on the blob; OMDb has a score since.
+  prior(45, { ...NO_SCORES });
+  seedCacheRow(omdbCacheKey("movie", 45), 1 * HOUR_MS, JSON.stringify({ imdbId: "tt45", imdbRating: "7.2", imdbVotes: "900", rottenTomatoes: null, metacritic: null }));
+  // 46: "nobody rates this", and no provider row: left unset, so the next
+  // detail read asks again.
+  prior(46, { ...NO_SCORES, trailerUrl: "https://youtube.com/watch?v=kept" });
+  // 47: the provider row says not found: the old score doesn't outlive it.
+  prior(47, { imdbRating: "5.5" });
+  seedCacheRow(mdblistCacheKey("movie", 47), 1 * HOUR_MS, JSON.stringify({ _notFound: true }));
+  respond = (url) => jsonResponse({ id: Number(url.pathname.split("/").pop()), title: "Fresh", release_date: "1999-01-01" });
+
+  assert.equal((await prewarmLibraryCache()).fetched, 4);
+  const blob = (id: number) =>
+    JSON.parse(cacheUpserts.find((u) => u.key === `movie:${id}:details`)!.data) as Record<string, unknown>;
+  assert.equal(blob(44).imdbRating, "8.1");
+  assert.equal(blob(44).mdblistScore, "82");
+  assert.equal(blob(44).rottenTomatoes, null);
+  assert.equal(blob(45).imdbRating, "7.2");
+  assert.equal(blob(45).imdbId, "tt45");
+  for (const id of [46, 47]) {
+    assert.equal("imdbRating" in blob(id), false, `${id}: unset, not a pinned null or an old score`);
+    assert.equal("mdblistScore" in blob(id), false);
+  }
+  assert.equal(blob(46).trailerUrl, "https://youtube.com/watch?v=kept");
+  assert.ok(fetchCalls.every((c) => c.url.hostname === "api.themoviedb.org"), "no ratings provider is asked");
 });
 
 test("tv cold miss: tv path + tv append list, zero/empty seasons filtered, content_ratings cert, TV core key", async () => {
@@ -700,4 +743,32 @@ test("a failed batch falls back to one row at a time, so one bad row costs only 
   seedCacheRow("movie:71:details", 20 * HOUR_MS, JSON.stringify({ id: 71, title: "B" }));
   coreRejectIds = new Set([71]);
   assert.deepEqual(await prewarmLibraryCache(), { total: 2, fetched: 0, missing: 0, backfilled: 1, skipped: 0, failed: 1 });
+});
+
+// ── the Warm Cache button's number ──────────────────────────────────────────
+
+test("countTitlesToWarm counts exactly what the next run fetches: fresh rows and tombstones are done, whatever their TTL", async () => {
+  const { countTitlesToWarm } = await import("../src/lib/tmdb-prewarm.ts");
+  tables.plex = [1, 2, 3, 4].map((tmdbId) => ({ tmdbId, mediaType: "MOVIE" as const }));
+  tables.jellyfin = [{ tmdbId: 1, mediaType: "MOVIE" }];
+  seedCacheRow("movie:1:details", 20 * HOUR_MS); // a 24 h row the run leaves alone, days short of any fixed threshold
+  seedCacheRow("movie:2:details", 1 * HOUR_MS);  // nearly spent: refetched
+  seedCacheRow("movie:3:details:missing", 20 * HOUR_MS); // TMDB has no such title
+  coreRows.add("1:MOVIE");
+  const items = [...tables.plex, ...tables.jellyfin];
+  assert.equal(await countTitlesToWarm(items), 2, "2 (nearly spent) and 4 (never cached), each once");
+
+  respond = (url) => jsonResponse({ id: Number(url.pathname.split("/").pop()), title: "T", release_date: "1999-01-01" });
+  const run = await prewarmLibraryCache();
+  assert.equal(run.fetched, 2, "the run fetches what was counted");
+  assert.equal(await countTitlesToWarm(items), 0, "and a full warm leaves nothing to warm");
+  assert.equal(await countTitlesToWarm([]), 0);
+});
+
+test("countTitlesToWarm reads a large library in key lists under the bind-parameter limit", async () => {
+  const { countTitlesToWarm } = await import("../src/lib/tmdb-prewarm.ts");
+  const items = Array.from({ length: 20_000 }, (_, i) => ({ tmdbId: i + 1, mediaType: "TV" as const }));
+  assert.equal(await countTitlesToWarm(items), 20_000);
+  assert.ok(cacheFindManyCalls.every((c) => c.keys.length <= 10_000));
+  assert.equal(cacheFindManyCalls.reduce((n, c) => n + c.keys.length, 0), 40_000);
 });

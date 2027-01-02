@@ -12,7 +12,8 @@ import { invalidateFeatureFlagCache } from "@/lib/features";
 import { invalidateBlacklistCache } from "@/lib/blacklist";
 import { invalidateAgentCache } from "@/lib/notify-agents";
 import { invalidateApnsRelayCache } from "@/lib/push";
-import { invalidateMdblistPlanCache } from "@/lib/mdblist";
+import { invalidateMdblistPlanCache, reloadMdblistApiKey } from "@/lib/mdblist";
+import { reloadOmdbApiKey } from "@/lib/omdb";
 import { invalidateArrLibraryIndexCache } from "@/lib/library-cleanup-arr";
 import { clearActivityCache, invalidatePlayHistorySettings } from "@/lib/play-history";
 import { clearRecentlyAddedCache } from "@/lib/recently-added";
@@ -46,6 +47,8 @@ export function invalidateCachesAfterRestore(): void {
   invalidateAgentCache();
   invalidateApnsRelayCache();
   invalidateMdblistPlanCache();
+  reloadMdblistApiKey();
+  reloadOmdbApiKey();
   invalidateArrLibraryIndexCache();
   clearActivityCache();
   invalidatePlayHistorySettings();

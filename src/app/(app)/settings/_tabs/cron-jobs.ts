@@ -44,13 +44,13 @@ export const CRON_JOBS: ReadonlyArray<CronJobDef> = [
   { target: "audit-log:pii-scrub", nameKey: "settings.cron.job.scrubAuditPii.name", descriptionKey: "settings.cron.job.scrubAuditPii.description", endpoint: "/api/cron/scrub-audit-pii", envVar: "SCRUB_AUDIT_PII_INTERVAL", defaultSeconds: "86400" },
   { target: "trash-sync", nameKey: "settings.cron.job.trashSync.name", descriptionKey: "settings.cron.job.trashSync.description", endpoint: "/api/cron/trash-sync", envVar: "TRASH_SYNC_INTERVAL", defaultSeconds: "86400" },
   { target: "plex-watchlist", nameKey: "settings.cron.job.plexWatchlist.name", descriptionKey: "settings.cron.job.plexWatchlist.description", endpoint: "/api/cron/sync-plex-watchlists", envVar: "PLEX_WATCHLIST_SYNC_INTERVAL", defaultSeconds: "1800" },
-  { target: "trakt", nameKey: "settings.cron.job.trakt.name", descriptionKey: "settings.cron.job.trakt.description", endpoint: "/api/cron/sync-trakt", envVar: "TRAKT_SYNC_INTERVAL", defaultSeconds: "1800" },
   { target: "upstream-watch", nameKey: "settings.cron.job.upstreamWatch.name", descriptionKey: "settings.cron.job.upstreamWatch.description", endpoint: "/api/cron/refresh-upstream-watch", envVar: "UPSTREAM_WATCH_SYNC_INTERVAL", defaultSeconds: "86400" },
   { target: "watch-sync", nameKey: "settings.cron.job.watchSync.name", descriptionKey: "settings.cron.job.watchSync.description", endpoint: "/api/cron/watch-sync", envVar: "WATCH_SYNC_INTERVAL", defaultSeconds: "300" },
   { target: "arr-watch", nameKey: "settings.cron.job.arrWatch.name", descriptionKey: "settings.cron.job.arrWatch.description", endpoint: "/api/cron/arr-watch", envVar: "ARR_WATCH_INTERVAL", defaultSeconds: "900" },
   { target: "arr-snapshots", nameKey: "settings.cron.job.arrSnapshots.name", descriptionKey: "settings.cron.job.arrSnapshots.description", endpoint: "/api/cron/refresh-arr-snapshots", envVar: "ARR_SNAPSHOT_INTERVAL", defaultSeconds: "300" },
   // Not a container cron of its own: the orchestrator runs the same pass every
-  // sync, so it shares the library sync's interval.
+  // sync, so it shares the library sync's interval. That pass records its run
+  // under this target too (sync-orchestrator-libraries.ts).
   { target: "download-policies", nameKey: "settings.cron.job.downloadPolicy.name", descriptionKey: "settings.cron.job.downloadPolicy.description", endpoint: "/api/cron/sync-download-policies", envVar: "SYNC_INTERVAL", defaultSeconds: "3600" },
 ];
 

@@ -163,7 +163,7 @@ export default async function TopRatedPage({
 }
 
 // Provider names as their brands spell them (never translated).
-const SOURCE_LABELS: Record<string, string> = { tmdb: "TMDB", trakt: "Trakt", mdblist: "MDBList" };
+const SOURCE_LABELS: Record<string, string> = { tmdb: "TMDB", mdblist: "MDBList" };
 
 const topHref = (search: string) => (search ? `/top?${search}` : "/top");
 

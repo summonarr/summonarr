@@ -141,7 +141,7 @@ test("the type checks: booleans, enums, URLs, donations, library ids, relay key,
   assert.equal(await refused("discordClientId", "12345678901234567"), false, "17 digits");
   assert.equal(R.DISCORD_SNOWFLAKE_RE.test("123456789012345678901"), false, "21 digits");
   assert.equal(await refused("radarrApiKey", "abc\ndef"), true, "a control character in a credential");
-  assert.equal(await refused("traktClientId", "abc\ndef"), false, "not a secret-shaped name");
+  assert.equal(await refused("siteTitle", "abc\ndef"), false, "not a secret-shaped name");
   assert.equal(await refused("smtpPassword", "pass\tword"), true, "a control character in the SMTP password");
   assert.equal(await refused("smtpPassword", "p@ss w0rd!\u00e9"), false, "printable characters, spaces and accents stay valid");
 });

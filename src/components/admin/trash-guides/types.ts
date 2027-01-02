@@ -46,6 +46,19 @@ export function trashSettingsPatch(change: Partial<TrashSettings>): Record<strin
   return body;
 }
 
+/**
+ * The switches to show once the server's values moved from `before` to `now`:
+ * only what the server changed. A switch saved here after that page read keeps
+ * its value (its own re-read is on the way) instead of flicking back.
+ */
+export function followServerSettings(shown: TrashSettings, before: TrashSettings, now: TrashSettings): TrashSettings {
+  const next = { ...shown };
+  for (const { field } of TRASH_SYNC_TOGGLES) {
+    if (before[field] !== now[field]) next[field] = now[field];
+  }
+  return next;
+}
+
 export function sameTrashSettings(a: TrashSettings, b: TrashSettings): boolean {
   return TRASH_SYNC_TOGGLES.every(({ field }) => a[field] === b[field]);
 }

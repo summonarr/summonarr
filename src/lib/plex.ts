@@ -69,6 +69,7 @@ export {
   setPlexProgress,
   type PlexInProgressItem,
   type PlexUserItemState,
+  PLEX_STATE_CHUNK,
 } from "./plex-user-state";
 export {
   checkPlexServerAccess,

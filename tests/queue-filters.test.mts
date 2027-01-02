@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { effectiveQueueFilters, filterQueueRows, queueStats, queueTabCounts } from "../src/components/admin/queue-filters.ts";
+import { effectiveQueueFilters, filterQueueRows, queueStats, queueTabCounts, titleQueueUnread } from "../src/components/admin/queue-filters.ts";
 
 const code = (file: string) => readFileSync(new URL(`../src/components/admin/${file}`, import.meta.url), "utf8");
 
@@ -67,4 +67,17 @@ test("the Remove dialog renders its last row until the next open, so the close a
   assert.match(dialog, /if \(target\) \{\s*setShown\(target\);/);
   assert.match(dialog, /const removing = shown\?\.row \?\? null;/);
   assert.match(dialog, /<Dialog open=\{target !== null\}/, "open still follows the page's target");
+});
+
+test("a linked title with no rows is 'not downloading' only when its own instance's queue was read in full", () => {
+  const title = { service: "sonarr" as const, instance: "anime" };
+  const other = [{ service: "sonarr" as const, instance: "" }, { service: "radarr" as const, instance: "anime" }];
+  assert.equal(titleQueueUnread({ errors: [] }, title), false);
+  assert.equal(titleQueueUnread({ errors: other, truncated: other }, title), false, "another instance's failure says nothing about this title");
+  assert.equal(titleQueueUnread({ errors: [...other, title] }, title), true, "unreadable");
+  assert.equal(titleQueueUnread({ errors: [], truncated: [title] }, title), true, "read only in part");
+  // The page asks before it says "Nothing downloading for this title".
+  const page = code("download-queue.tsx");
+  assert.match(page, /const unread = titleQueueUnread\(report, filters\.titleFilter\);/);
+  assert.match(page, /title=\{unread \? t\("adminManage\.queue\.empty\.titleUnreadTitle"\) : t\("adminManage\.queue\.empty\.titleFilterTitle"\)\}/);
 });

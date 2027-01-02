@@ -335,6 +335,22 @@ export async function lockUserMfaInTx(tx: MfaTxClient, userId: string): Promise<
   await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(${MFA_USER_LOCK_NAMESPACE}::int, ${mfaUserLockKey(userId)}::int)`);
 }
 
+// After a password-only step-up (`proved` false), re-read the factor rows under
+// the same lock enrollment uses. A first factor enabled between the unlocked
+// step-up and this write revokes other sessions; the in-flight handler must
+// not complete on the password alone. Returns the gained state, or null when
+// the write may proceed. A proved step-up already presented a factor.
+export async function passwordOnlyFactorGainedInTx(
+  tx: MfaTxClient,
+  userId: string,
+  proved: boolean,
+): Promise<MfaState | null> {
+  if (proved) return null;
+  await lockUserMfaInTx(tx, userId);
+  const now = await getMfaStateInTx(tx, userId);
+  return now.enabled ? now : null;
+}
+
 // Replaces every recovery code with a fresh set; returns the plaintext (shown
 // once). Runs inside the caller's transaction.
 export async function replaceRecoveryCodesInTx(tx: MfaTxClient, userId: string): Promise<string[]> {

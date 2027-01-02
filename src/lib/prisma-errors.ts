@@ -47,6 +47,22 @@ export function postgresErrorCode(err: unknown): string | null {
   return inMessage ? inMessage[1] : null;
 }
 
+/**
+ * Did Postgres abort this transaction on a write conflict or deadlock (40001 /
+ * 40P01)? Raised by a statement, Prisma answers P2034. Raised by the COMMIT —
+ * where Serializable reports most conflicts — it passes the driver adapter's own
+ * error through, with no `code`: a DriverAdapterError whose `cause.kind` is
+ * "TransactionWriteConflict". Either way nothing was written, so the
+ * transaction can run again.
+ */
+export function isWriteConflict(err: unknown): boolean {
+  if (isPrismaErrorCode(err, "P2034")) return true;
+  if (typeof err !== "object" || err === null) return false;
+  const e = err as { name?: unknown; cause?: unknown };
+  if (e.name !== "DriverAdapterError" || typeof e.cause !== "object" || e.cause === null) return false;
+  return (e.cause as { kind?: unknown }).kind === "TransactionWriteConflict";
+}
+
 export type TxFailureKind =
   | "lock-timeout" // 55P03: waited past lock_timeout for rows another transaction holds
   | "statement-timeout" // 57014 from statement_timeout: Postgres cancelled a slow statement

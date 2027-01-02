@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { Film, Tv2, Check, X, Bell, Trash2 } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { posterUrl } from "@/lib/tmdb-types";
 import { withBasePath } from "@/lib/base-path";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useMinuteTick } from "@/hooks/use-minute-tick";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
@@ -49,12 +50,16 @@ async function sent(url: string, init: RequestInit): Promise<boolean> {
 function NotificationRow({
   n,
   when,
+  linkRef,
+  removeRef,
   onMarkRead,
   onRemove,
   t,
 }: {
   n: NotificationListItem;
   when: string;
+  linkRef: Ref<HTMLAnchorElement>;
+  removeRef: Ref<HTMLButtonElement>;
   onMarkRead: (id: string) => void;
   onRemove: (id: string) => void;
   t: Translator;
@@ -67,7 +72,7 @@ function NotificationRow({
       }`}
       style={{ gap: 14, padding: 14, borderRadius: 8 }}
     >
-      <Link href={notificationHref(n)} className="flex items-start flex-1 min-w-0 group" style={{ gap: 14 }}>
+      <Link ref={linkRef} href={notificationHref(n)} className="flex items-start flex-1 min-w-0 group" style={{ gap: 14 }}>
         <span
           className="relative shrink-0 overflow-hidden"
           style={{ width: 44, height: 66, borderRadius: 4, background: "var(--ds-bg-3)", border: "1px solid var(--ds-border)" }}
@@ -105,6 +110,7 @@ function NotificationRow({
           </button>
         )}
         <button
+          ref={removeRef}
           type="button"
           onClick={() => onRemove(n.id)}
           aria-label={t("personal.notifications.removeAria")}
@@ -128,22 +134,26 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   // Two-step "Clear all": the first click swaps the link for a confirm + Cancel
   // pair (mirrors vote-actions' dismiss) — it deletes every notification.
   const [confirmingClear, setConfirmingClear] = useState(false);
+  // Every control that acts on the list goes away with what it did (a row, its
+  // check mark, "Mark all read", the confirm): focus moves to what is left.
+  const focus = useFocusReturn();
   const mounted = useHasMounted();
   // Keeps "2 minutes ago" moving on a page left open.
   useMinuteTick();
   const t = useT();
   const locale = useLocale();
-  // A counter bumped every time the whole list is wiped (clearAll). removeOne
-  // notes the value when it starts; if it changed by the time its delete fails,
-  // it skips putting the row back — otherwise a failed single delete could
-  // resurrect a row that a successful clear-all already removed on the server.
+  // A counter bumped every time the whole list is replaced (clearAll, or a burst
+  // of new rows below). removeOne notes the value when it starts; if it changed
+  // by the time its delete fails, it skips putting the row back — otherwise a
+  // failed single delete could resurrect a row that a successful clear-all
+  // already removed on the server.
   // (Same pattern as watch-history-list's filterGen.)
   const listGen = useRef(0);
   // The header bell and the mobile badge read the shared store, which only
   // re-fetches on its 60s poll / SSE request+issue events — none of which fire
   // for a read or a delete. Without this nudge, "Mark all read" here left the
   // bell showing the old unread count on the same screen for up to a minute.
-  const { items: storeItems, readAllGen, reload: reloadStore, markAllReadConfirmed: markAllReadInStore } = useNotifications();
+  const { items: storeItems, total: storeTotal, hasOlder: storeHasOlder, readAllGen, reload: reloadStore, markAllReadConfirmed: markAllReadInStore } = useNotifications();
   // Every row this list has ever held (shown, loaded, removed) and the newest
   // createdAt among them. Only a store row newer than that and never seen is
   // a NEW notification to prepend; a row this page removed, or cleared, is
@@ -152,7 +162,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   const readAllGenSeen = useRef(readAllGen);
   // How many "mark all read" writes the server has confirmed. A single
   // mark-read that fails notes it, so its rollback never un-reads a row a
-  // mark-all confirmed while it was in flight.
+  // mark-all confirmed while it was in flight; loadMore notes it for a page
+  // read before the mark-all committed.
   const readAllConfirmed = useRef(0);
   // The latest `total`, for loadMore to compare the server's count against.
   const totalRef = useRef(initialTotal);
@@ -192,6 +203,17 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
       s.ids.add(n.id);
       if (n.createdAt > s.newest) s.newest = n.createdAt;
     }
+    // A whole page of new rows with more behind it doesn't reach back to this
+    // list: the rows in between were never read. Start over from the store's
+    // page, so Load more walks through them instead of past them.
+    if (fresh.length === storeItems.length && storeHasOlder) {
+      listGen.current += 1;
+      countedAhead.current = 0;
+      setItems(fresh);
+      setTotal((n) => storeTotal ?? n + fresh.length);
+      setHasMore(true);
+      return;
+    }
     const readAt = new Map(storeItems.flatMap((n) => (n.readAt ? [[n.id, n.readAt] as const] : [])));
     setItems((cur) => {
       const marked = cur.some((n) => !n.readAt && readAt.has(n.id))
@@ -204,7 +226,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     const uncounted = Math.max(0, fresh.length - countedAhead.current);
     countedAhead.current = Math.max(0, countedAhead.current - fresh.length);
     if (uncounted > 0) setTotal((n) => n + uncounted);
-  }, [storeItems]);
+  }, [storeItems, storeTotal, storeHasOlder]);
 
   const anyUnread = items.some((n) => !n.readAt);
 
@@ -215,6 +237,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     // restores their read state alone: a whole-list snapshot repaints rows a
     // concurrent remove or clear-all already deleted server-side.
     const flipped = new Set(items.filter((n) => !n.readAt).map((n) => n.id));
+    focus.returnTo("list");
     setItems((cur) => withReadAt(cur, flipped, new Date().toISOString()));
     // Roll back on a clean 4xx/5xx too (not just a network error) so the list
     // can't show read locally while the server still has them unread.
@@ -227,6 +250,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   async function markOneRead(id: string) {
     const flipped = new Set(items.some((n) => n.id === id && !n.readAt) ? [id] : []);
     const readAllBefore = readAllConfirmed.current;
+    focus.returnTo(`row:${id}`);
     setItems((cur) => withReadAt(cur, flipped, new Date().toISOString()));
     if (!(await sent("/api/notifications", jsonInit("POST", { ids: [id] })))) {
       // A "mark all read" confirmed meanwhile read this row on the server too.
@@ -243,6 +267,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     const index = items.findIndex((n) => n.id === id);
     if (index === -1) return;
     const removed = items[index];
+    const neighbour = items[index + 1] ?? items[index - 1];
+    focus.returnTo(neighbour ? `remove:${neighbour.id}` : "list");
     gone.current.add(id);
     setItems((cur) => cur.filter((n) => n.id !== id));
     setTotal((n) => Math.max(0, n - 1));
@@ -264,6 +290,7 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
     }
   }
   async function clearAll() {
+    focus.returnTo("list");
     setConfirmingClear(false);
     listGen.current += 1;
     const prevItems = items;
@@ -288,8 +315,10 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   async function loadMore() {
     // A clear-all while this page is in flight wins: its GET may have been
     // served before the DELETE committed, and appending it would bring the
-    // deleted rows (and pagination) back.
+    // deleted rows (and pagination) back. A list started over meanwhile no
+    // longer ends where this page begins.
     const gen = listGen.current;
+    const readAllBefore = readAllConfirmed.current;
     setLoading(true);
     setError(null);
     const last = items[items.length - 1];
@@ -314,6 +343,12 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
       const have = new Set(cur.map((n) => n.id));
       return [...cur, ...page.filter((n) => !have.has(n.id))];
     });
+    // A "mark all read" confirmed while this page was in flight read its rows
+    // on the server too, though the page may have been read before it.
+    if (readAllConfirmed.current !== readAllBefore) {
+      const unread = new Set(page.filter((n) => !n.readAt).map((n) => n.id));
+      setItems((cur) => withReadAt(cur, unread, new Date().toISOString()));
+    }
     if (data.total !== undefined) {
       // The removed rows the page still listed were counted by the server but
       // are already off this list's count.
@@ -331,17 +366,19 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
   // on the server, and the "Load more" button below must stay reachable.
   if (items.length === 0 && !hasMore) {
     return (
-      <EmptyState
-        icon={Bell}
-        title={t("personal.notifications.emptyTitle")}
-        description={t("personal.notifications.emptyDescription")}
-        cta={{ href: "/requests", label: t("personal.notifications.viewRequests") }}
-      />
+      <div ref={focus.refFor("list")} tabIndex={-1} className="outline-none">
+        <EmptyState
+          icon={Bell}
+          title={t("personal.notifications.emptyTitle")}
+          description={t("personal.notifications.emptyDescription")}
+          cta={{ href: "/requests", label: t("personal.notifications.viewRequests") }}
+        />
+      </div>
     );
   }
 
   return (
-    <div>
+    <div ref={focus.refFor("list")} tabIndex={-1} className="outline-none">
       <div className="flex items-center justify-end gap-3 flex-wrap" style={{ marginBottom: 10 }}>
         {anyUnread && (
           <Button type="button" variant="link" size="xs" onClick={markAllRead}>
@@ -361,14 +398,14 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
             </button>
             <button
               type="button"
-              onClick={() => setConfirmingClear(false)}
+              onClick={() => { focus.returnTo("clear"); setConfirmingClear(false); }}
               className="text-xs px-2 py-1.5 text-zinc-400 hover:text-zinc-100 transition-colors"
             >
               {t("personal.common.cancel")}
             </button>
           </div>
         ) : (
-          <Button type="button" variant="link" size="xs" disabled={loading} onClick={() => setConfirmingClear(true)}>
+          <Button ref={focus.refFor("clear")} type="button" variant="link" size="xs" disabled={loading} onClick={() => setConfirmingClear(true)}>
             {t("personal.notifications.clearAll")}
           </Button>
         )}
@@ -380,6 +417,8 @@ export function NotificationList({ initialItems, initialTotal }: { initialItems:
             key={n.id}
             n={n}
             when={mounted ? formatRelativeTimeLocalized(n.createdAt, locale) : ""}
+            linkRef={focus.refFor(`row:${n.id}`)}
+            removeRef={focus.refFor(`remove:${n.id}`)}
             onMarkRead={markOneRead}
             onRemove={removeOne}
             t={t}

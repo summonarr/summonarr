@@ -72,7 +72,9 @@ test("SettingsTab reports a save in flight, and stops on its answer or its unmou
 test("the manager closes only through closeVerdict, fed the in-flight save", () => {
   const mgr = src("title-manager.tsx");
   const leave = body(mgr, "function leave(): boolean {");
-  assert.match(leave, /closeVerdict\(\{ removed, saving: settingsSaving, dirty: settingsDirty, confirming: confirmDiscard \}\)/);
+  assert.match(mgr, /const writing = settingsSaving \|\| removing;/);
+  assert.match(mgr, /onRemovingChange=\{setRemoving\}/);
+  assert.match(leave, /closeVerdict\(\{ removed, saving: writing, dirty: settingsDirty, confirming: confirmDiscard \}\)/);
   assert.match(leave, /if \(verdict === "close"\) \{\s*onOpenChange\(false\);\s*return true;\s*\}/);
   assert.match(leave, /if \(verdict === "confirm"\) \{[\s\S]*?setConfirmDiscard\(true\);\s*\}/);
   assert.match(leave, /return false;/);
@@ -80,7 +82,7 @@ test("the manager closes only through closeVerdict, fed the in-flight save", () 
   assert.match(close, /if \(nextOpen\) return onOpenChange\(true\);\s*leave\(\);/, "Escape / X / backdrop go through leave()");
   assert.doesNotMatch(close, /settingsDirty/, "no second copy of the rule");
   assert.match(mgr, /onSavingChange=\{setSettingsSaving\}/, "SettingsTab is told where to report its save");
-  assert.match(mgr, /<DiscardBanner saving=\{settingsSaving\} keepRef=\{keepEditingRef\} onKeep=\{\(\) => setConfirmDiscard\(false\)\} onDiscard=\{\(\) => onOpenChange\(false\)\} \/>/);
+  assert.match(mgr, /<DiscardBanner saving=\{writing\} keepRef=\{keepEditingRef\} onKeep=\{\(\) => setConfirmDiscard\(false\)\} onDiscard=\{\(\) => onOpenChange\(false\)\} \/>/);
   assert.match(src("manager-parts.tsx"), /<Button size="sm" disabled=\{saving\}[^>]*onClick=\{onDiscard\}>\s*\{t\("adminArr\.settings\.discard"\)\}/, "Discard is off while the save is in flight");
   assert.match(mgr, /setSettingsDirty\(false\);\s*setSettingsSaving\(false\);/, "the open-time reset clears it");
 });
@@ -156,11 +158,15 @@ test(": a season flip holds the switches until its list re-read answered", () =>
   const fn = src("seasons-tab.tsx").split("async function setSeasonMonitored")[1].split("async function setEpisodeMonitored")[0];
   // Every switch waits while any of the tab's actions is out; the re-read runs under the flip's own key.
   assert.match(fn, /const key = `season:\$\{n\}`;/);
-  const reread = fn.indexOf("if (expanded.has(n) && lists[n]) await action.run(key, () => loadEpisodes(n));");
+  const reread = fn.indexOf("if (expandedRef.current.has(n)) await action.run(key, () => loadEpisodes(n));");
   assert.ok(reread > 0, "the re-read is awaited under the flip's key");
   assert.ok(fn.indexOf("markSeen(res.data.title, n)") < fn.indexOf("onTitle(res.data.title)"), "its own season is marked seen first — no second re-read from the effect");
   assert.ok(fn.indexOf("onTitle(res.data.title)") < reread, "the manager has the title before the re-read");
   assert.match(src("seasons-tab.tsx"), /busy=\{action\.anyBusy\}/);
+  // Judged on the seasons open now: one expanded while the flip was out read
+  // its rows before Sonarr changed them, and the click's own `expanded` lacks it.
+  assert.match(src("seasons-tab.tsx"), /useEffect\(\(\) => \{\s*expandedRef\.current = expanded;\s*\}\);/);
+  assert.doesNotMatch(fn, /[^.\w]expanded\.has\(/);
 });
 
 test(": an episode flip re-reads a season whose older read is still in flight", () => {

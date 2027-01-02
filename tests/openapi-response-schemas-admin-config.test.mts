@@ -14,6 +14,7 @@ import {
   prismaModelFields,
   responseSchema,
   routeSource,
+  specOp,
   type SchemaNode,
 } from "./_openapi-spec.mts";
 import { test } from "node:test";
@@ -447,4 +448,12 @@ test("the secrets an admin settings write takes are writeOnly, and no admin succ
   assert.ok(writes.length >= 6, writes.join("\n"));
   assert.deepEqual(writes.filter((w) => w.endsWith("(not writeOnly)")), []);
   assert.deepEqual(leaks, []);
+});
+
+test("POST /admin/media-instances documents the retryable 409 of a removal during a watch sync", async () => {
+  const src = handlerSource("/admin/media-instances", "post");
+  const refusals = jsonBodyKeys(src).filter((k) => k.includes("retryAfter"));
+  assert.deepEqual(refusals, [["error", "retryAfter"]]);
+  assert.deepEqual(keysOf(await responseSchema("/admin/media-instances", "post", "409")), refusals[0]);
+  assert.ok((await specOp("/admin/media-instances", "post")).responses["409"].headers?.["Retry-After"]);
 });

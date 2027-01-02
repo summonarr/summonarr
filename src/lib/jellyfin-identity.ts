@@ -285,7 +285,9 @@ export type JellyfinAddressProbe = { from: string; to: string; fromId: string | 
  *    sync writes the Id it reads; the same Id admits the old identities again,
  *    another keeps them refused.
  *  - the old server's Id is unknown: nothing is retired (fail open, see above).
- *  - the address cleared: the stamp is kept for the address that comes next.
+ *  - the address cleared: the stamp is kept, and the address saved next is judged
+ *    against it by the rules above.
+ *  - no address and no stamp: a first save, nothing to retire.
  */
 export async function settleJellyfinAddressChangeInTx(
   tx: PrismaTxClient,
@@ -296,10 +298,10 @@ export async function settleJellyfinAddressChangeInTx(
   now: Date = new Date(),
 ): Promise<boolean> {
   if (nextUrl === "") return false;
-  if (storedUrl === "") return true;
   if (sameServerUrl(storedUrl, nextUrl)) return false;
   const stampKey = jellyfinSettingKey(slug, "ServerId");
   const stamp = (await tx.setting.findUnique({ where: { key: stampKey }, select: { value: true } }))?.value || null;
+  if (storedUrl === "" && stamp === null) return true;
   const fits = probe !== undefined && sameServerUrl(probe.from, storedUrl) && sameServerUrl(probe.to, nextUrl);
   const oldId = stamp ?? (fits ? probe.fromId : null);
   const newId = fits ? probe.toId : null;

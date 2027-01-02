@@ -6,8 +6,11 @@ import { readJsonCappedOr } from "@/lib/body-size";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { requireStepUp } from "@/lib/step-up-auth";
 import { requireStepUpSecondFactor } from "@/lib/step-up-second-factor";
+import { passwordOnlyFactorGainedInTx } from "@/lib/mfa/mfa-store";
+import { secondFactorRequiredResponse } from "@/lib/mfa/step-up";
 import { logAudit, auditContext } from "@/lib/audit";
 import { generateDiscordLinkToken } from "@/lib/discord-link-token";
+import { liveMintingSessionInTx } from "@/lib/session-footholds";
 import { isFeatureEnabled } from "@/lib/features";
 import { maintenanceGuard } from "@/lib/maintenance";
 
@@ -62,6 +65,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
     return NextResponse.json({ error: t("apiUser.common.tooManyRequestsLater") }, { status: 429 });
   }
   let stepUpPassed = false;
+  let factorProved = false;
   try {
     // Step-up (guardrail 6g): a redeemed link lets that Discord account request,
     // report issues and — for a request manager — approve AS this user, and it
@@ -83,7 +87,8 @@ export const POST = withAuth(async (req, _ctx, session) => {
     // An account with an active second factor also presents a fresh one, after
     // the password and before any code is minted (step-up-second-factor.ts).
     const factorDenied = await requireStepUpSecondFactor({ req, session, secondFactor: body.secondFactor, context: "discord-link" });
-    if (factorDenied) return factorDenied;
+    if (factorDenied instanceof NextResponse) return factorDenied;
+    factorProved = factorDenied.proved;
     stepUpPassed = true;
   } finally {
     if (!stepUpPassed) refundHit(limitKey, hitAt);
@@ -95,11 +100,21 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const { token, tokenHash } = generateDiscordLinkToken();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
-  await prisma.discordLinkToken.upsert({
-    where: { userId: session.user.id },
-    update: { token: tokenHash, expiresAt, discordId },
-    create: { token: tokenHash, userId: session.user.id, expiresAt, discordId },
+  const gained = await prisma.$transaction(async (tx) => {
+    const gainedFactor = await passwordOnlyFactorGainedInTx(tx, session.user.id, factorProved);
+    if (gainedFactor) return gainedFactor;
+    // /link redeems the code with no session, so one stored after a sign-out
+    // would outlive it (guardrail 6g).
+    if (!(await liveMintingSessionInTx(tx, session.user.id, session.sessionId))) return "signed-out" as const;
+    await tx.discordLinkToken.upsert({
+      where: { userId: session.user.id },
+      update: { token: tokenHash, expiresAt, discordId },
+      create: { token: tokenHash, userId: session.user.id, expiresAt, discordId },
+    });
+    return null;
   });
+  if (gained === "signed-out") return NextResponse.json({ error: t("apiAuth.common.unauthorized") }, { status: 401 });
+  if (gained) return secondFactorRequiredResponse(t, gained);
 
   void logAudit({
     userId: session.user.id,

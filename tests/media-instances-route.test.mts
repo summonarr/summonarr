@@ -73,7 +73,7 @@ pgProto.query = async (text, values) => {
 };
 pgProto.end = async () => {};
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

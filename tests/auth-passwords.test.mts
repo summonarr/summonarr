@@ -614,7 +614,7 @@ test("the lockout sentence lists no linked accounts (it is not a compromise resp
   const t = (key: string, vars?: Record<string, string | number>) =>
     vars ? `${key}(${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(",")})` : key;
   assert.equal(
-    accountSecurityMessage(t, "sign-in-locked", { discordId: "123", traktUsername: "alice" }, { minutes: 15 }),
+    accountSecurityMessage(t, "sign-in-locked", { discordId: "123" }, { minutes: 15 }),
     "notify.account.event.sign-in-locked(minutes=15)",
   );
 });

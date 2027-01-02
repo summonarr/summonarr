@@ -65,15 +65,17 @@ function exportDetails(
   };
 }
 
-// Pages the matching rows newest first and writes them; resolves to how many
-// were written, one write per page. Every write waits until the reader has
-// drained the last one.
+// Pages the matching rows newest first and writes them, one write per page.
+// `onRows` hears each page once it is written, so an export cut short still
+// knows how many rows left. Every write waits until the reader has drained the
+// last one.
 async function writeExport(
   write: (text: string) => Promise<void>,
   where: Prisma.AuditLogWhereInput,
   format: ExportFormat,
   trailer: string | null,
-): Promise<number> {
+  onRows: (count: number) => void,
+): Promise<void> {
   if (format === "csv") {
     await write("id,createdAt,userId,userName,action,target,details,ipAddress,userAgent,provider\n");
   } else {
@@ -103,12 +105,12 @@ async function writeExport(
     }
     await write(page);
     exported += logs.length;
+    onRows(logs.length);
     if (logs.length < CHUNK_SIZE) break;
     cursor = logs[logs.length - 1].id;
   }
   if (format === "json") await write("\n]\n");
   else if (trailer) await write(trailer);
-  return exported;
 }
 
 // Runs the export into `writable` in the background and closes the
@@ -143,11 +145,11 @@ function pumpExport(
     let rowCount = 0;
     let failure: unknown = null;
     try {
-      rowCount = await writeExport(async (text) => {
+      await writeExport(async (text) => {
         await writer.write(encoder.encode(text));
         // The reader has started (this write waited for it).
         clearTimeout(firstRead);
-      }, run.where, run.format, trailer);
+      }, run.where, run.format, trailer, (count) => { rowCount += count; });
     } catch (err) {
       failure = err;
     } finally {

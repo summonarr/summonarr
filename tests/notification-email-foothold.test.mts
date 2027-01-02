@@ -10,8 +10,8 @@
 //      the SAME transaction as the session revocation, through the shared
 //      foothold helpers (session-footholds.ts). Otherwise a hijacker who asked
 //      for a link at THEIR address confirms it after the sign-out.
-//   2. Planting one needs a step-up, exactly like linking Discord or connecting
-//      Trakt: a web session older than 5 minutes (an SSO account) or without the
+//   2. Planting one needs a step-up, exactly like linking
+//      Discord: a web session older than 5 minutes (an SSO account) or without the
 //      password (a password account) is refused with the shared step-up shapes,
 //      BEFORE the send budget is spent, the token write or the mail. A NATIVE
 //      session is exempt (the shipped iOS app calls this route and has no
@@ -94,8 +94,6 @@ let callbackTxCount = 0;
 
 // A delete marker the array-form $transaction receives as one of its elements.
 type Marker = { marker: string; args: unknown };
-const isMarker = (v: unknown, name: string): v is Marker =>
-  typeof v === "object" && v !== null && (v as Marker).marker === name;
 
 // ── in-memory tables ────────────────────────────────────────────────────────
 type DbUser = {
@@ -143,7 +141,7 @@ function makeClient(client: "db" | "tx") {
       update: client === "db"
         ? (args: unknown): Marker => { ops.push({ op: "user.update", client, args }); return { marker: "user.update", args }; }
         : async (args: unknown) => { ops.push({ op: "user.update", client, args }); return {}; },
-      updateMany: async () => ({ count: 1 }),
+      updateMany: async (args: unknown) => { ops.push({ op: "user.updateMany", client, args }); return { count: 1 }; },
     },
     authSession: {
       findUnique: async (args: { where: { sessionId: string }; select?: Record<string, unknown> }) => {
@@ -160,9 +158,7 @@ function makeClient(client: "db" | "tx") {
     pushSubscription: { deleteMany: del("pushSubscription") },
     discordLinkToken: { deleteMany: del("discordLinkToken") },
     discordMergeCode: { deleteMany: del("discordMergeCode") },
-    // The notification-email route's row lock before its pending-link replace.
-    $queryRaw: async () => [],
-    // The foothold wipe's per-user push-registration lock (4620).
+    // The user row lock and the per-user push-registration lock (4620).
     $executeRaw: client === "db"
       ? (..._args: unknown[]): Marker => { ops.push({ op: "lock", client }); return { marker: "lock", args: null }; }
       : async () => { ops.push({ op: "lock", client }); return 0; },
@@ -186,7 +182,12 @@ function makeClient(client: "db" | "tx") {
 }
 
 const db = makeClient("db");
-const txObj = makeClient("tx");
+const txObj = {
+  ...makeClient("tx"),
+  userTotp: { findUnique: async () => null },
+  webAuthnCredential: { findMany: async () => [] },
+  mfaRecoveryCode: { count: async () => 0 },
+};
 for (const model of ["user", "authSession", "pushSubscription", "discordLinkToken", "discordMergeCode", "verificationToken"] as const) {
   shadowPrismaModel(prisma, model, db[model]);
 }
@@ -408,11 +409,12 @@ test("the two foothold helpers clear the SAME tables with the same filters, and 
   await clearSessionFootholdsInTx(client, "u-same");
   const inTx = seen.splice(0);
   assert.deepEqual(inTx.map(({ model, args }) => ({ model, args })), batch, "one list: a table added to one form is in the other");
-  assert.equal(batch.length, 5);
-  // The push delete runs under the per-user registration lock, taken first, so
-  // a registration in flight can't land after the wipe.
-  assert.deepEqual(batch.slice(0, 2).map((b) => b.model), ["lock", "pushSubscription"]);
-  assert.equal(batch[0].args, "SELECT pg_advisory_xact_lock(4620, hashtext(?))|u-same");
+  assert.equal(batch.length, 6);
+  // Both locks come before any delete, so a mint or a push registration in
+  // flight can't land after the wipe.
+  assert.deepEqual(batch.slice(0, 3).map((b) => b.model), ["lock", "lock", "pushSubscription"]);
+  assert.equal(batch[0].args, 'SELECT 1 FROM "User" WHERE "id" = ? FOR NO KEY UPDATE|u-same');
+  assert.equal(batch[1].args, "SELECT pg_advisory_xact_lock(4620, hashtext(?))|u-same");
   // Guardrail 23c: a transaction is one connection; never two queries in flight on it.
   assert.ok(inTx.every((s) => !s.startedWhileBusy), "each tx delete starts only after the previous one resolved");
 });
@@ -445,13 +447,13 @@ test("a password change deletes the pending notification-email verification in t
   const s = await mintSession({ provider: "credentials", passwordHash: CURRENT_PW_HASH });
   const res = await changePassword(s, { currentPassword: CURRENT_PW, newPassword: NEW_PW });
   assert.equal(res.status, 200);
-  assert.equal(txArrays.length, 1, "one array-form transaction");
-  const stmts = txArrays[0];
-  const verification = stmts.find((x) => isMarker(x, "verificationToken.deleteMany"));
-  assert.ok(verification, "the verification delete is a statement of the password transaction");
-  assert.deepEqual(verification.args, { where: { identifier: { startsWith: verifyIdentifierPrefixFor(s.userId) } } });
-  assert.ok(stmts.some((x) => isMarker(x, "authSession.deleteMany")), "beside the AuthSession delete");
-  assert.ok(stmts.some((x) => isMarker(x, "user.update")), "beside the cutoff stamp");
+  assert.equal(callbackTxCount, 1, "one interactive transaction");
+  const inTx = opsOf("verificationToken.deleteMany", "tx");
+  assert.equal(inTx.length, 1, "the verification delete runs on the transaction's client");
+  assert.deepEqual(inTx[0].args, { where: { identifier: { startsWith: verifyIdentifierPrefixFor(s.userId) } } });
+  assert.equal(opsOf("authSession.deleteMany", "tx").length, 1, "beside the AuthSession delete");
+  assert.equal(opsOf("user.updateMany", "tx").length, 1, "beside the cutoff stamp");
+  assert.equal(opsOf("verificationToken.deleteMany", "db").length, 0, "never outside the transaction");
 });
 
 // ═══ 2. planting one needs a step-up (web) ══════════════════════════════════

@@ -1,4 +1,4 @@
-import { MdblistForm, OmdbForm, TraktForm, RatingsVisibilityForm, CacheManagementPanel, IpinfoForm, WebhookSecretForm, WebhookUrls } from "@/components/settings/settings-ui";
+import { MdblistForm, OmdbForm, RatingsVisibilityForm, CacheManagementPanel, IpinfoForm, WebhookSecretForm, WebhookUrls } from "@/components/settings/settings-ui";
 import { ArrHealthPanel } from "@/components/admin/arr-health-panel";
 import { parseHiddenRatingSources } from "@/lib/ratings-visibility";
 import { MDBLIST_PLAN_SETTING_KEY, parseMdblistPlanSetting } from "@/lib/mdblist-plan";
@@ -10,7 +10,7 @@ import type { SettingsOf } from "./settings-data";
 import { SettingsCard, StatusBadge } from "./ui";
 
 export const INTEGRATIONS_TAB_KEYS = [
-  "mdblistApiKey", MDBLIST_PLAN_SETTING_KEY, "omdbApiKey", "traktClientId", "traktClientSecret", "ratingsHiddenSources",
+  "mdblistApiKey", MDBLIST_PLAN_SETTING_KEY, "omdbApiKey", "ratingsHiddenSources",
   "ipinfoToken",
   "webhookSecret", "sonarrWebhookSecret", "radarrWebhookSecret", "sonarr4kWebhookSecret", "radarr4kWebhookSecret",
   // Whether the 4K instances exist, for their webhook rows.
@@ -39,7 +39,7 @@ export async function IntegrationsTab({ cfg, t }: { cfg: SettingsOf<typeof INTEG
       <SettingsCard
         id="external-ratings"
         title={t("settings.section.externalRatings.title")}
-        badge={<StatusBadge t={t} connected={!!(cfg.mdblistApiKey || cfg.omdbApiKey || cfg.traktClientId)} />}
+        badge={<StatusBadge t={t} connected={!!(cfg.mdblistApiKey || cfg.omdbApiKey)} />}
         description={t("settings.section.externalRatings.description")}
       >
         <div className="space-y-6">
@@ -50,12 +50,6 @@ export async function IntegrationsTab({ cfg, t }: { cfg: SettingsOf<typeof INTEG
           />
           <div className="border-t border-zinc-800 pt-5">
             <OmdbForm initialApiKey={cfg.omdbApiKey ? SECRET_MASK_SENTINEL : ""} />
-          </div>
-          <div className="border-t border-zinc-800 pt-5">
-            <TraktForm
-              initialApiKey={cfg.traktClientId ? SECRET_MASK_SENTINEL : ""}
-              initialSecret={cfg.traktClientSecret ? SECRET_MASK_SENTINEL : ""}
-            />
           </div>
           <div className="border-t border-zinc-800 pt-5">
             <RatingsVisibilityForm initialHidden={parseHiddenRatingSources(cfg.ratingsHiddenSources)} />

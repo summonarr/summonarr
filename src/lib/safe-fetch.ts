@@ -424,26 +424,41 @@ const BROTLI_LENIENT = {
 // inflated completely into this buffer (deflate reaches ~1000:1) before the byte
 // cap downstream (limitResponseBody) could see any of it. Paused, zlib itself
 // stops inflating once its own buffer is full and holds the write callback, so
-// no further input is taken either. Exported for the unit suite.
+// no further input is taken either.
+//
+// Bytes after the end of the compressed stream (a stray CRLF) are ignored, as
+// fetch ignores them. The inflater ends there and never calls the callback of
+// the write that carried them, so its 'end' has to release that chunk, or the
+// body read would wait forever. Exported for the unit suite.
 export function createDeflateDecoder(): Transform {
   let inner: zlib.Inflate | zlib.InflateRaw | null = null;
+  let ended = false;
+  let pending: (() => void) | null = null;
+  const release = () => {
+    const cb = pending;
+    pending = null;
+    cb?.();
+  };
   const t: Transform = new Transform({
     transform(chunk: Buffer, _enc, cb) {
+      if (ended) { cb(); return; }
       if (!inner) {
         if (chunk.length === 0) { cb(); return; }
         const created = (chunk[0] & 0x0f) === 0x08 ? zlib.createInflate(ZLIB_LENIENT) : zlib.createInflateRaw(ZLIB_LENIENT);
         created.on("data", (d: Buffer) => { if (!t.push(d)) created.pause(); });
+        created.on("end", () => { ended = true; release(); });
         created.on("error", (err) => t.destroy(err));
         inner = created;
       }
-      inner.write(chunk, () => cb());
+      pending = cb;
+      inner.write(chunk, release);
     },
     read(size) {
       inner?.resume();
       Transform.prototype._read.call(this, size);
     },
     flush(cb) {
-      if (!inner) { cb(); return; }
+      if (!inner || ended) { cb(); return; }
       inner.once("end", () => cb());
       inner.end();
     },

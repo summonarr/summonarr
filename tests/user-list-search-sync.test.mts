@@ -13,13 +13,14 @@ import {
 
 test("the server's normalised echo of our own search does not resync the box", () => {
   // The box pushed "star " (a pause after a space); the page renders
-  // initial = sanitizeContainsSearch(q.trim()) = "star".
+  // initial = boundSearchTerm(q.trim()) = "star".
   const lastPushed = searchEcho("star ");
   assert.equal(shouldResyncSearch("star", lastPushed, false), false);
-  // LIKE wildcards the page strips count as the same search too.
-  assert.equal(shouldResyncSearch("50", searchEcho("50%"), false), false);
-  assert.equal(shouldResyncSearch("johndoe", searchEcho("john_doe"), false), false);
-  assert.equal(shouldResyncSearch("ab", searchEcho("a\\b"), false), false);
+  // LIKE wildcards are echoed as typed (only the query escapes them).
+  for (const typed of ["50%", "john_doe", "a\\b"]) {
+    assert.equal(searchEcho(typed), typed);
+    assert.equal(shouldResyncSearch(typed, searchEcho(typed), false), false);
+  }
 });
 
 test("a change from outside the box (back/forward, a link) does resync it", () => {
@@ -34,7 +35,7 @@ test("never resync while the user's own search is still waiting to be sent", () 
 test("searchEcho matches what the list pages compute for `initial`", () => {
   for (const page of ["votes", "requests", "issues"]) {
     const src = readFileSync(`src/app/(app)/${page}/page.tsx`, "utf8");
-    assert.match(src, /sanitizeContainsSearch\(\([^;]*\?\? ""\)\.trim\(\)\)/, `${page}/page.tsx no longer echoes q as sanitizeContainsSearch(q.trim())`);
+    assert.match(src, /boundSearchTerm\(\([^;]*\?\? ""\)\.trim\(\)\)/, `${page}/page.tsx no longer echoes q as boundSearchTerm(q.trim())`);
   }
   assert.equal(searchEcho("  star wars  "), "star wars");
   assert.equal(searchEcho("x".repeat(500)).length, 100);
@@ -55,14 +56,13 @@ test("sameListHref ignores param order but not values or paths", () => {
   assert.equal(sameListHref("/r?", "/r"), true);
 });
 
-test("the SearchBox navigates with replace and FilterPills skip a no-op click", () => {
+// Replace-not-push and the skipped no-op click are driven for real in
+// url-filter-mirrors.test.mts.
+test("the SearchBox remembers the server's echo, and the active pill is not a bare fill", () => {
   const src = readFileSync("src/components/user-list-filters.tsx", "utf8");
   const searchBox = src.slice(src.indexOf("export function SearchBox"));
-  assert.match(searchBox, /router\.replace\(/, "typing must not add a history entry per pause");
-  assert.doesNotMatch(searchBox, /router\.push\(/);
   assert.match(searchBox, /setLastPushed\(searchEcho\(next\)\)/, "lastPushed must be the server's normalised echo");
   const pills = src.slice(src.indexOf("export function FilterPills"), src.indexOf("export function SearchBox"));
-  assert.match(pills, /sameListHref\(/);
   // The light-mode contrast fix from FilterBar: the active pill is not a bare bg-3 fill.
   assert.doesNotMatch(pills, /background: isActive \? "var\(--ds-bg-3\)"/);
 });

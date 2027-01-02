@@ -12,6 +12,7 @@
 // per-process; a restart re-sends the next one.
 import { emitNotificationEvent } from "./notify-agents";
 import { processSingleton } from "./process-singleton";
+import { clipText } from "./clip-text";
 
 const DEDUPE_WINDOW_MS = 10 * 60_000;
 const MAX_TRACKED = 500;
@@ -27,7 +28,7 @@ const LEVELS = new Set(["notice", "warning", "error"]);
 // Remote text (authenticated by the webhook secret, but not ours): control
 // characters out, whitespace collapsed, bounded.
 function clean(v: unknown, max: number): string {
-  return typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "";
+  return typeof v === "string" ? clipText(v.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim(), max) : "";
 }
 
 /**

@@ -27,6 +27,12 @@ export async function signInWithFetch(provider: SignInProvider, payload: Record<
     return { ok: false, offline: true };
   }
   if (res.status === 429) return { ok: false, status: 429, rateLimited: res };
+  // A followed redirect is a page in front of the app (an auth proxy's
+  // sign-in), never a minted session.
+  if (res.redirected) {
+    void res.body?.cancel().catch(() => {});
+    return { ok: false, offline: true };
+  }
   if (res.ok) {
     // The answer is not read: release its body so the timeout timer stops.
     void res.body?.cancel().catch(() => {});

@@ -19,7 +19,7 @@ beforeEach(reset);
 after(closeDb);
 
 // What a restart leaves: the claimer's lock has lapsed and nobody settled.
-const lapseLocks = () => prisma.$executeRawUnsafe(`UPDATE "Outbox" SET "lockedUntil" = NOW() - interval '1 minute'`);
+const lapseLocks = () => prisma.$executeRawUnsafe(`UPDATE "Outbox" SET "lockedUntil" = (NOW() AT TIME ZONE 'UTC') - interval '1 minute'`);
 
 test("the claim writes one LOCKED row per channel for each winner, in the claim's own statement", async () => {
   const user = await makeUser();
@@ -119,7 +119,7 @@ test("the drain drops an expired row, a row out of attempts and a since-disabled
   const [left] = await makeRequests(leaving.id, 1, "APPROVED");
   await claimAvailableNotifications([expired, tired, left], { markAvailable: true });
   await lapseLocks();
-  await prisma.$executeRawUnsafe(`UPDATE "Outbox" SET "expiresAt" = NOW() - interval '1 minute' WHERE "dedupeKey" LIKE '%:${expired.id}:%'`);
+  await prisma.$executeRawUnsafe(`UPDATE "Outbox" SET "expiresAt" = (NOW() AT TIME ZONE 'UTC') - interval '1 minute' WHERE "dedupeKey" LIKE '%:${expired.id}:%'`);
   await prisma.$executeRawUnsafe(`UPDATE "Outbox" SET attempts = ${OUTBOX_MAX_ATTEMPTS} WHERE "dedupeKey" LIKE '%:${tired.id}:%'`);
   await prisma.user.update({ where: { id: leaving.id }, data: { deactivatedAt: new Date() } });
 
@@ -200,6 +200,24 @@ test("an approval by ANOTHER account queues one locked 'approved' row per channe
     assert.equal(p.adminNote, "enjoy", "the note as the claim left it");
   }
   assert.equal(await prisma.outbox.count(), AVAILABLE_CHANNELS.length);
+});
+
+test("a second decision on a request replaces the notice the first left unsent", async () => {
+  const requester = await makeUser();
+  const admin = await makeUser();
+  const [r] = await makeRequests(requester.id, 1, "PENDING");
+  assert.equal(await claimDecline(r.id, "PENDING", { actorId: admin.id, adminNote: "first" }), true);
+  await prisma.outbox.updateMany({ data: { attempts: 4, lockedUntil: new Date(0) } });
+  await prisma.mediaRequest.update({ where: { id: r.id }, data: { status: "PENDING" } });
+
+  assert.equal(await claimDecline(r.id, "PENDING", { actorId: admin.id, adminNote: "second" }), true);
+  const rows = await rowsOfKind(OUTBOX_DECLINED_KIND);
+  assert.equal(rows.length, AVAILABLE_CHANNELS.length, "still one row per channel");
+  for (const x of rows) {
+    assert.equal((x.payload as { adminNote?: string }).adminNote, "second");
+    assert.equal(x.attempts, 0);
+    assert.ok(x.lockedUntil.getTime() > Date.now() + 60_000, "the live sender owns it again");
+  }
 });
 
 test("deciding your OWN request, or a disabled requester's, owes no notice", async () => {
@@ -344,6 +362,13 @@ test("a comment and its announcement commit together: one locked row; a failed i
   await assert.rejects(writeComment("no-such-request", requester.id, manager.id));
   assert.equal(await prisma.outbox.count(), 1);
   assert.equal(await prisma.requestComment.count(), 1);
+});
+
+test("an announcement whose text holds half an emoji is queued, not refused by jsonb", async () => {
+  const author = await makeUser();
+  await prisma.$transaction((tx) => queueAnnouncement(tx, OUTBOX_COMMENT_KIND, "c-broken", author.id, { text: "cut \ud83d" }));
+  const [row] = await prisma.outbox.findMany();
+  assert.deepEqual(row.payload, { text: "cut \ufffd" });
 });
 
 test("after a restart the drain announces the comment to the requester and the row is settled", async () => {
@@ -528,7 +553,7 @@ const queueAlert = () => prisma.$transaction((tx) => queueVoteAlert(tx, voteAler
 
 test("a vote alert queued again (the title re-crossed the threshold) replaces the earlier row instead of failing", async () => {
   await queueAlert();
-  await prisma.$executeRawUnsafe(`UPDATE "Outbox" SET attempts = 4, "lockedUntil" = NOW() - interval '1 hour'`);
+  await prisma.$executeRawUnsafe(`UPDATE "Outbox" SET attempts = 4, "lockedUntil" = (NOW() AT TIME ZONE 'UTC') - interval '1 hour'`);
 
   await queueAlert();
 

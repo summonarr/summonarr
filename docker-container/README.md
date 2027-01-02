@@ -177,7 +177,6 @@ All intervals are in seconds and already have sensible defaults. The compose fil
 | `SCRUB_AUDIT_PII_INTERVAL`   | `86400` | Audit-log PII scrubber.                                            |
 | `TRASH_SYNC_INTERVAL`        | `86400` | TRaSH-Guides quality profile refresh.                              |
 | `PLEX_WATCHLIST_SYNC_INTERVAL` | `1800` | Plex watchlist auto-request (a no-op unless *Watchlist auto-request* is enabled in Features). |
-| `TRAKT_SYNC_INTERVAL` | `1800` | Per-user Trakt: watchlist auto-request and watch history for *For You* (a no-op until a Trakt client ID and secret are saved in Settings). |
 | `UPSTREAM_WATCH_SYNC_INTERVAL` | `86400` | Plex/Jellyfin's own watch records for the *Never Watched* report (a no-op while Never Watched and Library cleanup are both off). |
 | `WATCH_SYNC_INTERVAL` | `300` | *Watch sync*: keeps each admin-paired Plex and Jellyfin account's watched status in step, in the pair's direction (a no-op while the feature is off). |
 | `ARR_WATCH_INTERVAL` | `900` | Radarr/Sonarr monitor: low disk space, failed downloads and downloads newly needing attention, sent to your notification channels (skipped while no Radarr/Sonarr is configured). |
@@ -242,7 +241,7 @@ The internal cron loop and the container health probe read `BASE_PATH` from the 
 
 ## Internal cron schedule
 
-The container runs its own cron loops (see `docker-entrypoint.sh`). They POST to each sync endpoint with `Authorization: Bearer $CRON_SECRET` over `http://localhost:3000`, so the secret never leaves the container. The long jobs (library sync, warm-ups, purges) run one after another; watch sync, the Radarr/Sonarr monitor and the admin Radarr/Sonarr page refresh run in a second loop, so a long sync can't hold them back. Play history is polled by its own long-lived process every `PLAY_HISTORY_SYNC_INTERVAL`. The `Cron started.` line at boot lists the interval each job actually uses, and a value that isn't a whole number of seconds is logged with the default it falls back to.
+The container runs its own cron loops (see `docker-entrypoint.sh`). They POST to each sync endpoint with `Authorization: Bearer $CRON_SECRET` over `http://localhost:3000`, so the secret never leaves the container. The long jobs (library sync, warm-ups, purges, watch sync) run one after another, so watch sync waits while a long sync or warm-up is running (one run of it may itself take up to 20 minutes); the Radarr/Sonarr monitor and the admin Radarr/Sonarr page refresh run in a second loop, so a long sync can't hold them back. Play history is polled by its own long-lived process every `PLAY_HISTORY_SYNC_INTERVAL`. The `Cron started.` line at boot lists the interval each job actually uses, and a value that isn't a whole number of seconds is logged with the default it falls back to.
 
 Jobs that run on startup to warm caches:
 
@@ -262,7 +261,6 @@ Jobs staggered after startup to avoid a thundering herd:
 | TRaSH-Guides sync      | +360s                 |
 | Plex watchlist sync    | +420s                 |
 | For You recommendations | +480s                |
-| Trakt sync             | +540s                 |
 | Auth-session purge     | +600s                 |
 | Radarr/Sonarr monitor  | +660s                 |
 | Library pre-warm       | +720s                 |
@@ -489,7 +487,7 @@ Summonarr ships a native OIDC client (`openid-client`) — Authorization Code fl
 
 All three are **optional**, configured in **Admin → Settings** (not via environment variables), stored in the database (secrets encrypted at rest), and each is governed by a default-on feature flag.
 
-> **What a feature flag actually disables.** Flags fall into three classes — `page` (a user-facing page or nav item), `integration` (an upstream service: Radarr/Sonarr/Discord/Plex/Jellyfin/push), and `admin`. Today a flag reliably hides the **page / UI surface** it names, but it does **not** uniformly gate the underlying mirror APIs or every integration code path: disabling a `page` flag removes the page and its nav entry while the corresponding `/api/*` endpoint may still respond, and an `integration` flag does not gate every notification/login/interaction path that touches that service. Treat flags as a UI/visibility control, not a hard security or access boundary — to fully cut off a surface, also remove its configuration (clear the relevant `Setting` keys) or block the route at your reverse proxy.
+> **What a feature flag actually disables.** Flags fall into three classes — `page` (a user-facing page or nav item), `integration` (an upstream service: Radarr/Sonarr/Discord/Plex/Jellyfin/push), and `admin`. Today a flag reliably hides the **page / UI surface** it names, but it does **not** uniformly gate the underlying mirror APIs or every integration code path: disabling a `page` flag removes the page and its nav entry while the corresponding `/api/*` endpoint may still respond, and an `integration` flag does not gate every notification/login/interaction path that touches that service. In particular, switching Plex or Jellyfin off stops library sync and badges but leaves sign-in through that server available while it is configured. Switching Radarr or Sonarr off does stop titles being sent to it: an approval returns to pending with the reason. Treat flags as a UI/visibility control, not a hard security or access boundary — to fully cut off a surface, also remove its configuration (clear the relevant `Setting` keys) or block the route at your reverse proxy.
 
 - **Discord** — uses a **Discord bot** (not a webhook URL). Set the bot token, and optionally a client ID + public key (for slash commands / interaction verification), a guild ID, and channel IDs. Slash commands and buttons need the **guild ID**: the bot answers only interactions from that server (never from DMs or another server it was added to), refuses every one until it is set, and registers its commands to that server only, clearing any global set. New requests/issues post to the configured admin channel (with Approve/Decline buttons on requests); per-user approved/declined/available notifications go to a notify channel or DM. Role-sync on account link is also supported.
 - **Email** — two backends selectable via `emailBackend`: **SMTP** (set `smtpHost`, optional `smtpPort` [default 587 STARTTLS; 465 = implicit TLS], `smtpUser`/`smtpPassword`, `smtpFrom`) or **Resend** (`resendApiKey`, `resendFrom`). Admin notifications send whenever email is configured; user-facing emails require toggling `enableUserEmails`.
@@ -497,7 +495,7 @@ All three are **optional**, configured in **Admin → Settings** (not via enviro
 
 ### Ratings & metadata enrichment (optional)
 
-TMDB (the only required upstream) is set via the `TMDB_READ_TOKEN` env var. Additional ratings/metadata providers are **optional** and configured in **Admin → Settings** (encrypted at rest), not via env vars: **OMDb** (`omdbApiKey`), **MDBList** (`mdblistApiKey`), **Trakt** (`traktClientId`), and **ipinfo.io** (`ipinfoToken`, for play-history geolocation). Leaving them blank simply omits those ratings/columns.
+TMDB (the only required upstream) is set via the `TMDB_READ_TOKEN` env var. Additional ratings/metadata providers are **optional** and configured in **Admin → Settings** (encrypted at rest), not via env vars: **OMDb** (`omdbApiKey`), **MDBList** (`mdblistApiKey`), and **ipinfo.io** (`ipinfoToken`, for play-history geolocation). Leaving them blank simply omits those ratings/columns.
 
 ## Backups & restore
 
@@ -673,6 +671,8 @@ docker compose logs -f summonarr   # watch prisma db push apply any schema chang
 > **Upgrading a LAN/localhost deployment (`TRUST_PROXY` unset or `false`)?** Add `SUMMONARR_ALLOW_LOCAL_ONLY=true` to `.env` *before* `docker compose up -d`. Production now refuses to start in local-only mode without that explicit opt-in — see [`TRUST_PROXY` / `SUMMONARR_ALLOW_LOCAL_ONLY`](#environment-variables). The boot log names the exact variable if you hit it. Deployments already running `TRUST_PROXY=true` behind a reverse proxy are unaffected.
 
 > **Sign-in identity binding (since the 2026-10-17 auth hardening).** A Jellyfin account is now bound to the Jellyfin server it was first seen on, and signing in to it through a *different* configured Jellyfin server is refused; an OIDC account is bound to its issuer. Existing accounts are migrated automatically (at boot, or on their next sign-in) — nothing to do. If the boot log reports accounts that "carry a jellyfin-<id>@jellyfin.local address but were not bound", those rows also have a password, a Plex id or an OIDC login, and that Jellyfin user's sign-in is refused until you sort out which account is theirs.
+
+> **Trakt was removed.** The first start of this version permanently deletes the stored Trakt sign-ins, watch history, ratings and app credentials. Nothing to do; delete `TRAKT_SYNC_INTERVAL` from `.env` if you set it. A backup made before this version can't be restored into it.
 
 Schema changes are applied on every container start via `prisma db push` (no migrations directory, no manual step). Destructive schema changes (dropped columns, narrowed types) will **fail fast at boot** instead of silently clobbering data — apply those by hand with explicit intent when they come up.
 

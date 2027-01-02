@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -12,6 +12,7 @@ import { CheckCircle, Loader2, Trash2, XCircle } from "@/components/icons";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useT } from "@/components/i18n/i18n-provider";
 import { AGENT_KINDS, NOTIFY_EVENT_KEYS, TEMPLATE_FIELDS, type AgentKind } from "@/lib/notify-events";
 import {
@@ -82,6 +83,10 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
   // The channel a Delete is in flight for: its open form can't save meanwhile
   // (the PATCH would 404 on a channel that is going away).
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  // The channel whose form is open NOW, for an answer that lands after the
+  // admin moved to another form.
+  const openDraftId = useRef<string | null>(null);
+  useEffect(() => { openDraftId.current = draft?.id ?? null; }, [draft]);
   const [formError, setFormError] = useState("");
   // List-level actions (delete) have no form to report into.
   const [actionError, setActionError] = useState("");
@@ -101,6 +106,7 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
   // older list (still showing a deleted channel, or an older lastStatus) can
   // never land over a newer one.
   const action = useAsyncAction();
+  const focus = useFocusReturn();
   // Nothing has come back yet (neither the list nor a failure).
   const loading = agents === null && !loadError;
 
@@ -148,6 +154,8 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
       setSaving(false);
       return;
     }
+    // Back to the button that opened the form, which this save closes.
+    focus.returnToIfLost(openerKey(draft), formRef.current);
     closeDraft();
     setSaving(false);
     await load();
@@ -172,6 +180,13 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
     setFormError("");
     setSaved(false);
     setDraftOpenSeq((n) => n + 1);
+  }
+
+  const openerKey = (d: Draft) => (d.id === null ? "add" : `edit:${d.id}`);
+
+  function cancelDraft() {
+    if (draft) focus.returnTo(openerKey(draft));
+    closeDraft();
   }
 
   function closeDraft() {
@@ -224,13 +239,15 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
     });
     setDeletingId(null);
     if (res.ok || res.kind === "invalid") {
-      if (draft?.id === a.id) closeDraft();
+      if (openDraftId.current === a.id) closeDraft();
       setPendingDraft((d) => (d && d.id === a.id ? null : d));
     } else {
       // A silent failure reads as a UI glitch; say the delete did not happen.
       setActionError(res.error || t("settings.form.common.requestFailed"));
     }
     await load();
+    // Nothing takes the row's place, so a delete that landed goes to "Add".
+    focus.returnToIfLost(res.ok || res.kind === "invalid" ? "add" : `delete:${a.id}`);
   }
 
   async function test(a: AgentView) {
@@ -284,14 +301,17 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
               testResult={testResults[a.id]}
               confirmingDelete={confirmDelete === a.id}
               pendingDraft={pendingDraft?.id === a.id ? pendingDraft : null}
+              formLocked={saving}
               onToggle={(next) => void toggleEnabled(a, next)}
               onTest={() => void test(a)}
               onEdit={() => openDraft(draftFrom(a))}
               onToggleDelete={() => { setPendingDraft(null); setConfirmDelete(confirmDelete === a.id ? null : a.id); }}
-              onCancelDelete={() => setConfirmDelete(null)}
+              onCancelDelete={() => { focus.returnTo(`delete:${a.id}`); setConfirmDelete(null); }}
               onDelete={() => void remove(a)}
               onDiscardAndEdit={(d) => openDraft(d, { discard: true })}
-              onKeepEditing={() => setPendingDraft(null)}
+              onKeepEditing={() => { focus.returnTo(`edit:${a.id}`); setPendingDraft(null); }}
+              editRef={focus.refFor(`edit:${a.id}`)}
+              deleteRef={focus.refFor(`delete:${a.id}`)}
             />
           ))}
         </ul>
@@ -304,7 +324,7 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
       {/* Hidden until the list is known, like the siblings — adding into an
           unloaded list put a new draft above channels that then popped in. */}
       {!draft && !loading && (
-        <Button type="button" onClick={() => openDraft(emptyDraft())}>
+        <Button ref={focus.refFor("add")} type="button" onClick={() => openDraft(emptyDraft())}>
           {t("settings.form.agents.add")}
         </Button>
       )}
@@ -326,7 +346,9 @@ export function NotificationAgentsManager({ featureEnabled }: { featureEnabled: 
             <Button type="submit" disabled={saving || (draft.id !== null && draft.id === deletingId)}>
               {saving ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />{t("settings.form.common.saving")}</> : t("settings.form.common.save")}
             </Button>
-            <Button type="button" variant="outline" className="border-zinc-700" onClick={closeDraft}>
+            {/* Locked too: a cancelled form would leave the save's outcome to
+                land on whichever form is open next. */}
+            <Button type="button" variant="outline" className="border-zinc-700" disabled={saving} onClick={cancelDraft}>
               {t("settings.form.common.cancel")}
             </Button>
           </div>
@@ -344,6 +366,7 @@ function AgentRow({
   testResult,
   confirmingDelete,
   pendingDraft,
+  formLocked,
   onToggle,
   onTest,
   onEdit,
@@ -352,12 +375,16 @@ function AgentRow({
   onDelete,
   onDiscardAndEdit,
   onKeepEditing,
+  editRef,
+  deleteRef,
 }: {
   agent: AgentView;
   testing: boolean;
   testResult: TestResult | undefined;
   confirmingDelete: boolean;
   pendingDraft: Draft | null;
+  /** A save is in flight: nothing may replace the open form until it answers. */
+  formLocked: boolean;
   onToggle: (next: boolean) => void;
   onTest: () => void;
   onEdit: () => void;
@@ -366,6 +393,8 @@ function AgentRow({
   onDelete: () => void;
   onDiscardAndEdit: (d: Draft) => void;
   onKeepEditing: () => void;
+  editRef: Ref<HTMLButtonElement>;
+  deleteRef: Ref<HTMLButtonElement>;
 }) {
   const t = useT();
   return (
@@ -414,10 +443,11 @@ function AgentRow({
           {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
           {t("settings.form.agents.test")}
         </Button>
-        <Button type="button" variant="outline" size="sm" className="border-zinc-700" onClick={onEdit}>
+        <Button ref={editRef} type="button" variant="outline" size="sm" className="border-zinc-700" disabled={formLocked} onClick={onEdit}>
           {t("settings.form.agents.edit")}
         </Button>
         <Button
+          ref={deleteRef}
           type="button"
           variant="outline"
           size="sm"
@@ -439,8 +469,9 @@ function AgentRow({
             <button
               type="button"
               onClick={() => onDiscardAndEdit(pendingDraft)}
+              disabled={formLocked}
               autoFocus
-              className="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-xs font-medium text-[var(--ds-on-status)] hover:bg-[var(--ds-danger-hover)] transition-colors"
+              className="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1 text-xs font-medium text-[var(--ds-on-status)] hover:bg-[var(--ds-danger-hover)] transition-colors disabled:opacity-50"
             >
               {t("settings.form.agents.discardAndEdit")}
             </button>

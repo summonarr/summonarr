@@ -36,6 +36,7 @@ const WRITERS = [
   { type: "ISSUE_RESOLVED", mediaType: "MOVIE" as const, body: "Resolved: Replaced the file", data: { v: 1, resolution: "Replaced the file" } },
   { type: "ISSUE_RESOLVED", mediaType: null, body: "Your reported issue was resolved.", data: { v: 1, resolution: null } },
   { type: "ISSUE_REPLY", mediaType: "TV" as const, body: "Ana replied: Fixed {it} now", data: { v: 1, author: "Ana", text: "Fixed {it} now" } },
+  { type: "STREAM_LIMIT", mediaType: null, body: "3 streams at once (limit 2): Dune, Show S02E03", data: { v: 1, count: 3, limit: 2, titles: "Dune, Show S02E03" } },
 ];
 
 test("English render of every writer's row is byte-identical to the stored body", () => {
@@ -54,6 +55,7 @@ test("a Spanish reader gets the Spanish body; the title (a media/issue title) is
   assert.equal(r("ISSUE_RESOLVED", null, { v: 1, resolution: null }).body, "La incidencia que reportaste se resolvió.");
   // User text is interpolated verbatim — a `{x}` inside it is not a placeholder.
   assert.equal(r("ISSUE_REPLY", null, { v: 1, author: "Ana", text: "ok {author}" }).body, "Ana respondió: ok {author}");
+  assert.equal(r("STREAM_LIMIT", null, { v: 1, count: 3, limit: 2, titles: "Dune" }).body, "3 transmisiones a la vez (límite 2): Dune");
 });
 
 test("rows without usable data keep their stored text in every language", () => {
@@ -65,6 +67,7 @@ test("rows without usable data keep their stored text in every language", () => 
     { type: "ISSUE_REPLY", mediaType: null, data: { v: 1, author: "Ana" } }, // malformed
     { type: "ISSUE_REPLY", mediaType: null, data: { v: 2, author: "Ana", text: "x" } }, // unknown version
     { type: "ISSUE_REPLY", mediaType: null, data: ["not", "an", "object"] },
+    { type: "STREAM_LIMIT", mediaType: null, data: { v: 1, count: "3", limit: 2, titles: "x" } }, // malformed
     { type: "SOMETHING_NEW", mediaType: null, data: { v: 1 } }, // unknown type
   ];
   for (const c of cases) {

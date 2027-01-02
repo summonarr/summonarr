@@ -92,7 +92,7 @@ export function RequestThread({
       let truncated: boolean;
       try {
         const res = await timedFetch(withBasePath(`/api/requests/${requestId}/comments`), { signal });
-        if (!res.ok) throw new Error(`status ${res.status}`);
+        if (!res.ok || res.redirected) throw new Error(`status ${res.status}`);
         data = await res.json();
         truncated = res.headers.get(TRUNCATED_HEADER) === "true";
       } catch {
@@ -141,7 +141,7 @@ export function RequestThread({
     try {
       const url = withBasePath(`/api/requests/${requestId}/comments?before=${encodeURIComponent(threadCursorOf(oldest))}`);
       const res = await timedFetch(url, { signal: ctrl.signal });
-      if (!res.ok) throw new Error(`status ${res.status}`);
+      if (!res.ok || res.redirected) throw new Error(`status ${res.status}`);
       const page = readComments(await res.json());
       stickRef.current = false;
       setComments((prev) => prependOlder(prev, page));
@@ -214,9 +214,10 @@ export function RequestThread({
     }
     setBody("");
     stickRef.current = true;
-    // The live event for this comment can reload the thread first.
+    // The live event for this comment can reload the thread first: nothing
+    // to append then, but a new list still makes the scroll effect follow the send.
     pendingRef.current.add(created.id);
-    setComments((prev) => (prev.some((c) => c.id === created.id) ? prev : [...prev, created]));
+    setComments((prev) => (prev.some((c) => c.id === created.id) ? [...prev] : [...prev, created]));
     // The textarea is only read-only while sending, never disabled, so it
     // kept focus through a ⌘↵ send; after a click on Send this brings the
     // keyboard back to it.

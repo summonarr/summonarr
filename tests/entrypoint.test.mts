@@ -8,7 +8,7 @@
 // servers on 127.0.0.1. No database, no outside network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
@@ -206,7 +206,7 @@ test("the database probe waits only while Postgres is not answering", async () =
 
 test("every best-effort pre-push script loads pg inside its try, so even a failed load only warns", () => {
   const withPg = heredocs().filter((h) => h.body.includes("import('pg')"));
-  assert.equal(withPg.length, 5, "the database probe and the four pre-push scripts");
+  assert.equal(withPg.length, 6, "the database probe and the five pre-push scripts");
   for (const { tag, body } of withPg) {
     const tryAt = body.indexOf("try {");
     assert.ok(tryAt >= 0 && tryAt < body.indexOf("import('pg')"), `${tag}: import('pg') must sit inside the try`);
@@ -280,6 +280,40 @@ test("the pre-upgrade dump never waits on an unanswered database", () => {
   assert.match(fn, /_diff=\$\(timeout \d+ node node_modules\/prisma\/build\/index\.js migrate diff /, "the diff is bounded");
 });
 
+test("the retired Trakt integration's data is deleted before db push, in one transaction, and nothing else is", () => {
+  const at = ENTRY.indexOf("<<'TRAKT_REMOVAL_EOF'");
+  assert.ok(at > ENTRY.indexOf("\n_pre_upgrade_dump ||"), "after the opt-in dump, which is the only way back");
+  assert.ok(at < ENTRY.indexOf('echo "Syncing database schema..."'), "before db push, which refuses to drop a table with rows");
+  const body = heredocs().find((h) => h.tag === "TRAKT_REMOVAL_EOF")?.body ?? "";
+  const dir = tempDir();
+  try {
+    // A stand-in pg that prints each statement instead of running it.
+    mkdirSync(join(dir, "node_modules/pg"), { recursive: true });
+    writeFileSync(join(dir, "node_modules/pg/index.js"), `exports.Client = class {
+      async connect() {} async end() {}
+      async query(sql) { console.log("SQL " + sql); return { rowCount: 0, rows: [{ a: "Account", s: "Setting", c: process.env.NO_CACHE ? null : "TmdbCache" }] }; }
+    };`);
+    const run = (extra: Record<string, string>) => {
+      const r = spawnSync(process.execPath, ["--input-type=module"], { cwd: dir, input: body, env: { ...process.env, DATABASE_URL: "x", ...extra }, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stderr, "");
+      return r.stdout.split("\n").filter((l) => l.startsWith("SQL ")).map((l) => l.slice(4)).slice(1);
+    };
+    const full = run({});
+    assert.deepEqual(full, [
+      "BEGIN",
+      `DELETE FROM "Account" WHERE provider = 'trakt'`,
+      `DELETE FROM "Setting" WHERE key IN ('traktClientId', 'traktClientSecret', 'cron:lastRun:trakt')`,
+      `DELETE FROM "TmdbCache" WHERE key IN ('trakt:popular:movies', 'trakt:popular:tv')`,
+      'DROP TABLE IF EXISTS "TraktRating", "TraktWatchedItem", "TraktConnection"',
+      "COMMIT",
+    ]);
+    assert.deepEqual(run({ NO_CACHE: "1" }), full.filter((q) => !q.includes("TmdbCache")), "a table that doesn't exist yet is skipped");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the PlayHistory dedup scans only while no unique index enforces the key", () => {
   const body = heredocs().find((h) => h.tag === "DEDUP_EOF")?.body ?? "";
   assert.match(body, /FROM pg_index i/);
@@ -322,6 +356,64 @@ test("a cron URL override may be https: the call speaks TLS instead of refusing 
   }
 });
 
+test("with an outbound proxy configured, a loopback cron call goes direct: the proxy never sees CRON_SECRET", async () => {
+  const block = ENTRY.match(/^_no_proxy=[\s\S]*?^export NO_PROXY=.*$/m);
+  assert.ok(block, "the entrypoint's loopback bypass");
+  // The bypass is exported before anything in the script calls the server.
+  assert.ok(ENTRY.indexOf(block[0]) < ENTRY.indexOf("node --input-type=module"));
+  const merged = (env: Record<string, string>): string => {
+    const r = spawnSync("sh", ["-c", `set -e\n${block[0]}\nprintf '%s|%s' "$NO_PROXY" "$no_proxy"`], {
+      env: { NODE_ENV: "test", PATH: process.env.PATH ?? "", ...env },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const [upper, lower] = r.stdout.split("|");
+    assert.equal(upper, lower, "both spellings agree");
+    return upper;
+  };
+  assert.equal(merged({}), "localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "nas.lan" }), "nas.lan,localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "upper.lan", no_proxy: "lower.lan" }), "lower.lan,localhost,127.0.0.1");
+  assert.equal(merged({ NO_PROXY: "*" }), "*", "a lone * still bypasses everything");
+
+  const seen = { app: [] as string[], proxy: [] as string[] };
+  const listen = async (name: "app" | "proxy") => {
+    const server = createHttpServer((req, res) => {
+      seen[name].push(req.headers.authorization ?? "");
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return server;
+  };
+  const app = await listen("app");
+  const proxy = await listen("proxy");
+  try {
+    const fn = shFunction("_cron_sync");
+    const body = heredocs().find((h) => h.tag === "JSEOF" && fn.includes(h.body));
+    assert.ok(body, "_cron_sync's heredoc");
+    const noProxy = merged({});
+    const r = await runNode(body.body, {
+      cwd: REPO,
+      env: {
+        SYNC_CALL_URL: `http://localhost:${(app.address() as AddressInfo).port}/api/sync`,
+        SYNC_CALL_LABEL: "sync",
+        SYNC_CALL_TIMEOUT_MS: "5000",
+        CRON_SECRET: "s3cret",
+        NODE_USE_ENV_PROXY: "1",
+        HTTP_PROXY: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        http_proxy: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        NO_PROXY: noProxy,
+        no_proxy: noProxy,
+      },
+    });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.deepEqual(seen, { app: ["Bearer s3cret"], proxy: [] });
+  } finally {
+    app.close();
+    proxy.close();
+  }
+});
+
 // ── the cron scheduler ───────────────────────────────────────────────────────
 
 // watch-sync runs every 300s too, but one run may last its 20-minute budget, so
@@ -330,7 +422,7 @@ const SHORT_CADENCE = ["arr-watch", "arr-snapshots"];
 
 test("the schedule table: one row per job, short-cadence jobs in their own loop, defaults in step with compose and Settings", () => {
   const rows = jobs();
-  assert.equal(rows.length, 19);
+  assert.equal(rows.length, 18);
   assert.equal(new Set(rows.map((j) => j.intervalVar)).size, rows.length, "interval vars are the per-job state keys — unique");
   for (const j of rows) {
     assert.match(j.intervalVar, /^[A-Z_]+_INTERVAL$/);
@@ -554,6 +646,70 @@ test("the poller is serial, waits the interval after each answer, and survives f
   }
 });
 
+test("an interval past setTimeout's 32-bit limit still waits instead of polling back to back", async () => {
+  const fn = shFunction("_play_history_loop");
+  const body = heredocs().find((h) => h.tag === "JSEOF" && fn.includes(h.body));
+  assert.ok(body, "the poller's heredoc");
+  let polls = 0;
+  const server = createHttpServer((req, res) => {
+    if (req.url !== "/api/health") polls++;
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  try {
+    const stderr = await new Promise<string>((resolve) => {
+      const child = spawn(process.execPath, ["--input-type=module"], {
+        cwd: REPO,
+        env: {
+          ...process.env,
+          PH_URL: `http://127.0.0.1:${port}/api/sync/play-history`,
+          PH_HEALTH_URL: `http://127.0.0.1:${port}/api/health`,
+          PH_INTERVAL_MS: "99999999000",
+          PH_TIMEOUT_MS: "5000",
+          CRON_SECRET: "cron-secret-under-test",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let err = "";
+      child.stderr.on("data", (d: Buffer) => { err += d.toString(); });
+      const deadline = Date.now() + 10_000;
+      const timer = setInterval(() => {
+        if (polls === 0 && Date.now() < deadline) return;
+        clearInterval(timer);
+        setTimeout(() => child.kill(), 300); // time for a back-to-back poll to show
+      }, 20);
+      child.on("close", () => resolve(err));
+      child.stdin.end(body.body);
+    });
+    assert.equal(polls, 1);
+    assert.doesNotMatch(stderr, /TimeoutOverflowWarning/);
+  } finally {
+    server.close();
+  }
+});
+
+test("the poller gets the interval in milliseconds however large it is", () => {
+  const intervalMs = (interval: string): string => {
+    const script = [
+      shFunction("_cron_int"),
+      shFunction("_play_history_loop"),
+      'node() { echo "ms=$PH_INTERVAL_MS"; exit 0; }',
+      "_play_history_loop",
+    ].join("\n");
+    const r = spawnSync("sh", ["-c", script], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "", PLAY_HISTORY_SYNC_INTERVAL: interval } as unknown as NodeJS.ProcessEnv,
+    });
+    return r.stdout.match(/^ms=(.*)$/m)?.[1] ?? r.stderr;
+  };
+  assert.equal(intervalMs("5"), "5000");
+  assert.equal(intervalMs("0"), "1000");
+  assert.equal(intervalMs("1h"), "5000");
+  // Past 2^63 as milliseconds: shell arithmetic would wrap it negative.
+  assert.equal(intervalMs("9999999999999999"), "9999999999999999000");
+});
+
 // ── run phase and shutdown ───────────────────────────────────────────────────
 
 function tailHarness(dir: string, serverScript: string): string {
@@ -628,6 +784,16 @@ test("the runner stage's app tree is root-owned; only /data and the Next cache a
   assert.ok(copies.every((c) => c.at < chownAt), "after the last COPY, so no copy resets them");
   assert.equal((runner.match(/chown/g) ?? []).length, 1, "no other ownership change in the runner");
   assert.ok(runner.indexOf("\nUSER nextjs\n") > chownAt);
+});
+
+test("no env or secret file reaches the build context, docker-container's included", () => {
+  // A pattern without `**/` matches the context root only.
+  const patterns = read(".dockerignore").split("\n").filter((l) => l && !l.startsWith("#"));
+  assert.ok(patterns.includes("**/.env"));
+  assert.ok(patterns.includes("**/.env.*"));
+  assert.ok(patterns.includes("secrets"));
+  assert.ok(patterns.includes("docker-container/secrets"));
+  assert.ok(!patterns.some((p) => p.startsWith("!")), "nothing is re-included");
 });
 
 test("the env templates never set BASE_PATH, so the image's build value reaches the cron loop and the health probe", () => {

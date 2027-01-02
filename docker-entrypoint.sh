@@ -38,6 +38,18 @@ fi
 ENCODED_PASSWORD=$(node -e "process.stdout.write(encodeURIComponent(process.env.POSTGRES_PASSWORD))")
 export DATABASE_URL="postgresql://summonarr:${ENCODED_PASSWORD}@postgres:5432/summonarr"
 
+# Calls to this container itself (the cron jobs, the readiness probes, the
+# Plex-triggered sync) carry CRON_SECRET and must never leave it. With
+# NODE_USE_ENV_PROXY and a proxy variable set, node would send them to that
+# proxy, so loopback always goes direct. The lowercase name wins where both are
+# set, so both get the merged list. A lone "*" already bypasses everything, and
+# stops meaning that once anything follows it.
+_no_proxy="${no_proxy-${NO_PROXY-}}"
+if [ "$_no_proxy" != "*" ]; then
+  _no_proxy="${_no_proxy:+${_no_proxy},}localhost,127.0.0.1"
+fi
+export NO_PROXY="$_no_proxy" no_proxy="$_no_proxy"
+
 # Digits-only, no leading zero, or the supplied default. The interval knobs are
 # free-form env vars (SYNC_INTERVAL, RATINGS_SYNC_INTERVAL, CRON_RETRY_INTERVAL,
 # SUMMONARR_DB_WAIT_SECONDS, …); a typo like "1h" or "3600s" makes $(( ))
@@ -426,6 +438,39 @@ try {
 }
 MEDIAINSTANCE_EOF
 
+echo "Removing data left by the retired Trakt integration..."
+node --input-type=module <<'TRAKT_REMOVAL_EOF'
+const { DATABASE_URL } = process.env;
+// The Trakt integration was removed. Its three tables hold users' watch history
+// and ratings, its Account rows hold their OAuth tokens, and its Settings hold
+// the admin's app credentials: all deleted here. It runs BEFORE db push, which
+// refuses to drop a table that still has rows, and after the opt-in pre-upgrade
+// dump. AutoRequestLedger rows stay: they stop a title being requested twice.
+//
+// One transaction, idempotent (a fresh or already-cleaned DB is a no-op). On
+// failure boot continues and db push then refuses loudly, with nothing dropped.
+let client;
+try {
+  const { default: { Client } } = await import('pg');
+  client = new Client({ connectionString: DATABASE_URL });
+  await client.connect();
+  const t = await client.query(`SELECT to_regclass('"Account"') AS a, to_regclass('"Setting"') AS s, to_regclass('"TmdbCache"') AS c`);
+  await client.query('BEGIN');
+  let removed = 0;
+  if (t.rows[0].a !== null) removed += (await client.query(`DELETE FROM "Account" WHERE provider = 'trakt'`)).rowCount;
+  if (t.rows[0].s !== null) removed += (await client.query(`DELETE FROM "Setting" WHERE key IN ('traktClientId', 'traktClientSecret', 'cron:lastRun:trakt')`)).rowCount;
+  if (t.rows[0].c !== null) removed += (await client.query(`DELETE FROM "TmdbCache" WHERE key IN ('trakt:popular:movies', 'trakt:popular:tv')`)).rowCount;
+  await client.query('DROP TABLE IF EXISTS "TraktRating", "TraktWatchedItem", "TraktConnection"');
+  await client.query('COMMIT');
+  if (removed > 0) console.log(`[entrypoint] Deleted the stored Trakt data (${removed} token, setting and cache row(s), plus the Trakt tables).`);
+} catch (err) {
+  await client?.query('ROLLBACK').catch(() => {});
+  console.error(`[entrypoint] Trakt data removal failed — continuing boot: ${err?.message ?? err}`);
+} finally {
+  await client?.end().catch(() => {});
+}
+TRAKT_REMOVAL_EOF
+
 echo "Syncing database schema..."
 # Schema migration policy:
 #   1. Try `prisma db push` first. If it succeeds, done.
@@ -639,7 +684,6 @@ warm-library|WARM_LIBRARY_URL|/api/cron/warm-library|WARM_LIBRARY_INTERVAL|86400
 scrub-audit-pii|SCRUB_AUDIT_PII_URL|/api/cron/scrub-audit-pii|SCRUB_AUDIT_PII_INTERVAL|86400|quiet|900|main
 trash-sync|TRASH_SYNC_URL|/api/cron/trash-sync|TRASH_SYNC_INTERVAL|86400||360|main
 sync-plex-watchlists|PLEX_WATCHLIST_SYNC_URL|/api/cron/sync-plex-watchlists|PLEX_WATCHLIST_SYNC_INTERVAL|1800|quiet|420|main
-sync-trakt|TRAKT_SYNC_URL|/api/cron/sync-trakt|TRAKT_SYNC_INTERVAL|1800|quiet|540|main
 refresh-upstream-watch|UPSTREAM_WATCH_SYNC_URL|/api/cron/refresh-upstream-watch|UPSTREAM_WATCH_SYNC_INTERVAL|86400|quiet|1020|main
 watch-sync|WATCH_SYNC_URL|/api/cron/watch-sync|WATCH_SYNC_INTERVAL|300|quiet|780|main
 arr-watch|ARR_WATCH_URL|/api/cron/arr-watch|ARR_WATCH_INTERVAL|900|quiet|660|fast
@@ -724,7 +768,9 @@ EOF
 _play_history_loop() {
   # Routed through _cron_int like every other interval knob (see its comment): a
   # bad value must not stop play-history/Now Playing polling. At least 1s — "0"
-  # would poll the server back to back.
+  # would poll the server back to back. The milliseconds are appended as text:
+  # shell arithmetic wraps a huge value negative, and the poller would read that
+  # as its one-second minimum.
   INTERVAL=$(_cron_int "${PLAY_HISTORY_SYNC_INTERVAL:-5}" 5)
   if [ "$INTERVAL" -lt 1 ]; then INTERVAL=1; fi
   echo "Play history polling started (every ${INTERVAL}s)"
@@ -732,13 +778,15 @@ _play_history_loop() {
   while true; do
     PH_URL="${PLAY_HISTORY_SYNC_URL:-${CRON_BASE}/api/sync/play-history}" \
     PH_HEALTH_URL="http://127.0.0.1:${PORT:-3000}${BASE_PATH}/api/health" \
-    PH_INTERVAL_MS="$((INTERVAL * 1000))" \
+    PH_INTERVAL_MS="${INTERVAL}000" \
     PH_TIMEOUT_MS="$(( $(_cron_int "${CRON_CALL_TIMEOUT:-2100}" 2100) * 1000 ))" \
       node --input-type=module <<'JSEOF' || true
 import http from 'node:http';
 import https from 'node:https';
 const { PH_URL: url, PH_HEALTH_URL: healthUrl, CRON_SECRET } = process.env;
-const intervalMs = Math.max(1000, Number(process.env.PH_INTERVAL_MS) || 5000);
+// Capped at the longest delay setTimeout takes (~24.8 days): past it Node fires
+// after 1ms, so a huge interval would poll back to back.
+const intervalMs = Math.min(2_147_483_647, Math.max(1000, Number(process.env.PH_INTERVAL_MS) || 5000));
 const timeoutMs = Number(process.env.PH_TIMEOUT_MS) > 0 ? Number(process.env.PH_TIMEOUT_MS) : 2100000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

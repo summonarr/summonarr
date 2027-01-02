@@ -1,4 +1,6 @@
-// Keeps a request's comment thread when a re-request replaces its DECLINED row.
+// Keeps a request's comment thread when a re-request replaces its DECLINED row —
+// or the AVAILABLE one of a title an admin removed since; "declined" below covers
+// both.
 //
 // Re-requesting a non-permanently declined title deletes the old row inside the
 // create transaction, to free the unique (tmdbId, mediaType, requestedBy,
@@ -32,8 +34,15 @@ export const MAX_CARRIED_COMMENTS = 500;
 /** The bulk route replaces up to 50 rows in one transaction; this caps the whole call (one warning names every thread it cuts). */
 export const MAX_CARRIED_COMMENTS_PER_CALL = 2_000;
 
-/** The CAS a stale row must still match to be replaced (an admin's re-approve or permanent ban wins). */
-const STALE_DECLINED = { status: "DECLINED", permanentlyDeclined: false } as const;
+/**
+ * The CAS a stale row must still match to be replaced (an admin's re-approve,
+ * permanent ban or undone removal wins): an ordinary decline, or an AVAILABLE
+ * request whose title an admin has since removed (isRemovedRequest, 14b).
+ */
+const REPLACEABLE = {
+  permanentlyDeclined: false,
+  OR: [{ status: "DECLINED" as const }, { status: "AVAILABLE" as const, cleanedUpAt: { not: null } }],
+};
 
 export interface CarriedComment {
   id: string;
@@ -52,7 +61,7 @@ async function readThread(
   limit: number,
 ): Promise<{ thread: CarriedComment[]; cut: boolean }> {
   const rows = await tx.requestComment.findMany({
-    where: { requestId, request: STALE_DECLINED },
+    where: { requestId, request: REPLACEABLE },
     select: { id: true, createdAt: true, authorId: true, body: true, fromAdmin: true },
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     take: limit + 1,
@@ -72,7 +81,7 @@ async function readThread(
 export async function dropStaleDeclined(tx: CommentCarryClient, staleId: string | null): Promise<CarriedComment[]> {
   if (!staleId) return [];
   const { thread, cut } = await readThread(tx, staleId, MAX_CARRIED_COMMENTS);
-  const dropped = await tx.mediaRequest.deleteMany({ where: { id: staleId, ...STALE_DECLINED } });
+  const dropped = await tx.mediaRequest.deleteMany({ where: { id: staleId, ...REPLACEABLE } });
   if (dropped.count === 0) return [];
   if (cut) {
     console.warn(`[requests] re-request of ${staleId}: kept the newest ${MAX_CARRIED_COMMENTS} comments, older ones were deleted with the declined request`);
@@ -108,11 +117,11 @@ export async function dropStaleDeclinedMany(
     // One grouped query (at most one row per stale id) says which unread rows lose a thread.
     const lost = await tx.requestComment.groupBy({
       by: ["requestId"],
-      where: { requestId: { in: staleIds.slice(read) }, request: STALE_DECLINED },
+      where: { requestId: { in: staleIds.slice(read) }, request: REPLACEABLE },
     });
     for (const g of lost) cut.push(g.requestId);
   }
-  await tx.mediaRequest.deleteMany({ where: { id: { in: [...staleIds] }, ...STALE_DECLINED } });
+  await tx.mediaRequest.deleteMany({ where: { id: { in: [...staleIds] }, ...REPLACEABLE } });
   // Once per call, never per row.
   if (cut.length > 0) {
     console.warn(

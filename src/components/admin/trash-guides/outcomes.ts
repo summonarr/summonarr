@@ -70,13 +70,13 @@ export type RefreshOutcome =
 // nothing ran. Otherwise the run failed when the route says so OR when a
 // service's own result carries errors or was cut short: the route's `ok` only
 // counts thrown errors, so a refresh with per-file failures still answers ok.
-export function refreshOutcome(status: number, body: unknown, stoppedEarly: string): RefreshOutcome {
+export function refreshOutcome(status: number, body: unknown, stoppedEarly: string, httpStatus = `HTTP ${status}`): RefreshOutcome {
   if (status === 409) return { kind: "skipped" };
   const b = isRecord(body) ? body : null;
   const failures = new Set<string>([...strings(b?.errors), ...refreshResultLines(b?.results, stoppedEarly)]);
   const httpOk = status >= 200 && status < 300;
   if (failures.size === 0 && (!httpOk || b?.ok !== true)) {
-    failures.add(typeof b?.error === "string" ? b.error : `HTTP ${status}`);
+    failures.add(typeof b?.error === "string" ? b.error : httpStatus);
   }
   const schemaDiagnostic = typeof b?.schemaDiagnostic === "string" ? b.schemaDiagnostic : undefined;
   return { kind: "done", failures: [...failures], ...(schemaDiagnostic ? { schemaDiagnostic } : {}) };
@@ -100,7 +100,7 @@ export type SyncOutcome =
 // POST /api/cron/trash-sync. It answers 200 for a degraded run (ok:false,
 // errors[], applied[].ok=false) and marks it with X-Cron-Degraded, so the body
 // decides; a skip is 200 { skipped, reason }.
-export function syncOutcome(status: number, body: unknown, stoppedEarly: string): SyncOutcome {
+export function syncOutcome(status: number, body: unknown, stoppedEarly: string, httpStatus = `HTTP ${status}`): SyncOutcome {
   const httpOk = status >= 200 && status < 300;
   const b = isRecord(body) ? body : null;
   if (httpOk && b?.skipped === true) {
@@ -119,7 +119,7 @@ export function syncOutcome(status: number, body: unknown, stoppedEarly: string)
   const anyApplyFailed = applied.some((r) => !r.ok);
   const failed = !httpOk || b === null || b.ok === false || errors.length > 0 || anyApplyFailed;
   if (failed && errors.length === 0 && !anyApplyFailed) {
-    errors.push(typeof b?.error === "string" ? b.error : `HTTP ${status}`);
+    errors.push(typeof b?.error === "string" ? b.error : httpStatus);
   }
   return { kind: "done", failed, errors, applied, refreshed: records(b?.refreshed).length };
 }

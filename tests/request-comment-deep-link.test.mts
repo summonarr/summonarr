@@ -274,7 +274,7 @@ test("/requests pages in the helper's order and sends a comment link's arrival t
 test("/admin sends a comment link's arrival to the page that holds the request's title, with its paging query's where and order", () => {
   const src = read("admin/page.tsx");
   assert.match(src, /orderBy: groupOrderBy,\s*skip: \(p - 1\) \* PAGE_SIZE,/);
-  assert.match(src, /const locateId = commentLinkToLocate\(pageParam, commentsRaw\);\s*if \(locateId\) \{/);
+  assert.match(src, /const locateId = commentLinkToLocate\(pageParam, openCommentsId\);\s*if \(locateId\) \{/);
   assert.match(src, /queueCommentPage\(where, groupOrderBy, locateId, PAGE_SIZE\)/);
   // The target always names its page (even 1), so it is never located again.
   assert.match(src, /if \(target !== null\) \{\s*const params = new URLSearchParams\(\);\s*params\.set\("page", String\(target\)\);/);

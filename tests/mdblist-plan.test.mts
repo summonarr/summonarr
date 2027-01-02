@@ -176,14 +176,29 @@ test("X-RateLimit-* headers: parsed when sane, rejected when not", () => {
     parseUsageHeaders(headers({ "x-ratelimit-limit": "1000", "x-ratelimit-remaining": "5000" }), T0),
     { limit: 1_000, remaining: 1_000, resetAt: MIDNIGHT },
   );
-  // A reset in the past or days away is garbage: next midnight stands in.
-  for (const bad of [String(T0 / 1000 - 60), String(T0 / 1000 + 5 * 86_400), "soon"]) {
+  // A reset well in the past or days away is garbage: next midnight stands in.
+  for (const bad of [String(T0 / 1000 - 3_600), String(T0 / 1000 + 5 * 86_400), "soon"]) {
     assert.equal(
       parseUsageHeaders(headers({ "x-ratelimit-limit": "1000", "x-ratelimit-remaining": "10", "x-ratelimit-reset": bad }), T0)?.resetAt,
       MIDNIGHT,
       bad,
     );
   }
+});
+
+test("a reset that has just passed is the finished day's: no report for the new day, and only a short daily pause", () => {
+  const justAfter = MIDNIGHT + 2_000;
+  const reset = String(MIDNIGHT / 1000);
+  assert.equal(
+    parseUsageHeaders(headers({ "x-ratelimit-limit": "1000", "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset }), justAfter),
+    null,
+    "yesterday's empty count must not be held as today's",
+  );
+  assert.equal(
+    mdblistPauseUntil({ kind: "daily", retryAfter: null, reset, now: justAfter }),
+    justAfter + MIN,
+    "the day that ran out is over: not paused until the next midnight",
+  );
 });
 
 test("limit errors: MDBList's two texts are told apart", () => {

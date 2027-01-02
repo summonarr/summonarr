@@ -36,7 +36,7 @@ export function useHistoryJsonExport() {
       ctrlRef.current = ctrl;
       try {
         const res = await timedFetch(url, { signal: ctrl.signal }, LONG_RUN_TIMEOUT_MS);
-        if (!res.ok) {
+        if (!res.ok || res.redirected) {
           setNotice({ kind: "failed", message: await readApiError(res, t("adminActivity.history.exportFailed")) });
           return;
         }

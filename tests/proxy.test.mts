@@ -88,7 +88,7 @@ console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" "));
 console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
 
 // Dynamic imports so the env/global stubs above genuinely precede the
-// module-graph load (static imports would hoist — the trakt.test pattern).
+// module-graph load (static imports would hoist — the plex.test pattern).
 const { NextRequest, NextResponse } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
@@ -1329,6 +1329,7 @@ test("an unreachable database answers 503 on a protected API or page — no 500,
   assert.equal(api.status, 503);
   assert.match((await bodyOf(api) as { error: string }).error, /try again/i);
   assert.equal(api.headers.get("retry-after"), "5");
+  assert.equal(api.headers.get("x-summonarr-session-unavailable"), "1", "a job poller tells this from its job's own 503");
 
   const page = await proxy(req("/movies", { headers: asCookie(token) }));
   assert.equal(page.status, 503, "not a redirect to /login: the session may be fine");

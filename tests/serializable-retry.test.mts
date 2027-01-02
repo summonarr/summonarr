@@ -47,6 +47,35 @@ test("P2034 on attempt 1 is retried; the retry's success value is returned", asy
   assert.equal(calls, 2);
 });
 
+// What @prisma/adapter-pg throws when Postgres refuses the COMMIT: Prisma passes
+// it through unwrapped, so it has no P2034 code.
+function commitError(kind: string): Error {
+  return Object.assign(new Error(kind), { name: "DriverAdapterError", cause: { kind, originalCode: "40001" } });
+}
+
+test("a write conflict raised by the COMMIT itself is retried like P2034", async () => {
+  let calls = 0;
+  const result = await runWithSerializableRetry(async () => {
+    calls++;
+    if (calls === 1) throw commitError("TransactionWriteConflict");
+    return "committed";
+  });
+  assert.equal(result, "committed");
+  assert.equal(calls, 2);
+});
+
+test("any other driver error, or a look-alike cause on a plain Error, is not retried", async () => {
+  const lookAlike = Object.assign(new Error("x"), { cause: { kind: "TransactionWriteConflict" } });
+  for (const err of [commitError("UniqueConstraintViolation"), lookAlike, new Error("plain"), null]) {
+    let calls = 0;
+    await assert.rejects(
+      runWithSerializableRetry(async () => { calls++; throw err; }),
+      (thrown: unknown) => thrown === err,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
 test("DEFAULT CAP PIN: exactly 3 attempts — success on the 3rd (last) attempt is returned", async () => {
   let calls = 0;
   const result = await runWithSerializableRetry(async () => {

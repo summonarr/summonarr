@@ -356,6 +356,13 @@ export function safeWatchSyncError(err: unknown): string {
 //   - The NEWER side wins (Plex lastViewedAt vs Jellyfin LastPlayedDate). A
 //     target that has seen activity since the source's never gets overwritten:
 //     the user moved on there (finished it, restarted it).
+//   - A Jellyfin resume point with no date is older than a dated Plex one: a real
+//     Jellyfin play always stamps one, so only a copied position lacks it.
+//   - A position this sync wrote is not activity. Plex stamps a copied position
+//     with the time of the copy, while Jellyfin dates a play by its START, so a
+//     copy made mid-play would look newer than the play it came from. A side
+//     still at the position written there is never the source, and its date never
+//     blocks the other side.
 //   - Within WATCH_SYNC_PROGRESS_TOLERANCE_MS nothing is written, so a copy can't
 //     bounce back as a "change" on the next run.
 //   - Watched beats in-progress: a target that is played with no resume point is
@@ -366,6 +373,9 @@ export const WATCH_SYNC_PROGRESS_TOLERANCE_MS = 30_000;
 export const WATCH_SYNC_PROGRESS_MAX_FRACTION = 0.95;
 // Titles considered per pair per run.
 export const WATCH_SYNC_PROGRESS_MAX_UNITS = 200;
+// How long a written position is remembered after its last write. It only has to
+// outlast the play it was copied from: the next play dates its own side anew.
+export const WATCH_SYNC_POSITION_KEEP_MS = 90 * 24 * 60 * 60 * 1000;
 // A FULL sync (a user moving between platforms) considers every partial watch.
 export const WATCH_SYNC_FULL_PROGRESS_MAX_UNITS = 5_000;
 // Batches a full sync applies per direction in one run (each is WATCH_SYNC_BATCH
@@ -396,35 +406,52 @@ export function isWatchedWithoutResume(s: ProgressState): boolean {
 export interface ProgressDecision {
   target: "toJellyfin" | "toPlex";
   positionMs: number;
+  // The source's activity date, to be stored with the position; null when it is
+  // unknown or would move the target's own date back.
+  activity: Date | null;
+}
+
+// The last position this sync wrote for a title, and the side it wrote it to.
+export interface WrittenPosition {
+  target: string;
+  positionMs: number;
 }
 
 function activityMs(s: ProgressState): number | null {
   return s.lastActivity?.getTime() ?? null;
 }
 
-// Which side's resume point is copied: the only side holding one, or — both
-// holding one — the side with the newer activity. null when neither holds one,
-// or when both do and which is newer can't be told.
-function resumeSource(plex: ProgressState, jellyfin: ProgressState): "plex" | "jellyfin" | null {
-  const plexResume = isResumePoint(plex);
-  const jfResume = isResumePoint(jellyfin);
+// Whether `s` still sits where this sync put it: no activity of the user's own.
+function isOwnCopy(s: ProgressState, side: ProgressDecision["target"], written: WrittenPosition | null): boolean {
+  return written?.target === side && Math.abs(s.positionMs - written.positionMs) <= WATCH_SYNC_PROGRESS_TOLERANCE_MS;
+}
+
+// Which side's resume point is copied: the only side holding one of the user's
+// own, or — both holding one — the side with the newer activity. null when
+// neither does, or when both do and which is newer can't be told.
+function resumeSource(plex: ProgressState, jellyfin: ProgressState, written: WrittenPosition | null): "plex" | "jellyfin" | null {
+  const plexResume = isResumePoint(plex) && !isOwnCopy(plex, "toPlex", written);
+  const jfResume = isResumePoint(jellyfin) && !isOwnCopy(jellyfin, "toJellyfin", written);
   if (!plexResume && !jfResume) return null;
   if (!(plexResume && jfResume)) return plexResume ? "plex" : "jellyfin";
   const a = activityMs(plex);
   const b = activityMs(jellyfin);
-  if (a === null || b === null || a === b) return null;
+  if (a === null || a === b) return null;
+  if (b === null) return "plex";
   return a > b ? "plex" : "jellyfin";
 }
 
 // One title's state on each side → the write to make, if any. `direction` is
-// the pair's; a side missing on a server (null) is never a target.
+// the pair's; a side missing on a server (null) is never a target. `written` is
+// the last position this sync wrote for the title.
 export function decideProgress(
   plex: ProgressState | null,
   jellyfin: ProgressState | null,
   direction: string | null,
+  written: WrittenPosition | null = null,
 ): ProgressDecision | null {
   if (!plex || !jellyfin) return null;
-  const source = resumeSource(plex, jellyfin);
+  const source = resumeSource(plex, jellyfin, written);
   if (!source) return null;
   const src = source === "plex" ? plex : jellyfin;
   const dst = source === "plex" ? jellyfin : plex;
@@ -436,8 +463,9 @@ export function decideProgress(
   // The target saw activity at or after the source's: the user moved on there.
   const ts = activityMs(src);
   const td = activityMs(dst);
-  if (td !== null && (ts === null || td >= ts)) return null;
-  return { target, positionMs: Math.round(src.positionMs) };
+  const newer = td === null || (ts !== null && ts > td);
+  if (!newer && !isOwnCopy(dst, target, written)) return null;
+  return { target, positionMs: Math.round(src.positionMs), activity: newer ? src.lastActivity : null };
 }
 
 // The progress unit a play belongs to: a movie, or one episode of a show.

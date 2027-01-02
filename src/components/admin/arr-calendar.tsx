@@ -27,6 +27,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/styled-select";
 import { Switch } from "@/components/ui/switch";
@@ -249,13 +250,16 @@ export function ArrCalendar({ instances, today, initialView }: { instances: Inst
 
   // Keep the view in the URL so a reload or a shared link lands on it. The
   // current week is left out, so a bookmark keeps meaning "this week".
+  // `searchParams` is a dependency because the nav's bare link strips the query
+  // under a page that stays mounted with its view.
+  const searchParams = useSearchParams();
   useEffect(() => {
     if (start === null) return;
     const week = start === weekStart(todayMs, firstDay) ? null : localDayKey(start);
     // Only the calendar's own keys change; any other param and the #fragment stay.
     const own = calendarViewKeys({ week, filter: statusFilter, type: typeFilter, instance: instanceFilter, unmonitored });
     window.history.replaceState(null, "", withQuery(window.location, own));
-  }, [start, firstDay, todayMs, statusFilter, typeFilter, instanceFilter, unmonitored]);
+  }, [start, firstDay, todayMs, statusFilter, typeFilter, instanceFilter, unmonitored, searchParams]);
 
   async function search(cell: CalendarCell) {
     setSearches((s) => ({ ...s, [cell.key]: { phase: "busy" } }));

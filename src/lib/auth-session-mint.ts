@@ -10,7 +10,7 @@ import { lockSetupInTx } from "@/lib/setup-lock";
 import { hashAuditEmail, logBestEffortFailure } from "@/lib/auth-provider";
 import { getSessionDurations, sessionDeadline } from "@/lib/auth-session-durations";
 import type { AuthorizedSignIn } from "@/lib/auth-sign-in-context";
-import { passwordVersion } from "@/lib/mfa/mfa-store";
+import { getMfaStateInTx, lockUserMfaInTx, passwordVersion } from "@/lib/mfa/mfa-store";
 import { safeCompareStrings } from "@/lib/safe-compare";
 
 // Session minting. The sign-in route handlers under /api/auth/sign-in/* (and the
@@ -77,6 +77,16 @@ export class PasswordChangedDuringSignInError extends Error {
   }
 }
 
+// Refusal for a password-only credentials mint whose account gained an active
+// second factor after the password step judged it factor-less (guardrail 6d).
+// The credentials route answers it with a fresh challenge, never a session.
+export class MfaEnabledDuringSignInError extends Error {
+  constructor() {
+    super("Two-factor authentication was enabled while signing in.");
+    this.name = "MfaEnabledDuringSignInError";
+  }
+}
+
 // Writes the AuthSession row. For a password sign-in (`_passwordVersion` set by
 // authorizeWithCredentials) the write runs in one transaction with a re-check
 // of the stored hash under the user row's lock: a password change committing
@@ -86,11 +96,18 @@ export class PasswordChangedDuringSignInError extends Error {
 // two: a change that committed first is seen (refused here); one that commits
 // after waits for this row and then deletes it. Other providers have no
 // password to re-check and write as before.
+//
+// A password-only credentials mint also takes the per-user MFA lock (4610)
+// BEFORE the user row, matching enrollment, and re-reads the factor rows: the
+// password step's unlocked `mfaChallengeFor` can miss a first factor enabled
+// between that read and this write. First-factor enable revokes other existing
+// sessions; a mint that lands after that revoke would otherwise survive.
 async function writeAuthSessionRow(
   sessionId: string,
   user: AuthorizedSignIn,
   expiresAt: number,
   device: { isMobile?: boolean; deviceLabel?: string },
+  passwordOnlyCredentials: boolean,
 ): Promise<void> {
   const upsert = {
     where: { sessionId },
@@ -105,16 +122,23 @@ async function writeAuthSessionRow(
     },
   };
   const verified = user._passwordVersion;
-  if (verified === undefined) {
+  if (verified === undefined && !passwordOnlyCredentials) {
     await prisma.authSession.upsert(upsert);
     return;
   }
   await prisma.$transaction(async (tx) => {
-    const rows = await tx.$queryRaw<{ passwordHash: string | null }[]>`
-      SELECT "passwordHash" FROM "User" WHERE "id" = ${user.id} FOR UPDATE`;
-    const stored = rows[0]?.passwordHash;
-    if (!stored || !safeCompareStrings(passwordVersion(stored), verified)) {
-      throw new PasswordChangedDuringSignInError();
+    if (passwordOnlyCredentials) {
+      await lockUserMfaInTx(tx, user.id);
+      const mfa = await getMfaStateInTx(tx, user.id);
+      if (mfa.enabled) throw new MfaEnabledDuringSignInError();
+    }
+    if (verified !== undefined) {
+      const rows = await tx.$queryRaw<{ passwordHash: string | null }[]>`
+        SELECT "passwordHash" FROM "User" WHERE "id" = ${user.id} FOR UPDATE`;
+      const stored = rows[0]?.passwordHash;
+      if (!stored || !safeCompareStrings(passwordVersion(stored), verified)) {
+        throw new PasswordChangedDuringSignInError();
+      }
     }
     await tx.authSession.upsert(upsert);
   });
@@ -139,7 +163,11 @@ async function isNativeSignIn(): Promise<boolean> {
 // Computes the session's deadline and transport and upserts the backing
 // AuthSession row, returning the completed claims. Every input — identity,
 // mediaServer, device — is already on `token`.
-export async function initializeTokenOnSignIn(token: SignInToken, user: AuthorizedSignIn): Promise<MintedSignInToken> {
+export async function initializeTokenOnSignIn(
+  token: SignInToken,
+  user: AuthorizedSignIn,
+  opts: { passwordOnlyCredentials?: boolean } = {},
+): Promise<MintedSignInToken> {
   // Normally already set from DeviceMeta._sessionId; this is a fallback for a caller that skipped it.
   const sessionId = token.sessionId || crypto.randomUUID();
   const durations = await getSessionDurations();
@@ -163,7 +191,13 @@ export async function initializeTokenOnSignIn(token: SignInToken, user: Authoriz
   // reader refuses the token on the other one.
   const transport: SessionTransport = native ? "bearer" : "cookie";
 
-  await writeAuthSessionRow(sessionId, user, expiresAt, { isMobile: token.isMobile, deviceLabel: token.deviceLabel });
+  await writeAuthSessionRow(
+    sessionId,
+    user,
+    expiresAt,
+    { isMobile: token.isMobile, deviceLabel: token.deviceLabel },
+    opts.passwordOnlyCredentials === true,
+  );
 
   return { ...token, sessionId, expiresAt, transport };
 }
@@ -348,6 +382,7 @@ export async function signInAndMintSession(params: {
       deviceLabel: user._deviceLabel || undefined,
     },
     user,
+    { passwordOnlyCredentials: providerId === "credentials" && !secondFactor },
   );
 
   const expiresInSeconds = Math.max(60, minted.expiresAt - Math.floor(Date.now() / 1000));

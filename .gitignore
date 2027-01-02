@@ -72,3 +72,6 @@ scripts/burn-*.ts
 tests/zz*.test.mts
 docs/plans/session-handoff-2026-10-24-bug-hunt.md
 SESSION_WRAPUP.md
+
+# File-mounted secrets, where docker-container/README.md puts them.
+secrets/

@@ -14,6 +14,8 @@ import { issueTypeLabelT, mediaLabelT } from "@/lib/notify-i18n";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { processSingleton } from "@/lib/process-singleton";
 import { v, check } from "@/lib/validate";
+import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
+import { clipText } from "./clip-text";
 
 type VapidKeys = { publicKey: string; privateKey: string; contact: string };
 
@@ -394,8 +396,9 @@ function buildApnsPayload(subscription: PushRow, payload: PushPayload): Record<s
       const blob = encryptForDevice(
         subscription.publicKey,
         // `u` (the item deep link) rides INSIDE the encrypted blob — it can carry
-        // a tmdbId, which must never reach the relay in cleartext.
-        JSON.stringify({ t: payload.title, b: payload.body, ...(payload.deepLink ? { u: payload.deepLink } : {}) }),
+        // a tmdbId, which must never reach the relay in cleartext. The text is made
+        // well-formed: the app drops a whole blob holding half a surrogate pair.
+        JSON.stringify({ t: payload.title.toWellFormed(), b: payload.body.toWellFormed(), ...(payload.deepLink ? { u: payload.deepLink } : {}) }),
       );
       (apnsPayload.aps as Record<string, unknown>)["mutable-content"] = 1;
       apnsPayload.e2e = blob;
@@ -604,7 +607,7 @@ async function pushContext(): Promise<{ keys: VapidKeys | null } | null> {
 // every send: a revoked permission must stop pushes at once.
 async function permissionHolderSubscriptions(
   permission: bigint,
-  userWhere: { pushOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } },
+  userWhere: { pushOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } | { notIn: string[] } },
 ) {
   const users = await prisma.user.findMany({
     // A disabled account keeps its PushSubscription rows (guardrail 33 — the
@@ -633,13 +636,9 @@ async function getAdminSubscriptions(excludeUserId?: string, userWhere: { pushOn
 }
 
 // Holders of MANAGE_ISSUES who keep issue notifications on.
-async function getIssueAdminSubscriptions(opts: { excludeUserId?: string; restrictToUserId?: string } = {}) {
-  if (opts.restrictToUserId && opts.restrictToUserId === opts.excludeUserId) return [];
-  const idFilter = opts.restrictToUserId
-    ? { id: opts.restrictToUserId }
-    : opts.excludeUserId
-      ? { id: { not: opts.excludeUserId } }
-      : {};
+async function getIssueAdminSubscriptions(opts: IssueAdminScope = {}) {
+  const idFilter = issueAdminIdFilter(opts);
+  if (!idFilter) return [];
   return permissionHolderSubscriptions(Permission.MANAGE_ISSUES, { notifyOnIssue: true, ...idFilter });
 }
 
@@ -712,7 +711,7 @@ async function sendPushOutcome(
 // Clips free text (a message, a resolution) to a push-sized line: at most `max`
 // characters, the last three of a longer one replaced by an ellipsis.
 function truncate(text: string, max: number): string {
-  return text.length > max ? text.slice(0, max - 3) + "…" : text;
+  return text.length > max ? clipText(text, max - 3) + "…" : text;
 }
 
 // Builds the encrypted-only media deep link (/media/<type>/<tmdbId>). Undefined
@@ -899,7 +898,7 @@ export async function notifyAdminsIssueMessagePush(data: {
   mediaType?: string;
   userName: string;
   body: string;
-  excludeUserId?: string;
+  excludeUserId?: IssueAdminScope["excludeUserId"];
   fromAdmin?: boolean;
   restrictToUserId?: string;
   issueId?: string;

@@ -361,7 +361,7 @@ test("TMDB reports no imdb_id: the tmdb key gets an age-scaled not-found sentine
 });
 
 test("a FRESH release absent from OMDB keeps the fast 24h negative TTL (late indexing heals within a day)", async () => {
-  const currentYear = new Date().getFullYear(); // mocked — 2026
+  const currentYear = new Date().getUTCFullYear(); // mocked — 2026
   route({ tmdb: () => jsonResponse({ imdb_id: null }) });
   await fetchAndCacheOmdbForTmdb(605, "movie", `${currentYear}-01-01`);
   const row = cacheRows.get("omdb:tmdb:movie:605");
@@ -417,6 +417,21 @@ test("only OMDb's own 'no such title' is negative-cached — an unexplained erro
     assert.deepEqual(await fetchAndCacheOmdbForTmdb(id, "movie"), { found: false, keyConfigured: true }, error);
     assert.ok(cacheRows.get(`omdb:tmdb:movie:${id}`)?.data.includes("_notFound"), `${error} is an answer`);
   }
+});
+
+test("an unexplained per-title error is logged once, not once per title; other failures still name each title", async () => {
+  const { resetLogDedup } = await import("../src/lib/log-dedup.ts");
+  resetLogDedup();
+  const before = warns.length;
+  route({ omdb: () => jsonResponse({ Response: "False", Error: "Error getting data." }) });
+  for (const id of ["tt0000401", "tt0000402", "tt0000403"]) await assert.rejects(getOmdbRatings(id));
+  const said = warns.slice(before).filter((w) => w.includes("Error getting data."));
+  assert.equal(said.length, 1);
+  assert.match(said[0], /tt0000401/);
+  route({ omdb: () => jsonResponse({}, 500) });
+  const errorsBefore = errors.length;
+  for (const id of ["tt0000404", "tt0000405"]) await assert.rejects(getOmdbRatings(id));
+  assert.equal(errors.length - errorsBefore, 2);
 });
 
 test("a field of the wrong type in OMDb's answer reads as absent, never as a non-string rating", async () => {

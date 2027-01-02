@@ -11,6 +11,7 @@
 import { memo, useEffect, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { useSearchParams } from "next/navigation";
 import { Check, Clock, Film, Tv2 } from "@/components/icons";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { formatRelativeTimeLocalized } from "@/lib/relative-time";
@@ -50,14 +51,16 @@ function failureText(f: HistoryFailure, fallback: string, t: Translate): string 
 }
 
 /** Writes the filters into the address bar without a navigation: the list
- *  refetches on its own, and a replace adds no history entry per change. */
+ *  refetches on its own, and a replace adds no history entry per change. The
+ *  state is null on purpose: with `window.history.state` Next skips its router
+ *  sync, and the next refresh wrote the old query back (use-history-table.ts). */
 function syncFilterUrl(type: TypeFilter, search: string) {
   const url = new URL(window.location.href);
   if (type) url.searchParams.set("type", type);
   else url.searchParams.delete("type");
   if (search) url.searchParams.set("q", search);
   else url.searchParams.delete("q");
-  if (url.href !== window.location.href) window.history.replaceState(window.history.state, "", url);
+  if (url.href !== window.location.href) window.history.replaceState(null, "", url);
 }
 
 export function WatchHistoryList({
@@ -85,9 +88,13 @@ export function WatchHistoryList({
   const history = useWatchHistory({ initial, initialType, initialSearch, typeFilter, search });
   // Stable for HistoryFilters' debounce effect, which lists it as a dependency.
   const [onSearch] = useState(() => (next: string) => setSearch(next));
+  // `searchParams` is a dependency because the nav's bare link strips the query
+  // under a list that stays mounted: it still applies its filters, so they go
+  // back into the URL.
+  const searchParams = useSearchParams();
   useEffect(() => {
     syncFilterUrl(typeFilter, search);
-  }, [typeFilter, search]);
+  }, [typeFilter, search, searchParams]);
 
   if (!initial.linked) {
     return (
@@ -218,9 +225,10 @@ function HistoryFilters({
             onChange={(e) => setText(e.target.value)}
             placeholder={t("personal.common.searchTitles")}
             aria-label={t("personal.history.searchAria")}
-            className="outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            // 16px below md: iOS Safari zooms the page when a control under
+            // 16px takes focus (same rule as Input and StyledSelect).
+            className="text-base md:text-[12px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
             style={{
-              fontSize: 12,
               padding: "6px 10px",
               width: 170,
               background: "var(--ds-bg-1)",

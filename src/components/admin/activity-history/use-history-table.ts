@@ -60,14 +60,17 @@ export function useHistoryQuery(seed: { fromDate?: string; toDate?: string; watc
   // state argument is null on purpose: Next's patched replaceState skips its
   // router sync for a state carrying its own marker (which
   // `window.history.state` does), so the router kept the old query; with null,
-  // Next copies its own history state itself.
+  // Next copies its own history state itself. `searchParams` is a dependency
+  // because a link can strip the query under a table that stays mounted (the
+  // History tab's own link carries the period filters only): the table still
+  // applies its filters, so they go back into the URL.
   const { filters, grouped, sortBy, sortDir, limit } = query;
   useEffect(() => {
     const url = new URL(window.location.href);
     if (applyHistoryUrlEntries(url, historyUrlEntries({ filters, grouped, sortBy, sortDir, limit }))) {
       window.history.replaceState(null, "", url);
     }
-  }, [filters, grouped, sortBy, sortDir, limit]);
+  }, [filters, grouped, sortBy, sortDir, limit, searchParams]);
 
   return { query, dispatch, searchDraft, setSearchDraft };
 }

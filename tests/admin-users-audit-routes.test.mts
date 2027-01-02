@@ -27,7 +27,7 @@
 //      past a 90-day cutoff; it must never delete them, must stay cutoff-bounded,
 //      and must clear `details` only on the auth events (a USER_DELETE record's
 //      details are the deletion evidence and are deliberately preserved).
-//   5. ILIKE wildcard stripping on both search boxes (Prisma `contains` emits an
+//   5. ILIKE wildcard escaping on both search boxes (Prisma `contains` emits an
 //      ILIKE with no ESCAPE clause), and the action-beats-group filter precedence
 //      shared by the list and the export.
 //   6. The user list must not serialize passwordHash, which it selects only to
@@ -419,6 +419,22 @@ test("users: an account a delegate creates is marked createdByDelegate; an ADMIN
   assert.equal("createdByDelegate" in (opsOf("user.create")[0].args as object), false, "the default (false) stands for an ADMIN's account");
 });
 
+test("users: an account a delegate creates starts with the delegate's own content cap; an uncapped creator sets none", async () => {
+  const bits = Permission.MANAGE_USERS | Permission.REQUEST | Permission.REQUEST_MOVIE | Permission.REQUEST_TV;
+  const capped = await mintSession({ role: "USER", permissions: bits });
+  sessionUsers.set(`caller-${seq}`, { ...sessionUsers.get(`caller-${seq}`)!, maxContentRating: "PG-13" });
+  assert.equal((await createUser(capped, { email: "kid@example.com", password: "password12345" })).status, 201);
+  assert.equal((opsOf("user.create")[0].args as { maxContentRating?: string }).maxContentRating, "PG-13");
+
+  ops.length = 0;
+  const uncapped = await mintSession({ role: "USER", permissions: bits });
+  assert.equal((await createUser(uncapped, { email: "adult@example.com", password: "password12345" })).status, 201);
+  const admin = await mintSession({ role: "ADMIN" });
+  sessionUsers.set(`caller-${seq}`, { ...sessionUsers.get(`caller-${seq}`)!, maxContentRating: "PG" });
+  assert.equal((await createUser(admin, { email: "any@example.com", password: "password12345" })).status, 201);
+  for (const op of opsOf("user.create")) assert.equal("maxContentRating" in (op.args as object), false);
+});
+
 // ── reserved domains (guardrail 34e) ─────────────────────────────────────────
 //
 // A local account holding `jellyfin-<id>@jellyfin.local` squats that Jellyfin
@@ -744,14 +760,12 @@ test("audit-log: a group filter expands to that group's action list", async () =
   assert.ok(where.action.in.includes("AUTH_LOGIN"));
 });
 
-test("audit-log: the user and target search terms are wildcard-stripped", async () => {
+test("audit-log: the user and target search terms reach the query with their wildcards escaped", async () => {
   const t = await mintSession();
   await listAudit(t, "?user=%25%5F%5C&target=%25%5F%5C");
   const where = (opsOf("auditLog.findMany")[0].args as { where: { userName: { contains: string }; target: { contains: string } } }).where;
-  for (const ch of ["%", "_", "\\"]) {
-    assert.ok(!where.userName.contains.includes(ch), `wildcard ${ch} reached userName`);
-    assert.ok(!where.target.contains.includes(ch), `wildcard ${ch} reached target`);
-  }
+  assert.equal(where.userName.contains, "\\%\\_\\\\");
+  assert.equal(where.target.contains, "\\%\\_\\\\");
 });
 
 test("audit-log: an invalid date is a 400, as on the export twin — never a silently UNFILTERED page", async () => {
@@ -795,7 +809,7 @@ test("audit-log: the list and the export hand Prisma the SAME filter for one que
   assert.deepEqual(listWhere, {
     action: "AUTH_LOGIN",
     createdAt: { gte: new Date("2026-06-01T07:00:00.000Z"), lt: new Date("2026-07-01T07:00:00.000Z") },
-    userName: { contains: "alice", mode: "insensitive" },
+    userName: { contains: "al\\%ice", mode: "insensitive" },
     target: { contains: "user:", mode: "insensitive" },
     AND: [{ OR: [{ userId: null }, { userId: { not: "system" } }] }],
   });
@@ -1063,6 +1077,18 @@ test("export: a mid-stream read failure still finalizes the audit row as aborted
   assert.ok(details.error, "the failure reason should be recorded");
 });
 
+test("export: one cut short after its first page still records how many rows left", async () => {
+  const t = await mintSession();
+  auditRows = Array.from({ length: 1_500 }, (_, i) => audit({ id: `a${String(i).padStart(4, "0")}` }));
+  findManyThrowsAfter = 1; // the second page read throws
+  const res = await exportAudit(t);
+  try { await readAll(res); } catch { /* the stream errors by design */ }
+  const upd = opsOf("auditLog.update");
+  const details = JSON.parse((upd[upd.length - 1].args as { data: { details: string } }).data.details);
+  assert.equal(details.status, "aborted");
+  assert.equal(details.rowCount, 1_000, "the page the reader already got is counted");
+});
+
 test("export: a failed count closes the paper-trail row as failed — it never stays 'started'", async () => {
   // The count runs after the row is written (the totals include it) and before
   // the stream that finalizes it; a DB error there used to 500 and leave the
@@ -1208,16 +1234,10 @@ test("export: the filters actually applied are recorded on the audit row", async
   assert.equal(started.filters.user, "alice");
 });
 
-test("export: applies the same wildcard stripping as the list", async () => {
+test("export: escapes wildcards like the list", async () => {
   const t = await mintSession();
-  // Real letters around the wildcards, so the filter survives stripping and the
-  // assertions below always run (an all-wildcard term could be dropped entirely).
   const res = await exportAudit(t, "?user=al%25%5F%5Cice");
   await readAll(res);
-  const read = opsOf("auditLog.findMany")[0];
-  const where = (read.args as { where: { userName?: { contains: string } } }).where;
-  assert.ok(where.userName, "the user filter should reach the export query");
-  for (const ch of ["%", "_", "\\"]) {
-    assert.ok(!where.userName.contains.includes(ch), `wildcard ${ch} reached the export query`);
-  }
+  const where = (opsOf("auditLog.findMany")[0].args as { where: { userName?: { contains: string } } }).where;
+  assert.equal(where.userName?.contains, "al\\%\\_\\\\ice");
 });

@@ -22,7 +22,7 @@
 // read is out; the live answer then replaces it. Display only: every action
 // still re-checks live on the server (guardrail 5e).
 
-import { useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { EmptyState, FilterBar } from "@/components/ui/design";
 import { ArrHealthPanel } from "@/components/admin/arr-health-panel";
 import { Server } from "@/components/icons";
@@ -34,15 +34,18 @@ import { StorageTab } from "./arr-system-storage";
 
 type Tab = "tasks" | "providers" | "storage";
 
-export function ArrSystem({ configured, initialTab }: { configured: boolean; initialTab: Tab }) {
+export function ArrSystem({ configured }: { configured: boolean }) {
   const t = useT();
-  const [tab, setTab] = useState<Tab>(initialTab);
+  // The URL is the only copy of the tab: the nav's bare link and an alert's
+  // deep link change it under a page that stays mounted.
+  const raw = useSearchParams().get("tab");
+  const tab: Tab = raw === "providers" || raw === "storage" ? raw : "tasks";
   if (!configured) {
     return <EmptyState icon={Server} title={t("adminArr.common.noneConfigured")} description={t("adminArr.common.noneConfiguredHint")} cta={{ href: "/settings?tab=media#radarr", label: t("adminArr.common.openSettings") }} />;
   }
   function switchTab(next: Tab) {
-    setTab(next);
     // The tab is this page's own key; any other param and the #fragment stay.
+    // Next follows the native History API, so useSearchParams reads it back.
     window.history.replaceState(null, "", withQuery(window.location, { tab: next }));
   }
   return (

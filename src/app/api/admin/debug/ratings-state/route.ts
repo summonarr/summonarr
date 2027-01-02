@@ -81,12 +81,11 @@ export const GET = withAdmin(async (req, _ctx, session) => {
   const omdbKey = omdbCacheKey(type, tmdbId);
   const detailsCacheKey = tmdbDetailsKey(type, tmdbId);
 
-  const [mdblistKeyRow, omdbKeyRow, traktIdRow, mdblistCacheRow, omdbCacheRow, detailsCacheRow] = await Promise.all([
+  const [mdblistKeyRow, omdbKeyRow, mdblistCacheRow, omdbCacheRow, detailsCacheRow] = await Promise.all([
     // The Prisma extension decrypts Setting.value on read; only truthiness is
     // tested here — the decrypted key value must never reach the response.
     prisma.setting.findUnique({ where: { key: "mdblistApiKey" } }),
     prisma.setting.findUnique({ where: { key: "omdbApiKey" } }),
-    prisma.setting.findUnique({ where: { key: "traktClientId" } }),
     prisma.tmdbCache.findUnique({ where: { key: mdblistKey } }),
     prisma.tmdbCache.findUnique({ where: { key: omdbKey } }),
     prisma.tmdbCache.findUnique({ where: { key: detailsCacheKey } }),
@@ -162,7 +161,6 @@ export const GET = withAdmin(async (req, _ctx, session) => {
     providers: {
       mdblist: !!mdblistKeyRow?.value.trim(),
       omdb: !!omdbKeyRow?.value.trim(),
-      trakt: !!traktIdRow?.value.trim(),
     },
     lockouts: {
       mdblistQuotaLocked: isMdblistQuotaLocked(),

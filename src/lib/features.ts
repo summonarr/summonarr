@@ -132,14 +132,14 @@ export const FEATURE_DEFINITIONS = [
   {
     key: "feature.behavior.watchlistAutoRequest",
     label: "Watchlist auto-request",
-    description: "File a request automatically when a user adds a title to their watchlist — in Summonarr, and on their Plex watchlist (polled by the sync-plex-watchlists cron). Only for users granted an Auto-request permission; each request still goes through quota, blacklist and approval. A Plex watchlist is read with the user's own Plex sign-in (once after this is enabled) or, when Settings → Media → Plex Watchlist allows it, through your Plex server owner's account for Plex friends who opt in. Users can also connect Trakt on their profile to auto-request from their Trakt watchlist (polled by the sync-trakt cron).",
+    description: "File a request automatically when a user adds a title to their watchlist — in Summonarr, and on their Plex watchlist (polled by the sync-plex-watchlists cron). Only for users granted an Auto-request permission; each request still goes through quota, blacklist and approval. A Plex watchlist is read with the user's own Plex sign-in (once after this is enabled) or, when Settings → Media → Plex Watchlist allows it, through your Plex server owner's account for Plex friends who opt in.",
     category: "behaviors",
     defaultEnabled: false,
   },
   {
     key: "feature.behavior.issueAutoResolve",
     label: "Auto-resolve issues",
-    description: "When the replacement an admin asked for (Fix file, Pick release or Refetch) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it.",
+    description: "When the replacement an admin asked for (Fix file, Pick release or Search automatically) is imported by Radarr/Sonarr, mark the issue resolved and tell the reporter. Movies and single-episode issues only — a season or whole-series issue stays open for an admin. The reporter replying reopens it.",
     category: "behaviors",
     defaultEnabled: true,
   },
@@ -163,18 +163,19 @@ export const FEATURE_DEFINITIONS = [
 
   // ── Integrations ──────────────────────────────────────────────────────
   // Off-switches that layer on top of config presence. A disabled integration
-  // stays configured but is treated as unavailable by the app.
+  // stays configured but is treated as unavailable by the app — except
+  // for sign-in, which depends only on the server being configured.
   {
     key: "feature.integration.plex",
     label: "Plex",
-    description: "Enable Plex sign-in, library sync, and availability badges.",
+    description: "Enable Plex library sync and availability badges. Sign-in with Plex is not affected: it stays available while the server is configured.",
     category: "integrations",
     defaultEnabled: true,
   },
   {
     key: "feature.integration.jellyfin",
     label: "Jellyfin",
-    description: "Enable Jellyfin sign-in, library sync, and availability badges.",
+    description: "Enable Jellyfin library sync and availability badges. Sign-in with Jellyfin is not affected: it stays available while the server is configured.",
     category: "integrations",
     defaultEnabled: true,
   },

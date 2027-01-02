@@ -216,6 +216,8 @@ function sameRelativeFile(importedPath: string, relativePath: string): boolean {
  * whose file is there now: every import replaces the unit's file. An import
  * naming the file's own path narrows it further, and is REQUIRED when a movie
  * has more than one file (otherwise which import made which file is a guess).
+ * It stops counting once a NEWER import's file came to that path, by a rename or
+ * a folder move: what the older import put there has been replaced since.
  * A deletion of the unit's file after that import — other than the upgrade
  * deletion that makes room for an import — means the file on disk came from
  * somewhere else (a rescan, a manual copy), so its grab is unknown. So does an
@@ -259,10 +261,16 @@ export function importForFile(
 function importForUnit(unit: UnitHistory, file: TitleFile, ambiguousMovie: boolean): ArrHistoryEvent | null {
   const byPath = file.path !== null ? (unit.newestImportByPath.get(file.path) ?? null) : null;
   if (ambiguousMovie && byPath === null) return null;
-  const newest = byPath ?? unit.newestImport;
-  if (newest === null) return null;
-  if (byPath === null && newest.importedPath !== null && file.path !== null && newest.importedPath !== file.path
-    && !folderMovedOrRenamed(unit, { path: file.path, relativePath: file.relativePath }, { id: newest.id, importedPath: newest.importedPath })) return null;
+  const latest = unit.newestImport;
+  let newest = byPath ?? latest;
+  if (newest === null || latest === null) return null;
+  if (byPath === null) {
+    if (latest.importedPath !== null && file.path !== null && latest.importedPath !== file.path && !folderMovedOrRenamed(unit, file, latest)) return null;
+  } else if (latest.id > byPath.id && folderMovedOrRenamed(unit, file, latest)) {
+    // With several files the record doesn't say WHICH was renamed to this path.
+    if (ambiguousMovie) return null;
+    newest = latest;
+  }
   // Replaced since: a deletion after the import, other than an upgrade's.
   if (unit.lastDeletion > newest.id) return null;
   return newest;
@@ -271,15 +279,16 @@ function importForUnit(unit: UnitHistory, file: TitleFile, ambiguousMovie: boole
 /** An import naming another path still stands for the file when its folder moved or a later rename names it. */
 function folderMovedOrRenamed(
   unit: UnitHistory,
-  file: { path: string; relativePath: string },
-  imported: { id: number; importedPath: string },
+  file: Pick<TitleFile, "path" | "relativePath">,
+  imported: Pick<ArrHistoryEvent, "id" | "importedPath">,
 ): boolean {
   // The same file whose title folder moved since (a series/movie path change, or the title
   // manager's root-folder move): the arrs record no history for a move, so the import still
   // names the old folder — but the same relative path inside it.
-  if (sameRelativeFile(imported.importedPath, file.relativePath)) return true;
+  if (imported.importedPath !== null && sameRelativeFile(imported.importedPath, file.relativePath)) return true;
   // The rename's `path` is the file's relative path (an older arr sends the full one).
-  return Math.max(unit.renamedTo.get(file.relativePath) ?? -Infinity, unit.renamedTo.get(file.path) ?? -Infinity) > imported.id;
+  const full = file.path !== null ? (unit.renamedTo.get(file.path) ?? -Infinity) : -Infinity;
+  return Math.max(unit.renamedTo.get(file.relativePath) ?? -Infinity, full) > imported.id;
 }
 
 /**

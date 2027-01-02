@@ -7,13 +7,14 @@
 // command's status moves on its own; each run's command is also followed live
 // (useArrCommandWatch) and the report re-read once it ends.
 
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useId, useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Chip, type ChipTone } from "@/components/ui/design";
 import { CommandWatchLine, isWatchActive, useArrCommandWatch, type CommandWatch } from "@/components/admin/arr-command-watch";
 import { queueFormatters } from "@/components/admin/queue-format";
 import { AlertTriangle, Check, Loader2, Play, Search, X } from "@/components/icons";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { bulkActionCommand, taskRisk, type ArrBulkAction, type ArrCommandRow, type ArrTask, type CommandStatus } from "@/lib/arr-system";
 import { arrCall } from "@/lib/client/arr-call";
@@ -266,19 +267,23 @@ function BulkSearchControl({ service, action, confirming, busy, disabled, active
   onRun: (label: string) => void;
 }) {
   const t = useT();
+  const focus = useFocusReturn();
+  const promptId = useId();
   const label = action === "searchMissing" ? t("adminArr.system.searchAllMissing") : t("adminArr.system.searchAllCutoff");
   return confirming ? (
-    <span className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-300">
-      {action === "searchMissing" ? t("adminArr.system.confirmMissing") : t("adminArr.system.confirmCutoff")}
-      {/* Radarr searches from the API ignore Minimum Availability (bulkActionCommand). */}
-      {service === "radarr" && <> {t("adminArr.system.radarrCaveat")}</>}
-      <Button variant="ghost" size="xs" onClick={onCancel}>{t("adminArr.common.cancel")}</Button>
+    <span role="group" aria-labelledby={promptId} className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-300">
+      <span id={promptId}>
+        {action === "searchMissing" ? t("adminArr.system.confirmMissing") : t("adminArr.system.confirmCutoff")}
+        {/* Radarr searches from the API ignore Minimum Availability (bulkActionCommand). */}
+        {service === "radarr" && <> {t("adminArr.system.radarrCaveat")}</>}
+      </span>
+      <Button variant="ghost" size="xs" autoFocus onClick={() => { focus.returnTo("search"); onCancel(); }}>{t("adminArr.common.cancel")}</Button>
       <Button size="xs" disabled={disabled} onClick={() => onRun(label)}>
         {busy && <Loader2 className="animate-spin" />} {t("adminArr.system.confirmRun")}
       </Button>
     </span>
   ) : (
-    <Button variant="outline" size="sm" disabled={disabled} onClick={onAsk}>
+    <Button ref={focus.refFor("search")} variant="outline" size="sm" disabled={disabled} onClick={onAsk}>
       {busy || active ? <Loader2 className="animate-spin" /> : <Search />} {label}
     </Button>
   );
@@ -300,6 +305,8 @@ function TaskRow({ task, service, running, confirming, cardBusy, busy, onAsk, on
 }) {
   const t = useT();
   const risk = taskRisk(task.taskName);
+  const focus = useFocusReturn();
+  const promptId = useId();
   return (
     <Fragment>
       <tr style={{ borderTop: "1px solid var(--ds-border)" }}>
@@ -313,6 +320,7 @@ function TaskRow({ task, service, running, confirming, cardBusy, busy, onAsk, on
         <td className="hidden px-2 py-1.5 text-xs text-zinc-400 sm:table-cell">{fmt.dateTime(task.nextExecution)}</td>
         <td className="px-2 py-1.5 text-right">
           <Button
+            ref={focus.refFor("run")}
             variant="ghost"
             size="xs"
             disabled={cardBusy !== undefined || running}
@@ -326,11 +334,13 @@ function TaskRow({ task, service, running, confirming, cardBusy, busy, onAsk, on
       {risk && confirming && (
         <tr>
           <td colSpan={6} className="px-2 pb-2">
-            <span className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-300">
-              {risk === "update"
-                ? t("adminArr.system.confirmUpdate", { service: SERVICE_LABEL[service] })
-                : t("adminArr.system.confirmRefresh", { service: SERVICE_LABEL[service] })}
-              <Button variant="ghost" size="xs" onClick={onCancel}>{t("adminArr.common.cancel")}</Button>
+            <span role="group" aria-labelledby={promptId} className="flex flex-wrap items-center gap-1.5 text-xs text-zinc-300">
+              <span id={promptId}>
+                {risk === "update"
+                  ? t("adminArr.system.confirmUpdate", { service: SERVICE_LABEL[service] })
+                  : t("adminArr.system.confirmRefresh", { service: SERVICE_LABEL[service] })}
+              </span>
+              <Button variant="ghost" size="xs" autoFocus onClick={() => { focus.returnTo("run"); onCancel(); }}>{t("adminArr.common.cancel")}</Button>
               <Button size="xs" disabled={cardBusy !== undefined || running} onClick={onRun}>
                 {busy && <Loader2 className="animate-spin" />} {t("adminArr.system.confirmRun")}
               </Button>

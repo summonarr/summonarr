@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo, useDeferredValue, useTransition, type ReactNode } from "react";
+import { useState, useEffect, useRef, useMemo, useDeferredValue, useTransition, type ReactNode, type Ref } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/styled-select";
@@ -22,16 +22,13 @@ import { arrInstanceLabel } from "@/components/admin/open-in-arr";
 import { manageTabFor } from "@/lib/arr-manage-links";
 import { holdLiveRefresh, requestPageRefresh } from "@/lib/client/refresh-hold";
 import { apiErrorText } from "@/lib/client/api-error";
-import { fetchJson, jsonInit, type FetchJsonFailure } from "@/lib/client/fetch-json";
+import { ARR_GRAB_TIMEOUT_MS, fetchJson, jsonInit, type FetchJsonFailure } from "@/lib/client/fetch-json";
 import { runReleaseSearchJob } from "@/lib/client/release-search-job";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { seriesReleaseScopeSearchable } from "@/lib/release-scope";
 import { defaultRelease, rejectedOnlyForFileOnDisk } from "@/lib/issue-fix";
 import { arrServiceName } from "@/lib/arr-service-name";
-
-// A grab answers once the arr has fetched the .torrent/.nzb and handed it to
-// the download client — the server waits up to 120 s for that (arr-releases.ts).
-const GRAB_TIMEOUT_MS = 150_000;
 
 // The longest a status change or delete keeps the card's buttons locked while
 // it waits for the page's refresh to show the result (see `actedFrom`).
@@ -105,6 +102,8 @@ function StatusButtons({
   onResolve,
   onReopen,
   onDelete,
+  resolveRef,
+  deleteRef,
 }: {
   isResolved: boolean;
   isInProgress: boolean;
@@ -114,6 +113,8 @@ function StatusButtons({
   onResolve: () => void;
   onReopen: () => void;
   onDelete: () => void;
+  resolveRef: Ref<HTMLButtonElement>;
+  deleteRef: Ref<HTMLButtonElement>;
 }) {
   const t = useT();
   return (
@@ -133,6 +134,7 @@ function StatusButtons({
 
       {!isResolved && (
         <Button
+          ref={resolveRef}
           size="sm"
           variant="outline"
           onClick={onResolve}
@@ -157,6 +159,7 @@ function StatusButtons({
       )}
 
       <Button
+        ref={deleteRef}
         size="sm"
         variant="outline"
         onClick={onDelete}
@@ -185,7 +188,7 @@ function DeleteConfirm({ busy, deleting, onDelete, onCancel }: { busy: boolean; 
         {deleting ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}
         {t("adminQueue.actions.delete")}
       </Button>
-      <button type="button" onClick={onCancel} className="rounded px-2 py-1 text-zinc-500 hover:text-zinc-400 text-xs">{t("shared.common.cancel")}</button>
+      <button type="button" autoFocus onClick={onCancel} className="rounded px-2 py-1 text-zinc-500 hover:text-zinc-400 text-xs">{t("shared.common.cancel")}</button>
     </div>
   );
 }
@@ -216,6 +219,8 @@ export function IssueActions({
   const [error, setError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"resolve" | "delete" | "fix" | null>(null);
   const [resolution, setResolution] = useState("");
+  const focus = useFocusReturn();
+  const resolveForm = useRef<HTMLFormElement>(null);
   const [onManagerActive] = useState<(slug: string, open: boolean) => void>(managerRefreshHolds);
   // The status this card showed when a change or a delete went through. The
   // page's refresh is debounced (and deferred while any dialog holds it), so
@@ -285,6 +290,9 @@ export function IssueActions({
       setError(writeErrorText(res, t));
       return;
     }
+    // Every status button stays off until the page's refresh lands, so focus
+    // waits on the card's own actions.
+    focus.returnToIfLost("actions", resolveForm.current);
     setActedFrom(currentStatus);
     // Sent: a later Resolve (after a Reopen) starts from an empty note
     // instead of re-sending, and re-announcing, this one.
@@ -304,9 +312,11 @@ export function IssueActions({
     setLoading(null);
     setPanel(null);
     if (!res.ok && res.kind !== "invalid") {
+      focus.returnToIfLost("delete");
       setError(writeErrorText(res, t));
       return;
     }
+    focus.returnToIfLost("actions");
     setActedFrom(currentStatus);
     refreshAfterAction();
   }
@@ -345,7 +355,7 @@ export function IssueActions({
     // the max-content of a wrapping button row is the SUM of its buttons, so
     // the inner flex-wrap could never engage and the row was clipped by the xl
     // aside or pushed off a phone-width card. `min-w-0` lets it wrap.
-    <div className={`flex flex-col gap-1.5 min-w-0 ${align === "start" ? "items-start" : "items-end"}`}>
+    <div ref={focus.refFor("actions")} tabIndex={-1} className={`flex flex-col gap-1.5 min-w-0 outline-none ${align === "start" ? "items-start" : "items-end"}`}>
       {scopeDetail && (
         <span className="text-[10px] text-zinc-500 font-mono">{scopeDetail}</span>
       )}
@@ -378,6 +388,7 @@ export function IssueActions({
         {panel === "resolve" ? (
           // A form, so Enter in the note submits it like Done.
           <form
+            ref={resolveForm}
             className="flex items-center gap-1.5"
             onSubmit={(e) => {
               e.preventDefault();
@@ -386,6 +397,7 @@ export function IssueActions({
           >
             <input
               type="text"
+              autoFocus
               value={resolution}
               onChange={(e) => setResolution(e.target.value)}
               placeholder={t("adminQueue.issueActions.resolutionPlaceholder")}
@@ -401,10 +413,10 @@ export function IssueActions({
               {loading === "status" ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
               {t("adminQueue.actions.done")}
             </Button>
-            <button type="button" onClick={() => setPanel(null)} className="rounded px-2 py-1 text-zinc-500 hover:text-zinc-400 text-xs">{t("shared.common.cancel")}</button>
+            <button type="button" onClick={() => { focus.returnTo("resolve"); setPanel(null); }} className="rounded px-2 py-1 text-zinc-500 hover:text-zinc-400 text-xs">{t("shared.common.cancel")}</button>
           </form>
         ) : panel === "delete" ? (
-          <DeleteConfirm busy={busy} deleting={loading === "delete"} onDelete={() => void deleteIssue()} onCancel={() => setPanel(null)} />
+          <DeleteConfirm busy={busy} deleting={loading === "delete"} onDelete={() => void deleteIssue()} onCancel={() => { focus.returnTo("delete"); setPanel(null); }} />
         ) : (
           <StatusButtons
             isResolved={isResolved}
@@ -415,6 +427,8 @@ export function IssueActions({
             onResolve={() => setPanel("resolve")}
             onReopen={() => void updateStatus("OPEN")}
             onDelete={() => setPanel("delete")}
+            resolveRef={focus.refFor("resolve")}
+            deleteRef={focus.refFor("delete")}
           />
         )}
       </div>
@@ -648,7 +662,7 @@ function FixFileDialog({
       fetchJson(withBasePath(`/api/issues/${issueId}/releases`), {
         init: jsonInit("POST", { guid: rel.guid, indexerId: rel.indexerId, instance }),
         signal,
-        timeoutMs: GRAB_TIMEOUT_MS,
+        timeoutMs: ARR_GRAB_TIMEOUT_MS,
         fallbackError: t("adminQueue.issueActions.grabFailed"),
       }), { ifBusy: "skip" });
     setAction(null);

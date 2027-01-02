@@ -63,6 +63,9 @@ export function ArrForm({
   const [options, setOptions] = useState<ArrOptions | null>(null);
   const [optionsStatus, setOptionsStatus] = useState<LoadStatus>("idle");
   const action = useAsyncAction();
+  // Decided once: the refresh after a save (useSettingsSave) changes these props, and
+  // onConnected has already read the options.
+  const [readOnMount] = useState(Boolean(initialUrl && initialApiKey));
 
   // The mount read and the read after each Save & Test can overlap (a hung
   // first read against a wrong URL, then a quick one after the fix): each read
@@ -86,10 +89,8 @@ export function ArrForm({
   }, [action, service, variant]);
 
   useEffect(() => {
-    if (initialUrl && initialApiKey) {
-      void fetchOptions();
-    }
-  }, [initialUrl, initialApiKey, fetchOptions]);
+    if (readOnMount) void fetchOptions();
+  }, [readOnMount, fetchOptions]);
 
   return (
     <div className="space-y-6">

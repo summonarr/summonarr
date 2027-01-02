@@ -5,20 +5,15 @@
 // have to answer the same question the same way.
 //
 // The regression this file exists to kill: the ungrouped and export paths used
-// to build a Prisma `where` and pass the term through sanitizeContainsSearch,
-// which STRIPS `%`, `_` and `\`. Stripping is the only option Prisma leaves —
-// its `contains` filter emits an ILIKE with no ESCAPE clause — but it silently
-// changes the question: a search for `john_doe` went to the database as
+// to build a Prisma `where` from a term with `%`, `_` and `\` STRIPPED, which
+// silently changes the question: a search for `john_doe` went to the database as
 // `johndoe`, which matches NOTHING for the user or title actually named
 // `john_doe`. The grouped path never had the bug; it has always escaped the
 // term and paired it with `ESCAPE '\'` in raw SQL. Now all three share that.
 //
-// Both halves of the pairing are load-bearing, and each has its own failure:
-//   • escape WITHOUT the `ESCAPE '\'` clause → Postgres reads the backslashes
-//     as data and the search matches nothing (a different silent zero-result).
-//   • the clause WITHOUT escaping → `%`/`_` stay live wildcards, so a
-//     wildcard-laden term expands into an unindexable pattern scan (the
-//     search-box DoS both helpers exist to prevent).
+// Without the escaping, `%`/`_` stay live wildcards, so a wildcard-laden term
+// expands into an unindexable pattern scan (the search-box DoS). The clause
+// spells out Postgres's default escape character.
 // So the tests pin BEHAVIOUR (a `_` matches one literal underscore, a `%`-laden
 // term does not expand) rather than just the bind string, and separately assert
 // structurally that no ILIKE anywhere ships without its ESCAPE clause.

@@ -32,11 +32,10 @@ export { qualityScoreOf } from "@/lib/recommendation-quality";
 export type { QualityVerdict } from "@/lib/recommendation-quality";
 
 // "For You" recommendation engine. Seeds are drawn from a user's own watched
-// PlayHistory + the media servers' own history (ServerWatchedTitle) + imported
-// Trakt history + WatchlistItem + MediaRequest, weighted by what they SAID about
-// a title (Trakt ratings, Jellyfin favorites) and damped for series they
-// dropped. They fan out through the SERVER-WIDE recommendation graph
-// (recommendation-graph.ts) — TMDB's suggestions plus the server's private
+// PlayHistory + the media servers' own history (ServerWatchedTitle) +
+// WatchlistItem + MediaRequest, weighted up for their Jellyfin favorites and
+// damped for series they dropped. They fan out through the SERVER-WIDE
+// recommendation graph (recommendation-graph.ts) — TMDB's suggestions plus the server's private
 // co-watching — are scored, and cached per-user in UserRecommendation by the
 // warm-recommendations cron. getUserRecommendations is the only
 // live-request-path read — it never calls TMDB. Guardrails 40 and 40c.
@@ -332,25 +331,11 @@ const WATCH_HISTORY_SEED_WEIGHT = 1.0;
 // the dedup in selectSeeds).
 const REQUEST_SEED_WEIGHT = 1.5;
 
-// ── Taste: ratings and favorites (guardrail 40c) ───────────────────────────
-// What a person SAID about a title, not only that they watched it: their own
-// Trakt ratings (1–10, while "use my Trakt history" is on) and their Jellyfin
-// favorites. It multiplies the weight of the seed it is about:
-//   - 8–10 on Trakt, or a Jellyfin favorite → LOVED, ×TASTE_LOVED_FACTOR;
-//   - 5 → lukewarm, ×TASTE_MEH_FACTOR;
-//   - 1–4 → NEVER a seed. "Because you watched X" about a title someone rated
-//     3/10 is the worst card the shelf can produce;
-//   - 6–7, or no opinion → unchanged.
-// A rating outranks a favorite: it is the more explicit statement.
-//
-// A dislike only removes its OWN seed. It is deliberately not fanned out to the
-// titles that resemble it: the 2026-08 audit rejected anti-seed neighbourhoods
-// (hides concentrate in the viewer's densest taste region, so a handful can
-// invert a shelf toward the periphery), and ratings would carry the same flaw.
+// ── Taste: favorites (guardrail 40c) ───────────────────────────────────────
+// A Jellyfin favorite is something the person SAID about a title, not only that
+// they watched it: it is LOVED, and its seed's weight is multiplied by
+// TASTE_LOVED_FACTOR. No favorite → unchanged.
 export const TASTE_LOVED_FACTOR = 1.75;
-export const TASTE_MEH_FACTOR = 0.5;
-export const TASTE_LOVED_MIN_RATING = 8;
-export const TASTE_DISLIKED_MAX_RATING = 4;
 // A loved title too old to win one of the recency-ordered history slots still
 // seeds, from a pool of its own. This is a seed cap, so it is a build-budget
 // knob too (guardrail 40): it raises the per-user ceiling by this much.
@@ -368,8 +353,8 @@ export const MAX_LOVED_SEEDS = 24;
 //     ratio means nothing against a two-episode download;
 //   - the last watch is QUIT_SHOW_SETTLE_MS old: a show started last week is
 //     being watched, not abandoned;
-//   - never a LOVED title: a favorite or an 8+ rating says otherwise.
-// A series not on the server (Trakt history only) is never judged.
+//   - never a LOVED title: a favorite says otherwise.
+// A series no longer on the server is never judged.
 export const QUIT_SHOW_DAMP = 0.3;
 export const QUIT_SHOW_MAX_PLAYS = 4;
 export const QUIT_SHOW_MAX_RATIO = 0.2;
@@ -392,9 +377,7 @@ export interface TasteSignal {
   // than by splitting its candidateKey back apart.
   tmdbId: number;
   mediaType: MediaType;
-  // Multiplier on the seed's weight; 0 = vetoed (never a seed).
-  factor: number;
-  // The latest evidence (rated, or last watched) — orders the loved pool.
+  // Last watched — orders the loved pool.
   at: Date | null;
   title: string;
   // Whether the viewer is known to have watched it, which is what lets a loved
@@ -403,21 +386,8 @@ export interface TasteSignal {
   plays: number;
 }
 
-// A Trakt rating (1–10, or null) and a favorite flag → the seed multiplier.
-// Pure — see the TASTE_* constants for the policy.
-export function tasteFactor(rating: number | null, favorite: boolean): number {
-  if (rating !== null) {
-    if (rating <= TASTE_DISLIKED_MAX_RATING) return 0;
-    if (rating >= TASTE_LOVED_MIN_RATING) return TASTE_LOVED_FACTOR;
-    if (rating === 5) return TASTE_MEH_FACTOR;
-    return 1;
-  }
-  return favorite ? TASTE_LOVED_FACTOR : 1;
-}
-
-// One viewer's taste signals by candidateKey. Pure.
+// One viewer's loved titles by candidateKey. Pure.
 export function buildTasteSignals(
-  ratings: readonly { tmdbId: number; mediaType: MediaType; title: string; rating: number; ratedAt: Date }[],
   favorites: readonly { tmdbId: number; mediaType: MediaType; title: string; plays: number; lastWatchedAt: Date | null }[],
 ): Map<string, TasteSignal> {
   const fav = new Map<string, { tmdbId: number; mediaType: MediaType; title: string; plays: number; lastWatchedAt: Date | null }>();
@@ -433,26 +403,10 @@ export function buildTasteSignals(
     if (f.lastWatchedAt && (!prior.lastWatchedAt || f.lastWatchedAt > prior.lastWatchedAt)) prior.lastWatchedAt = f.lastWatchedAt;
   }
   const out = new Map<string, TasteSignal>();
-  for (const r of ratings) {
-    const k = candidateKey(r.tmdbId, r.mediaType);
-    const f = fav.get(k);
-    const at = f?.lastWatchedAt && f.lastWatchedAt > r.ratedAt ? f.lastWatchedAt : r.ratedAt;
-    out.set(k, {
-      tmdbId: r.tmdbId,
-      mediaType: r.mediaType,
-      factor: tasteFactor(r.rating, f !== undefined),
-      at,
-      title: r.title,
-      watched: true,
-      plays: f?.plays ?? 0,
-    });
-  }
   for (const [k, f] of fav) {
-    if (out.has(k)) continue;
     out.set(k, {
       tmdbId: f.tmdbId,
       mediaType: f.mediaType,
-      factor: tasteFactor(null, true),
       at: f.lastWatchedAt,
       title: f.title,
       watched: f.plays > 0,
@@ -651,17 +605,15 @@ export interface HistorySeedRow {
   count: number;
 }
 
-// Fold a user's OTHER watch records — their imported Trakt history and the
-// media servers' own history (ServerWatchedTitle, guardrail 40c) — into the
-// PlayHistory rows. Still AT MOST `max` titles (MAX_WATCH_HISTORY_SEEDS), so
-// this pool's seed ceiling, and with it the graph's required-set budget, is
+// Fold a user's OTHER watch records — the media servers' own history
+// (ServerWatchedTitle, guardrail 40c) — into the PlayHistory rows. Still AT
+// MOST `max` titles (MAX_WATCH_HISTORY_SEEDS), so this pool's seed ceiling, and with it the graph's required-set budget, is
 // unchanged (guardrail 40: a seed cap is a build-budget knob, and this one did
 // not move). Every record competes for the same slots by recency.
 //
 // A title in several is ONE seed: the later watch and the LARGEST play count
-// win. Never the sum — a Trakt scrobbler records the very plays the server did,
-// and the server's own history repeats every play PlayHistory logged since the
-// install, so summing would double (or triple) the same viewing.
+// win. Never the sum — the server's own history repeats every play PlayHistory
+// logged since the install, so summing would double the same viewing.
 //
 // No extra rows ⇒ the PlayHistory rows come back exactly as given (already
 // recency-ordered by the query), so an instance without them is untouched.
@@ -682,10 +634,10 @@ export function mergeHistorySeedRows(
       continue;
     }
     const priorAt = prior.lastAt?.getTime() ?? -Infinity;
-    const traktAt = r.lastAt?.getTime() ?? -Infinity;
+    const otherAt = r.lastAt?.getTime() ?? -Infinity;
     byKey.set(key, {
       ...prior,
-      lastAt: traktAt > priorAt ? r.lastAt : prior.lastAt,
+      lastAt: otherAt > priorAt ? r.lastAt : prior.lastAt,
       count: Math.max(prior.count, r.count),
     });
   }
@@ -693,23 +645,6 @@ export function mergeHistorySeedRows(
   return [...byKey.values()]
     .sort((a, b) => (b.lastAt?.getTime() ?? -Infinity) - (a.lastAt?.getTime() ?? -Infinity))
     .slice(0, max);
-}
-
-// A connected user's imported Trakt history (src/lib/trakt-user.ts), newest
-// first — only while they keep "use my Trakt history" on. Local rows, so the
-// engine still makes no upstream call (guardrail 40). `tmdbIds` narrows the read
-// to those titles (the read-time drift filter, see collectKnownTitleKeys).
-function readTraktHistory(userId: string, take?: number, tmdbIds?: number[]) {
-  return prisma.traktWatchedItem.findMany({
-    where: {
-      userId,
-      user: { traktConnection: { is: { historySeeds: true } } },
-      ...(tmdbIds ? { tmdbId: { in: tmdbIds } } : {}),
-    },
-    orderBy: { lastWatchedAt: "desc" },
-    ...(take !== undefined ? { take } : {}),
-    select: { tmdbId: true, mediaType: true, title: true, lastWatchedAt: true, plays: true },
-  });
 }
 
 // The media servers' own history for the user's linked identities, newest
@@ -734,19 +669,6 @@ function readServerFavorites(linkedServerUserIds: string[]) {
   return prisma.serverWatchedTitle.findMany({
     where: { mediaServerUserId: { in: linkedServerUserIds }, favorite: true },
     select: { tmdbId: true, mediaType: true, title: true, plays: true, lastWatchedAt: true },
-  });
-}
-
-// The user's own Trakt ratings — under the SAME switch as their Trakt history,
-// carried in the where clause so an opted-out user's rows are never read.
-function readTraktRatings(userId: string, tmdbIds?: number[]) {
-  return prisma.traktRating.findMany({
-    where: {
-      userId,
-      user: { traktConnection: { is: { historySeeds: true } } },
-      ...(tmdbIds ? { tmdbId: { in: tmdbIds } } : {}),
-    },
-    select: { tmdbId: true, mediaType: true, title: true, rating: true, ratedAt: true },
   });
 }
 
@@ -796,7 +718,7 @@ type WatchedHistoryGroup = Awaited<ReturnType<typeof groupWatchedHistory>>[numbe
 
 // Everything seed selection draws on, read together.
 async function readSeedInputs(userId: string, linkedServerUserIds: string[]) {
-  const [windowedRows, watchlistRows, requestRows, traktRows, serverWatchedRows, favoriteRows, ratingRows] = await Promise.all([
+  const [windowedRows, watchlistRows, requestRows, serverWatchedRows, favoriteRows] = await Promise.all([
     linkedServerUserIds.length === 0
       ? Promise.resolve([])
       : groupWatchedHistory(linkedServerUserIds, true, MAX_WATCH_HISTORY_SEEDS),
@@ -816,13 +738,10 @@ async function readSeedInputs(userId: string, linkedServerUserIds: string[]) {
       take: MAX_REQUEST_SEEDS * REQUEST_SEED_OVERFETCH,
       select: { tmdbId: true, mediaType: true, title: true, createdAt: true },
     }),
-    // The newest MAX_WATCH_HISTORY_SEEDS are all the merge can ever keep.
-    readTraktHistory(userId, MAX_WATCH_HISTORY_SEEDS),
     readServerHistory(linkedServerUserIds),
     readServerFavorites(linkedServerUserIds),
-    readTraktRatings(userId),
   ]);
-  return { windowedRows, watchlistRows, requestRows, traktRows, serverWatchedRows, favoriteRows, ratingRows };
+  return { windowedRows, watchlistRows, requestRows, serverWatchedRows, favoriteRows };
 }
 
 // History seeds track CURRENT taste. The windowed query and the all-time top-up
@@ -892,7 +811,7 @@ async function detectQuitShows(historySeeds: HistorySeedRow[], taste: Map<string
     (r) =>
       r.mediaType === "TV" &&
       couldBeQuitShow(r.count, r.lastAt, now) &&
-      (taste.get(candidateKey(r.tmdbId, r.mediaType))?.factor ?? 1) <= 1,
+      !taste.has(candidateKey(r.tmdbId, r.mediaType)),
   );
   const episodeCounts = await episodesOnServer(candidates.map((r) => r.tmdbId));
   return new Set(
@@ -902,13 +821,13 @@ async function detectQuitShows(historySeeds: HistorySeedRow[], taste: Map<string
   );
 }
 
-// A LOVED title the recency-ordered pools did not reach (rated 9/10 years ago,
-// say) still seeds, from its own pool — newest evidence first, only titles the
+// A LOVED title the recency-ordered pools did not reach (a favorite watched
+// years ago, say) still seeds, from its own pool — newest first, only titles the
 // viewer is known to have watched (the reason line says "Because you
 // watched…"). Pure.
 function lovedSeedRows(taste: Map<string, TasteSignal>, seededKeys: Set<string>) {
   return [...taste.entries()]
-    .filter(([k, t]) => t.factor > 1 && t.watched && !seededKeys.has(k))
+    .filter(([k, t]) => t.watched && !seededKeys.has(k))
     .sort(([, a], [, b]) => (b.at?.getTime() ?? -Infinity) - (a.at?.getTime() ?? -Infinity))
     .slice(0, MAX_LOVED_SEEDS)
     .map(([, t]) => ({ tmdbId: t.tmdbId, mediaType: t.mediaType, title: t.title, lastAt: t.at, count: Math.max(1, t.plays) }));
@@ -917,20 +836,14 @@ function lovedSeedRows(taste: Map<string, TasteSignal>, seededKeys: Set<string>)
 async function selectSeeds(userId: string, linkedServerUserIds: string[]): Promise<Seed[]> {
   const inputs = await readSeedInputs(userId, linkedServerUserIds);
 
-  // What the viewer said about titles: ratings and favorites (see TASTE_*).
-  const taste = buildTasteSignals(inputs.ratingRows, inputs.favoriteRows);
-  const vetoed = (tmdbId: number, mediaType: MediaType) => taste.get(candidateKey(tmdbId, mediaType))?.factor === 0;
+  // The titles the viewer loves (see TASTE_LOVED_FACTOR).
+  const taste = buildTasteSignals(inputs.favoriteRows);
 
-  // A disliked title never seeds, and is dropped BEFORE the merge so the slot it
-  // would have held goes to the next most recent watch.
   const serverHistory = historySeedRowsOf(await topUpHistory(linkedServerUserIds, inputs.windowedRows));
   const historySeeds = mergeHistorySeedRows(
-    serverHistory.filter((r) => !vetoed(r.tmdbId, r.mediaType)),
-    [
-      ...inputs.traktRows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType, title: r.title, lastAt: r.lastWatchedAt, count: r.plays })),
-      // The servers' own history (guardrail 40c) — reaches past the install.
-      ...inputs.serverWatchedRows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType, title: r.title, lastAt: r.lastWatchedAt, count: r.plays })),
-    ].filter((r) => !vetoed(r.tmdbId, r.mediaType)),
+    serverHistory,
+    // The servers' own history (guardrail 40c) — reaches past the install.
+    inputs.serverWatchedRows.map((r) => ({ tmdbId: r.tmdbId, mediaType: r.mediaType, title: r.title, lastAt: r.lastWatchedAt, count: r.plays })),
     MAX_WATCH_HISTORY_SEEDS,
   );
 
@@ -947,13 +860,11 @@ async function selectSeeds(userId: string, linkedServerUserIds: string[]): Promi
   // identical (1.5), so which one keeps the slot changes nothing but the
   // reason wording, and watchlist keeps it as the earlier-established pool.
   const historyKeys = new Set(historySeeds.map((r) => candidateKey(r.tmdbId, r.mediaType)));
-  const unwatchedListRows = inputs.watchlistRows.filter(
-    (r) => !historyKeys.has(candidateKey(r.tmdbId, r.mediaType)) && !vetoed(r.tmdbId, r.mediaType),
-  );
+  const unwatchedListRows = inputs.watchlistRows.filter((r) => !historyKeys.has(candidateKey(r.tmdbId, r.mediaType)));
   const listKeys = new Set(unwatchedListRows.map((r) => candidateKey(r.tmdbId, r.mediaType)));
   const novelRequestRows = newestRequestPerTitle(inputs.requestRows).filter((r) => {
     const key = candidateKey(r.tmdbId, r.mediaType);
-    return !historyKeys.has(key) && !listKeys.has(key) && !vetoed(r.tmdbId, r.mediaType);
+    return !historyKeys.has(key) && !listKeys.has(key);
   });
   const seededKeys = new Set([...historyKeys, ...listKeys, ...novelRequestRows.map((r) => candidateKey(r.tmdbId, r.mediaType))]);
 
@@ -961,7 +872,7 @@ async function selectSeeds(userId: string, linkedServerUserIds: string[]): Promi
   const adjust = (seeds: Seed[]): Seed[] => {
     for (const s of seeds) {
       const k = candidateKey(s.tmdbId, s.mediaType);
-      s.weight *= taste.get(k)?.factor ?? 1;
+      if (taste.has(k)) s.weight *= TASTE_LOVED_FACTOR;
       if (quitKeys.has(k)) s.weight *= QUIT_SHOW_DAMP;
     }
     return seeds;
@@ -1003,8 +914,7 @@ const MAX_EXCLUSION_HIDDEN = 10_000;
 // never come back as a "new" recommendation. Covers:
 //   - the full watchlist and all watched history — the live PlayHistory, the
 //     media servers' own history and favorites (ServerWatchedTitle, which
-//     reaches back past the install), and the user's imported Trakt history
-//     and ratings (while they keep it on);
+//     reaches back past the install);
 //   - HiddenItem — "not interested" clicks, so a hidden title never takes up
 //     a stored slot. Read DIRECTLY rather than via getUserHiddenSet: that helper lowercases
 //     its keys to match attach-all's TMDB casing, while candidateKey uses the
@@ -1054,7 +964,7 @@ async function collectKnownTitleKeys(
   onlyTmdbIds?: number[],
 ): Promise<KnownTitles> {
   const only = onlyTmdbIds ? { tmdbId: { in: onlyTmdbIds } } : {};
-  const [watchlistRows, watchedRows, hiddenRows, requestRows, voteRows, blacklistSet, traktWatchedRows, serverWatchedRows, ratedRows] = await Promise.all([
+  const [watchlistRows, watchedRows, hiddenRows, requestRows, voteRows, blacklistSet, serverWatchedRows] = await Promise.all([
     prisma.watchlistItem.findMany({ where: { userId, ...only }, select: { tmdbId: true, mediaType: true } }),
     linkedServerUserIds.length === 0
       ? Promise.resolve([])
@@ -1088,8 +998,6 @@ async function collectKnownTitleKeys(
     }),
     prisma.deletionVote.findMany({ where: { userId, ...only }, select: { tmdbId: true, mediaType: true } }),
     getBlacklistSet(),
-    // Bounded by MAX_TRAKT_HISTORY_ITEMS at import.
-    readTraktHistory(userId, undefined, onlyTmdbIds),
     // The servers' own history and favorites (guardrail 40c): a film watched
     // years before Summonarr was installed is just as watched. Bounded per
     // identity at import (MAX_SERVER_WATCHED_TITLES).
@@ -1099,13 +1007,10 @@ async function collectKnownTitleKeys(
           where: { mediaServerUserId: { in: linkedServerUserIds }, ...only },
           select: { tmdbId: true, mediaType: true },
         }),
-    // A title the viewer rated is one they already formed a view of. Bounded by
-    // MAX_TRAKT_RATINGS at import.
-    readTraktRatings(userId, onlyTmdbIds),
   ]);
 
   const own = new Set<string>();
-  for (const rows of [watchlistRows, watchedRows, hiddenRows, requestRows, voteRows, traktWatchedRows, serverWatchedRows, ratedRows]) {
+  for (const rows of [watchlistRows, watchedRows, hiddenRows, requestRows, voteRows, serverWatchedRows]) {
     for (const r of rows as readonly { tmdbId: number | null; mediaType: MediaType | null }[]) {
       if (r.tmdbId != null && r.mediaType != null) own.add(candidateKey(r.tmdbId, r.mediaType));
     }

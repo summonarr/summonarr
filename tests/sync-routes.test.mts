@@ -297,6 +297,10 @@ const fakePrisma = {
   },
   jellyfinLibraryItem: {
     findMany: async (args: FindManyByTmdbArgs) => existingRowsFor(existingJellyfinByType, args),
+    count: async () => 0,
+  },
+  tVEpisodeCache: {
+    count: async () => 0,
   },
   mediaRequest: {
     findMany: async (args?: { where?: Record<string, unknown> }) => {
@@ -1182,18 +1186,19 @@ test("jellyfin recentOnly with a small windowed series set fetches episodes PER 
     "the episode fetch must be ParentId-scoped to the windowed series, not a library-wide Episode walk",
   );
 
-  // Episode-tuple-scoped delete + insert (never a tmdbId-wide delete — see the
-  // multi-library test below).
+  // Episode-tuple-scoped delete + staged insert (never a tmdbId-wide delete —
+  // see the multi-library test below). The window is staged outside the
+  // transaction; the swap copies metadata and the earliest addedAt in SQL.
+  assert.deepEqual(episodeStagingLoads, [1], "the window's episode is staged");
+  assert.deepEqual(
+    episodeStagingRows.map((r) => [r.source, r.tmdbId, r.seasonNumber, r.episodeNumber, r.addedAt]),
+    [["jellyfin", 1399, 1, 1, null]],
+  );
   const epOps = transactions.flatMap((t) => t.ops).filter((o) => o.model === "tVEpisodeCache");
   assert.deepEqual(
     epOps.map((o) => ({ method: o.method, args: o.args })),
     [
-      // The stored rows of the tuples it re-inserts: their earliest arrival and
-      // warmed metadata are kept.
-      { method: "findMany", args: { where: { source: "jellyfin", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] }, select: { tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true, episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true } } },
       { method: "deleteMany", args: { where: { source: "jellyfin", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] } } },
-      // addedAt from the per-show helper's DateCreated (the fixture serves none ⇒ null).
-      { method: "createMany", args: { data: [{ source: "jellyfin", tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null }], skipDuplicates: true } },
     ],
   );
 });
@@ -1280,12 +1285,14 @@ test("plex recentOnly merges ONLY the window's shows into the episode cache — 
     !fetchCalls.some((c) => c.url.pathname === "/library/sections/2/all" && c.url.searchParams.get("type") === "2"),
     "recentOnly must not page the whole show list to rebuild a library-wide map",
   );
-  assert.deepEqual(episodeStagingLoads, [], "recentOnly must not stage a whole-source episode rewrite");
+  assert.deepEqual(episodeStagingLoads, [1], "recentOnly stages the window, never a whole-source rewrite");
+  assert.deepEqual(
+    episodeStagingRows.map((r) => [r.source, r.tmdbId, r.seasonNumber, r.episodeNumber]),
+    [["plex", 1399, 1, 1]],
+  );
   const episodeOps = transactions.flatMap((t) => t.ops).filter((o) => o.model === "tVEpisodeCache");
   assert.deepEqual(episodeOps.map((o) => [o.method, o.args]), [
-    ["findMany", { where: { source: "plex", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] }, select: { tmdbId: true, seasonNumber: true, episodeNumber: true, addedAt: true, episodeName: true, airDate: true, stillPath: true, runtime: true, overview: true } }],
     ["deleteMany", { where: { source: "plex", OR: [{ tmdbId: 1399, seasonNumber: 1, episodeNumber: { in: [1] } }] } }],
-    ["createMany", { data: [{ source: "plex", tmdbId: 1399, seasonNumber: 1, episodeNumber: 1, addedAt: null }], skipDuplicates: true }],
   ], "only the window's show reaches the cache, and the delete is scoped to its re-inserted tuples");
 });
 

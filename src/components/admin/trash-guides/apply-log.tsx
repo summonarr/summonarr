@@ -4,6 +4,7 @@ import { Card } from "@/components/ui/card";
 import { AlertTriangle, CheckCircle, XCircle } from "@/components/icons";
 import type { ApplyResult } from "./types";
 import { useT } from "@/components/i18n/i18n-provider";
+import { trashErrorText } from "@/lib/trash-sync-text";
 
 export function ApplyLog({
   results,
@@ -30,7 +31,7 @@ export function ApplyLog({
         <ul className="space-y-1 mt-2 max-h-40 overflow-y-auto">
           {failures.map((f) => (
             <li key={f.specId} className="text-xs text-red-400">
-              <span className="font-medium">{f.name}</span>: {f.error || t("trash.applyLog.noReason")}
+              <span className="font-medium">{f.name}</span>: {f.error ? trashErrorText(t, f.error) : t("trash.applyLog.noReason")}
             </li>
           ))}
         </ul>
@@ -39,7 +40,7 @@ export function ApplyLog({
         <ul className="space-y-1 mt-2 max-h-40 overflow-y-auto">
           {warned.flatMap((r) => (r.warnings ?? []).map((w, i) => (
             <li key={`${r.specId}:${i}`} className="text-xs text-amber-400">
-              <span className="font-medium">{r.name}</span>: {w}
+              <span className="font-medium">{r.name}</span>: {trashErrorText(t, w)}
             </li>
           )))}
         </ul>

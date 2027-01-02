@@ -62,3 +62,13 @@ test("falsy-but-present values pass through: tmdbId 0 stays 0, posterPath '' sta
   assert.equal(row.tmdbId, 0);
   assert.equal(row.posterPath, "");
 });
+
+test("a string holding half an emoji is stored well-formed: jsonb refuses a lone surrogate and the row would be lost", () => {
+  const split = ("a".repeat(399) + "\u{1F600}").slice(0, 400);
+  assert.ok(!split.isWellFormed(), "the fixture is broken text");
+  const row = buildNotificationData("u", { type: "ISSUE_REPLY", title: "t", body: "b", data: { v: 1, author: "Paul", text: split } });
+  assert.deepEqual(row.data, { v: 1, author: "Paul", text: "a".repeat(399) + "\ufffd" });
+  const limit = { v: 1, count: 3, limit: 2, titles: "Dune" } as const;
+  assert.deepEqual(buildNotificationData("u", { type: "STREAM_LIMIT", title: "t", body: "b", data: limit }).data, limit);
+  assert.equal(buildNotificationData("u", { type: "T", title: "x".repeat(499) + "\u{1F600}", body: "b" }).title, "x".repeat(499));
+});

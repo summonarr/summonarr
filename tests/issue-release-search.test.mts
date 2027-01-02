@@ -296,7 +296,7 @@ test("a whole-series (FULL) TV issue's search is a 422 with NO upstream call —
   for (const q of ["?instance=", "?instance=&async=1"]) {
     const res = await getReleases(token, "issue-tv", q);
     assert.equal(res.status, 422, q);
-    assert.deepEqual(await res.json(), { error: "Sonarr can only search a season or an episode, not a whole series — use Refetch for this issue" });
+    assert.deepEqual(await res.json(), { error: "Sonarr can only search a season or an episode, not a whole series — use “Search automatically” for this issue" });
   }
   assert.deepEqual(fetchCalls, [], "nothing reached Sonarr — not even the series lookup");
 });
@@ -489,7 +489,7 @@ test("structural: the Fix file window's release list searches through the backgr
   // The grab's wait is bounded and dropped with the window.
   const grab = functionBody(src, "async function grabRelease(");
   assert.match(grab, /await writes\.run\("grab", \(signal\) =>/);
-  assert.match(grab, /signal,\s*timeoutMs: GRAB_TIMEOUT_MS,/);
+  assert.match(grab, /signal,\s*timeoutMs: ARR_GRAB_TIMEOUT_MS,/);
 });
 
 test("structural: the release list is offered only for a searchable TV scope", () => {

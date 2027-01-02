@@ -8,9 +8,10 @@ import { emitSSE } from "@/lib/sse-emitter";
 import { DOWNLOAD_CHECK_DELAY_MS, scheduleDownloadCheck } from "@/lib/download-check";
 import { sanitizeForLog, sanitizeOptional } from "@/lib/sanitize";
 import { parseInstanceGrants, hasPermission, Permission, type InstanceGrants } from "@/lib/permissions";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import { getArrInstancesWithConfigured } from "@/lib/arr-instance-registry";
 import type { ArrInstanceConfig } from "@/lib/arr-instances";
-import { getVisibleServerInstances } from "@/lib/media-visibility";
+import { getVisibleServerInstances, withoutDisabledIntegrations } from "@/lib/media-visibility";
 import { translateQuotaWindow, type ResolvedQuota } from "@/lib/quota";
 import { resolveMediaMeta } from "@/lib/request-meta";
 import { isBlacklisted } from "@/lib/blacklist";
@@ -20,7 +21,7 @@ import type { TmdbMedia } from "@/lib/tmdb-types";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclined, restoreThread } from "@/lib/request-comment-carry";
-import { permanentDeclineScopeWhere } from "@/lib/request-availability";
+import { isRemovedRequest, permanentDeclineScopeWhere } from "@/lib/request-availability";
 import { REQUEST_NOTE_MAX } from "@/lib/request-limits";
 import { pushApproval } from "@/lib/request-transition";
 import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
@@ -165,6 +166,10 @@ export interface CreateMediaRequestOptions {
   // server-side TMDB read (the Discord search results), so it is not re-fetched.
   // Never a client-supplied value: the web route always verifies.
   meta?: { title: string; posterPath: string | null; releaseYear: string | null };
+  // For a caller no person is behind (a polled watchlist): the requester's own
+  // request for a title an admin has since removed still refuses. Only someone
+  // asking again may bring a removed title back (guardrail 14b).
+  keepRemoved?: boolean;
 }
 
 type Refusal = Extract<CreateMediaRequestResult, { ok: false }>;
@@ -256,7 +261,7 @@ export async function createMediaRequest(
   const rating = await ratingCapVerdict(session.user.permissions, userRecord?.maxContentRating, loadDetails);
   if (rating === "blocked") return fail(403, t("apiUser.create.ratingCap"), "rating-cap");
 
-  const prior = await priorRequestGate(session.user.id, tmdbId, mediaType, instanceSlug, t);
+  const prior = await priorRequestGate(session.user.id, tmdbId, mediaType, instanceSlug, opts.keepRemoved === true, t);
   if (!prior.ok) return prior.refusal;
 
   // A Discord auto-approve role adds the global auto-approve bit, never more
@@ -420,6 +425,9 @@ async function verifiedMeta(tmdbId: number, mediaType: "MOVIE" | "TV"): Promise<
 
 // The requester's own earlier request for this title on this instance.
 // APPROVED/AVAILABLE/PENDING block with a 409; a permanent decline with a 403.
+// An AVAILABLE request whose title an admin has since removed (isRemovedRequest)
+// is over, and is replaced like an ordinary decline: nothing ever changes that
+// row again, so blocking on it locked its owner out of the title for good.
 // The permanent decline is read across instances by ONE scope rule
 // (permanentDeclineBlocks): one on the 4K instance refuses only 4K, one on any
 // other instance refuses the title everywhere — another instance is not a way
@@ -434,6 +442,7 @@ async function priorRequestGate(
   tmdbId: number,
   mediaType: "MOVIE" | "TV",
   instanceSlug: string,
+  keepRemoved: boolean,
   t: Translator,
 ): Promise<{ ok: true; staleDeclinedId: string | null } | { ok: false; refusal: Refusal }> {
   const declined = () => ({ ok: false as const, refusal: fail(403, t("apiUser.create.permanentlyDeclined"), "permanently-declined") });
@@ -441,7 +450,7 @@ async function priorRequestGate(
     where: { tmdbId, mediaType, requestedBy: userId, arrInstance: instanceSlug },
   });
   if (existing?.permanentlyDeclined) return declined();
-  if (existing && existing.status !== "DECLINED") {
+  if (existing && existing.status !== "DECLINED" && (keepRemoved || !isRemovedRequest(existing))) {
     return { ok: false, refusal: fail(409, t("apiUser.create.alreadyRequested"), "already-requested") };
   }
   const banned = await prisma.mediaRequest.findFirst({
@@ -469,6 +478,8 @@ interface Availability {
 // a title is "already available" when they cannot watch it leaves them no path forward,
 // which is the whole reason visibility is per-user rather than global. Same shape as
 // skipLibraryCheck above — an instance the requester can't reach doesn't block them.
+// Nor does a switched-off integration's (withoutDisabledIntegrations), nor the
+// *arr cache of a switched-off Radarr/Sonarr, which the sync no longer refreshes.
 async function availabilityFor(
   session: SummonarrSession,
   instance: ArrInstanceConfig,
@@ -478,7 +489,7 @@ async function availabilityFor(
 ): Promise<Availability> {
   const skipLibraryCheck = instance.skipLibraryCheck;
   const instanceSlug = instance.slug;
-  const visible = await getVisibleServerInstances(session);
+  const [visible, arrOn] = await Promise.all([getVisibleServerInstances(session).then(withoutDisabledIntegrations), arrIntegrationsOn()]);
   // The instance's *arr-available cache is read for every requester: an auto-approver
   // treats a hit as already-here, and the mirror branch needs it as the only
   // evidence (short of a visible library copy, which already returned) that an AVAILABLE
@@ -490,7 +501,9 @@ async function availabilityFor(
     skipLibraryCheck
       ? Promise.resolve(null)
       : prisma.jellyfinLibraryItem.findFirst({ where: { tmdbId, mediaType, serverInstance: { in: visible.jellyfin } } }),
-    mediaType === "MOVIE"
+    !(mediaType === "MOVIE" ? arrOn.radarr : arrOn.sonarr)
+      ? Promise.resolve(false)
+      : mediaType === "MOVIE"
       ? prisma.radarrAvailableItem.findUnique({ where: { tmdbId_arrInstance: { tmdbId, arrInstance: instanceSlug } } }).then(r => r !== null)
       : prisma.sonarrAvailableItem.findUnique({ where: { tmdbId_arrInstance: { tmdbId, arrInstance: instanceSlug } } }).then(r => r !== null),
   ]);

@@ -4,6 +4,7 @@ import { useState, useEffect, useRef } from "react";
 import { fetchJson } from "@/lib/client/fetch-json";
 import { v } from "@/lib/validate";
 import { Copy, Check, Loader2, X } from "@/components/icons";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { useT } from "@/components/i18n/i18n-provider";
 
@@ -29,6 +30,7 @@ function CopyRow({
   // True while the token fetch is in flight: shows a spinner and blocks repeat
   // clicks, each of which would otherwise fire another token fetch.
   const [pending, setPending] = useState(false);
+  const focus = useFocusReturn();
   // The "copied" tick's and the error line's fades. Ref'd so a new click
   // cancels the previous click's timers (which would otherwise clear the new
   // result early); cleared on unmount.
@@ -95,7 +97,7 @@ function CopyRow({
         {revealed !== null && (
           <button
             type="button"
-            onClick={() => setRevealed(null)}
+            onClick={() => { focus.returnTo("copy"); setRevealed(null); }}
             className="shrink-0 p-3 -m-3 text-zinc-500 hover:text-zinc-100 transition-colors"
             aria-label={t("shared.common.dismiss")}
           >
@@ -103,6 +105,7 @@ function CopyRow({
           </button>
         )}
         <button
+          ref={focus.refFor("copy")}
           type="button"
           onClick={copy}
           disabled={pending}

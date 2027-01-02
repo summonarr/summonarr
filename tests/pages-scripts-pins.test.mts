@@ -7,8 +7,8 @@
 //      (or passed an array as a Prisma `id`) on the raw value, so one repeated key
 //      turned the page into the error boundary.
 //   2. scripts/smoke-test.sh's plaintext-secret check carries its own copy of the
-//      sensitive Setting keys. It had dropped `traktClientSecret`, so a plaintext
-//      Trakt secret passed the "No sensitive Setting keys stored in plaintext" check.
+//      sensitive Setting keys. It had dropped one, so that secret in
+//      plaintext passed the "No sensitive Setting keys stored in plaintext" check.
 //
 // Both read SOURCE (the pages are server components that cannot be mounted here).
 import { test } from "node:test";
@@ -31,8 +31,14 @@ for (const [file, keys] of [
   });
 }
 
+test("src/app/(app)/admin/issues/page.tsx reads its query through PageSearchParams and first()", () => {
+  const src = read("src/app/(app)/admin/issues/page.tsx");
+  assert.match(src, /searchParams: Promise<PageSearchParams>/);
+  assert.match(src, /first\(sp\.selected\)/);
+  assert.match(src, /first\(sp\.filter\)/);
+});
+
 const PAGES: Array<{ file: string; raws: string[] }> = [
-  { file: "src/app/(app)/admin/issues/page.tsx", raws: ["selectedRaw"] },
   { file: "src/app/(app)/admin/activity/users/page.tsx", raws: ["searchRaw"] },
 ];
 
@@ -62,7 +68,7 @@ test("src/app/(app)/admin/audit-log/page.tsx reads its filter through a URLSearc
   assert.match(src, /new URLSearchParams\(\)/);
   assert.match(src, /Array\.isArray\(value\) \? value : /, "an array value must be appended item by item");
   assert.match(src, /buildAuditLogWhere\(query\)/);
-  assert.doesNotMatch(src, /sanitizeContainsSearch/, "the builder sanitizes; the page never touches a raw value");
+  assert.doesNotMatch(src, /boundSearchTerm|escapeIlike/, "the builder escapes; the page never touches a raw value");
 });
 
 test("smoke-test.sh checks every static sensitive Setting key for plaintext", () => {

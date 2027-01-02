@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson } from "@/lib/client/fetch-json";
 import { v } from "@/lib/validate";
@@ -54,6 +55,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
   const action = useAsyncAction();
   const [confirming, setConfirming] = useState<"regenerate" | "revoke" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const focus = useFocusReturn();
 
   async function generate() {
     setConfirming(null);
@@ -70,6 +72,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
       { ifBusy: "skip" },
     );
     if (!res) return;
+    focus.returnToIfLost("generate");
     if (!res.ok) {
       setError(res.error);
       return;
@@ -91,9 +94,12 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
     if (!res) return;
     // A 2xx is the feed turned off, whatever its body says.
     if (!res.ok && res.kind !== "invalid") {
+      focus.returnToIfLost("revoke");
       setError(t("profile.calendar.error.revoke"));
       return;
     }
+    // The turn-off button goes with the feed.
+    focus.returnToIfLost(revokeOnly ? "status" : "generate");
     setGenerated(null);
     setActive(false);
     setSince(null);
@@ -103,7 +109,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
 
   return (
     <div className="space-y-3">
-      <p className="text-sm text-zinc-400">
+      <p ref={focus.refFor("status")} tabIndex={-1} className="text-sm text-zinc-400 outline-none">
         {revokeOnly
           ? t(active ? "profile.calendar.featureOff" : "profile.calendar.featureOffRemoved")
           : t("profile.calendar.intro")}
@@ -158,7 +164,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
           >
             {confirming === "regenerate" ? t("profile.calendar.generateNew") : t("profile.calendar.turnOffFeed")}
           </Button>
-          <Button type="button" variant="ghost" onClick={() => setConfirming(null)} className="w-full sm:w-auto">
+          <Button type="button" variant="ghost" onClick={() => { focus.returnTo(confirming === "regenerate" ? "generate" : "revoke"); setConfirming(null); }} className="w-full sm:w-auto">
             {t("profile.common.cancel")}
           </Button>
         </div>
@@ -166,6 +172,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
         <div className="flex flex-wrap gap-2">
           {!revokeOnly && (
             <Button
+              ref={focus.refFor("generate")}
               type="button"
               disabled={busy}
               onClick={() => (active ? setConfirming("regenerate") : generate())}
@@ -177,6 +184,7 @@ export function CalendarFeed({ enabled, createdAt, canSubscribeAll, revokeOnly =
           )}
           {active && (
             <Button
+              ref={focus.refFor("revoke")}
               type="button"
               variant="ghost"
               disabled={busy}

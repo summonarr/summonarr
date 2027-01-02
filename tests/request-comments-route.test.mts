@@ -440,6 +440,16 @@ const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const settle = async () => { for (let i = 0; i < 30; i++) await flush(); };
 const outboxKeyOf = (o: { args?: unknown }) => (o.args as { where: { dedupeKey: { in: string[] } } }).where.dedupeKey.in;
 
+test("a comment holding half an emoji is queued well-formed: jsonb would refuse it and roll the comment back", async () => {
+  const owner = await mintSession();
+  const manager = await mintSession(MANAGER);
+  requestOwnedBy(owner.userId);
+  assert.equal((await post(manager.token, "req-1", { body: "cut \ud83d" })).status, 201);
+  const row = (opsOf("outbox.create")[0].args as { data: { payload: Record<string, unknown> } }).data;
+  assert.equal(row.payload.text, "cut \ufffd");
+  await settle();
+});
+
 test("a comment queues ONE outbox row right after its insert, and the announcer settles it once the channels returned", async () => {
   const owner = await mintSession();
   const manager = await mintSession(MANAGER);

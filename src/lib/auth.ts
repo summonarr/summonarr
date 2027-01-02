@@ -51,6 +51,7 @@ export { getSessionDurations, invalidateSessionDurationsCache } from "@/lib/auth
 export {
   AccountDeactivatedError,
   initializeTokenOnSignIn,
+  MfaEnabledDuringSignInError,
   PasswordChangedDuringSignInError,
   signInAndMintSession,
   type SignInResult,

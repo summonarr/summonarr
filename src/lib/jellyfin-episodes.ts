@@ -27,8 +27,18 @@ const JellyfinEpisodeSchema = v.object({
   IndexNumber: loose(v.number()),
   IndexNumberEnd: loose(v.number()),
   DateCreated: looseString(),
+  LocationType: looseString(),
 });
 type JellyfinEpisode = Infer<typeof JellyfinEpisodeSchema>;
+
+// The listed episodes that have a file. Jellyfin also keeps placeholder rows for
+// missing and unaired episodes (LocationType "Virtual", created by metadata
+// plugins); stored, they would show a season as complete that isn't. The query
+// already excludes them — this is for a server that ignores the filter. An
+// episode with no LocationType counts as on disk.
+function episodesOnDisk(raw: readonly unknown[]): JellyfinEpisode[] {
+  return parseEach(JellyfinEpisodeSchema, raw).filter((ep) => ep.LocationType !== "Virtual");
+}
 
 // A regular episode (season ≥ 1, episode ≥ 1): specials (season 0) and
 // negative or fractional indices don't map to TMDB episode numbers.
@@ -55,6 +65,9 @@ function episodesQuery(baseUrl: string, parent: ItemsParam, fields: string, sort
   return jellyfinItemsUrl(baseUrl, [
     parent,
     ["IncludeItemTypes", "Episode"],
+    // Placeholders have no file (episodesOnDisk). Excluded by the server, so
+    // TotalRecordCount counts what is served.
+    ["ExcludeLocationTypes", "Virtual"],
     ["Recursive", "true"],
     ["Fields", fields],
     ["EnableImages", "false"],
@@ -79,7 +92,7 @@ export async function getJellyfinTVEpisodes(
   // earliest arrival, which dates its season.
   const episodeMap = new Map<string, JellyfinTVEpisodeData>();
   const processEpisodes = (raw: unknown[]) => {
-    for (const ep of parseEach(JellyfinEpisodeSchema, raw)) {
+    for (const ep of episodesOnDisk(raw)) {
       const tmdbId = ep.SeriesId ? seriesMap.get(ep.SeriesId) : undefined;
       if (tmdbId == null) continue;
       const numbered = regularEpisode(ep);
@@ -197,7 +210,7 @@ export async function getJellyfinEpisodesForShow(
     episodesQuery(baseUrl, ["ParentId", seriesId], "ParentIndexNumber,IndexNumber,IndexNumberEnd,DateCreated", "DateCreated,SortName"),
     apiKey,
     (raw) => {
-      for (const ep of parseEach(JellyfinEpisodeSchema, raw)) {
+      for (const ep of episodesOnDisk(raw)) {
         const numbered = regularEpisode(ep);
         if (!numbered) continue;
         const addedAt = parseJellyfinDate(ep.DateCreated);
@@ -233,23 +246,23 @@ export async function getJellyfinEpisodeIds(
   seriesId: string,
   signal?: AbortSignal,
 ): Promise<JellyfinEpisodeId[]> {
-  const out: JellyfinEpisodeId[] = [];
-  await walkJellyfinSequential(
+  // Keyed by item Id so a completeness re-read merges instead of duplicating.
+  const byId = new Map<string, JellyfinEpisodeId>();
+  await walkEpisodesWhole(
     episodesQuery(baseUrl, ["ParentId", seriesId], "ParentIndexNumber,IndexNumber,IndexNumberEnd", "SortName"),
     apiKey,
     (raw) => {
-      for (const ep of parseEach(JellyfinEpisodeSchema, raw)) {
+      for (const ep of episodesOnDisk(raw)) {
         if (!ep.Id || ep.Id.length > 256) continue;
         if (!Number.isInteger(ep.ParentIndexNumber) || (ep.ParentIndexNumber as number) < 0) continue;
         if (!Number.isInteger(ep.IndexNumber) || (ep.IndexNumber as number) < 0) continue;
         const end = Number.isInteger(ep.IndexNumberEnd) && (ep.IndexNumberEnd as number) > (ep.IndexNumber as number)
           ? (ep.IndexNumberEnd as number)
           : null;
-        out.push({ seasonNumber: ep.ParentIndexNumber as number, episodeNumber: ep.IndexNumber as number, episodeNumberEnd: end, itemId: ep.Id });
+        byId.set(ep.Id, { seasonNumber: ep.ParentIndexNumber as number, episodeNumber: ep.IndexNumber as number, episodeNumberEnd: end, itemId: ep.Id });
       }
     },
-    undefined,
     signal,
   );
-  return out;
+  return Array.from(byId.values());
 }

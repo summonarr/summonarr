@@ -100,6 +100,13 @@ async function pollUntilAuthenticated(
     }
     const body: unknown = await poll.json().catch(() => null);
     if (!isCurrent()) return null;
+    // A followed redirect is a page in front of the app, never a poll answer.
+    if (poll.redirected) {
+      consecutiveFailures += 1;
+      if (consecutiveFailures >= QC_MAX_CONSECUTIVE_FAILURES) return { ok: false, error: t("auth.login.error.network") };
+      await sleep(QC_FAILURE_BACKOFF_MS, signal);
+      continue;
+    }
     const answer = readQuickConnectPoll(poll.status, body, poll.headers.get("Retry-After"));
     switch (answer.kind) {
       case "authenticated":

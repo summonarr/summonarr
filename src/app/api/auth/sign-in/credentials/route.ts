@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { AccountDeactivatedError, authorizeWithCredentials, PasswordChangedDuringSignInError, signInAndMintSession } from "@/lib/auth";
+import { AccountDeactivatedError, authorizeWithCredentials, MfaEnabledDuringSignInError, PasswordChangedDuringSignInError, signInAndMintSession } from "@/lib/auth";
 import { buildSignInResponse, disabledAccountResponse } from "@/lib/sign-in-response";
 import { readJsonCapped } from "@/lib/body-size";
 import { mfaChallengeFor } from "@/lib/mfa/signin-challenge";
@@ -52,6 +52,19 @@ export async function POST(req: NextRequest) {
     // The password changed after it was verified: a failed sign-in, answered
     // exactly like a wrong password.
     if (err instanceof PasswordChangedDuringSignInError) {
+      return NextResponse.json({ error: t("apiAuth.common.invalidCredentials") }, { status: 401 });
+    }
+    // Two-factor was enabled after the password step judged the account
+    // factor-less. Issue the challenge the password step would have, never a
+    // session (guardrail 6d). If the factor is gone again, refuse rather than
+    // mint without the locked re-check.
+    if (err instanceof MfaEnabledDuringSignInError) {
+      const again = await mfaChallengeFor(req, {
+        id: user.id,
+        rememberMe: user.rememberMe,
+        passwordVersion: user._passwordVersion,
+      });
+      if (again) return again;
       return NextResponse.json({ error: t("apiAuth.common.invalidCredentials") }, { status: 401 });
     }
     throw err;

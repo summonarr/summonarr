@@ -8,8 +8,6 @@
 //     page with the error boundary.
 //   - The auto-request source counts don't need the window's total, so they run
 //     inside the main batch rather than after it.
-//   - A Trakt watchlist auto-request is shown as its own source, never folded
-//     into the in-app watchlist.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -39,20 +37,25 @@ test("the auto-request source counts run inside the main batch; `other` is deriv
   assert.doesNotMatch(page, /await getRequestSources\(/, "no sequential round trip after the batch");
 });
 
-test("the sources bar shows Trakt as its own part, coloured from a design token", () => {
-  assert.match(
-    page,
-    /\{ label: t\("adminManage\.stats\.source\.traktWatchlist"\), value: sources\.traktWatchlist, color: "var\(--ds-[a-z-]+\)" \}/,
-  );
-  for (const locale of ["de", "en", "es", "fr", "it", "pt", "zh"]) {
-    const messages = JSON.parse(read(`src/lib/i18n/messages/${locale}/adminManage.json`)) as Record<string, string>;
-    assert.ok(messages["adminManage.stats.source.traktWatchlist"], `${locale} names the Trakt source`);
-  }
-});
-
 test("a service with several servers lists them, whatever the other service holds", () => {
   // The old guard compared the server count to the service count, which an
   // episode-cache-only service could satisfy while Plex had two servers.
   assert.match(page, /\{servers\.length > 1 && \(/);
   assert.doesNotMatch(page, /multiServer/);
+});
+
+test("a link to a page behind a feature shows only while that feature is on", () => {
+  // The target calls requireFeature: switched off, the link would land on a 404.
+  for (const [href, flag, cond] of [
+    ["/admin/activity/stats", "feature.admin.activity", 'flags["feature.admin.activity"]'],
+    ["/admin/issues", "feature.page.issues", "linked"],
+    ["/votes", "feature.page.votes", "linked"],
+  ]) {
+    const target = read(`src/app/(app)${href}/page.tsx`);
+    assert.ok(target.includes(`requireFeature("${flag}")`), `${href} is behind ${flag}`);
+    assert.equal(page.split(`<AccentLink href="${href}">`).length, 2, `one link to ${href}`);
+    assert.ok(page.includes(`right={${cond} ? <AccentLink href="${href}">`), `${href} is linked only with ${flag}`);
+  }
+  assert.match(page, /<IssuesSection [^>]*linked=\{flags\["feature\.page\.issues"\]\}/);
+  assert.match(page, /<VotesSection [^>]*linked=\{flags\["feature\.page\.votes"\]\}/);
 });

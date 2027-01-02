@@ -101,8 +101,9 @@ function canonicalFor(license: string): string[] | undefined {
 
 /**
  * Production packages = node_modules entries in the lockfile that are not
- * dev-only. `dev` / `devOptional` mark dev-tree packages; `optional` (prod
- * optional, e.g. sharp's platform binaries) is intentionally kept. `link`
+ * dev-only (`dev`). `optional` (prod optional, e.g. sharp's platform binaries)
+ * is intentionally kept, and so is `devOptional`: a dev dependency that is ALSO
+ * an optional production one (e.g. detect-libc, which sharp loads at runtime). `link`
  * entries are workspace symlinks with no distributable content.
  */
 function productionPackages(): Pkg[] {
@@ -112,7 +113,7 @@ function productionPackages(): Pkg[] {
   const seen = new Map<string, Pkg>();
   for (const [path, e] of Object.entries(lock.packages)) {
     if (!path.startsWith("node_modules/")) continue;
-    if (e.dev || e.devOptional || e.extraneous || e.link) continue;
+    if (e.dev || e.extraneous || e.link) continue;
     if (!e.version) continue;
     // Package name = path after the LAST "node_modules/" segment, keeping
     // the scope (e.g. node_modules/a/node_modules/@img/x -> @img/x).
@@ -124,13 +125,13 @@ function productionPackages(): Pkg[] {
     // OSes. Never touch disk for these — the output must be byte-identical
     // whether generated on a dev macOS box or in Linux CI.
     //
-    // `optional: true` is treated the same. An optional dep with no os/cpu/
+    // `optional: true` (and `devOptional`, its dev-shared form) is treated the same. An optional dep with no os/cpu/
     // libc of its own can still get skipped on a platform where its
     // consumer (a platform-gated parent) wasn't installed — e.g.
     // @emnapi/runtime is the runtime for @img/sharp-wasm32, present on Mac
     // but absent on Linux CI. Reading its on-disk LICENSE makes the
     // generator output OS-dependent.
-    const gated = Boolean(e.os || e.cpu || e.libc || e.optional);
+    const gated = Boolean(e.os || e.cpu || e.libc || e.optional || e.devOptional);
     seen.set(key, {
       name,
       version: e.version,

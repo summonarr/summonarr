@@ -1,9 +1,10 @@
 "use client";
 
 import { ADMIN_SESSION_LIST_CAP } from "@/lib/api-body-limits";
-import { useCallback, useState, useEffect, useRef } from "react";
+import { useCallback, useState, useEffect, useRef, type Ref } from "react";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { formatRelativeTimeLocalized } from "@/lib/relative-time";
 import { isIndefiniteDeadline } from "@/lib/session-lifetime";
 import { localizeDeviceLabel } from "@/lib/ua-fingerprint";
@@ -122,6 +123,7 @@ function SessionRow({
   revoking,
   locked,
   mounted,
+  askRef,
   onAsk,
   onCancel,
   onRevoke,
@@ -133,6 +135,7 @@ function SessionRow({
   // Its controls are off: this row's revoke, or revoke-all, is in flight.
   locked: boolean;
   mounted: boolean;
+  askRef: Ref<HTMLButtonElement>;
   onAsk: () => void;
   onCancel: () => void;
   onRevoke: () => void;
@@ -194,6 +197,7 @@ function SessionRow({
         </div>
       ) : (
         <button
+          ref={askRef}
           type="button"
           disabled={locked}
           onClick={onAsk}
@@ -213,6 +217,7 @@ function RevokeAllBar({
   confirming,
   revoking,
   locked,
+  askRef,
   onAsk,
   onCancel,
   onRevoke,
@@ -222,6 +227,7 @@ function RevokeAllBar({
   revoking: boolean;
   // Off while any revoke is in flight: two DELETEs for one account never overlap.
   locked: boolean;
+  askRef: Ref<HTMLButtonElement>;
   onAsk: () => void;
   onCancel: () => void;
   onRevoke: () => void;
@@ -234,6 +240,7 @@ function RevokeAllBar({
     <div className="mt-4 pt-3 border-t border-zinc-800">
       {!confirming ? (
         <button
+          ref={askRef}
           type="button"
           disabled={locked}
           onClick={onAsk}
@@ -282,6 +289,7 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
   // Guardrail 16: formatRelativeTime reads Date.now() and toLocaleDateString
   // depends on locale, so both render only after mount to avoid a hydration mismatch.
   const mounted = useHasMounted();
+  const focus = useFocusReturn();
   const titleId = `sessions-modal-title-${u.id}`;
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -305,9 +313,11 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
       // Say why it failed, so the admin knows the device may still be signed
       // in rather than guessing from a row that didn't disappear.
       const text = requestFailureText(res, t, { status: "adminManage.sessions.revokeError", network: "adminManage.sessions.revokeNetwork" });
+      focus.returnToIfLost(sessionId);
       if (text !== null) setError(text);
       return;
     }
+    focus.returnToIfLost("title");
     setSessions((s) => s.filter((r) => r.sessionId !== sessionId));
   }
 
@@ -322,9 +332,11 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
     if (!res) return;
     if (!res.ok) {
       const text = requestFailureText(res, t, { status: "adminManage.sessions.revokeAllError", network: "adminManage.sessions.revokeAllNetwork" });
+      focus.returnToIfLost(REVOKE_ALL);
       if (text !== null) setError(text);
       return;
     }
+    focus.returnToIfLost("title");
     setSessions([]);
   }
 
@@ -347,8 +359,10 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
       >
         <div className="flex items-center justify-between mb-1">
           <h3
+            ref={focus.refFor("title")}
             id={titleId}
-            className="text-sm font-semibold text-zinc-100 flex items-center gap-2"
+            tabIndex={-1}
+            className="text-sm font-semibold text-zinc-100 flex items-center gap-2 outline-none"
           >
             <KeyRound className="w-4 h-4 text-zinc-400" />
             {t("profile.sessions.title")}
@@ -397,8 +411,9 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
                 revoking={revoking}
                 locked={revoking || revokingAll}
                 mounted={mounted}
+                askRef={focus.refFor(s.sessionId)}
                 onAsk={() => setConfirmingRevoke(s.sessionId)}
-                onCancel={() => setConfirmingRevoke(null)}
+                onCancel={() => { focus.returnTo(s.sessionId); setConfirmingRevoke(null); }}
                 onRevoke={() => void revoke(s.sessionId)}
               />
             );
@@ -414,8 +429,9 @@ export function SessionsModal({ u, onClose }: { u: User; onClose: () => void }) 
             confirming={confirmingRevokeAll}
             revoking={revokingAll}
             locked={action.anyBusy}
+            askRef={focus.refFor(REVOKE_ALL)}
             onAsk={() => setConfirmingRevokeAll(true)}
-            onCancel={() => setConfirmingRevokeAll(false)}
+            onCancel={() => { focus.returnTo(REVOKE_ALL); setConfirmingRevokeAll(false); }}
             onRevoke={() => void revokeAll()}
           />
         )}

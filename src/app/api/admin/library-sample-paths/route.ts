@@ -2,38 +2,14 @@ import { NextResponse } from "next/server";
 import { withAdmin } from "@/lib/api-auth";
 import { prisma } from "@/lib/prisma";
 import { DEFAULT_MEDIA_INSTANCE } from "@/lib/media-instances";
-import { tvShowFolderPath } from "@/lib/library-paths";
+import { commonPathPrefix, stripMountPoint, tvShowFolderPath } from "@/lib/library-paths";
 
 const SAMPLE_COUNT = 6;
-
-// Longest shared directory prefix across paths (excludes the final filename
-// segment), used as the inferred library mount point to strip in the UI.
-// Only ever hand it ONE server instance's paths — see the query scope below.
-function commonPathPrefix(paths: string[]): string {
-  if (paths.length === 0) return "";
-  const segmented = paths.map((p) => p.replace(/\\/g, "/").split("/").filter(Boolean));
-  const first = segmented[0];
-  let commonLen = first.length - 1;
-  for (const segs of segmented.slice(1)) {
-    let i = 0;
-    while (i < commonLen && i < segs.length - 1 && first[i] === segs[i]) i++;
-    commonLen = i;
-    if (commonLen === 0) return "";
-  }
-  if (commonLen === 0) return "";
-  const sep = paths[0].startsWith("/") ? "/" : "";
-  return sep + first.slice(0, commonLen).join("/") + "/";
-}
-
-function stripPrefix(filePath: string, mountPoint: string): string {
-  const n = filePath.replace(/\\/g, "/");
-  return mountPoint && n.startsWith(mountPoint) ? n.slice(mountPoint.length) : n;
-}
 
 // Evenly-spaced sample of mount-relative paths (up to SAMPLE_COUNT) so the UI
 // shows a representative spread rather than just the first few.
 function pickSamples(paths: string[], mountPoint: string): string[] {
-  const relative = paths.map((p) => stripPrefix(p, mountPoint)).filter(Boolean);
+  const relative = paths.flatMap((p) => stripMountPoint(p, mountPoint) || []);
   if (relative.length <= SAMPLE_COUNT) return relative;
   const indices = Array.from({ length: SAMPLE_COUNT }, (_, i) =>
     Math.round((i / (SAMPLE_COUNT - 1)) * (relative.length - 1))
@@ -50,7 +26,7 @@ function pickTvShowSamples(paths: string[], mountPoint: string): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const path of paths) {
-    const showFolder = tvShowFolderPath(stripPrefix(path, mountPoint));
+    const showFolder = tvShowFolderPath(stripMountPoint(path, mountPoint) ?? "");
     if (showFolder && !seen.has(showFolder)) {
       seen.add(showFolder);
       result.push(showFolder);

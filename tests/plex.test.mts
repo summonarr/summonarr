@@ -59,7 +59,7 @@ import dns from "node:dns/promises";
 // Type-only: erased at runtime, so the module graph still loads AFTER the stubs.
 import type { PlexLegacyGuidRef } from "../src/lib/plex.ts";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {

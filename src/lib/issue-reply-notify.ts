@@ -10,6 +10,7 @@ import { translatorForUser } from "./i18n/server-locale";
 import { effectivePermissions, hasPermission, parsePermissions, Permission } from "./permissions";
 import { OUTBOX_ALL_CHANNELS, OUTBOX_ISSUE_REPLY_KIND, holdOutboxLock, settleOutbox } from "./outbox";
 import type { AnnounceOptions } from "./request-comment-notify";
+import { clipText } from "./clip-text";
 
 // A channel that fails must not stop the others, but it should leave a line.
 const warnChannel = (channel: string) => (err: unknown) =>
@@ -56,9 +57,9 @@ export function reporterFacingAuthor(authorDisplayName: string | null, reporter:
 /**
  * Fans a new issue message out after it was written: the outbound agents hear
  * every reply; an issue admin's reply reaches the reporter (Discord, push,
- * inbox, email); and every issue admin but the author hears it — only the
- * claimer while the issue is claimed and the claimer is still an active issue
- * admin. Best-effort and never throws: the message is already committed, and
+ * inbox, email); and every issue admin but the author (and a reporter already
+ * told that way) hears it — only the claimer while the issue is claimed and the
+ * claimer is still an active issue admin. Best-effort and never throws: the message is already committed, and
  * each channel swallows its own failure.
  *
  * The reporter is read ONCE (guardrail 33: gate in one place, not per channel),
@@ -126,8 +127,11 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
   let restrictToUserId: string | undefined;
   if (issue.claimedBy) {
     if (issue.claimedBy === a.authorId) {
-      // The claimer's own reply: the other admins stay out, as before.
-      restrictToUserId = issue.claimedBy;
+      // The claimer's own reply as an issue admin: the other admins stay out.
+      // A reporter who claimed their issue and has since lost MANAGE_ISSUES
+      // writes as the reporter; restricted to them (the excluded author), the
+      // reply would reach nobody.
+      if (a.fromIssueAdmin) restrictToUserId = issue.claimedBy;
     } else {
       const claimer = await readClaimer(issue.claimedBy);
       if (!claimer) return true;
@@ -140,16 +144,17 @@ async function announceReply(a: IssueReplyAnnouncement, sends: Array<Promise<unk
     media: { type: issue.mediaType === "MOVIE" ? "MOVIE" : "TV", tmdbId: issue.tmdbId, title: issue.title, posterPath: issue.posterPath ?? null },
     issue: { id: issue.id, type: issue.issueType },
     actor: { name: a.authorName },
-    text: text.slice(0, 1_000),
+    text: clipText(text, 1_000),
   });
 
   if (reporter) notifyReporter(a, reporter, sends);
 
   // The admin side, whoever wrote: every issue admin but the author — or only
   // the claimer, whom the other admins are deliberately kept out of the
-  // conversation for.
+  // conversation for. A reporter who is an issue admin too was just told as the
+  // reporter, on the same channels: not a second time.
   const adminOpts = {
-    excludeUserId: a.authorId,
+    excludeUserId: reporter ? [a.authorId, issue.reportedBy] : a.authorId,
     fromAdmin: a.fromIssueAdmin,
     ...(restrictToUserId ? { restrictToUserId } : {}),
   };
@@ -217,12 +222,12 @@ function notifyReporter(a: IssueReplyAnnouncement, reporter: ReporterRow, sends:
   sends.push(createInAppNotification(issue.reportedBy, {
     type: "ISSUE_REPLY",
     title: issue.title,
-    body: `${author} replied: ${text.slice(0, 400)}`,
+    body: `${author} replied: ${clipText(text, 400)}`,
     tmdbId: issue.tmdbId,
     mediaType: issue.mediaType,
     posterPath: issue.posterPath,
     // Re-rendered in the reader's language at read time (notification-render.ts).
-    data: { v: 1, author, text: text.slice(0, 400) },
+    data: { v: 1, author, text: clipText(text, 400) },
   }));
   if (reporter.notifyOnIssue) {
     const toEmail = resolveUserNotificationEmail(reporter);

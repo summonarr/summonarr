@@ -660,6 +660,29 @@ test("a proxy's 502 page on a non-final chunk is retried; a JSON error is not", 
   assert.deepEqual(refused, ["POST:0", "DELETE"]);
 });
 
+test("Cloudflare's own 520-524 page is retried like nginx's, and named a failed chunk when it lasts", async () => {
+  for (const status of [520, 522, 524]) {
+    const events: string[] = [];
+    let first = true;
+    scriptFetch(events, (_n, req) => {
+      if (req.headers["X-Chunk-Index"] === "0" && first) {
+        first = false;
+        return jsonResponse(status, {}, { contentType: "text/html" });
+      }
+      return req.headers["X-Chunk-Index"] === "1" ? jsonResponse(200, { complete: true, ok: true }) : jsonResponse(200, { ok: true });
+    });
+    const ok = await uploadInChunks({ file: new File(["01234567"], "dump.enc"), endpoint: "/api/x", chunkSize: 4, retryDelaysMs: NO_WAIT });
+    assert.equal(ok.kind, "complete", String(status));
+    assert.deepEqual(events, ["POST:0", "POST:0", "POST:1"]);
+  }
+  // Not the login-redirect explanation; the final chunk is still never retried.
+  const events: string[] = [];
+  scriptFetch(events, () => jsonResponse(524, {}, { contentType: "text/html" }));
+  const failed = await uploadInChunks({ file: new File(["0123"], "dump.enc"), endpoint: "/api/x", chunkSize: 4, retryDelaysMs: NO_WAIT });
+  assert.deepEqual(failed, { kind: "error", status: 524, code: "chunkFailed", chunk: 1, total: 1 });
+  assert.deepEqual(events, ["POST:0", "DELETE"]);
+});
+
 test("a retry the server answers 409 with expected = index + 1 counts as landed", async () => {
   // The first attempt reached the server but its answer was lost.
   const events: string[] = [];

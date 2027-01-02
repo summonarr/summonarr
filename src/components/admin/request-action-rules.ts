@@ -58,6 +58,32 @@ export function decisionOutcome(answer: {
   return { arrError, keepOptimistic: arrError === null || answer.pushOutcomeUnknown === true };
 }
 
+/** What a decision left to say, for the list to keep when the row itself goes. */
+export interface DecisionMessage {
+  /**
+   * - `push-failed`: approved, the push failed, rolled back to PENDING.
+   * - `push-unknown`: approved, the push got no answer; stays APPROVED.
+   * - `no-answer`: the decision itself got none; it may have gone through.
+   * - `refused`: the route said no; nothing moved.
+   */
+  result: "push-failed" | "push-unknown" | "no-answer" | "refused";
+  /** The line the row shows; null when it shows none. */
+  text: string | null;
+  /** A group's requests whose push got no answer; the row names none of them. */
+  outcomeUnknownIds: readonly string[];
+}
+
+/**
+ * Whether the row (and the message under its buttons) may leave the list with
+ * this result: under a status filter it only stays while it still matches.
+ * After no answer the status isn't known, so any filter may drop it.
+ */
+export function messageLeavesWithRow(statusFilter: string | undefined, result: DecisionMessage["result"]): boolean {
+  if (!statusFilter || result === "refused") return false;
+  if (result === "no-answer") return true;
+  return statusFilter !== (result === "push-failed" ? "PENDING" : "APPROVED");
+}
+
 /** `arrError` from a refusal's body (Search and Re-push answer one on a 4xx too), else null. */
 export function arrErrorOf(body: unknown): string | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;

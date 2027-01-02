@@ -17,6 +17,8 @@ import { stripTypeScriptTypes } from "node:module";
 const { fixAdvice, defaultFileSelection, rejectedOnlyForFileOnDisk, defaultRelease } = await import("../src/lib/issue-fix.ts");
 const { functionBody, functionBodyRange, stripComments } = await import("./structural-pin-source-scan.mts");
 
+const { CATALOGS } = await import("../src/lib/i18n/catalogs.ts");
+const { LOCALES } = await import("../src/lib/i18n/locales.ts");
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (p: string) => readFileSync(join(here, "..", p), "utf8");
 
@@ -226,4 +228,22 @@ test("patchReleaseSearch: a write lands only on its own instance's search", () =
   assert.deepEqual(patchReleaseSearch("", { loading: false, error: "boom" })(onDefault), { ...onDefault, loading: false, error: "boom" });
   assert.equal(patchReleaseSearch("", { grabOk: true })(null), null, "a dropped search stays dropped");
   assert.equal(onDefault.loading, true, "never mutated in place");
+});
+
+test("structural: only a replace that went through in full finishes the window — clearing a partial failure's error never does", () => {
+  const replaceFn = functionBody(options, "async function replace(");
+  assert.match(replaceFn, /if \(answer\.status < 200 \|\| answer\.status >= 300 \|\| !done\) \{[\s\S]*?\} else \{\s*setReplaced\(true\);\s*\}/);
+  assert.equal(options.match(/setReplaced\(/g)?.length, 1, "set nowhere else");
+  assert.match(options, /const done = replaced \|\| searched;/);
+  assert.match(options, /\{isAdmin && !replaced && \(\s*<OnDiskSection/, "what is left on disk stays listed");
+  assert.match(options, /onPick=\{onPickRelease\}/, "a look at the release list keeps the error");
+});
+
+test("a message pointing at the automatic search names the window's own choice, in every language", () => {
+  for (const locale of LOCALES) {
+    const c = CATALOGS[locale];
+    for (const key of ["apiUser.issues.replaceFile.searchFailed_one", "apiUser.issues.replaceFile.searchFailed_other", "apiUser.issues.replaceNeedsSeason", "settings.featureDesc.behavior_issueAutoResolve"]) {
+      assert.ok(c[key].includes(c["adminQueue.issueActions.choiceSearch"]), `${locale} ${key}`);
+    }
+  }
 });

@@ -10,6 +10,7 @@ import { generateCalendarToken, hashCalendarToken } from "@/lib/calendar-token";
 import { calendarFeedPath, calendarSiteUrl, CALENDAR_FEATURE_KEY } from "@/lib/calendar-feed";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { tooManyRequests } from "@/lib/http";
+import { liveMintingSessionInTx } from "@/lib/session-footholds";
 import type { Translator } from "@/lib/i18n/translate";
 
 // Manage the caller's personal iCal feed token. The token is shown ONCE — in the
@@ -53,11 +54,17 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const createdAt = new Date();
   // updateMany scoped to a live, never-purged row: a disabled account must not
   // be able to mint a feed (its next poll would 404 anyway, but the write is
-  // refused here rather than relied on downstream).
-  const { count } = await prisma.user.updateMany({
-    where: { id: session.user.id, deactivatedAt: null, purgedAt: null },
-    data: { calendarTokenHash: hashCalendarToken(token), calendarTokenCreatedAt: createdAt },
+  // refused here rather than relied on downstream). Null when the session was
+  // signed out since this request's auth check (guardrail 6g).
+  const count = await prisma.$transaction(async (tx) => {
+    if (!(await liveMintingSessionInTx(tx, session.user.id, session.sessionId))) return null;
+    const written = await tx.user.updateMany({
+      where: { id: session.user.id, deactivatedAt: null, purgedAt: null },
+      data: { calendarTokenHash: hashCalendarToken(token), calendarTokenCreatedAt: createdAt },
+    });
+    return written.count;
   });
+  if (count === null) return NextResponse.json({ error: t("apiAuth.common.unauthorized") }, { status: 401 });
   if (count !== 1) return NextResponse.json({ error: t("apiAuth.profile.accountUnavailable") }, { status: 404 });
 
   // A bearer credential was minted (and any prior one revoked) — audit after the

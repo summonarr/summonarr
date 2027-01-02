@@ -7,7 +7,7 @@
 
 import {
   getSpec, responseSchema, keysOf, handlerSource, interfaceFields, libSource, jsonBodyKeys,
-  specOp, prismaOptionalFields, nullableKeys, routeSource,
+  specOp, prismaOptionalFields, nullableKeys, routeSource, handlerStatuses,
   type SchemaNode,
 } from "./_openapi-spec.mts";
 import { test } from "node:test";
@@ -62,7 +62,6 @@ const OK_TRUE_OPS: Array<[string, string]> = [
   ["/profile/mfa/passkeys/{id}", "patch"],
   ["/profile/mfa/passkeys/{id}", "delete"],
   ["/profile/notifications", "patch"],
-  ["/profile/trakt", "delete"],
   ["/push/subscribe", "post"],
   ["/push/subscribe", "delete"],
   ["/auth/sign-out", "post"],
@@ -205,15 +204,6 @@ test("QuickConnect initiation documents the code and secret, and flowState only 
   assert.match(schema.properties?.flowState.description ?? "", /X-Summonarr-Client/);
 });
 
-test("PATCH /profile/trakt answers the GET's connection state, field for field TraktProfileState", async () => {
-  const get = await responseSchema("/profile/trakt", "get", "200");
-  const patch = await responseSchema("/profile/trakt", "patch", "200");
-  assert.deepEqual(patch, get);
-  assert.deepEqual(keysOf(get), interfaceFields(libSource("trakt-user.ts"), "TraktProfileState"));
-  assert.match(handlerSource("/profile/trakt", "patch"), /return NextResponse\.json\(await getTraktProfileState\(userId, session\.user\.permissions\)\);/);
-  assert.match(handlerSource("/profile/trakt", "get"), /NextResponse\.json\(await getTraktProfileState\(/);
-});
-
 test("every profile-group 2xx documents a JSON schema", async () => {
   const spec = await getSpec();
   const paths = Object.keys(spec.paths).filter((p) =>
@@ -283,4 +273,13 @@ test("confirm-merge's 403 names the deactivated Discord-only account the route r
   assert.match(src, /DiscordIdentityDisabledError[\s\S]*?status: 403/);
   const op = await specOp("/discord/confirm-merge", "post");
   assert.match(op.responses["403"].description, /deactivated/);
+});
+
+test("the calendar operations document a 404 exactly where the handler can answer one", async () => {
+  // Revoking a leaked feed URL works while the feature is off; a documented 404
+  // tells a client to skip it.
+  for (const method of ["get", "post", "delete"]) {
+    const answers = handlerStatuses("/profile/calendar", method).some((s) => s.status === 404);
+    assert.equal("404" in (await specOp("/profile/calendar", method)).responses, answers, method);
+  }
 });

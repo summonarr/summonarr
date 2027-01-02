@@ -3,7 +3,7 @@
 // Second step of a password sign-in for an account with two-factor enabled.
 // Everything decisive happens server-side at POST /api/auth/sign-in/mfa: the
 // password step only ever handed back a challenge, never a session (guardrail 6d).
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Loader2 } from "@/components/icons";
@@ -42,6 +42,17 @@ export function MfaStep({
   // refuses with NotAllowedError — read as a cancel, so nothing was shown.
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // "Back to sign in" stays usable during an attempt, so an answer can arrive
+  // after this step has gone: it is dropped, as the other sign-in panels do. A
+  // late success would navigate from the form the user went back to, and a late
+  // refusal would print there or discard a newer challenge.
+  const shownRef = useRef(true);
+  useEffect(() => {
+    shownRef.current = true;
+    return () => {
+      shownRef.current = false;
+    };
+  }, []);
 
   // Sends one second factor. Resolves after the answer is applied; on success
   // busy stays set while onSuccess navigates away.
@@ -50,6 +61,7 @@ export function MfaStep({
       init: { ...jsonInit("POST", { mfaToken: challenge.mfaToken, ...body }), credentials: "include" },
       fallbackError: t("auth.mfa.error.failed"),
     });
+    if (!shownRef.current) return;
     if (res.ok) {
       await onSuccess();
       return;
@@ -93,10 +105,12 @@ export function MfaStep({
     try {
       credential = await getPasskeyAssertion(challenge.webauthn);
     } catch (err) {
+      if (!shownRef.current) return;
       if (!isWebAuthnCancel(err)) setError(t("auth.mfa.error.passkeyFailed"));
       setBusy(false);
       return;
     }
+    if (!shownRef.current) return;
     await submit({ method: "webauthn", credential });
   }
 

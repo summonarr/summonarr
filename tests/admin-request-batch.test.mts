@@ -26,6 +26,10 @@ test("the selection drops ids this page shows as decided, and keeps ids on other
   const same = new Set(["a1", "elsewhere"]);
   assert.equal(b.pruneSelection(same, groups), same, "nothing to drop: the same set, so the state update is a no-op");
   assert.equal(b.offPageCount(new Set(["a1", "x", "y"]), groups), 2);
+  // An empty list has no other pages either: nothing stays selected.
+  assert.equal(b.pruneSelection(new Set(["a1", "elsewhere"]), []).size, 0);
+  const none = new Set<string>();
+  assert.equal(b.pruneSelection(none, []), none);
 });
 
 test("ids go in calls of at most the route's cap", () => {

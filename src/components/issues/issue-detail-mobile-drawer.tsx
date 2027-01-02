@@ -66,18 +66,21 @@ export function IssueDetailMobileDrawer({ selectedIssue, closeHref }: Props) {
   const [stickyIssue, setStickyIssue] = useState<IssueDrawerPayload | null>(
     selectedIssue,
   );
-  const [closedId, setClosedId] = useState<string | null>(null);
+  // The dismissed payload, not its id: every server render passes a new object,
+  // so tapping the same issue again before the close navigation lands opens it.
+  const [closedIssue, setClosedIssue] = useState<IssueDrawerPayload | null>(null);
 
   if (selectedIssue && selectedIssue !== stickyIssue) {
     setStickyIssue(selectedIssue);
   }
-  if (selectedIssue === null && closedId !== null) {
-    setClosedId(null);
+  // Back can restore the cached page, with the very object that was dismissed.
+  if (selectedIssue === null && closedIssue !== null) {
+    setClosedIssue(null);
   }
 
   if (!isMobile) return null;
 
-  const open = Boolean(selectedIssue) && selectedIssue?.id !== closedId;
+  const open = selectedIssue !== null && selectedIssue !== closedIssue;
   const issue = stickyIssue;
   const label = issue ? scopeLabel(issue, t) : null;
 
@@ -86,7 +89,7 @@ export function IssueDetailMobileDrawer({ selectedIssue, closeHref }: Props) {
       open={open}
       onOpenChange={(next) => {
         if (!next && open && selectedIssue) {
-          setClosedId(selectedIssue.id);
+          setClosedIssue(selectedIssue);
           router.push(closeHref, { scroll: false });
         }
       }}

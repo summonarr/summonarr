@@ -166,7 +166,8 @@ export function LoginForm({ plexEnabled, jellyfinEnabled, jellyfinInstances, oid
   // keyed on it, so a click remounts it fresh — password mode, the first
   // server, and its QuickConnect run cancelled by the unmount.
   const [panelGeneration, setPanelGeneration] = useState(0);
-  // One id per password sign-in, bumped again by every tab click. The request
+  // One id per password sign-in, bumped again by every tab click and by the
+  // Jellyfin panel's password / Quick Connect switch. The request
   // can't be un-sent, but its answer is dropped once the user has left the tab
   // it was for: otherwise a late "Invalid email or password" printed under the
   // Plex button, a late two-factor answer swapped the card, and a late success
@@ -217,15 +218,21 @@ export function LoginForm({ plexEnabled, jellyfinEnabled, jellyfinInstances, oid
     }
   };
 
-  function switchProvider(next: Provider) {
+  // Drops the password sign-in still in flight: its answer is ignored and the
+  // shared busy state and error are cleared for whatever is shown next.
+  function dropPasswordSignIn() {
     signInRunRef.current += 1;
+    setLoading(false);
+    setError("");
+  }
+
+  function switchProvider(next: Provider) {
+    dropPasswordSignIn();
     setPanelGeneration((g) => g + 1);
     setMfaChallenge(null);
     setProvider(next);
-    setError("");
     setFields(EMPTY_FIELDS);
     setRememberMe(false);
-    setLoading(false);
   }
 
   if (mfaChallenge) {
@@ -271,6 +278,7 @@ export function LoginForm({ plexEnabled, jellyfinEnabled, jellyfinInstances, oid
           fields={fields}
           setField={setField}
           signInWithPassword={signInWithPassword}
+          dropPasswordSignIn={dropPasswordSignIn}
           onSignedIn={completeSignIn}
         />
       )}
@@ -495,6 +503,7 @@ function JellyfinPanel({
   fields,
   setField,
   signInWithPassword,
+  dropPasswordSignIn,
   onSignedIn,
 }: {
   panel: PanelState;
@@ -502,6 +511,7 @@ function JellyfinPanel({
   fields: Fields;
   setField: (key: keyof Fields, value: string) => void;
   signInWithPassword: PasswordSignIn;
+  dropPasswordSignIn: () => void;
   onSignedIn: () => Promise<void>;
 }) {
   const t = useT();
@@ -551,14 +561,14 @@ function JellyfinPanel({
           panel={panel}
           qcCode={quickConnect.qcCode}
           onGenerate={quickConnect.handleQuickConnect}
-          onUsePassword={() => { quickConnect.resetQuickConnect(); setJellyfinMode("password"); }}
+          onUsePassword={() => { quickConnect.resetQuickConnect(); dropPasswordSignIn(); setJellyfinMode("password"); }}
         />
       ) : (
         <PasswordForm
           panel={panel}
           onSubmit={handleSubmit}
           footer={
-            <SecondaryAction onClick={() => { setJellyfinMode("quickconnect"); setError(""); }}>
+            <SecondaryAction onClick={() => { dropPasswordSignIn(); setJellyfinMode("quickconnect"); }}>
               {t("auth.login.quickConnect.useInstead")}
             </SecondaryAction>
           }

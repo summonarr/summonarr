@@ -92,6 +92,10 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
         response_types_supported: ["code"],
         subject_types_supported: ["public"],
         id_token_signing_alg_values_supported: ["RS256"],
+        // RFC 9207, as Keycloak and Authentik advertise it: openid-client then
+        // refuses a callback that carries no `iss`. The web redirect brings it;
+        // the app posts only code and state (exchangeNativeOidcCode fills it in).
+        authorization_response_iss_parameter_supported: true,
       });
     case "/jwks":
       return json({ keys: [JWK] });
@@ -353,7 +357,7 @@ async function webSignIn(claims: Record<string, unknown>, opts: { cookieName?: s
   });
   const cookieName = opts.cookieName ?? (base.startsWith("https://") ? OIDC_STATE_COOKIE_SECURE : OIDC_STATE_COOKIE);
   const cookie = `${cookieName}=${flow}`;
-  const req = new NextRequest(`${base}/api/auth/oidc/callback?code=code-${seq}&state=${state}`, {
+  const req = new NextRequest(`${base}/api/auth/oidc/callback?code=code-${seq}&state=${state}&iss=${encodeURIComponent(ISSUER)}`, {
     method: "GET",
     headers: { cookie, "x-forwarded-for": nextIp() },
   });

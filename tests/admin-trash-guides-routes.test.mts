@@ -41,9 +41,16 @@
 // sent to the arr servers. No DB, no network.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns/promises";
 import { createRequire } from "node:module";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "pg";
+
+// The safe-fetch resolver must never issue a real lookup: a DNS failure on the
+// machine would stop a request before it reaches the fetch stub below.
+const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
+(dns as { lookup: unknown }).lookup = fakeLookup;
+if ((dns as { lookup: unknown }).lookup !== fakeLookup) throw new Error("could not stub dns.lookup");
 
 (globalThis as { AsyncLocalStorage?: unknown }).AsyncLocalStorage = AsyncLocalStorage;
 

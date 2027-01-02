@@ -183,10 +183,10 @@ test("the ratings-state dump documents its keys, the MDBList budget and the cach
   // The provider keys are decrypted on read: the dump answers only whether each
   // is set (a boolean), never the value.
   const providers = prop(schema, "providers");
-  assert.deepEqual(keysOf(providers), ["mdblist", "omdb", "trakt"]);
+  assert.deepEqual(keysOf(providers), ["mdblist", "omdb"]);
   for (const k of keysOf(providers)) assert.equal(providers.properties?.[k].type, "boolean", k);
   const providerLiteral = /providers: \{([\s\S]*?)\},/.exec(handler)?.[1] ?? "";
-  assert.equal([...providerLiteral.matchAll(/^\s+(\w+): !!\w+\?\.value\.trim\(\),$/gm)].length, 3, providerLiteral);
+  assert.equal([...providerLiteral.matchAll(/^\s+(\w+): !!\w+\?\.value\.trim\(\),$/gm)].length, 2, providerLiteral);
 });
 
 test("the history-link dump documents each list's rows as the handler builds them", async () => {

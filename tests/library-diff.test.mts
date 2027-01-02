@@ -148,3 +148,38 @@ test("the bad-match card's own Fix sends only the wrong copy's key, like Fix all
   assert.match(card, /<FixMatchButton\s+onlyKeys=\{wrongKey \? \[wrongKey\] : undefined\}/);
   assert.match(button, /\.\.\.\(onlyKeys && onlyKeys\.length > 0 \? \{ onlyKeys \} : \{\}\)/);
 });
+
+test("a show's bare folder names its own year: both remakes in one folder are told apart", () => {
+  assert.equal(folderYear("Battlestar Galactica (2003)"), 2003);
+  assert.deepEqual(suggestWrongSide("Battlestar Galactica (2003)", "1978", "2003"), { wrong: "plex", year: 2003 });
+});
+
+import { sharedMovieFolders, unmatchedLookupKey, unmatchedPathKeys } from "../src/lib/library-diff.ts";
+test("one unmatched loose file in a library root speaks for itself, not for every movie in that root", () => {
+  const unmatched = unmatchedPathKeys([
+    { mediaType: "MOVIE", folder: "Movies", file: "Junk.mkv" },
+    { mediaType: "MOVIE", folder: "Gone (2019)", file: "gone.mkv" },
+    { mediaType: "TV", folder: "Lost Show (2004)", file: null },
+  ]);
+  const movie = (tmdbId: number, filePath: string) => ({ tmdbId, mediaType: "MOVIE" as const, filePath });
+  const rows = [movie(1, "/data/Movies/Alpha.mkv"), movie(2, "/data/Movies/Junk.mkv"), movie(3, "/data/Movies/Gone (2019)/gone.2160p.mkv")];
+  const shared = sharedMovieFolders(rows);
+  assert.deepEqual([...shared], ["movies"]);
+  const kindOf = (item: { mediaType: "MOVIE" | "TV"; filePath: string | null }, matchKey: string | null, folders = shared) =>
+    diffSourceFor(matchKey, unmatchedLookupKey(item, matchKey, folders), item.mediaType, new Map(), unmatched).kind;
+
+  // The mount is inferred above the root, so the join key keeps the root folder.
+  assert.equal(kindOf(rows[0], "Movies/Alpha.mkv"), "notOnOther");
+  assert.equal(kindOf(rows[1], "Movies/Junk.mkv"), "unmatched", "that very file");
+  assert.equal(kindOf(rows[2], "Movies/Gone (2019)/gone.2160p.mkv"), "unmatched", "a title's own folder still matches by folder");
+  // Every movie loose: the mount is the root itself, and no folder is left in the key.
+  assert.equal(kindOf(rows[0], "Alpha.mkv", new Set()), "notOnOther");
+  assert.equal(kindOf(rows[1], "Junk.mkv", new Set()), "unmatched");
+  // A show is looked up by its folder, as before.
+  assert.equal(kindOf({ mediaType: "TV", filePath: "/tv/Lost Show (2004)/S1/e.mkv" }, "Lost Show (2004)"), "unmatched");
+});
+
+test("two rows of one movie in one folder don't make it a shared folder", () => {
+  const row = { tmdbId: 1, mediaType: "MOVIE" as const, filePath: "/m/Alpha (2020)/a.mkv" };
+  assert.equal(sharedMovieFolders([row, { ...row, filePath: "/m/Alpha (2020)/a-4k.mkv" }]).size, 0);
+});

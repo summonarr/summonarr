@@ -76,9 +76,25 @@ export function networkSignals(s: {
 export interface LiveSessionIdentity {
   id: string;
   source: string;
+  title: string;
+  year: string | null;
+  startedAt: string | null;
   tmdbId: number | null;
   mediaType: string | null;
   posterUrl: string | null;
+}
+
+// Whether a pushed session still plays what `before` was resolved from. The
+// pollers reuse the session id when a client moves on to another item: the row
+// is recreated, so its startedAt changes. The next episode of the same show is
+// a new row too, but the page's title match still holds for it.
+function sameTitlePlaying(before: LiveSessionIdentity, s: LiveSessionIdentity): boolean {
+  if (before.startedAt !== null && before.startedAt === s.startedAt) return true;
+  if (before.title !== s.title) return false;
+  const type = toActivityMediaType(s.mediaType);
+  if (type !== null && type !== toActivityMediaType(before.mediaType)) return false;
+  // An episode's year is its own air year; a film's tells two films apart.
+  return type === "TV" || before.year === s.year;
 }
 
 // The grid after an `activity:sessions` push: the pushed sessions that pass
@@ -87,7 +103,8 @@ export interface LiveSessionIdentity {
 // rows, so a session the page matched by TITLE (a match it never stores) comes
 // back with no tmdbId — and lost its media link, and possibly its type, on the
 // first push. That identity is kept as a pair while the push has none, and the
-// poster rides along the same way. A push that does carry a tmdbId wins.
+// poster rides along the same way. A push that does carry a tmdbId wins, and a
+// session that moved on to another item keeps nothing of the previous one.
 export function mergeLiveSessions<S extends LiveSessionIdentity>(
   prev: readonly S[],
   incoming: readonly S[],
@@ -98,7 +115,8 @@ export function mergeLiveSessions<S extends LiveSessionIdentity>(
   for (const s of incoming) {
     if (filter.source && s.source !== filter.source) continue;
     if (filter.mediaType && (s.mediaType ?? "").toUpperCase() !== filter.mediaType.toUpperCase()) continue;
-    const before = prevById.get(s.id);
+    const known = prevById.get(s.id);
+    const before = known && sameTitlePlaying(known, s) ? known : undefined;
     const keepIdentity = s.tmdbId == null && before?.tmdbId != null;
     out.push({
       ...s,
@@ -106,7 +124,8 @@ export function mergeLiveSessions<S extends LiveSessionIdentity>(
       // The session's own known type wins over the earlier resolution's, as
       // on the page (activity-title-resolve).
       mediaType: keepIdentity ? toActivityMediaType(s.mediaType) ?? before.mediaType : s.mediaType,
-      posterUrl: s.posterUrl ?? before?.posterUrl ?? null,
+      // Never another title's art, however the push came by its tmdbId.
+      posterUrl: s.posterUrl ?? (s.tmdbId == null || s.tmdbId === before?.tmdbId ? before?.posterUrl : null) ?? null,
     });
   }
   return out;

@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { formatRelativeTime, formatRelativeTimeLocalized } from "../src/lib/relative-time.ts";
 
+// Calendar-day wording depends on the process zone; the fixtures are UTC.
+process.env.TZ = "UTC";
+
 test("under a minute → \"just now\"", () => {
   const now = Date.now();
   assert.equal(formatRelativeTime(now), "just now");

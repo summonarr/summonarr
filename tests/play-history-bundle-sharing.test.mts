@@ -13,6 +13,7 @@ const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers
 const { getPlayStatsForServerUsers } = await import("../src/lib/play-history-user-stats.ts");
 const { getWrappedForServerUsers, getPlayYearsForServerUsers } = await import("../src/lib/play-history-wrapped.ts");
 const { getMediaPlayStats } = await import("../src/lib/play-history-media-stats.ts");
+const { getActivityCalendar } = await import("../src/lib/play-history-calendar.ts");
 const { clearActivityCache } = await import("../src/lib/play-history-cache.ts");
 
 const raw: string[] = [];
@@ -85,6 +86,17 @@ test("per-person bundle: plays, hours and the session mean come from one stateme
   assert.doesNotMatch(summary[0], /"startedAt"/, "the scalars cover all of the id set's history");
   assert.equal(raw.length, 9, "nine raw statements");
   assert.deepEqual(delegate, ["findMany"], "the recent plays; the plays total no longer has its own count");
+});
+
+// A rolling cutoff 365 days back also returned the part of the day before the
+// grid's first one, which the calendar then counted but never drew.
+test("per-person bundle: the calendar starts at the zone's midnight 364 days back, like the server-wide one", async () => {
+  await getPlayStatsForServerUsers(["msu-1"], "Asia/Tokyo");
+  await getActivityCalendar();
+  const startOf = (sql: string) => sql.match(/"startedAt" >= (.*?)(?: AND "watched"| GROUP BY)/)?.[1].replace(/\$\d+/g, "$zone");
+  const [person, server] = [raw.find((s) => /::date - 364/.test(s) && s.includes("IN (")), raw.find((s) => /::date - 364/.test(s) && !s.includes("IN ("))];
+  assert.ok(person && server, "both calendars are bounded by the statistics zone's day");
+  assert.equal(startOf(person), startOf(server));
 });
 
 test("per-person bundle: concurrent loads of one id set share a fan-out, whatever the id order; a later load reads again", async () => {

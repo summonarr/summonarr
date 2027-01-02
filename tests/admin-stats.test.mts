@@ -248,7 +248,7 @@ test("stuck requests match the *arr caches on the request's OWN instance (guardr
 
 // ── sources ─────────────────────────────────────────────────────────────────
 
-test("request sources: each ledger source has its own bucket — a Trakt auto-request is not an in-app watchlist one", async () => {
+test("request sources: each ledger source has its own bucket — a row from the removed Trakt source counts as other", async () => {
   rawResponder = () => [
     { source: "watchlist", count: 3n },
     { source: "plex-watchlist", count: 2n },
@@ -256,8 +256,8 @@ test("request sources: each ledger source has its own bucket — a Trakt auto-re
     { source: "something-new", count: 9n },
   ];
   const auto = await data.getAutoRequestSources(null);
-  assert.deepEqual(auto, { watchlist: 3, plexWatchlist: 2, traktWatchlist: 4 }, "an unknown source is credited to none");
-  assert.deepEqual(data.requestSources(auto, 20), { watchlist: 3, plexWatchlist: 2, traktWatchlist: 4, other: 11 });
+  assert.deepEqual(auto, { watchlist: 3, plexWatchlist: 2 }, "an unknown source is credited to none");
+  assert.deepEqual(data.requestSources(auto, 20), { watchlist: 3, plexWatchlist: 2, other: 15 });
   assert.equal(data.requestSources(auto, 5).other, 0, "never negative");
 });
 

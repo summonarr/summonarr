@@ -137,6 +137,16 @@ function headerInt(raw: string | null): number | null {
 // further out is garbled, so the next UTC midnight stands in for it.
 const MAX_RESET_AHEAD_MS = DAY_MS + 60 * 60 * 1000;
 
+// A reset that has only just passed belongs to the day that has just ended: the
+// reply was in flight at midnight UTC, or this server's clock runs a little
+// fast. Longer ago than this is garbled.
+const JUST_ENDED_MS = 5 * 60 * 1000;
+
+function dayJustEnded(raw: string | null, now: number): boolean {
+  const n = headerInt(raw);
+  return n !== null && n * 1000 <= now && n * 1000 > now - JUST_ENDED_MS;
+}
+
 function resetFromHeader(raw: string | null, now: number): number | null {
   const n = headerInt(raw);
   if (n === null) return null;
@@ -146,11 +156,14 @@ function resetFromHeader(raw: string | null, now: number): number | null {
 
 // The X-RateLimit-* headers of a reply, or null when they are absent or don't
 // make sense. A missing or garbled reset falls back to the next UTC midnight,
-// which is when MDBList says the day ends.
+// which is when MDBList says the day ends. A report about the day that has just
+// ended is none: held as the new day's, its leftover count would outrank every
+// later, higher one (recordReport).
 export function parseUsageHeaders(get: (name: string) => string | null, now: number): MdblistUsageReport | null {
   const limit = headerInt(get("x-ratelimit-limit"));
   const remaining = headerInt(get("x-ratelimit-remaining"));
   if (limit === null || remaining === null || limit < 1) return null;
+  if (dayJustEnded(get("x-ratelimit-reset"), now)) return null;
   return {
     limit,
     remaining: Math.min(remaining, limit),
@@ -224,6 +237,9 @@ export function mdblistLimitKind(errorText: string | null | undefined): MdblistL
 export const DEFAULT_PAUSE_MS = 60 * 60 * 1000;
 const WINDOW_MS = 5 * 60 * 1000;
 const MIN_PAUSE_MS = 1_000;
+// After a daily limit whose reset has only just passed: the new day has begun,
+// or begins within the clock skew.
+const NEW_DAY_PAUSE_MS = 60 * 1000;
 const MAX_PAUSE_MS = DAY_MS + 60 * 60 * 1000;
 
 // Retry-After as a delay in ms: either whole seconds or an HTTP date.
@@ -252,7 +268,9 @@ export function mdblistPauseUntil(input: {
   if (retry !== null) {
     until = now + retry;
   } else if (kind === "daily") {
-    until = resetFromHeader(input.reset, now) ?? nextUtcMidnight(now);
+    until = dayJustEnded(input.reset, now)
+      ? now + NEW_DAY_PAUSE_MS
+      : resetFromHeader(input.reset, now) ?? nextUtcMidnight(now);
   } else if (kind === "window") {
     // Fixed windows start at :00, :05, … UTC, so the next one starts at the
     // next multiple of five minutes.

@@ -52,7 +52,7 @@ console.warn = (...args: unknown[]) => { warns.push(args.map(String).join(" "));
 console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
 
 // Dynamic imports so the stubs above genuinely precede the module-graph load
-// (static imports would hoist above them — the trakt.test pattern).
+// (static imports would hoist above them — the plex.test pattern).
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
 const { diskSpaceEntries, getArrDiskSpace } = await import("../src/lib/arr-stats.ts");

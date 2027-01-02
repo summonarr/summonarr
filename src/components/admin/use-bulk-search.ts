@@ -118,6 +118,10 @@ export function useBulkSearch() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ service: svc, instance: row.instance, arrId: row.arrId, mode: m }),
       }, 120_000);
+      // A followed redirect is a page in front of the app, never a queued search.
+      if (res.redirected) {
+        return { outcome: "failed", message: t("adminManage.missing.searchError") };
+      }
       if (res.ok) {
         const attempt = searchAttemptFromResponse(res.status, "", null);
         // Sonarr refused a later command after earlier ones were queued: those

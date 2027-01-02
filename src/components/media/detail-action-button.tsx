@@ -1,6 +1,6 @@
 "use client";
 
-import type { ButtonHTMLAttributes, CSSProperties, HTMLAttributes } from "react";
+import type { ComponentProps, CSSProperties, HTMLAttributes } from "react";
 import { cn } from "@/lib/utils";
 
 // One shared style for every action button on the movie/TV detail pages
@@ -80,7 +80,7 @@ export function DetailActionButton({
   className,
   style,
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
+}: ComponentProps<"button"> & {
   variant?: DetailActionVariant;
   size?: DetailActionSize;
   /** A request is in flight: announces aria-busy and shows the progress cursor (pair with `disabled`). */

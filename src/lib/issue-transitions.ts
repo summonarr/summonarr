@@ -7,6 +7,7 @@ import { notifyUserIssueResolved } from "./discord-notify";
 import { notifyUserIssueResolvedPush } from "./push";
 import { createInAppNotification } from "./in-app-notify";
 import type { SummonarrSession } from "./api-auth";
+import { clipText } from "./clip-text";
 
 // The two issue status changes several paths share, so each is written once.
 
@@ -209,10 +210,10 @@ export async function announceIssueResolved(
   createInAppNotification(issue.reportedBy, {
     type: "ISSUE_RESOLVED",
     title: issue.title,
-    body: res ? `Resolved: ${res.slice(0, 400)}` : "Your reported issue was resolved.",
+    body: res ? `Resolved: ${clipText(res, 400)}` : "Your reported issue was resolved.",
     tmdbId: issue.tmdbId,
     mediaType: issue.mediaType,
     posterPath: issue.posterPath,
-    data: { v: 1, resolution: res ? res.slice(0, 400) : null },
+    data: { v: 1, resolution: res ? clipText(res, 400) : null },
   });
 }

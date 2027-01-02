@@ -28,7 +28,8 @@
 // This file is the view: the state, paging, and the one table every list
 // renders through (each list's own columns as data).
 
-import { Fragment, useCallback, useDeferredValue, useMemo, useState } from "react";
+import { Fragment, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { withBasePath } from "@/lib/base-path";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { Button } from "@/components/ui/button";
@@ -40,6 +41,7 @@ import { useMissingReports, type Mode, type ReportKey, type Service } from "@/co
 import { rowKey, useBulkSearch, useBulkSelection, type BulkRow } from "@/components/admin/use-bulk-search";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { fetchJson } from "@/lib/client/fetch-json";
+import { withQuery } from "@/lib/client/url-query";
 import { missingDateFormatters } from "@/components/admin/missing-format";
 import { CheckCircle2, ChevronLeft, ChevronRight, CircleDashed, Loader2, RefreshCw } from "@/components/icons";
 import type { MissingSeries } from "@/lib/arr-missing";
@@ -147,23 +149,28 @@ export function MissingReport({
   });
 
   // Keep the tab and mode in the URL so a reload or a shared link lands on
-  // them. The native History API is synced with Next's router and does not
-  // re-render the server page.
-  function syncUrl(svc: Service, m: Mode) {
-    window.history.replaceState(null, "", `?service=${svc}${m === "cutoff" ? "&mode=cutoff" : ""}`);
-  }
+  // them; the view a bare URL opens on is left out. The native History API is
+  // synced with Next's router and does not re-render the server page.
+  // `searchParams` is a dependency because the nav's bare link strips the query
+  // under a page that stays mounted with its view.
+  const searchParams = useSearchParams();
+  const bareService: Service = !configured.sonarr && configured.radarr ? "radarr" : "sonarr";
+  useEffect(() => {
+    window.history.replaceState(null, "", withQuery(window.location, {
+      service: service === bareService ? null : service,
+      mode: mode === "cutoff" ? mode : null,
+    }));
+  }, [service, mode, bareService, searchParams]);
 
   function switchTab(next: Service) {
     if (next === service) return;
     setService(next);
     setInstance("all");
-    syncUrl(next, mode);
   }
 
   function switchMode(next: Mode) {
     if (next === mode) return;
     setMode(next);
-    syncUrl(service, next);
   }
 
   function toggleExpanded(k: string): boolean {

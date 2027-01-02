@@ -1,4 +1,4 @@
-import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { isWriteConflict } from "@/lib/prisma-errors";
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -7,7 +7,8 @@ export function serializableRetryDelayMs(attempt: number, random: () => number =
   return Math.round((10 + random() * 40) * attempt);
 }
 
-// Retry a Serializable transaction on a write-conflict (P2034): concurrent
+// Retry a Serializable transaction on a write conflict (isWriteConflict:
+// P2034 from a statement, or the adapter's own error from the COMMIT): concurrent
 // read+insert transactions (e.g. the request quota count+create) conflict and
 // Postgres aborts one; retrying re-reads the committed state. Without this a
 // quota-boundary race surfaces as a 500 instead of the correct 429/409. Used by
@@ -25,7 +26,7 @@ export async function runWithSerializableRetry<T>(
     try {
       return await fn();
     } catch (err) {
-      if (attempt < attempts && isPrismaErrorCode(err, "P2034")) {
+      if (attempt < attempts && isWriteConflict(err)) {
         await sleep(serializableRetryDelayMs(attempt));
         continue;
       }

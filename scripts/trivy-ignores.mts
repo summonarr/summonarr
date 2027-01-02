@@ -14,25 +14,30 @@
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-import { isExpired, loadExceptions, normalizeExceptionId, type SecurityException } from "./audit-deps.mts";
+import { isExpired, loadExceptions, normalizeCveIds, normalizeExceptionId, type SecurityException } from "./audit-deps.mts";
 
-/** The canonical `GHSA-xxxx-xxxx-xxxx` form Trivy reports an advisory id in. */
-function trivyId(raw: string): string | null {
-  const id = normalizeExceptionId(raw);
-  return id === null ? null : `GHSA-${id.slice("ghsa-".length)}`;
+/**
+ * Every id Trivy may report the advisory under. It matches the ignore file
+ * against ONE id per finding: the CVE id when the advisory has one, the
+ * `GHSA-xxxx-xxxx-xxxx` id only when it has none.
+ */
+function trivyIds(exception: SecurityException): string[] {
+  const id = normalizeExceptionId(exception.id);
+  const ghsa = id === null ? [] : [`GHSA-${id.slice("ghsa-".length)}`];
+  return [...ghsa, ...(normalizeCveIds(exception.cve) ?? [])];
 }
 
-/** The ignore file's lines: one advisory id per live exception, deduped. */
+/** The ignore file's lines: every id of each live exception, deduped. */
 export function trivyIgnoreLines(exceptions: SecurityException[], now: Date): string[] {
   const seen = new Set<string>();
   const lines: string[] = [];
   for (const exception of exceptions) {
     if (isExpired(exception, now)) continue;
-    const id = trivyId(exception.id);
-    if (id === null || seen.has(id)) continue;
-    seen.add(id);
+    const ids = trivyIds(exception).filter((id) => !seen.has(id));
+    if (ids.length === 0) continue;
+    for (const id of ids) seen.add(id);
     lines.push(`# ${exception.package} — owner ${exception.owner}, expires ${exception.expires}`);
-    lines.push(id);
+    lines.push(...ids);
   }
   return lines;
 }

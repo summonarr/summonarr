@@ -28,7 +28,7 @@ export function withStepUpPassword<T extends object>(body: T, confirmPassword: s
   return confirmPassword ? { ...body, confirmPassword } : body;
 }
 
-// A link route behind the step-up (Discord link, Discord merge, Trakt connect)
+// A link route behind the step-up (Discord link, Discord merge)
 // asks an account with an active second factor for a fresh one AFTER the
 // password passed: 400 { error, secondFactorRequired: true, methods? } — the
 // enrollment routes' refusal (guardrail 6d). True for the first ask and for a
@@ -88,7 +88,7 @@ async function fetchPasskeyChallenge(t: Translate, failedMessage: (status: numbe
     // Nothing was sent yet, so there is no half-applied change to warn about.
     return { error: t("auth.login.error.network") };
   }
-  if (!res.ok) {
+  if (!res.ok || res.redirected) {
     return { error: rateLimitMessage(res, t) ?? (typeof data.error === "string" ? data.error : failedMessage(res.status)) };
   }
   return { publicKey: requestOptionsOf(data.publicKey), challengeToken: data.challengeToken };

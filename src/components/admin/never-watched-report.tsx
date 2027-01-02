@@ -13,6 +13,7 @@
 // live. Without Library cleanup switched on this page is a report and nothing more.
 
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { withBasePath } from "@/lib/base-path";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
@@ -224,14 +225,17 @@ export function NeverWatchedReport({ initialLevel, initialState }: { initialLeve
     void load();
   }, [load]);
 
-  // Tab + state are shareable; the rest is per-visit.
+  // Tab + state are shareable; the rest is per-visit. `searchParams` is a
+  // dependency because the nav's bare link strips the query under a page that
+  // stays mounted: its view still applies, so it goes back into the URL.
+  const searchParams = useSearchParams();
   useEffect(() => {
     const qs = new URLSearchParams();
     if (level !== "title") qs.set("level", level);
     if (stateFilter !== "never") qs.set("state", stateFilter);
     const s = qs.toString();
     window.history.replaceState(null, "", s ? `?${s}` : window.location.pathname);
-  }, [level, stateFilter]);
+  }, [level, stateFilter, searchParams]);
 
   // A reload after a slow action (the upstream check, a protect, a delete) runs
   // the loader of the view on screen WHEN IT FINISHES, never the one captured
@@ -274,6 +278,11 @@ export function NeverWatchedReport({ initialLevel, initialState }: { initialLeve
       else if (next.size < MAX_SELECTION) next.set(k, selectedOf(r));
       return next;
     });
+  }
+
+  function clearSelection() {
+    del.clearPlan();
+    setSelected(new Map());
   }
 
   // Rows are rendered by their own kind, never cast by the `level` state: a tab
@@ -452,6 +461,12 @@ export function NeverWatchedReport({ initialLevel, initialState }: { initialLeve
               {selected.size > 0
                 ? t("adminManage.cleanup.deleteSelectedSize", { count: selected.size, size: formatBytes(selectedBytes) })
                 : t("adminManage.cleanup.deleteSelected", { count: 0 })}
+            </Button>
+          )}
+          {/* A ticked title a reload took off the list has no box left to untick. */}
+          {data.cleanupEnabled && level === "title" && selected.size > 0 && (
+            <Button size="sm" variant="ghost" onClick={clearSelection} disabled={del.planning || del.executing}>
+              {t("adminArr.missingBulk.clear")}
             </Button>
           )}
         </NwFilterRow>
@@ -924,7 +939,8 @@ function TitleRow({
             type="checkbox"
             aria-label={t("adminManage.cleanup.select", { title: r.title })}
             checked={checked}
-            disabled={!r.eligible || capped}
+            // A ticked title can stop being deletable on a reload: it must still untick.
+            disabled={(!r.eligible && !checked) || capped}
             title={r.eligible ? (capped ? t("adminManage.cleanup.selectionFull", { max: MAX_SELECTION }) : undefined) : t("adminManage.neverWatched.notEligible")}
             onChange={onToggle}
           />

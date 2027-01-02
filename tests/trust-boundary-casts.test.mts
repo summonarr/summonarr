@@ -17,6 +17,7 @@ test("the download queue load rejects a 200 that is not the report", () => {
   const src = read("src/components/admin/use-queue-data.ts");
   assert.doesNotMatch(src, /\.json\(\)\)\s+as\s+QueueReport/);
   assert.match(src, /queueAnswer\(await res\.json\(\)/);
+  assert.match(src, /res\.ok && !res\.redirected/);
   assert.match(src, /Array\.isArray\(r\.items\)/);
 });
 

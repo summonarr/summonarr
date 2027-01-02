@@ -43,10 +43,12 @@ test("server users: the auto-disable switch follows the server value, like the p
 
 test("a TRaSH spec's Forget: Cancel returns focus to Forget, a confirmed Forget to the row's expand button", () => {
   const src = read("components/admin/trash-guides/spec-section.tsx");
-  assert.match(src, /onForget=\{\(appId\) => \{\s*(?:\/\/[^\n]*\n\s*)*focus\.returnTo\("expand"\);\s*void onForget\(appId\);/);
+  // The row is memoized, so a pending useFocusReturn move would wait for its
+  // next render (never, after a failed Forget) and then steal focus.
+  assert.match(src, /onForget=\{\(appId\) => \{\s*(?:\/\/[^\n]*\n\s*)*expandRef\.current\?\.focus\(\);\s*void onForget\(appId\);/);
   assert.match(src, /onClick=\{\(\) => \{\s*setConfirmingForget\(false\);\s*onForget\(app\.id\);/);
   assert.match(src, /onClick=\{\(\) => \{\s*focus\.returnTo\("forget"\);\s*setConfirmingForget\(false\);\s*\}\}/);
-  assert.match(src, /ref=\{focus\.refFor\("expand"\)\}/);
+  assert.match(src, /ref=\{expandRef\}/);
   assert.match(src, /ref=\{focus\.refFor\("forget"\)\}/);
 });
 
@@ -64,4 +66,40 @@ test("closing the notifications modal mid-save still re-reads the page once the 
   assert.match(src, /const pending = \[\.\.\.inFlight\.current\];\s*if \(pending\.length > 0\) \{\s*void Promise\.allSettled\(pending\)\.then\(\(\) => router\.refresh\(\)\);/);
   assert.match(src, /inFlight\.current\.add\(save\);\s*try \{/);
   assert.match(src, /finally \{\s*inFlight\.current\.delete\(save\);/);
+});
+
+test("the queue row's Delete, a restore, close account and the arr task runs keep focus the same way", () => {
+  const actions = read("components/admin/request-actions.tsx");
+  assert.match(actions, /onCancel=\{\(\) => \{ focus\.returnTo\("delete"\); setShowDeleteConfirm\(false\); \}\}/);
+  assert.match(actions, /focus\.returnToIfLost\("delete"\);\s*setShowDeleteConfirm\(false\);/);
+  assert.match(actions, /deleteRef=\{focus\.refFor\("delete"\)\}/);
+  assert.match(actions, /<Button\s*ref=\{deleteRef\}/);
+  const confirm = actions.slice(actions.indexOf("function DeleteConfirm("), actions.indexOf("function ApprovedActions("));
+  assert.match(confirm, /role="group" aria-labelledby=\{promptId\}/);
+  assert.match(confirm, /onClick=\{onCancel\}\s*disabled=\{deleting\}\s*autoFocus/);
+
+  const backup = read("components/admin/backup-ui.tsx");
+  assert.match(backup, /ref=\{focus\.refFor\("restore"\)\}/);
+  assert.match(backup, /autoFocus onClick=\{\(\) => \{ focus\.returnTo\("restore"\); setConfirming\(false\); \}\}/);
+
+  const close = read("components/profile/delete-account.tsx");
+  assert.match(close, /ref=\{focus\.refFor\("close"\)\}/);
+  assert.match(close, /<Input\s*autoFocus\s*value=\{confirmText\}/);
+  assert.match(close, /focus\.returnTo\("close"\);\s*setConfirming\(false\);/);
+
+  const tasks = read("components/admin/arr-system-tasks.tsx");
+  for (const key of ["search", "run"]) {
+    assert.ok(tasks.includes(`ref={focus.refFor("${key}")}`), key);
+    assert.ok(tasks.includes(`autoFocus onClick={() => { focus.returnTo("${key}"); onCancel(); }}`), key);
+  }
+});
+
+test("the queue's batch bar: an open confirm or decline reason takes focus, Cancel hands it back", () => {
+  const src = read("components/admin/admin-request-list.tsx");
+  assert.match(src, /<ActionButton autoFocus onClick=\{onCancel\}/);
+  assert.match(src, /type="text"\s*autoFocus\s*value=\{note\}/);
+  assert.match(src, /focus\.returnTo\("approve"\); onConfirmingApprove\(false\);/);
+  assert.match(src, /focus\.returnTo\("decline"\); onDeclining\(false\);/);
+  assert.match(src, /ref=\{approveRef\}/);
+  assert.match(src, /ref=\{declineRef\}/);
 });

@@ -5,6 +5,7 @@
 // VarChar(500)/VarChar(1000) title/body caps, and the null defaults.
 
 import type { NotificationData } from "./notification-render";
+import { clipText, wellFormedJson } from "./clip-text";
 
 export interface InAppNotificationInput {
   type: string;
@@ -28,11 +29,12 @@ export function buildNotificationData(userId: string, n: InAppNotificationInput)
   return {
     userId,
     type: n.type,
-    title: n.title.slice(0, 500),
-    body: n.body.slice(0, 1000),
+    title: clipText(n.title, 500),
+    body: clipText(n.body, 1000),
     tmdbId: n.tmdbId ?? null,
     mediaType,
     posterPath: n.posterPath ?? null,
-    ...(n.data ? { data: n.data } : {}),
+    // Postgres refuses half a surrogate pair in jsonb, and the whole row with it.
+    ...(n.data ? { data: wellFormedJson(n.data) } : {}),
   };
 }

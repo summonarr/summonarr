@@ -3,7 +3,7 @@ import { tooManyRequests } from "@/lib/http";
 import { withPermission } from "@/lib/api-auth";
 import { isArrConfigured } from "@/lib/arr";
 import { ArrInstanceError } from "@/lib/arr-admin";
-import { arrNotConfiguredResponse } from "@/lib/arr-not-configured";
+import { arrIntegrationOffRefusal, arrNotConfiguredResponse } from "@/lib/arr-not-configured";
 import { isValidInstanceSlug } from "@/lib/arr-instances";
 import { translatorForRequest } from "@/lib/i18n/server-locale";
 import { hasPermission, Permission } from "@/lib/permissions";
@@ -50,6 +50,8 @@ export const GET = withPermission(Permission.MANAGE_REQUESTS)(async (req, { para
   if (!isValidInstanceSlug(row.arrInstance)) {
     return NextResponse.json({ error: t("apiUser.common.invalidInstance") }, { status: 400 });
   }
+  const off = await arrIntegrationOffRefusal(t, service);
+  if (off) return off;
   if (!(await isArrConfigured(service, row.arrInstance))) return arrNotConfiguredResponse(t, service, row.arrInstance);
 
   try {

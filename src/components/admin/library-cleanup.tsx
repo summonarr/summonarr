@@ -11,6 +11,7 @@
 // This file holds the state and the requests; library-cleanup-parts.tsx draws
 // the pieces, and library-cleanup-report.ts checks the report's shape.
 
+import { useSearchParams } from "next/navigation";
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { withBasePath } from "@/lib/base-path";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
@@ -62,7 +63,10 @@ const RENDER_CAP = CLEANUP_MAX_ITEMS;
 const URL_SYNC_DELAY_MS = 300;
 
 // A filtered view survives a reload and can be shared (house style: URL state).
+// The nav's bare link strips the query under a page that stays mounted, hence
+// the `searchParams` dependency: the view still applies, so it goes back in.
 function useViewInUrl(vs: CleanupViewState) {
+  const searchParams = useSearchParams();
   useEffect(() => {
     const timer = setTimeout(() => {
       const qs = serializeCleanupView(vs);
@@ -73,7 +77,7 @@ function useViewInUrl(vs: CleanupViewState) {
       }
     }, URL_SYNC_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [vs]);
+  }, [vs, searchParams]);
 }
 
 export function LibraryCleanup({ initialView = CLEANUP_VIEW_DEFAULTS }: { initialView?: CleanupViewState }) {

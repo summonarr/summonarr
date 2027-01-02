@@ -10,6 +10,7 @@ import {
   disablePush,
   enablePush,
   preparePush,
+  registerPushWorker,
   resyncSubscription,
   sendTestPush,
   type PushPrepared,
@@ -43,12 +44,11 @@ export function usePushNotifications() {
 
     // Blocked at load: nothing to register or read, but the listeners below
     // still attach, so unblocking in the browser's settings is followed
-    // without a reload.
+    // without a reload (preparePush then registers the service worker).
     if (Notification.permission === "denied") {
       setState("denied");
     } else {
-      navigator.serviceWorker
-        .register(withBasePath("/sw.js"), { scope: withBasePath("/") })
+      registerPushWorker()
         .then((reg) => reg.pushManager.getSubscription())
         .then((sub) => {
           if (sub) void resyncSubscription(sub);
@@ -142,10 +142,12 @@ export function usePushNotifications() {
   }
 
   async function sendTest() {
+    // The previous result's timer would otherwise fire mid-send and re-enable
+    // the button.
+    if (testResetRef.current) clearTimeout(testResetRef.current);
     setTestState("sending");
     const ok = await sendTestPush();
     setTestState(ok ? "ok" : "error");
-    if (testResetRef.current) clearTimeout(testResetRef.current);
     testResetRef.current = setTimeout(() => setTestState("idle"), TEST_RESULT_MS);
   }
 

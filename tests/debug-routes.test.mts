@@ -644,11 +644,10 @@ test("arr-state: a FAILED Sonarr lookup reports cachedMapping=null + the generic
 test("ratings-state: provider flags reflect configured keys (truthiness only) and both quota lockouts read false at rest", async () => {
   settings.set("mdblistApiKey", "mdb-key");
   settings.set("omdbApiKey", "   "); // whitespace-only ⇒ NOT configured (trim())
-  // traktClientId absent ⇒ false
   const token = await mintSession();
   const body = await bodyOf(await ratingsStateGET(ratingsReq(token, "?tmdbId=603&type=movie"), undefined));
 
-  assert.deepEqual(body.providers, { mdblist: true, omdb: false, trakt: false });
+  assert.deepEqual(body.providers, { mdblist: true, omdb: false });
   assert.deepEqual(body.lockouts, { mdblistQuotaLocked: false, omdbQuotaLocked: false });
   assert.deepEqual(
     Object.keys(body).sort(),

@@ -12,6 +12,7 @@ import { syncDownloadPolicies } from "./download-policy";
 import { patchPlexShowFilePaths, replacePlexLibraryForInstances, replaceJellyfinLibraryForInstances, type PlexLibraryRow, type JellyfinLibraryRow } from "./library-staging";
 import { replaceEpisodeCacheForSource } from "./episode-cache";
 import { unconfiguredNamedServerHoldsRows } from "./episode-cache-hold";
+import { recordCronRun } from "./cron-history";
 import { withAdvisoryLock, DOWNLOAD_POLICIES_LOCK_ID } from "./advisory-lock";
 import { parseLibrarySelection, stampLibrarySyncSuccess } from "./library-resync";
 import { deduplicatePlexRowsByRatingKey, lostCanonicalKeys, withoutLostShowKeys } from "./plex-dedupe";
@@ -135,6 +136,21 @@ function clearArm(arm: LibraryArm<unknown>): void {
   arm.tvSlugs.clear();
 }
 
+// The download-policy pass, entered in the run ledger under the standalone
+// cron's target: this is where the job normally runs, and unrecorded the System
+// tab showed it as never run. A pass the lock cut short counts as failed, as it
+// does for that cron.
+async function recordedPolicyPass(signal: AbortSignal): Promise<void> {
+  const startedAt = Date.now();
+  let ok = false;
+  try {
+    const results = await syncDownloadPolicies(signal);
+    ok = !signal.aborted && results.every((r) => r.errors === 0);
+  } finally {
+    await recordCronRun("download-policies", Date.now() - startedAt, ok);
+  }
+}
+
 // Plex and Jellyfin library writes + download-policy enforcement run
 // concurrently. Each arm never throws for a server failure (that server simply
 // contributes nothing); a rejection here is a bug, logged and otherwise read as
@@ -149,8 +165,8 @@ export async function syncLibraries(flags: SyncFlags, targets: LibraryTargets, w
     // holds the lock, skip the redundant pass — it will reconcile on its own.
     withAdvisoryLock(
       DOWNLOAD_POLICIES_LOCK_ID,
-      (lockSignal) => syncDownloadPolicies(signal ? AbortSignal.any([lockSignal, signal]) : lockSignal),
-      () => [],
+      (lockSignal) => recordedPolicyPass(signal ? AbortSignal.any([lockSignal, signal]) : lockSignal),
+      () => undefined,
     ),
     syncPlexLibraries(flags, targets, plex, windDownBefore, signal),
     syncJellyfinLibraries(flags, targets, jellyfin, windDownBefore, signal),

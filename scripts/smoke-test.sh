@@ -12,7 +12,8 @@
 # https:// (or NODE_ENV=production with no AUTH_URL), `summonarr-session` for
 # an http:// target such as http://localhost:3001. Copy it from the browser's
 # DevTools → Application → Cookies. The old NextAuth `__Secure-authjs.session-token`
-# cookie is no longer honoured by the server.
+# cookie is no longer honoured by the server. Use a session at least 10 minutes
+# old: the revoke-all check is skipped on a fresh one, which it could sign out.
 #
 # What it covers (unattended):
 #   - HTTP health + bearer-auth flow with CRON_SECRET
@@ -190,9 +191,13 @@ esac
 # ─────────────────────────────────────────────────────────────────────────────
 section "Bearer auth (CRON_SECRET)"
 
+# The secret headers go to curl on stdin (`-H @-`, curl 7.55+), never as an
+# argument: any local user can read a process's arguments, and /api/sync can run
+# for minutes. printf is a shell builtin, so it shows in no process list.
+
 # 4. CRON_SECRET works on a cron route
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/cron/scrub-audit-pii")
 case "$code" in
   200|204) pass "POST /api/cron/scrub-audit-pii (Bearer) → $code" ;;
@@ -209,8 +214,8 @@ case "$code" in
 esac
 
 # 6. Sync orchestrator (advisory-locked, returns 200 even if skipped)
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/sync")
 case "$code" in
   200) pass "POST /api/sync (Bearer) → 200" ;;
@@ -276,7 +281,7 @@ else
   # SETTINGS_SENSITIVE_KEYS in src/lib/settings-sensitive-keys.ts, and the two
   # regexes mirror its per-instance patterns (named Radarr/Sonarr and
   # Plex/Jellyfin servers). Keep them in sync with that file.
-  n=$(run_psql "SELECT count(*) FROM \"Setting\" WHERE (key IN ('plexAdminToken','jellyfinApiKey','vapidPrivateKey','webhookSecret','sonarrWebhookSecret','radarrWebhookSecret','discordBotToken','radarrApiKey','sonarrApiKey','radarr4kApiKey','sonarr4kApiKey','radarr4kWebhookSecret','sonarr4kWebhookSecret','omdbApiKey','mdblistApiKey','traktClientId','traktClientSecret','ipinfoToken','resendApiKey','smtpPassword','trashGithubToken','apnsRelayKey') OR key ~ '^(radarr|sonarr)([A-Z0-9][A-Za-z0-9]*)?(ApiKey|WebhookSecret)$' OR key ~ '^(plex([A-Z0-9][A-Za-z0-9]*)?AdminToken|jellyfin([A-Z0-9][A-Za-z0-9]*)?ApiKey)$') AND value NOT LIKE 'enc:v1:%' AND length(value) > 0;")
+  n=$(run_psql "SELECT count(*) FROM \"Setting\" WHERE (key IN ('plexAdminToken','jellyfinApiKey','vapidPrivateKey','webhookSecret','sonarrWebhookSecret','radarrWebhookSecret','discordBotToken','radarrApiKey','sonarrApiKey','radarr4kApiKey','sonarr4kApiKey','radarr4kWebhookSecret','sonarr4kWebhookSecret','omdbApiKey','mdblistApiKey','ipinfoToken','resendApiKey','smtpPassword','trashGithubToken','apnsRelayKey') OR key ~ '^(radarr|sonarr)([A-Z0-9][A-Za-z0-9]*)?(ApiKey|WebhookSecret)$' OR key ~ '^(plex([A-Z0-9][A-Za-z0-9]*)?AdminToken|jellyfin([A-Z0-9][A-Za-z0-9]*)?ApiKey)$') AND value NOT LIKE 'enc:v1:%' AND length(value) > 0;")
   if [ -z "$n" ] || [ "$n" = "0" ]; then
     pass "No sensitive Setting keys stored in plaintext"
   else
@@ -378,8 +383,8 @@ fi
 section "Behaviour"
 
 # 21. machine-session is opt-in (returns 403 by default unless feature enabled)
-code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
-  -H "Authorization: Bearer $CRON_SECRET" \
+code=$(printf 'Authorization: Bearer %s\n' "$CRON_SECRET" | curl -s -o /dev/null -w "%{http_code}" -X POST \
+  -H @- \
   "$URL/api/auth/machine-session")
 case "$code" in
   403) pass "POST /api/auth/machine-session → 403 (opt-in flag respected, default OFF)" ;;
@@ -427,30 +432,46 @@ esac
 section "Behaviour (admin cookie)"
 
 if [ -n "${ADMIN_COOKIE:-}" ]; then
-  # 24. revoke-all without confirmPassword
-  # Body and status in one capture, never a file: a fixed /tmp path is
-  # world-readable and follows a planted symlink.
-  resp=$(curl -s -w '\n%{http_code}' -X POST \
-    -H "Cookie: $ADMIN_COOKIE" -H "Origin: $ORIGIN" \
-    -H "Content-Type: application/json" -d '{}' \
-    "$URL/api/sessions/revoke-all")
+  # 24. /api/sessions GET works with cookie
+  resp=$(printf 'Cookie: %s\n' "$ADMIN_COOKIE" | curl -s -w '\n%{http_code}' \
+    -H @- "$URL/api/sessions")
   code="${resp##*$'\n'}"
-  revoke_body="${resp%$'\n'*}"
-  if [ "$code" = "401" ]; then
-    if printf '%s' "$revoke_body" | grep -q "password-required\|session-too-old"; then
-      pass "revoke-all step-up enforced (401 password-required or session-too-old)"
-    else
-      fail "revoke-all step-up reason" "got 401 but unexpected body: $revoke_body"
-    fi
-  else
-    fail "revoke-all without password" "got $code, want 401 (a 403 means the server does not trust Origin '$ORIGIN' — set SMOKE_ORIGIN to its AUTH_URL origin)"
-  fi
-
-  # 25. /api/sessions GET works with cookie
-  code=$(curl -s -o /dev/null -w "%{http_code}" \
-    -H "Cookie: $ADMIN_COOKIE" "$URL/api/sessions")
+  sessions_body="${resp%$'\n'*}"
   [ "$code" = "200" ] && pass "GET /api/sessions (with cookie) → 200" \
     || fail "/api/sessions GET" "got $code"
+
+  # 25. revoke-all without confirmPassword
+  # An SSO account (Plex, Jellyfin, OIDC) that signed in under 5 minutes ago
+  # passes the step-up with no password, so this POST would really sign the admin
+  # out everywhere. Send it only when this session is known to be older than that,
+  # with margin for clock skew. ISO UTC times compare as text.
+  signed_in=$(printf '%s' "$sessions_body" | tr '}' '\n' | grep '"isCurrent":true' \
+    | sed -n 's/.*"createdAt":"\([^"]*\)".*/\1/p')
+  cutoff=$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%S 2>/dev/null \
+    || date -u -v-10M +%Y-%m-%dT%H:%M:%S 2>/dev/null)
+  if [ -z "$signed_in" ] || [ -z "$cutoff" ]; then
+    skip "revoke-all step-up" "could not tell how old this session is, and a fresh SSO session would really be signed out everywhere"
+  elif [[ ! "$signed_in" < "$cutoff" ]]; then
+    skip "revoke-all step-up" "this session is under 10 minutes old; a fresh SSO session would really be signed out everywhere — run again later"
+  else
+    # Body and status in one capture, never a file: a fixed /tmp path is
+    # world-readable and follows a planted symlink.
+    resp=$(printf 'Cookie: %s\n' "$ADMIN_COOKIE" | curl -s -w '\n%{http_code}' -X POST \
+      -H @- -H "Origin: $ORIGIN" \
+      -H "Content-Type: application/json" -d '{}' \
+      "$URL/api/sessions/revoke-all")
+    code="${resp##*$'\n'}"
+    revoke_body="${resp%$'\n'*}"
+    if [ "$code" = "401" ]; then
+      if printf '%s' "$revoke_body" | grep -q "password-required\|session-too-old"; then
+        pass "revoke-all step-up enforced (401 password-required or session-too-old)"
+      else
+        fail "revoke-all step-up reason" "got 401 but unexpected body: $revoke_body"
+      fi
+    else
+      fail "revoke-all without password" "got $code, want 401 (a 403 means the server does not trust Origin '$ORIGIN' — set SMOKE_ORIGIN to its AUTH_URL origin)"
+    fi
+  fi
 else
   skip "revoke-all step-up + sessions GET" "set ADMIN_COOKIE='__Host-summonarr-session=...' (https) or ADMIN_COOKIE='summonarr-session=...' (http) to run these"
 fi

@@ -51,6 +51,7 @@ test("only a 2xx that says ok: true is saved — a proxy's 200 page is not", asy
     () => json({}),
     () => json({ ok: "true" }),
     () => json([{ ok: true }]),
+    () => Object.defineProperty(json({ ok: true }), "redirected", { value: true }),
   ]) {
     const { result } = await withFetch(async () => answer(), () => patchSettings({ siteTitle: "Home" }));
     assert.equal(result.ok, false);
@@ -59,6 +60,7 @@ test("only a 2xx that says ok: true is saved — a proxy's 200 page is not", asy
   }
   assert.equal(settingsPatchSucceeded({ ok: true }, { ok: true }), true);
   assert.equal(settingsPatchSucceeded({ ok: false }, { ok: true }), false, "an error status never saves");
+  assert.equal(settingsPatchSucceeded({ ok: true, redirected: true }, { ok: true }), false, "a followed redirect never saves");
   assert.equal(settingsPatchSucceeded({ ok: true }, null), false);
 });
 
@@ -73,6 +75,30 @@ test("a refusal carries the route's reason and status", async () => {
 test("no answer is a failure with status 0, never a throw", async () => {
   const { result } = await withFetch(async () => { throw new TypeError("Failed to fetch"); }, () => patchSettings({ siteTitle: "x" }));
   assert.deepEqual(result, { ok: false, status: 0, data: {}, error: "" });
+});
+
+// The route's own connection test has 30 s deadlines: a browser that gives up at
+// 30 s never sees the reason.
+test("the PATCH outwaits the route's 30 s connection test, and still ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const real = globalThis.fetch;
+  globalThis.fetch = ((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
+    setTimeout(() => resolve(json({ ok: false, smtpError: "SMTP connect timed out after 30000ms" }, 422)), 31_000);
+    init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+  })) as typeof fetch;
+  try {
+    const answered = patchSettings({ smtpHost: "10.0.0.9" });
+    t.mock.timers.tick(31_000);
+    assert.equal((await answered).data.smtpError, "SMTP connect timed out after 30000ms");
+    globalThis.fetch = ((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    })) as typeof fetch;
+    const hung = patchSettings({ smtpHost: "10.0.0.9" });
+    t.mock.timers.tick(5 * 60_000);
+    assert.equal((await hung).status, 0);
+  } finally {
+    globalThis.fetch = real;
+  }
 });
 
 // ── createSettingsSaver ──────────────────────────────────────────────────────

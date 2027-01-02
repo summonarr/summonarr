@@ -17,10 +17,12 @@ import { REMOVE_PLAN, type RemovePlan } from "@/lib/client/arr-answers";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { arrApi, SERVICE_LABEL, type TitleRef } from "./shared";
 
-export function RemovePanel({ titleRef, instanceLabel, onRemoved, onLeave }: {
+export function RemovePanel({ titleRef, instanceLabel, onRemoved, onRemovingChange, onLeave }: {
   titleRef: TitleRef;
   instanceLabel: string;
   onRemoved: () => void;
+  /** Told while the remove itself is in flight: the manager then waits to close. */
+  onRemovingChange?: (removing: boolean) => void;
   /**
    * The "open requests" link is being followed: the manager's own close rules
    * decide (unsaved Settings edits ask first — the navigation is then
@@ -40,6 +42,12 @@ export function RemovePanel({ titleRef, instanceLabel, onRemoved, onLeave }: {
   // closed panel or over a newer one) and the remove ("remove").
   const action = useAsyncAction();
   const busy = action.busy("remove") ? "remove" : action.busy("plan") ? "plan" : null;
+  const removing = busy === "remove";
+  useEffect(() => {
+    if (!removing) return;
+    onRemovingChange?.(true);
+    return () => onRemovingChange?.(false);
+  }, [removing, onRemovingChange]);
   const service = SERVICE_LABEL[titleRef.service];
   const base = { service: titleRef.service, instance: titleRef.instance, id: titleRef.arrId, deleteFiles, addImportExclusion: exclude };
   // The panel is an alertdialog: focus moves to its Cancel when it opens (the

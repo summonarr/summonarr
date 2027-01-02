@@ -121,7 +121,8 @@ export async function probeJellyfinAddressChanges(
       ]);
       const from = urlRow?.value ?? "";
       const to = next ?? "";
-      if (from.trim() === "") return null;
+      // A cleared address keeps its stamp, which the next address is judged by.
+      if (from.trim() === "" && (next === null || !stampRow?.value)) return null;
       if (next !== null && (to.trim() === "" || sameServerUrl(from, to))) return null;
       const [fromId, toId] = await Promise.all([
         stampRow?.value ? Promise.resolve(null) : getJellyfinServerId(from),

@@ -378,6 +378,13 @@ export function SearchBar({
   return (
     <div
       ref={containerRef}
+      // Tabbing out leaves the list floating over the page the user moved on to.
+      // A blur to nowhere (relatedTarget null, e.g. the window losing focus)
+      // keeps it open; the outside click / Escape paths still close it.
+      onBlur={(e) => {
+        const next = e.relatedTarget as Node | null;
+        if (next && !containerRef.current?.contains(next)) setOpen(false);
+      }}
       className={variant === "full" ? "relative flex-1 min-w-0" : "relative flex-1 min-w-0 max-w-[520px]"}
     >
       <div

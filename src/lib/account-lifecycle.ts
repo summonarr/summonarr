@@ -257,8 +257,8 @@ export async function markLegacyPurgedAccounts(): Promise<void> {
   try {
     const healed = await prisma.$executeRaw`
       UPDATE "User"
-      SET "purgedAt" = COALESCE("deactivatedAt", NOW()),
-          "deactivatedAt" = COALESCE("deactivatedAt", NOW())
+      SET "purgedAt" = COALESCE("deactivatedAt", NOW() AT TIME ZONE 'UTC'),
+          "deactivatedAt" = COALESCE("deactivatedAt", NOW() AT TIME ZONE 'UTC')
       WHERE "purgedAt" IS NULL
         AND email = ${PURGED_EMAIL_PREFIX} || id || ${PURGED_EMAIL_SUFFIX}
     `;
@@ -420,15 +420,8 @@ async function purgePersonalDataInTx(tx: TxClient, id: string): Promise<void> {
   // and this is not in it. Leaving it behind meant an irreversible "delete my data"
   // purge kept a per-user profile of exactly the kind erasure is meant to remove.
   await tx.userRecommendation.deleteMany({ where: { userId: id } });
-  // The Trakt connection and the watch history imported from it (guardrail 34c)
-  // are the same class of private data. The grant itself went with the Account
-  // rows above; the User row is anonymized in place, never deleted, so the
-  // schema's onDelete cascade would never reach these.
-  await tx.traktWatchedItem.deleteMany({ where: { userId: id } });
-  await tx.traktRating.deleteMany({ where: { userId: id } });
-  await tx.traktConnection.deleteMany({ where: { userId: id } });
   // The watchlist auto-request ledger (guardrail 34b) keeps one row per title
-  // that was ever on this person's Summonarr, Plex or Trakt watchlist, with
+  // that was ever on this person's Summonarr or Plex watchlist, with
   // where it came from: the same private data as the watchlist rows above. It
   // only exists to stop re-requesting in a loop, and a purged account is never
   // polled again and can't be re-enabled.
@@ -450,13 +443,14 @@ async function scrubAuditTrailInTx(tx: TxClient, id: string, email: string): Pro
   // keyed by the user id, which survives. IP and user agent stay until the
   // ordinary retention scrub. The USER_PURGE row the route writes after this
   // commits is the one record that still names the account, until retention.
+  // A Discord link's rows sit under `discord-link:<id>` and carry the Discord id.
   // Admin single-session revokes written before 2026-10-20 sit under a
   // `session:<sid>` target instead, so they are matched by this account's email;
   // the moderation rows of its requests (`request:<rid>`) name it as the
   // requester. The requests it still owns are matched exactly by their ids (the
   // purge keeps every request, so this read sees all of them); the ones since
   // deleted, by requester id or, on older rows, by the email.
-  await scrubTargetPiiFromAudit(tx, { target: `user:${id}` });
+  await scrubTargetPiiFromAudit(tx, { target: { in: [`user:${id}`, `discord-link:${id}`] } });
   await scrubLegacySessionRevokePii(tx, id, email);
   const owned = await tx.mediaRequest.findMany({ where: { requestedBy: id }, select: { id: true } });
   await scrubOwnedRequestPii(tx, owned.map((r) => r.id));

@@ -11,6 +11,7 @@ import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { plexApprovalUrl, plexForwardUrl, plexReturnBase } from "@/lib/client/plex-approval-url";
 import { v, type Infer } from "@/lib/validate";
 import { useT } from "@/components/i18n/i18n-provider";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { rich } from "./rich";
 import { randomUuid } from "@/lib/random-id";
 import {
@@ -114,6 +115,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
   // the admin token outright, and getting it back is the full plex.tv PIN
   // round-trip.
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const focus = useFocusReturn();
 
   async function handleConnect() {
     setStatus("waiting");
@@ -134,6 +136,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
     const res = await fetchJson(withBasePath("/api/settings/plex"), { init: { method: "DELETE" } });
     // A 2xx is the disconnect, whatever its body.
     if (res.ok || res.kind === "invalid") {
+      focus.returnToIfLost("connect");
       onDisconnected();
       setStatus("idle");
       // The card's "Connected" badge and the watchlist status line are
@@ -141,6 +144,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
       router.refresh();
       return;
     }
+    focus.returnToIfLost("disconnect");
     setError(t("settings.form.plex.disconnectFailed"));
     setStatus("error");
   }
@@ -155,6 +159,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
           </div>
           {!confirmDisconnect && (
             <Button
+              ref={focus.refFor("disconnect")}
               variant="ghost"
               size="sm"
               onClick={() => setConfirmDisconnect(true)}
@@ -172,7 +177,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => setConfirmDisconnect(false)}
+                  onClick={() => { focus.returnTo("disconnect"); setConfirmDisconnect(false); }}
                   className="text-zinc-400 hover:text-zinc-100"
                 >
                   {t("settings.form.common.cancel")}
@@ -199,6 +204,7 @@ function PlexAccount({ connectedEmail, siteUrl, onDisconnected }: { connectedEma
 
       {!connectedEmail && (
         <Button
+          ref={focus.refFor("connect")}
           onClick={handleConnect}
           disabled={status === "waiting" || status === "saving"}
           // Plex brand fill is a fixed (non-remapped) colour in both themes, so

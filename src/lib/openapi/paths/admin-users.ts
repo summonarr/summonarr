@@ -91,7 +91,7 @@ export const adminUsersPaths: OpenApiPaths = {
     post: {
       tags: ["Admin – Users"],
       summary: "Create a local-credentials user (MANAGE_USERS)",
-      description: "Creating an ADMIN requires the caller to hold the ADMIN bit. An address in a domain Summonarr mints for itself (@jellyfin.local, @discord.local, @deleted.invalid) is refused for every caller. Rate-limited 10/min per caller. Body capped at 16 KB.",
+      description: "Creating an ADMIN requires the caller to hold the ADMIN bit. An address in a domain Summonarr mints for itself (@jellyfin.local, @discord.local, @deleted.invalid) is refused for every caller. An account created by a caller without the ADMIN bit starts with that caller's own `maxContentRating`, when it has one. Rate-limited 10/min per caller. Body capped at 16 KB.",
       requestBody: {
         required: true,
         content: {

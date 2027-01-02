@@ -445,7 +445,8 @@ export function CleanupTable({
                     type="checkbox"
                     aria-label={t("adminManage.cleanup.select", { title: r.title })}
                     checked={selected.has(k)}
-                    disabled={!deletable || (selectionFull && !selected.has(k))}
+                    // A ticked row can lose its Radarr/Sonarr entry on a reload: it must still untick.
+                    disabled={!selected.has(k) && (!deletable || selectionFull)}
                     title={
                       !deletable
                         ? r.candidate ? t("adminManage.cleanup.notManaged") : t("adminManage.cleanup.heldByExclusion")

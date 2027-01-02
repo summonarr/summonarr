@@ -236,7 +236,7 @@ test("getStuckRequests: a disabled Radarr silences its movie verdicts but not PE
   assert.ok(!got.has(ids.slowMovie) && !got.has(ids.lostMovie));
 });
 
-test("getAutoRequestSources: ledger sources counted with and without a window, Trakt apart from the in-app watchlist", async () => {
+test("getAutoRequestSources: ledger sources counted with and without a window, a removed source (trakt-watchlist) counted as other", async () => {
   const u = await makeUser();
   const r1 = await makeRequest(u.id, { tmdbId: 1, createdAt: daysAgo(2) });
   const r2 = await makeRequest(u.id, { tmdbId: 2, createdAt: daysAgo(2) });
@@ -250,11 +250,11 @@ test("getAutoRequestSources: ledger sources counted with and without a window, T
       data: { userId: u.id, tmdbId, mediaType: "MOVIE", source, outcome: "requested", requestId: r.id },
     });
   }
-  assert.deepEqual(await getAutoRequestSources(null), { watchlist: 2, plexWatchlist: 1, traktWatchlist: 1 });
-  assert.deepEqual(await getAutoRequestSources(daysAgo(30)), { watchlist: 1, plexWatchlist: 1, traktWatchlist: 1 });
+  assert.deepEqual(await getAutoRequestSources(null), { watchlist: 2, plexWatchlist: 1 });
+  assert.deepEqual(await getAutoRequestSources(daysAgo(30)), { watchlist: 1, plexWatchlist: 1 });
   // `other` is the window's total less every auto-requested source.
-  assert.deepEqual(requestSources(await getAutoRequestSources(null), 10), { watchlist: 2, plexWatchlist: 1, traktWatchlist: 1, other: 6 });
-  assert.deepEqual(requestSources(await getAutoRequestSources(daysAgo(30)), 4), { watchlist: 1, plexWatchlist: 1, traktWatchlist: 1, other: 1 });
+  assert.deepEqual(requestSources(await getAutoRequestSources(null), 10), { watchlist: 2, plexWatchlist: 1, other: 7 });
+  assert.deepEqual(requestSources(await getAutoRequestSources(daysAgo(30)), 4), { watchlist: 1, plexWatchlist: 1, other: 2 });
 });
 
 test("getWatchGradeSpreadForStats: grades each ACTIVE requester once, read as a grouped query", async () => {

@@ -14,6 +14,8 @@ import type { Locale } from "@/lib/i18n/locales";
 import type { Translator } from "@/lib/i18n/translate";
 import { inlineLabel, issueTypeLabelT, mediaLabelT } from "@/lib/notify-i18n";
 import { localizedTitleFor, titleResolver, type TitleRef } from "@/lib/tmdb-localize";
+import { issueAdminIdFilter, type IssueAdminScope } from "@/lib/issue-admin-filter";
+import { plexReturnBase } from "@/lib/client/plex-approval-url";
 
 // Every email is written in its RECIPIENT's language: the user-facing notifiers
 // take the recipient's stored `locale` (null → the instance default), and the
@@ -337,7 +339,7 @@ function safeHeader(str: string): string {
 // This is the admin-side chokepoint — the requester fan-out has its own two gates.
 async function recipientsWithPermission(
   permission: bigint,
-  where: { emailOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } },
+  where: { emailOnComment?: true; notifyOnIssue?: true; id?: string | { not: string } | { notIn: string[] } },
 ): Promise<Recipient[]> {
   const rows = await prisma.user.findMany({
     where: { deactivatedAt: null, ...where },
@@ -374,13 +376,9 @@ function firstPerAddress(): (r: Recipient) => boolean {
 }
 
 // For issue-related admin emails: holders of MANAGE_ISSUES + notifyOnIssue.
-async function getIssueAdminEmails(opts: { excludeUserId?: string; restrictToUserId?: string } = {}): Promise<Recipient[]> {
-  if (opts.restrictToUserId && opts.restrictToUserId === opts.excludeUserId) return [];
-  const idFilter = opts.restrictToUserId
-    ? { id: opts.restrictToUserId }
-    : opts.excludeUserId
-      ? { id: { not: opts.excludeUserId } }
-      : {};
+async function getIssueAdminEmails(opts: IssueAdminScope = {}): Promise<Recipient[]> {
+  const idFilter = issueAdminIdFilter(opts);
+  if (!idFilter) return [];
   return recipientsWithPermission(Permission.MANAGE_ISSUES, { notifyOnIssue: true, ...idFilter });
 }
 
@@ -604,11 +602,13 @@ function buildSiteUrl(siteUrl: string | undefined, path: string): string | undef
   return `${trimmed}${prefixed}`;
 }
 
+// A line break in the text becomes a <br/>: HTML collapses a bare newline, and
+// Outlook ignores white-space:pre-wrap. Only after escaping, so the tag survives.
 function noteBlockHtml(note: string | null | undefined, label: string): SafeHtml | undefined {
   if (!note) return undefined;
   return trustedHtml(`<div style="margin-top:14px;padding:12px 14px;background:#1f1f23;border-left:3px solid #52525b;border-radius:6px">
     <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.04em;font-weight:600;color:#71717a;margin-bottom:4px">${esc(label)}</div>
-    <div style="font-size:13px;color:#d4d4d8;line-height:1.5">${esc(note)}</div>
+    <div style="font-size:13px;color:#d4d4d8;line-height:1.5">${esc(note).replace(/\r\n|\r|\n/g, "<br/>")}</div>
   </div>`);
 }
 
@@ -796,7 +796,7 @@ export async function notifyAdminsIssueMessageEmail(data: {
   userName: string;
   body: string;
   issueId: string;
-  excludeUserId?: string;
+  excludeUserId?: IssueAdminScope["excludeUserId"];
   fromAdmin?: boolean;
   restrictToUserId?: string;
 }): Promise<void> {
@@ -1141,9 +1141,8 @@ export async function sendNotificationEmailVerification(to: string, token: strin
     // AUTH_URL is the bare origin; on a BASE_PATH deployment the app (and this
     // route) live under that prefix, so the fallback link needs it too or the
     // emailed Confirm link 404s (the same rule calendarSiteUrl applies).
-    base = (process.env.AUTH_URL || "").replace(/\/+$/, "");
-    const bp = (process.env.BASE_PATH ?? "").trim().replace(/^\/+|\/+$/g, "");
-    if (base && bp && !base.endsWith(`/${bp}`)) base = `${base}/${bp}`;
+    const authUrl = (process.env.AUTH_URL || "").trim();
+    if (authUrl) base = plexReturnBase(authUrl, "", process.env.BASE_PATH ?? "");
   }
   if (!base) throw new Error("No site URL is configured for the verification link");
   const verifyUrl = `${base}/api/profile/notification-email/confirm?token=${encodeURIComponent(token)}`;

@@ -29,8 +29,7 @@ export const WARM_LIBRARY_LOCK_ID = 2012;
 // Deliberately not the next free id (2013): ids are claimed by parallel branches,
 // and a clash makes two unrelated crons serialize against each other.
 export const PLEX_WATCHLIST_LOCK_ID = 2021;
-// Same reasoning: a parallel-branch-safe id, not the next free one.
-export const TRAKT_SYNC_LOCK_ID = 2031;
+// 2031 was the Trakt sync (removed): never reuse it, an older container may still hold it.
 // The media servers' own watch records (refresh-upstream-watch cron + the admin
 // "Refresh" on the never-watched page share it). Same reasoning: a
 // parallel-branch-safe id, not the next free one.

@@ -16,13 +16,15 @@
 //     readers localize from the row's tmdbId (localizeStoredTitles, guardrail 40a).
 
 import type { Translator } from "./i18n/translate";
+import { streamAlertText } from "./stream-limit";
 
 // The stored `data` payloads, one per writer. `v` versions the shape so a later
 // change can tell old rows apart; an unknown version falls back to stored text.
 export type NotificationData =
   | { v: 1 } // REQUEST_APPROVED | REQUEST_AVAILABLE | REQUEST_DECLINED (body from type + mediaType)
   | { v: 1; resolution: string | null } // ISSUE_RESOLVED
-  | { v: 1; author: string; text: string }; // ISSUE_REPLY | REQUEST_COMMENT
+  | { v: 1; author: string; text: string } // ISSUE_REPLY | REQUEST_COMMENT
+  | { v: 1; count: number; limit: number; titles: string }; // STREAM_LIMIT
 
 export interface RenderableNotification {
   type: string;
@@ -88,6 +90,11 @@ function renderBody(n: RenderableNotification, t: Translator): string | null {
   if (n.type === "REQUEST_COMMENT") {
     if (typeof data.author !== "string" || typeof data.text !== "string") return null;
     return t("notify.inApp.requestComment", { author: data.author, text: data.text });
+  }
+  if (n.type === "STREAM_LIMIT") {
+    const { count, limit, titles } = data;
+    if (typeof count !== "number" || typeof limit !== "number" || typeof titles !== "string") return null;
+    return streamAlertText({ count, limit, titles }, t);
   }
   return null;
 }

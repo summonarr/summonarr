@@ -5,15 +5,17 @@ import { useDelayed } from "@/hooks/use-delayed";
 
 type ClipboardEnv = {
   navigator?: { clipboard?: { writeText?: (text: string) => Promise<void> } };
-  document?: Pick<Document, "createElement" | "execCommand" | "body">;
+  document?: Pick<Document, "createElement" | "execCommand" | "body"> & { activeElement?: Element | null };
 };
 
 // The legacy copy path for a page the Clipboard API isn't offered to: a
 // plain-HTTP LAN install (http://192.168.x.x) is not a secure context, so
 // navigator.clipboard is undefined there. A hidden textarea is selected and
 // copied with execCommand, which still works in every current browser on a
-// user gesture.
+// user gesture. Selecting it takes focus and removing it would leave focus on
+// <body>, so the element that had focus (the copy button) gets it back.
 function execCommandCopy(text: string, doc: NonNullable<ClipboardEnv["document"]>): boolean {
+  const previous = doc.activeElement as HTMLElement | null | undefined;
   const area = doc.createElement("textarea");
   area.value = text;
   area.setAttribute("readonly", "");
@@ -27,6 +29,7 @@ function execCommandCopy(text: string, doc: NonNullable<ClipboardEnv["document"]
     return false;
   } finally {
     area.remove();
+    if (previous?.isConnected) previous.focus?.({ preventScroll: true });
   }
 }
 

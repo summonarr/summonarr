@@ -61,14 +61,14 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
-const { fetchAndCacheOmdbForTmdb, getOmdbRatings, getOmdbRatingsForTmdb, isOmdbQuotaLocked, testOmdbConnection } =
+const { fetchAndCacheOmdbForTmdb, getOmdbRatings, getOmdbRatingsForTmdb, isOmdbQuotaLocked, reloadOmdbApiKey, testOmdbConnection } =
   await import("../src/lib/omdb.ts");
 type OmdbRatings = import("../src/lib/omdb.ts").OmdbRatings;
 
 // ── prisma stubs ────────────────────────────────────────────────────────────
 // getApiKey reads the omdbApiKey Setting; getCache/setCache (tmdb-cache.ts)
 // read/upsert TmdbCache rows. Both shadowed in-memory.
-// Only the rejected-key walk at the bottom changes it.
+// Only the walks at the bottom change it.
 let omdbKey = "test-omdb-key";
 shadowPrismaModel(prisma, "setting", {
   findUnique: async (args: { where: { key: string } }) =>
@@ -409,4 +409,49 @@ test("a key refused on the 200 transport is latched too, and asked again after a
   script(rated);
   assert.equal((await fetchAndCacheOmdbForTmdb(909, "movie", null, "tt0000909")).found, true);
   assert.equal(fetchCalls.length, 1);
+});
+
+// ── a quota belongs to its key ──────────────────────────────────────────────
+
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("replacing the key lifts the lockout the old key's quota earned; the same key keeps it", async () => {
+  mock.timers.setTime(T0 + 12 * HOUR_MS);
+  omdbKey = "spent-key";
+  script(omdbBody({ Response: "False", Error: "Request limit reached!" }));
+  await fetchAndCacheOmdbForTmdb(910, "movie", null, "tt0000910");
+  assert.equal(isOmdbQuotaLocked(), true);
+
+  reloadOmdbApiKey();
+  await settle();
+  assert.equal(isOmdbQuotaLocked(), true, "saving the same key again changes nothing");
+
+  omdbKey = "fresh-key";
+  reloadOmdbApiKey();
+  await settle();
+  assert.equal(isOmdbQuotaLocked(), false);
+  script(rated);
+  assert.equal((await fetchAndCacheOmdbForTmdb(911, "movie", null, "tt0000911")).found, true);
+});
+
+test("a late quota answer to the replaced key does not lock the new one", async () => {
+  const scripted = globalThis.fetch;
+  let release: () => void = () => {};
+  const held = new Promise<void>((r) => { release = r; });
+  globalThis.fetch = (async () => {
+    await held;
+    return new Response("slow down", { status: 429 });
+  }) as typeof fetch;
+  try {
+    const late = fetchAndCacheOmdbForTmdb(912, "movie", null, "tt0000912");
+    await settle();
+    omdbKey = "fresher-key";
+    reloadOmdbApiKey();
+    await settle();
+    release();
+    await late;
+  } finally {
+    globalThis.fetch = scripted;
+  }
+  assert.equal(isOmdbQuotaLocked(), false);
 });

@@ -21,7 +21,9 @@
 // however many named instances exist. Each reads the whole slug set at once with `arrInstance: { in: [...] }`, which both
 // tables index (`@@id([tmdbId, arrInstance])`). These run on the two busiest pages.
 
+import { LIVE_REQUEST_WHERE } from "@/lib/request-availability";
 import { prisma } from "./prisma";
+import { arrIntegrationsOn } from "./arr-availability";
 import { getSyncableArrInstances } from "./arr-instance-registry";
 import { FOURK_ARR_INSTANCE, DEFAULT_ARR_INSTANCE } from "./arr-instances";
 import { canRequestInstance, parseInstanceGrants } from "./permissions";
@@ -67,6 +69,8 @@ export async function resolveNamedInstanceTargets(params: {
   if (eligible.length === 0) return [];
 
   const slugs = eligible.map((i) => i.slug);
+  // A switched-off service's cache is never refreshed, so it says nothing.
+  const arrOn = (await arrIntegrationsOn())[service];
   const [requests, availables] = await Promise.all([
     prisma.mediaRequest.findMany({
       where: {
@@ -74,11 +78,13 @@ export async function resolveNamedInstanceTargets(params: {
         mediaType,
         requestedBy: userId,
         arrInstance: { in: slugs },
-        status: { not: "DECLINED" },
+        ...LIVE_REQUEST_WHERE,
       },
       select: { arrInstance: true },
     }),
-    mediaType === "MOVIE"
+    !arrOn
+      ? Promise.resolve([])
+      : mediaType === "MOVIE"
       ? prisma.radarrAvailableItem.findMany({
           where: { tmdbId, arrInstance: { in: slugs } },
           select: { arrInstance: true },

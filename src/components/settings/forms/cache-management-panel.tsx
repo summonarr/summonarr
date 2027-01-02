@@ -7,6 +7,7 @@ import { withBasePath } from "@/lib/base-path";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { isNoAnswer, jobAnswerError } from "@/lib/client/library-sync";
 import { runReplaceFileJob } from "@/lib/client/replace-file-job";
+import { warmShortfall } from "@/lib/client/warm-answer";
 import { useDelayed } from "@/hooks/use-delayed";
 import { useFocusReturn } from "@/hooks/use-focus-return";
 import type { Translator } from "@/lib/i18n/translate";
@@ -96,7 +97,8 @@ type StepOutcome = { ok: true; text: string } | { ok: false; reason: string; rea
 // A warm's outcome may also be `pending`: no answer came (status 0, or a
 // proxy's own 502/503/504) — it may still be running on the server, so it is
 // not a failure.
-type WarmOutcome = StepOutcome | { ok: "pending" };
+// `warn` marks a warm that finished with something missing (warmShortfall).
+type WarmOutcome = Exclude<StepOutcome, { ok: true }> | { ok: true; text: string; warn: boolean } | { ok: "pending" };
 
 function readStep(
   res: Awaited<ReturnType<typeof fetchJson>>,
@@ -161,7 +163,7 @@ async function warmSource(t: Translator, source: CacheSourceDef, isAlive: () => 
       if (d && typeof d === "object" && (d as { tmdbUnconfigured?: unknown }).tmdbUnconfigured === true) {
         return { ok: false, reason: t("adminManage.library.fill.tmdbUnconfigured"), reached: true, status: answer.status };
       }
-      return { ok: true, text: summarizeWarm(t, readCounts(answer.data)) };
+      return { ok: true, ...summarizeWarm(t, answer.data) };
     }
     return { ok: false, reason: error ?? "", reached: true, status: answer.status };
   }
@@ -169,14 +171,16 @@ async function warmSource(t: Translator, source: CacheSourceDef, isAlive: () => 
     init: jsonInit("POST", source.warmBody ?? {}),
     timeoutMs: LONG_RUN_TIMEOUT_MS,
   });
-  return readStep(res, (d) => summarizeWarm(t, d));
+  const step = readStep(res, () => "");
+  return step.ok ? { ok: true, ...summarizeWarm(t, res.ok ? res.data : null) } : step;
 }
 
-function summarizeWarm(t: Translator, d: WarmResult): string {
+function summarizeWarm(t: Translator, data: unknown): { text: string; warn: boolean } {
+  const d: WarmResult = readCounts(data);
   const parts: string[] = [t("settings.form.cache.warm.fetched", { count: d.fetched ?? 0 }), t("settings.form.cache.warm.skipped", { count: d.skipped ?? 0 })];
   if ((d.purged ?? 0) > 0) parts.push(t("settings.form.cache.warm.purged", { count: d.purged ?? 0 }));
-  if ((d.failed ?? 0) > 0) parts.push(t("settings.form.cache.warm.failed", { count: d.failed ?? 0 }));
-  return parts.join(", ");
+  const missing = warmShortfall(t, data);
+  return { text: [...parts, ...missing].join(", "), warn: missing.length > 0 };
 }
 
 // `locked` is true while "Clear & Refetch All" runs, and the row reports its own
@@ -213,7 +217,7 @@ function CacheSourceRow({ source, locked, onBusyChange }: {
     // The button was disabled while it ran, so focus fell to <body>.
     focus.returnToIfLost(kind);
     if (outcome.ok === "pending") setMsg({ kind: "warn", text: t("settings.form.cache.noAnswer") });
-    else if (outcome.ok) setMsg({ kind: "ok", text: outcome.text });
+    else if (outcome.ok) setMsg({ kind: "warn" in outcome && outcome.warn ? "warn" : "ok", text: outcome.text });
     else if (!outcome.reached) setMsg({ kind: "err", text: t("settings.form.common.requestFailed") });
     else setMsg({ kind: "err", text: outcome.reason || t(kind === "clear" ? "settings.form.cache.clearFailed" : "settings.form.cache.refetchFailed") });
     setBusy(null);
@@ -330,7 +334,7 @@ export function CacheManagementPanel() {
       const warmed = await warmSource(t, source, alive);
       if (warmed === null) return;
       if (warmed.ok === "pending") out.push({ text: `${source.label}: ${t("settings.form.cache.noAnswerLower")}`, ok: true, warn: true });
-      else if (warmed.ok) out.push({ text: `${source.label}: ${warmed.text}`, ok: true });
+      else if (warmed.ok) out.push({ text: `${source.label}: ${warmed.text}`, ok: true, warn: warmed.warn });
       else {
         anyError = true;
         const why = warmed.reached ? warmed.reason || t("settings.form.cache.refetchFailedLower") : t("settings.form.cache.requestFailedLower");

@@ -317,7 +317,7 @@ test("ratings visibility: ticks are coalesced into one trailing save, and saves 
   assert.match(src, /\} else if \(latest\.current === sent\) \{/);
   assert.match(src, /if \(latest\.current !== sent\) schedule\(\);/);
   // Leaving inside the delay still sends the waiting ticks.
-  assert.match(src, /if \(!timerRef\.current\) return;[\s\S]{0,160}?void patchSettings\(\{ ratingsHiddenSources: JSON\.stringify\(latestRef\.current\) \}\);/);
+  assert.match(src, /if \(!timerRef\.current\) return;[\s\S]{0,160}?void patchSettings\(\{ ratingsHiddenSources: JSON\.stringify\(latestRef\.current\) \}\)\.then/);
 });
 
 test("features: a remount clears the unmounted flag, so flips are still sent", () => {

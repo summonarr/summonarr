@@ -11,13 +11,13 @@ import {
   RemoteCfListSchema,
   resolveCfg,
   resolveRemoteId,
-  STORED_PAYLOAD_INVALID,
   storedPayload,
   toArrInstance,
   upsertRemote,
   type ApplyOutcome,
   type RemoteCf,
 } from "./trash-apply-common";
+import { CUSTOM_FORMATS_UNREADABLE, noGroupMembersError, requiredMembersFailedError, STORED_PAYLOAD_INVALID } from "./trash-sync-text";
 import { isCustomFormatGroupPayload, isCustomFormatPayload } from "./trash-validators";
 import type { ApplyOptions, ApplyResult, TrashCustomFormatGroup } from "./trash-types";
 import type { TrashService } from "@/generated/prisma";
@@ -78,7 +78,7 @@ type RemoteIndex = ReturnType<typeof indexRemote<RemoteCf>>;
 
 async function applyOneCustomFormat(
   cfg: ArrCfg,
-  spec: { payload: unknown; applications: Array<{ remoteId: number | null }> },
+  spec: { payload: unknown; applications: Array<{ remoteId: number | null; remoteName: string | null }> },
   remote: RemoteIndex,
 ): Promise<ApplyOutcome> {
   const payload = storedPayload(spec, isCustomFormatPayload);
@@ -92,9 +92,11 @@ async function applyOneCustomFormat(
     // PUT if remoteId is known (update existing); POST only for truly new CFs to avoid duplicate creation.
     // upsertRemote transparently recovers if the resource was deleted in the Arr UI between
     // Summonarr's last apply and now (PUT → 404 → POST).
-    const remoteId = resolveRemoteId(spec.applications[0]?.remoteId, payload.name, remote.nameById, remote.idByName);
-    if (remoteId && remoteMatches(remote.byId.get(remoteId), body)) return { ok: true, remoteId };
-    return { ok: true, ...(await upsertRemote(cfg, "/api/v3/customformat", remoteId, body)) };
+    const applied = spec.applications[0];
+    const remoteId = resolveRemoteId(applied?.remoteId, payload.name, remote.nameById, remote.idByName, applied?.remoteName);
+    const remoteName = payload.name;
+    if (remoteId && remoteMatches(remote.byId.get(remoteId), body)) return { ok: true, remoteId, remoteName };
+    return { ok: true, remoteName, ...(await upsertRemote(cfg, "/api/v3/customformat", remoteId, body)) };
   } catch (err) {
     return { ok: false, error: formatArrError(err) };
   }
@@ -125,7 +127,7 @@ export async function applyCustomFormats(
     // the loop below would create duplicates. Fail the whole batch instead of
     // guessing, and log a warning so the failure is visible.
     console.warn("[trash] failed to prefetch remote customformat list:", err instanceof Error ? err.message : err);
-    return recordAllFailed(specs, "Could not read existing custom formats from the *arr instance", arrInstance);
+    return recordAllFailed(specs, CUSTOM_FORMATS_UNREADABLE, arrInstance);
   }
 
   const entries: Array<{ spec: (typeof specs)[number]; outcome: ApplyOutcome }> = [];
@@ -153,18 +155,14 @@ function groupOutcome(
   const memberIds = groupMemberTrashIds(payload);
   const missing = memberIds.filter((id) => !cfSpecIdByTrashId.has(id));
   if (missing.length === memberIds.length && memberIds.length > 0) {
-    return {
-      ok: false,
-      error: `No member custom formats found in catalog (${memberIds.length} expected). Refresh Catalog first.`,
-    };
+    return { ok: false, error: noGroupMembersError(memberIds.length) };
   }
   const failedRequired = payload.custom_formats.filter(
     (m) => m.required && !pausedTrashIds.has(m.trash_id) && memberResultByTrashId.get(m.trash_id)?.ok !== true,
   );
   if (failedRequired.length > 0) {
     const names = failedRequired.slice(0, 3).map((m) => m.name || m.trash_id).join(", ");
-    const more = failedRequired.length > 3 ? ` (+${failedRequired.length - 3} more)` : "";
-    return { ok: false, error: `Required CF apply failed: ${names}${more}` };
+    return { ok: false, error: requiredMembersFailedError(names, Math.max(0, failedRequired.length - 3)) };
   }
   return { ok: true };
 }

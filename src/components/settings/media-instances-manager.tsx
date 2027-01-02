@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +10,7 @@ import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-jso
 import { librariesPath, parseLibraryItems, type LibraryItem } from "@/lib/client/library-items";
 import { librarySelectionToSave, parseLibrarySelection, reconcileLibrarySelection, staleLibraryIds } from "@/lib/client/library-selection";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
 import type { SaveStatus } from "./forms/shared";
@@ -161,6 +162,7 @@ function InstanceCard({
   onAskRemove,
   onCancelRemove,
   onRemove,
+  removeRef,
 }: {
   service: MediaServerService;
   draft: Draft;
@@ -168,6 +170,7 @@ function InstanceCard({
   // The address this card was loaded with; undefined for a new card.
   savedUrl: string | undefined;
   confirmingRemove: boolean;
+  removeRef: Ref<HTMLButtonElement>;
   onUpdate: (patch: Partial<Draft>) => void;
   onAskRemove: () => void;
   onCancelRemove: () => void;
@@ -386,6 +389,7 @@ function InstanceCard({
         {!test && <span />}
         {!confirmingRemove && (
           <button
+            ref={removeRef}
             type="button"
             // An `isNew` draft has never been saved, so nothing exists
             // server-side to destroy — discard it straight away and only
@@ -450,6 +454,8 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
   // server copy, so while this is set it asks before discarding them.
   const [dirty, setDirty] = useState(false);
   const [confirmRefresh, setConfirmRefresh] = useState(false);
+  const focus = useFocusReturn();
+  const discardPrompt = useRef<HTMLSpanElement>(null);
   // Each loaded card's saved address, by draft id: the library picker reads
   // from it, so it is offered only while the card still shows it.
   const [savedUrls, setSavedUrls] = useState<Record<number, string>>({});
@@ -522,7 +528,16 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
     clearStatus();
   };
 
+  // The Refresh button, or the discard prompt standing in for it. The first
+  // load (the effect above) never moves focus.
+  const refresh = async () => {
+    await load();
+    focus.returnToIfLost("refresh", discardPrompt.current);
+  };
+
   const removeInstance = (id: number) => {
+    // The card goes with its button.
+    focus.returnTo("add");
     setDrafts((prev) => prev.filter((d) => d.id !== id));
     setConfirmRemove(null);
     setDirty(true);
@@ -598,7 +613,8 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
           confirmingRemove={confirmRemove === d.id}
           onUpdate={(patch) => update(d.id, patch)}
           onAskRemove={() => setConfirmRemove(d.id)}
-          onCancelRemove={() => setConfirmRemove(null)}
+          onCancelRemove={() => { focus.returnTo(`remove:${d.id}`); setConfirmRemove(null); }}
+          removeRef={focus.refFor(`remove:${d.id}`)}
           onRemove={() => removeInstance(d.id)}
         />
       ))}
@@ -607,20 +623,20 @@ export function MediaInstancesManager({ service }: { service: MediaServerService
 
       <div className="flex flex-wrap items-center gap-3">
         {/* Not after a failed load either: a server added then could never be saved. */}
-        <Button type="button" variant="outline" onClick={addInstance} disabled={locked || loadFailed} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
+        <Button ref={focus.refFor("add")} type="button" variant="outline" onClick={addInstance} disabled={locked || loadFailed} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
           {t("settings.media.add", { label })}
         </Button>
         <Button type="button" onClick={save} disabled={locked || loadFailed} className="h-8 px-3 text-xs">
           {saving ? <><Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />{t("settings.common.saving")}</> : t("settings.instances.saveAndTest")}
         </Button>
         {confirmRefresh ? (
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
+          <span ref={discardPrompt} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
             {t("settings.media.discardPrompt")}
-            <button type="button" onClick={() => void load()} disabled={locked} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
-            <button type="button" onClick={() => setConfirmRefresh(false)} className="min-h-8 px-2 text-zinc-500 hover:text-zinc-100">{t("settings.common.cancel")}</button>
+            <button type="button" onClick={() => void refresh()} disabled={locked} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
+            <button type="button" autoFocus onClick={() => { focus.returnTo("refresh"); setConfirmRefresh(false); }} className="min-h-8 px-2 text-zinc-500 hover:text-zinc-100">{t("settings.common.cancel")}</button>
           </span>
         ) : (
-          <button type="button" onClick={() => (dirty ? setConfirmRefresh(true) : load())} disabled={locked} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50">
+          <button ref={focus.refFor("refresh")} type="button" onClick={() => (dirty ? setConfirmRefresh(true) : void refresh())} disabled={locked} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50">
             {refreshing ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}{t("settings.common.refresh")}
           </button>
         )}

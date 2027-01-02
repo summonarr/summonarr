@@ -119,7 +119,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname.includes("/api/v3/languageprofile")) {
     return json(arrLanguageProfiles);
   }
-  // Ratings providers (omdb / mdblist / trakt / ipinfo).
+  // Ratings providers (omdb / mdblist / ipinfo).
   return providerOk
     ? json({ Title: "The Matrix", title: "The Matrix", ip: "1.1.1.1", city: "Testville" })
     : json({ error: "PROVIDER SECRET DETAIL" }, 500);
@@ -929,16 +929,16 @@ test("neither library picker echoes its credential", async () => {
 
 // ── test-ratings ─────────────────────────────────────────────────────────────
 
-for (const bad of [undefined, "", "OMDB", "tmdb", 1, null]) {
+for (const bad of [undefined, "", "OMDB", "tmdb", "trakt", 1, null]) {
   test(`test-ratings rejects service ${JSON.stringify(bad)} with 400`, async () => {
     const t = await mintSession();
     const res = await postTestRatings(t, { service: bad });
     assert.equal(res.status, 400);
-    assert.match((await res.json()).error, /omdb.*mdblist.*trakt.*ipinfo/);
+    assert.match((await res.json()).error, /omdb.*mdblist.*ipinfo/);
   });
 }
 
-for (const service of ["omdb", "mdblist", "trakt", "ipinfo"]) {
+for (const service of ["omdb", "mdblist", "ipinfo"]) {
   test(`test-ratings dispatches ${service} and reports a failure as 422, not a 500`, async () => {
     providerOk = false;
     const t = await mintSession();
@@ -968,7 +968,7 @@ test("test-ratings rejects a malformed body with 400, and an oversized one is ca
 
 test("test-ratings writes no Settings — it is a connectivity probe, not a save", async () => {
   const t = await mintSession();
-  for (const service of ["omdb", "mdblist", "trakt", "ipinfo"]) {
+  for (const service of ["omdb", "mdblist", "ipinfo"]) {
     await postTestRatings(t, { service });
   }
   assert.equal(opsOf("setting.upsert").length, 0);

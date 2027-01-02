@@ -75,9 +75,13 @@ function useCardRequest(media: TmdbMedia, requestToken: string | undefined) {
   // kept its Requested chip until a reload. A render that arrives while the
   // request is still in flight is ignored — the state is not "requested" yet.
   const [seenMedia, setSeenMedia] = useState(media);
+  // Whether requestedByMe can speak for the card's own request (it reads the
+  // default instance only). Once it has reported one, it can.
+  const [flagCovers, setFlagCovers] = useState(true);
   if (seenMedia !== media) {
     setSeenMedia(media);
-    const next = requestStateAfterRefresh(state, !!media.requestedByMe);
+    if (media.requestedByMe && !flagCovers) setFlagCovers(true);
+    const next = requestStateAfterRefresh(state, !!media.requestedByMe, flagCovers);
     if (next !== state) setState(next);
   }
 
@@ -94,6 +98,7 @@ function useCardRequest(media: TmdbMedia, requestToken: string | undefined) {
         router.refresh();
         return;
       case "requested":
+        setFlagCovers(outcome.flagCovers);
         setState("requested");
         return;
       case "refused":

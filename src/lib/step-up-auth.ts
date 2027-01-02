@@ -14,7 +14,7 @@ import type { Translator } from "@/lib/i18n/translate";
 //
 // Every step-up PASSWORD check — signing out another device, sign out
 // everywhere, deleting the account, changing the password, a two-factor
-// enrollment change, linking Discord, connecting Trakt — goes through
+// enrollment change, linking Discord — goes through
 // verifyStepUpPassword. Each route keeps its own rate limit, but they all also
 // draw on ONE per-account budget of failed guesses. Before this, every route had
 // its own bucket, so a stolen session could test passwords at ~11 a minute
@@ -122,7 +122,7 @@ export interface StepUpMessages {
 }
 
 // The full step-up gate used by DELETE /api/sessions, sign out everywhere,
-// Discord linking and Trakt connecting: a password account re-enters its
+// Discord linking: a password account re-enters its
 // password; an SSO account must have signed in within STEP_UP_MAX_AGE_MS.
 //
 // Returns null when the caller passed, otherwise the response to send. The

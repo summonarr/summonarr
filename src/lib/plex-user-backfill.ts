@@ -4,6 +4,7 @@ import { normalizeEmail } from "./email-normalize";
 import { getMediaInstances } from "./media-instance-registry";
 import { mediaInstanceLabel, plexSettingKey } from "./media-instances";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { RESERVED_EMAIL_DOMAINS } from "./reserved-email";
 
 // Boot-time self-heal for the Plex SSO identity-binding migration.
 //
@@ -23,7 +24,8 @@ import { isPrismaErrorCode } from "@/lib/prisma-errors";
 // id-based binding.
 //
 // Candidate filter: only "Plex-only" users — no passwordHash, no jellyfinUserId,
-// no OIDC Account row, AND no @jellyfin.local synthetic email (legacy Jellyfin
+// no OIDC Account row, AND no address Summonarr mints itself: a @discord.local
+// shadow account never signs in with Plex, and @jellyfin.local (legacy Jellyfin
 // users created before the jellyfinUserId column landed sat with
 // jellyfinUserId=null until the one-time backfill in jellyfin-identity.ts bound
 // them — guardrail 34e; the rows it deliberately leaves unbound still carry the
@@ -61,7 +63,7 @@ function loadCandidates(): Promise<Candidate[]> {
       passwordHash: null,
       deactivatedAt: null,
       accounts: { none: { provider: "oidc" } },
-      NOT: { email: { endsWith: "@jellyfin.local" } },
+      NOT: { OR: RESERVED_EMAIL_DOMAINS.map((domain) => ({ email: { endsWith: `@${domain}` } })) },
     },
     select: { id: true, email: true },
   });

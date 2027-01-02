@@ -166,6 +166,9 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, se
   // `createdByDelegate` below, and automatic linking never binds a marked
   // account by email (guardrail 34d).
   const createdByDelegate = !hasPermission(session.user.permissions, Permission.ADMIN);
+  // A delegate may not hand out a looser content cap than its own (the PATCH
+  // route's rule), and a new account starts with none: it inherits the caller's.
+  let inheritedCap: string | null = null;
   if (createdByDelegate) {
     const serverUser = await prisma.mediaServerUser.findFirst({
       where: { email: { equals: email, mode: "insensitive" } },
@@ -174,6 +177,8 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, se
     if (serverUser) {
       return NextResponse.json({ error: t("apiAdmin.users.onlyAdminCreateServerEmail") }, { status: 403 });
     }
+    const caller = await prisma.user.findUnique({ where: { id: session.user.id }, select: { maxContentRating: true } });
+    inheritedCap = caller?.maxContentRating ?? null;
   }
 
   const passwordHash = await hashPassword(password);
@@ -189,6 +194,7 @@ export const POST = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, se
         permissions: defaultPermissionsForRole(role),
         // Set on the delegate path only; an ADMIN's account stays email-linkable.
         ...(createdByDelegate ? { createdByDelegate: true } : {}),
+        ...(inheritedCap !== null ? { maxContentRating: inheritedCap } : {}),
       },
       select: USER_SELECT,
     });

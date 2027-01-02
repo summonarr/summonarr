@@ -411,6 +411,13 @@ async function countedWalk<R>(
 // getJellyfinUserPlayedItems applies to its own offset walk. A delete and an
 // add together keep the count, so a walk whose page boundaries drifted is read
 // again too, and drift on the second walk fails the read.
+// Same cap as the episode walk: a same-count shortfall is accepted only when
+// something was served and the gap is at most 1% of the reported total.
+const LIBRARY_SHORTFALL_TOLERANCE = 0.01;
+function withinLibraryShortfallTolerance(total: number, served: number): boolean {
+  return served > 0 && total - served <= Math.ceil(total * LIBRARY_SHORTFALL_TOLERANCE);
+}
+
 async function readByCount<R>(
   baseQuery: string,
   apiKey: string,
@@ -430,7 +437,11 @@ async function readByCount<R>(
   // The same shortfall the last read of this listing settled on: a server
   // that counts more than it serves, not a live change. Reading it twice on
   // every sync proved nothing new.
-  if (!firstWalk.drifted && isKnownShortfall(key, firstWalk.reported, firstWalk.served)) return firstWalk.collector.result();
+  if (
+    !firstWalk.drifted
+    && isKnownShortfall(key, firstWalk.reported, firstWalk.served)
+    && withinLibraryShortfallTolerance(firstWalk.total, firstWalk.served)
+  ) return firstWalk.collector.result();
 
   const again = await slots(() => fetchPage(baseQuery, apiKey, 0, pageSize + 1, signal));
   // A count on the first read and none on the second: nothing to check the
@@ -443,7 +454,12 @@ async function readByCount<R>(
     if (secondWalk.reported !== firstWalk.reported) {
       throw new Error("Jellyfin library listing changed while it was read");
     }
-    // Short twice by the SAME count: read it as served and say so once (7b).
+    // Short twice by the SAME count, and only by a miscount-sized gap: a
+    // server that counts more than it serves. A page cut before the end
+    // drops the whole tail — reject, never replace the library from it.
+    if (!withinLibraryShortfallTolerance(secondWalk.total, secondWalk.served)) {
+      throw new Error(`Jellyfin library listing came back short: ${secondWalk.served} of ${secondWalk.total}`);
+    }
     rememberShortfall(key, secondWalk.reported, secondWalk.served);
     warnOnChange(
       key,

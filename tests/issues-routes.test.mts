@@ -732,6 +732,19 @@ test("GET scopes a plain USER to their OWN issues (name-only include) while MANA
   assert.equal(allArgs.take, 50, "the default page size is 50");
 });
 
+test("GET is gated on the issues feature flag for a non-manager; MANAGE_ISSUES still lists", async () => {
+  settings.set("feature.page.issues", "false");
+  const user = await mintSession();
+  const refused = await listIssues(user.token);
+  assert.equal(refused.status, 403);
+  assert.deepEqual(await refused.json(), { error: "Issue reporting is disabled" });
+  assert.equal(opsOf("issue.findMany").length, 0);
+
+  const manager = await mintSession({ permissions: String(Permission.MANAGE_ISSUES) });
+  const listed = await listIssues(manager.token);
+  assert.equal(listed.status, 200);
+});
+
 // ═══════════════════════ PATCH /api/issues/[id] (status) ═════════════════════
 
 test("PATCH is withIssueAdmin-gated: a plain USER is 403, an ISSUE_ADMIN and an ADMIN pass", async () => {

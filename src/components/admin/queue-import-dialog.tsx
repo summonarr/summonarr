@@ -14,7 +14,7 @@
 // own catalogs and builds the command itself (guardrail 5d). Every answer is
 // checked against its shape (queue-import-rules.ts) before it is shown.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { StyledSelect } from "@/components/ui/styled-select";
@@ -23,6 +23,7 @@ import { AlertTriangle, Check, FileCheck, Loader2, RefreshCw, Search, Wrench, X 
 import { withBasePath } from "@/lib/base-path";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { focusIfLost, useFocusReturn } from "@/hooks/use-focus-return";
 import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-json";
 import { episodeCode, episodeSummary, queueFormatters } from "@/components/admin/queue-format";
 import {
@@ -77,6 +78,9 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
   // download's files.
   const action = useAsyncAction();
   const busy = action.busy("submit");
+  // An Apply is out: opening another editor would unmount the one its refusal
+  // shows in, and an Import would go without the correction being judged.
+  const applying = action.anyBusy && !busy;
   // The translator through a ref: a new catalog object must not reload the files.
   const tRef = useRef(t);
   useEffect(() => {
@@ -189,7 +193,8 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
     setViews((m) => ({ ...m, [file.path]: view }));
     // Ticked when the arr now accepts it, unticked when it no longer does.
     setSelected((sel) => nextImportSelection(sel, file.path, view.importable));
-    setEditing(null);
+    // This file's editor only, never one opened since.
+    setEditing((cur) => (cur === file.path ? null : cur));
     return null;
   }
 
@@ -204,7 +209,7 @@ function useImportDialog(row: QueueItem | null, onImported: (row: QueueItem, fil
 
   return {
     files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing,
-    mode, setMode, loading, pending, busy, error, submit, applyEdit,
+    mode, setMode, loading, pending, busy, applying, error, submit, applyEdit,
   };
 }
 
@@ -220,8 +225,16 @@ export function QueueImportDialog({
   const t = useT();
   const locale = useLocale();
   const fmt = useMemo(() => queueFormatters(locale), [locale]);
-  const { files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing, mode, setMode, loading, pending, busy, error, submit, applyEdit } =
+  const { files, qualities, languages, selected, setSelected, toggle, edits, views, editing, setEditing, mode, setMode, loading, pending, busy, applying, error, submit, applyEdit } =
     useImportDialog(row, onImported);
+  // A file's Edit button gives way to its editor and comes back as that closes.
+  const focus = useFocusReturn();
+  const editorRef = useRef<HTMLDivElement | null>(null);
+  // Stable, so it runs as an editor opens and closes, not on every render.
+  const attachEditor = useCallback((el: HTMLDivElement | null) => {
+    editorRef.current = el;
+    focusIfLost(el);
+  }, []);
 
   // What a row shows: the arr's verdict on the corrected file when there is one.
   const shown = (f: ImportCandidate) => views[f.path] ?? f;
@@ -289,10 +302,12 @@ export function QueueImportDialog({
                     view={views[orig.path]}
                     checked={selected.has(orig.path)}
                     busy={busy}
+                    applying={applying}
                     serviceLabel={label}
                     fmt={fmt}
                     onToggle={() => toggle(orig.path)}
                     onEdit={editing !== orig.path ? () => setEditing(orig.path) : null}
+                    editRef={focus.refFor(`edit:${orig.path}`)}
                     editor={editing === orig.path && row ? (
                       <FileEditor
                         service={row.service}
@@ -302,8 +317,14 @@ export function QueueImportDialog({
                         applied={edits[orig.path]}
                         qualities={qualities}
                         languages={languages}
-                        onCancel={() => setEditing(null)}
-                        onApply={(o) => applyEdit(orig, o)}
+                        rootRef={attachEditor}
+                        onCancel={() => { focus.returnTo(`edit:${orig.path}`); setEditing(null); }}
+                        onApply={async (o) => {
+                          const editor = editorRef.current;
+                          const refused = await applyEdit(orig, o);
+                          if (refused === null) focus.returnToIfLost(`edit:${orig.path}`, editor);
+                          return refused;
+                        }}
                       />
                     ) : null}
                   />
@@ -323,7 +344,7 @@ export function QueueImportDialog({
                   <button type="button" onClick={onClose} disabled={busy} className="rounded px-2 py-1 text-sm text-zinc-500 hover:text-zinc-300">
                     {t("shared.common.cancel")}
                   </button>
-                  <Button size="sm" onClick={() => void submit()} disabled={busy || selected.size === 0 || editing !== null}>
+                  <Button size="sm" onClick={() => void submit()} disabled={busy || applying || selected.size === 0 || editing !== null}>
                     {busy ? <Loader2 className="animate-spin" /> : <FileCheck />}
                     {t("adminManage.queue.import.submit", { count: selected.size })}
                   </Button>
@@ -352,10 +373,12 @@ function ImportFileRow({
   view,
   checked,
   busy,
+  applying,
   serviceLabel,
   fmt,
   onToggle,
   onEdit,
+  editRef,
   editor,
 }: {
   /** The file as the arr reported it. */
@@ -366,11 +389,14 @@ function ImportFileRow({
   view: FileView | undefined;
   checked: boolean;
   busy: boolean;
+  /** Some file's Apply is out: no other editor opens until its verdict. */
+  applying: boolean;
   serviceLabel: string;
   fmt: QueueFormatters;
   onToggle: () => void;
   /** Opens the editor; null while it is open. */
   onEdit: (() => void) | null;
+  editRef: Ref<HTMLButtonElement>;
   editor: React.ReactNode;
 }) {
   const t = useT();
@@ -416,10 +442,11 @@ function ImportFileRow({
         </div>
         {onEdit && (
           <Button
+            ref={editRef}
             size="xs"
             variant="outline"
             onClick={onEdit}
-            disabled={busy}
+            disabled={busy || applying}
             aria-label={t("adminManage.queue.import.editAria", { name: file.name })}
             className="shrink-0"
           >
@@ -472,6 +499,7 @@ function FileEditor({
   applied,
   qualities,
   languages,
+  rootRef,
   onCancel,
   onApply,
 }: {
@@ -484,6 +512,7 @@ function FileEditor({
   applied: ImportOverride | undefined;
   qualities: ImportChoice[];
   languages: ImportChoice[];
+  rootRef: Ref<HTMLDivElement>;
   onCancel: () => void;
   onApply: (o: ImportOverride) => Promise<string | null>;
 }) {
@@ -510,7 +539,11 @@ function FileEditor({
 
   return (
     <div
-      className="flex flex-col gap-3 mx-6 mb-3 rounded-md"
+      ref={rootRef}
+      tabIndex={-1}
+      role="group"
+      aria-label={t("adminManage.queue.import.editAria", { name: file.name })}
+      className="flex flex-col gap-3 mx-6 mb-3 rounded-md outline-none"
       style={{ padding: 12, border: "1px solid var(--ds-border)", background: "var(--ds-bg-2)" }}
     >
       <TargetPicker service={service} instance={instance} chosen={service === "radarr" ? draft.movie : draft.series} onPick={pick} onError={setError} />

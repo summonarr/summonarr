@@ -474,3 +474,24 @@ test("the boot sweep of stale scratch dirs never removes a live upload's dir; on
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test("a chunk the disk takes in pieces is stored whole", async () => {
+  const id = "11111111-2222-4333-8444-555555555555";
+  const probe = await fs.open(new URL(import.meta.url).pathname, "r");
+  const proto = Object.getPrototypeOf(probe) as { write: (...a: unknown[]) => Promise<unknown> };
+  await probe.close();
+  const real = proto.write;
+  proto.write = function (this: unknown, data: unknown) { return real.call(this, (data as Uint8Array).subarray(0, 2)); };
+  try {
+    const started = await startSession({ uploadId: id, totalSize: 5, totalChunks: 1 });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const appended = await appendChunk(id, 0, bytes("hello"));
+    assert.equal(appended.ok, true, JSON.stringify(appended));
+    const stream = getSessionStream(id);
+    assert.ok(stream);
+    assert.equal((await collect(stream)).toString(), "hello");
+  } finally {
+    proto.write = real;
+    await clearSession(id);
+  }
+});

@@ -70,6 +70,7 @@ let dmChannelOk = true;
 // What a successful DM-channel open answers: a real channel id is a snowflake.
 let dmChannelBody: unknown = { id: "445566778899001122" };
 let dmSendOk = true;
+let onDmSend: (() => void) | null = null;
 let registerOk = true;
 let roleCallsOk = true;
 
@@ -82,6 +83,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     return dmChannelOk ? json(dmChannelBody) : json({ message: "Cannot send messages to this user" }, 403);
   }
   if (/\/channels\/[^/]+\/messages$/.test(url.pathname)) {
+    onDmSend?.();
     return dmSendOk ? json({ id: "msg-1" }) : json({ message: "DM CLOSED" }, 403);
   }
   if (url.pathname.includes("/commands")) {
@@ -124,6 +126,9 @@ let appUsers: AppUser[] = [];
 const sessionRows = new Set<string>();
 // AuthSession.createdAt per session — the SSO step-up (guardrail 6g) reads it.
 const sessionCreatedAt = new Map<string, Date>();
+const sessionOwners = new Map<string, string>();
+// Lands a concurrent write as a transaction opens.
+let beforeTx: (() => void) | null = null;
 let userUpdateThrows = false;
 
 shadowPrismaModel(prisma, "authSession", {
@@ -132,6 +137,7 @@ shadowPrismaModel(prisma, "authSession", {
       ? {
           id: `row-${args.where.sessionId}`,
           sessionId: args.where.sessionId,
+          userId: sessionOwners.get(args.where.sessionId),
           createdAt: sessionCreatedAt.get(args.where.sessionId) ?? new Date(),
         }
       : null,
@@ -336,6 +342,7 @@ for (const m of ["mediaRequest", "issue", "deletionVote", "notification", "issue
 }
 shadowPrismaClientMethod(prisma, "$transaction", async (arg: unknown) => {
   rec("$transaction");
+  beforeTx?.();
   if (mergeThrows) throw new Error("simulated merge failure");
   if (Array.isArray(arg)) return Promise.all(arg);
   inTx = true;
@@ -405,6 +412,7 @@ async function mintSession(opts: {
     discordId: opts.discordId ?? null, passwordHash: opts.passwordHash ?? null,
   });
   sessionRows.add(sessionId);
+  sessionOwners.set(sessionId, userId);
   sessionCreatedAt.set(sessionId, new Date(Date.now() - (opts.sessionAgeMs ?? 0)));
   const iat = Math.floor(Date.now() / 1000);
   const token = await signSessionJwt(
@@ -989,6 +997,30 @@ test("PIN: initiate-merge stores only the HMAC of the code it DMs, never the cod
   assert.equal(stored, discordMergeCodeMac(userId, VALID_SNOWFLAKE, code), "the update path stores the MAC");
   assert.equal(mergeCodes[0].code, stored, "the create path stores the MAC");
   assert.ok(!JSON.stringify(ops).includes(code), "the plaintext code reaches no DB write");
+});
+
+test("generate-link: a session signed out while the request runs stores no code", async () => {
+  const { userId, token } = await mintSession();
+  beforeTx = () => { appUsers.find((u) => u.id === userId)!.sessionsRevokedAt = new Date(Date.now() + 1_000); };
+  try {
+    assert.equal((await doGenerate(token)).status, 401);
+  } finally {
+    beforeTx = null;
+  }
+  assert.equal(opsOf("discordLinkToken.upsert").length, 0);
+});
+
+test("a failed DM leaves a NEWER code, stored while it was failing, redeemable", async () => {
+  const { token, userId } = await mintSession();
+  const newer = { userId, discordId: VALID_SNOWFLAKE, code: "newer-code-mac", expiresAt: new Date(Date.now() + 600_000) };
+  dmSendOk = false;
+  onDmSend = () => { mergeCodes = [newer]; };
+  try {
+    assert.equal((await doInitiate(token, { discordId: VALID_SNOWFLAKE })).status, 502);
+  } finally {
+    onDmSend = null;
+  }
+  assert.deepEqual(mergeCodes, [newer]);
 });
 
 test("a failed DM DELETES the pending code — a code nobody received must not be redeemable", async () => {

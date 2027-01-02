@@ -353,7 +353,7 @@ test("a stale row is served immediately, one background revalidation refreshes i
 // ── fetchMdblistBatch ───────────────────────────────────────────────────────
 
 test("batch wire shape: one POST with a JSON { ids } body, matched on tmdb_id (NOT MDBList's internal id), per-item releaseDates drive per-row cache TTLs", async () => {
-  const currentYear = new Date().getFullYear(); // mocked — 2026
+  const currentYear = new Date().getUTCFullYear(); // mocked — 2026
   // Real MDBList shape: each row carries its OWN internal `id` AND the TMDB id in
   // `tmdb_id`. Matching MUST bind on tmdb_id — the internal ids here (9001/9002)
   // deliberately don't equal any requested id, so a regression to raw.id matching
@@ -661,7 +661,7 @@ test("getMdblistListItems: TmdbMedia skeleton with tmdb_id guards, show→tv map
     { id: 6, rank: 6, title: null, year: null, mediatype: "show", imdb_id: null, tmdb_id: 300, score: 40 },
   ]);
   const items = await getMdblistListItems(77, "tv");
-  assert.equal(fetchCalls[0].url.toString(), "https://api.mdblist.com/lists/77/items?apikey=test-mdblist-key");
+  assert.equal(fetchCalls[0].url.toString(), "https://api.mdblist.com/lists/77/items?apikey=test-mdblist-key&limit=1000");
   assert.deepEqual(items, [
     {
       id: 100, mediaType: "tv", title: "Kept Show", overview: "",

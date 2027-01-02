@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Chip } from "@/components/ui/design";
 import { CheckCircle, XCircle, Loader2 } from "@/components/icons";
@@ -43,6 +44,9 @@ export type LibrariesLoad = { ok: boolean; count: number; error?: string; supers
  * picker then shows.
  */
 export function useLibraryLoader(service: LibraryService, autoLoad: boolean) {
+  // Decided once: the refresh after a first save turns the prop on, and
+  // Save & Test has already loaded the list.
+  const [loadOnMount] = useState(autoLoad);
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [status, setStatus] = useState<LoadStatus>(autoLoad ? "loading" : "idle");
   const [error, setError] = useState("");
@@ -94,8 +98,8 @@ export function useLibraryLoader(service: LibraryService, autoLoad: boolean) {
   }, [loadLibraries]);
 
   useEffect(() => {
-    if (autoLoad) void loadLibraries();
-  }, [autoLoad, loadLibraries]);
+    if (loadOnMount) void loadLibraries();
+  }, [loadOnMount, loadLibraries]);
 
   // Unmount: the load in flight writes nothing.
   useEffect(() => () => {
@@ -118,6 +122,7 @@ export type ServerSaveStatus = "idle" | "saving" | "testing" | "ok" | "error";
  */
 export function useServerSaveAndTest(service: LibraryService, loadNewest: () => Promise<LibrariesLoad>) {
   const t = useT();
+  const router = useRouter();
   const [status, setStatus] = useState<ServerSaveStatus>("idle");
   const [message, setMessage] = useState("");
   const [librariesCount, setLibrariesCount] = useState<number | null>(null);
@@ -151,6 +156,9 @@ export function useServerSaveAndTest(service: LibraryService, loadNewest: () => 
     setMessage("");
     setLibrariesCount(null);
     const saved = await patchSettings(body);
+    // As in useSettingsSave: the card's badge and the cached tabs follow the
+    // stored values; the form's own state is kept.
+    if (saved.ok) router.refresh();
     if (!mounted.current) return saved.ok;
     if (!saved.ok) {
       setMessage(refusal(saved));

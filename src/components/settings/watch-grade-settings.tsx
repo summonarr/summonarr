@@ -87,8 +87,11 @@ export function WatchGradeSettingsForm({ initial }: { initial: Record<Field, str
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     const result = await save(fields, saveFailureText(t));
-    // The preview's "Now" row described the settings just replaced.
-    if (result.ok) setPreview(null);
+    if (!result.ok) return;
+    // The preview's "Now" row described the settings just replaced, and so
+    // would the answer of one still running.
+    action.abort("preview");
+    setPreview(null);
   }
 
   async function handlePreview() {

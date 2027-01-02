@@ -1,4 +1,4 @@
-// The signed-in user's own profile, two-factor enrollment, Trakt, calendar feed,
+// The signed-in user's own profile, two-factor enrollment, calendar feed,
 // and push subscriptions.
 
 import { LOCALES } from "@/lib/i18n/locales";
@@ -29,7 +29,7 @@ export const MFA_SECOND_FACTOR_SCHEMA = {
 } satisfies OpenApiSchema;
 
 // The `secondFactor` field and its 400 on the link routes behind the step-up
-// (Discord link, Discord merge, Trakt connect — guardrail 6g).
+// (Discord link, Discord merge — guardrail 6g).
 export const LINK_SECOND_FACTOR_FIELD = {
   ...MFA_SECOND_FACTOR_SCHEMA,
   description:
@@ -84,28 +84,6 @@ const WEBAUTHN_CREDENTIAL_DESCRIPTOR = {
   },
 } satisfies OpenApiSchema;
 
-// The caller's Trakt connection (TraktProfileState, src/lib/trakt-user.ts):
-// GET /profile/trakt and the PATCH that answers the same body.
-const TRAKT_PROFILE_STATE = {
-  type: "object",
-  properties: {
-    available: { type: "boolean", description: "The admin saved a Trakt client id AND secret, and the caller has a use for a connection" },
-    uses: {
-      type: "object",
-      properties: {
-        watchlist: { type: "boolean", description: "feature.behavior.watchlistAutoRequest is on and the caller holds an AUTO_REQUEST* bit" },
-        history: { type: "boolean", description: "feature.page.forYou is on" },
-      },
-    },
-    connected: { type: "boolean", description: "A Trakt grant is stored for the caller" },
-    username: { type: "string", nullable: true },
-    watchlistAutoRequest: { type: "boolean", description: "File new Trakt watchlist titles as requests" },
-    historySeeds: { type: "boolean", description: "Seed For You from the Trakt watch history" },
-    status: { type: "string", nullable: true, enum: ["ok", "error", "reauth", null], description: "The last sync's verdict; \"reauth\" means Trakt refused the grant — reconnect" },
-    syncedAt: { type: "string", format: "date-time", nullable: true },
-  },
-} satisfies OpenApiSchema;
-
 export const profilePaths: OpenApiPaths = {
   "/profile/password": {
     patch: {
@@ -145,7 +123,7 @@ export const profilePaths: OpenApiPaths = {
             },
           },
         },
-        "400": { description: `${MFA_STEP_UP_400}, or a validation error (newPassword missing, under 12 or over 1024 characters). An account with two-factor gets secondFactorRequired until it sends secondFactor` },
+        "400": { description: `${MFA_STEP_UP_400}, a validation error (newPassword missing, under 12 or over 1024 characters), or a wrong current password — also when the password was changed elsewhere while this request ran. An account with two-factor gets secondFactorRequired until it sends secondFactor` },
         "401": { description: "User row not found" },
         "403": { description: "SSO account — local passwords are not available" },
         "413": tooLargeAnswer(16 * 1024),
@@ -589,7 +567,7 @@ export const profilePaths: OpenApiPaths = {
           },
         },
         "400": { description: "A missing or implausible email, or no email transport is configured" },
-        "401": STEP_UP_401,
+        "401": { description: `${STEP_UP_401.description}. Also answered, with nothing written, when the session was signed out while the request ran` },
         "403": { description: "Not a Jellyfin account" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "More than 3 verification emails in 15 minutes, or too many step-up password attempts", headers: RETRY_AFTER_HEADER },
@@ -646,112 +624,6 @@ export const profilePaths: OpenApiPaths = {
       },
     },
   },
-  // Per-user Trakt (src/lib/trakt-user.ts, guardrail 34c).
-  "/profile/trakt": {
-    get: {
-      tags: ["Profile"],
-      summary: "Read the caller's Trakt connection",
-      responses: {
-        "200": {
-          description: "Connection state and the two uses",
-          content: { "application/json": { schema: TRAKT_PROFILE_STATE } },
-        },
-      },
-    },
-    patch: {
-      tags: ["Profile"],
-      summary: "Turn either Trakt use on or off",
-      description: "Turning historySeeds off deletes the imported Trakt history at once; turning it back on re-imports it on the next sync. Returns the same body as GET.",
-      requestBody: {
-        required: true,
-        content: { "application/json": { schema: { type: "object", properties: { watchlistAutoRequest: { type: "boolean" }, historySeeds: { type: "boolean" } } } } },
-      },
-      responses: {
-        "200": { description: "Saved — the connection state", content: { "application/json": { schema: TRAKT_PROFILE_STATE } } },
-        "400": { description: "Neither field sent, or one is not a boolean" },
-        "404": { description: "Trakt is not connected" },
-        "413": tooLargeAnswer(4 * 1024),
-        "503": { description: "Maintenance mode (non-ADMIN callers)" },
-      },
-    },
-    delete: {
-      tags: ["Profile"],
-      summary: "Disconnect Trakt",
-      description: "Deletes the stored grant, the connection and the imported watch history, then revokes the token at Trakt (best-effort). Idempotent.",
-      responses: { "200": { description: "Disconnected", content: { "application/json": { schema: OK_TRUE } } }, "503": { description: "Maintenance mode (non-ADMIN callers)" } },
-    },
-  },
-  "/profile/trakt/device": {
-    post: {
-      tags: ["Profile"],
-      summary: "Start connecting Trakt (device-code flow)",
-      description: "Answers the short code the user enters at the verification URL. The device code itself stays on the server. Poll POST /profile/trakt/device/poll every `interval` seconds until it answers connected, expired, denied or conflict. Requires a step-up: a password account sends `confirmPassword`; an SSO account must have signed in within the last 5 minutes. An account with an active second factor also sends `secondFactor`.",
-      requestBody: {
-        content: {
-          "application/json": {
-            schema: {
-              type: "object",
-              properties: {
-                confirmPassword: { type: "string", description: "The current password (password accounts)" },
-                secondFactor: LINK_SECOND_FACTOR_FIELD,
-              },
-            },
-          },
-        },
-      },
-      responses: {
-        "200": {
-          description: "The code to show",
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  userCode: { type: "string" },
-                  verificationUrl: { type: "string", description: "Always a trakt.tv https URL" },
-                  expiresIn: { type: "integer", description: "Seconds until the code expires" },
-                  interval: { type: "integer", description: "Seconds between polls" },
-                },
-              },
-            },
-          },
-        },
-        "400": { description: `Trakt is not available on this server (no client id/secret, or nothing to use it for), or ${LINK_SECOND_FACTOR_400}` },
-        "401": STEP_UP_401,
-        "413": tooLargeAnswer(16 * 1024),
-        "429": { description: "Too many starts, Trakt is rate limiting, too many wrong step-up passwords, or a two-factor code lockout" },
-        "502": { description: "Trakt could not be reached" },
-        "503": { description: "Maintenance mode" },
-      },
-    },
-  },
-  "/profile/trakt/device/poll": {
-    post: {
-      tags: ["Profile"],
-      summary: "Poll a pending Trakt connection",
-      description: "The server paces the real Trakt calls itself, so polling faster than the interval only gets \"pending\".",
-      responses: {
-        "200": {
-          description: "The connection's state",
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  state: { type: "string", enum: ["pending", "connected", "expired", "denied", "conflict"], description: "conflict: that Trakt account is connected to another account here" },
-                  username: { type: "string", description: "Present when connected" },
-                },
-              },
-            },
-          },
-        },
-        "400": { description: "Trakt is not available on this server" },
-        "429": { description: "Polling too fast, or Trakt is rate limiting" },
-        "502": { description: "Trakt could not be reached" },
-        "503": { description: "Maintenance mode (non-ADMIN callers)" },
-      },
-    },
-  },
   "/profile/calendar": {
     get: {
       tags: ["Profile"],
@@ -800,6 +672,7 @@ export const profilePaths: OpenApiPaths = {
             },
           },
         },
+        "401": { description: "Not signed in, or the session was signed out while the request ran (nothing written)" },
         "404": { description: "feature.integration.calendar is disabled, or the account is disabled" },
         "429": { description: "Too many regenerations — 10/hour per user; carries Retry-After", headers: RETRY_AFTER_HEADER },
         "503": { description: "Maintenance mode" },
@@ -808,9 +681,9 @@ export const profilePaths: OpenApiPaths = {
     delete: {
       tags: ["Profile"],
       summary: "Revoke the calendar feed URL",
+      description: "Works while feature.integration.calendar is off too: a leaked URL would serve again once the feature is back on. Idempotent.",
       responses: {
         "200": { description: "Revoked ({ ok: true })", content: { "application/json": { schema: OK_TRUE } } },
-        "404": { description: "feature.integration.calendar is disabled" },
       },
     },
   },

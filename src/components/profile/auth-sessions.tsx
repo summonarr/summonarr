@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, type Ref } from "react";
 import { useRouter } from "next/navigation";
 import { Trash2, Loader2, Monitor, Smartphone, Tablet, MapPin, Clock, Check, X } from "@/components/icons";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useMinuteTick } from "@/hooks/use-minute-tick";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { stepUpNeedOf, withStepUpPassword } from "@/lib/client/step-up";
@@ -44,12 +45,14 @@ function DeviceIcon({ deviceType }: { deviceType: string }) {
 // own field; the parent owns the request. Inline beside the device (a full row
 // below it on small screens), with the destructive Revoke as its submit.
 function RevokePasswordForm({
+  formRef,
   busy,
   error,
   onSubmit,
   onCancel,
   t,
 }: {
+  formRef: Ref<HTMLFormElement>;
   busy: boolean;
   error: string | null;
   onSubmit: (password: string) => void;
@@ -59,6 +62,7 @@ function RevokePasswordForm({
   const [password, setPassword] = useState("");
   return (
     <form
+      ref={formRef}
       // On small screens this takes a full row below the device details;
       // squeezed beside them it crushed the device name.
       className="flex flex-wrap items-center gap-1.5 basis-full sm:basis-auto sm:shrink-0 mt-0.5"
@@ -131,6 +135,8 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
   // flight, so a revoked row never comes back with a live button (a second
   // click answered "Not found").
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
+  const focus = useFocusReturn();
+  const passwordForm = useRef<HTMLFormElement>(null);
   // `formatRelativeTime` and `toLocaleDateString` give different text on the
   // server and in the browser (the clock moves on, and the locale can differ),
   // so they only render once mounted. See CLAUDE.md guardrail 16. The tick
@@ -152,6 +158,9 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
   }
 
   async function revoke(sessionId: string, confirmPassword?: string) {
+    // The password form this answer closes, taken now: by then another device's
+    // form may be the open one.
+    const form = confirmPassword === undefined ? null : passwordForm.current;
     setConfirmingRevoke(null);
     setRevokeError(null);
     const res = await action.run(
@@ -166,6 +175,8 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
     );
     if (!res) return;
     if (res.ok) {
+      // The row goes: the count line (or the empty note) is what stays put.
+      focus.returnToIfLost("list", form);
       setPasswordFor((p) => (p === sessionId ? null : p));
       setRemoved((prev) => new Set(prev).add(sessionId));
       router.refresh();
@@ -180,6 +191,7 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
       if (need === "retry") setRevokeError({ sessionId, text: t("profile.sessions.error.incorrectPassword") });
       return;
     }
+    focus.returnToIfLost(sessionId, form);
     setPasswordFor((p) => (p === sessionId ? null : p));
     setRevokeError({ sessionId, text: res.error });
   }
@@ -187,12 +199,12 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
   const visible = sessions.filter((s) => !removed.has(s.sessionId));
 
   if (visible.length === 0) {
-    return <p className="text-sm text-zinc-500">{t("profile.sessions.empty")}</p>;
+    return <p ref={focus.refFor("list")} tabIndex={-1} className="text-sm text-zinc-500 outline-none">{t("profile.sessions.empty")}</p>;
   }
 
   return (
     <div className="space-y-2">
-      <p className="text-xs text-zinc-500 mb-3">
+      <p ref={focus.refFor("list")} tabIndex={-1} className="text-xs text-zinc-500 mb-3 outline-none">
         {t("profile.sessions.count", { count: visible.length })}
       </p>
 
@@ -243,6 +255,7 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
 
             {!s.isCurrent && passwordFor !== s.sessionId && confirmingRevoke !== s.sessionId && (
               <Button
+                ref={focus.refFor(s.sessionId)}
                 type="button"
                 size="sm"
                 variant="ghost"
@@ -281,7 +294,7 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
                   variant="ghost"
                   aria-label={t("profile.sessions.cancelRevoke")}
                   className="h-10 w-10 px-0 text-zinc-400 hover:text-zinc-200"
-                  onClick={() => setConfirmingRevoke(null)}
+                  onClick={() => { focus.returnTo(s.sessionId); setConfirmingRevoke(null); }}
                 >
                   <X className="w-3.5 h-3.5" />
                 </Button>
@@ -290,10 +303,11 @@ export function AuthSessions({ sessions }: AuthSessionsProps) {
             {!s.isCurrent && passwordFor === s.sessionId && (
               <RevokePasswordForm
                 key={prompt}
+                formRef={passwordForm}
                 busy={revoking}
                 error={revokeError?.sessionId === s.sessionId ? revokeError.text : null}
                 onSubmit={(password) => revoke(s.sessionId, password)}
-                onCancel={() => { setPasswordFor(null); setRevokeError(null); }}
+                onCancel={() => { focus.returnTo(s.sessionId); setPasswordFor(null); setRevokeError(null); }}
                 t={t}
               />
             )}

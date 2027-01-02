@@ -13,6 +13,7 @@
 //     (guardrail 19c).
 
 import { bitrateToKbps } from "./bitrate";
+import { clipText } from "./clip-text";
 
 export const PLAYBACK_CONTEXT_VERSION = 1;
 /** Only a play this recent says anything about what the reporter just saw. */
@@ -111,7 +112,7 @@ export function pickPlay(
   return { row: best.row, exact: scope.scope === "FULL" || best.rank === 2 };
 }
 
-const clip = (v: string | null, max: number): string | null => (v ? v.slice(0, max) : null);
+const clip = (v: string | null, max: number): string | null => (v ? clipText(v, max) : null);
 
 export function buildPlaybackContext(row: PlayRow, exact: boolean): PlaybackContext {
   const kbps = Math.round(bitrateToKbps(row.bitrate, row.source));

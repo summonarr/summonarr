@@ -119,15 +119,14 @@ export interface GuardContext {
   webauthnConfig: WebAuthnConfig | null;
   // Where the guess happened, for the lockout audit row: a sign-in, an
   // enrollment change, or a step-up guarding a password change, the account's
-  // own deactivation, or linking a Discord or Trakt account.
+  // own deactivation, or linking a Discord account.
   context:
     | "sign-in"
     | "enrollment"
     | "password-change"
     | "account-delete"
     | "discord-link"
-    | "discord-merge"
-    | "trakt-connect";
+    | "discord-merge";
   ipAddress?: string | null;
   userAgent?: string | null;
   // Called the moment a CODE was checked and found wrong, before the failure is
@@ -181,10 +180,10 @@ async function reportLockout(userId: string, ctx: GuardContext, lockedUntil: Dat
 // counted. Most callers charge a per-account in-memory bucket synchronously
 // before they get here (mfa-user: at sign-in; mfa-stepup:, profile-password: or
 // profile-delete: at a step-up — guardrail 6e), which bounds that overlap. The
-// 6g foothold step-ups (Discord generate-link and initiate-merge, the Trakt
-// device start — requireStepUpSecondFactor) charge no per-account CODE bucket
+// 6g foothold step-ups (Discord generate-link and initiate-merge —
+// requireStepUpSecondFactor) charge no per-account CODE bucket
 // and have no per-IP limit. There the overlap is bounded by the route's own
-// per-account slot (discord-link:, discord-merge-init:, trakt-device:), which
+// per-account slot (discord-link:, discord-merge-init:), which
 // is reserved before the step-up and held across this verify, so only that
 // many attempts are in flight at once; by the password step-up each attempt
 // must pass first, whose scrypt runs in the process-wide hash slot; and by

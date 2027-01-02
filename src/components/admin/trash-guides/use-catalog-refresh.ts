@@ -35,7 +35,7 @@ export function useCatalogRefresh(onDone: () => void | Promise<void>) {
       run.fail(t("trash.spec.error.network"));
       return;
     }
-    const outcome = refreshOutcome(answer.status, answer.body, t("trash.banner.stoppedEarly"));
+    const outcome = refreshOutcome(answer.status, answer.body, t("trash.banner.stoppedEarly"), t("trash.spec.error.httpStatus", { status: answer.status }));
     if (outcome.kind === "skipped") {
       run.skip("running");
       return;

@@ -38,6 +38,7 @@ export const issuesPaths: OpenApiPaths = {
             },
           },
         },
+        "403": { description: "feature.page.issues is disabled (non-managers)" },
       },
     },
     post: {

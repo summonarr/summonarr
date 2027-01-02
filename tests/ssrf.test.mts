@@ -126,6 +126,8 @@ test("admin policy (allowPrivate): LAN + loopback OK, link-local + unspecified s
   // AWS IPv6 IMDS is ULA, so the admin ULA carve-out would otherwise allow it.
   assert.equal(await resolveToSafeUrl("http://[fd00:ec2::254]/", admin), null);
   assert.equal(await resolveToSafeUrl("http://[fd00:ec2:0:0:0:0:0:254]/", admin), null);
+  // So is Google Cloud's.
+  assert.equal(await resolveToSafeUrl("http://[fd20:ce::254]/", admin), null);
 });
 
 test("isSafeAddrForAdmin: raw-address admin policy incl. embedded-IPv4 unwrap", () => {
@@ -148,7 +150,11 @@ test("isSafeAddrForAdmin: raw-address admin policy incl. embedded-IPv4 unwrap", 
   assert.equal(isSafeAddrForAdmin("fd00:ec2::254"), false);
   assert.equal(isSafeAddrForAdmin("fd00:ec2:0:0:0:0:0:254"), false);
   assert.equal(isSafeAddrForAdmin("FD00:EC2::254"), false);
-  // Neighbouring ULA still passes — the carve-out is the one metadata address.
+  assert.equal(isSafeAddrForAdmin("fd20:ce::254"), false);
+  assert.equal(isSafeAddrForAdmin("fd20:ce:0:0:0:0:0:254"), false);
+  assert.equal(isSafeAddrForAdmin("FD20:00CE::0254"), false);
+  // Neighbouring ULA still passes — each carve-out is one metadata address.
+  assert.equal(isSafeAddrForAdmin("fd20:ce::253"), true);
   assert.equal(isSafeAddrForAdmin("fd00::1"), true);
   assert.equal(isSafeAddrForAdmin("fd00:ec2::1"), true);
   assert.equal(isSafeAddrForAdmin("fd00:ec2::253"), true);

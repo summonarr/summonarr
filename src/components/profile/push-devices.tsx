@@ -6,6 +6,7 @@ import { Trash2, Loader2, Smartphone, X } from "@/components/icons";
 import { Button } from "@/components/ui/button";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
@@ -33,6 +34,7 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
   // flight, so a removed row never comes back with a live trash button.
   const [removed, setRemoved] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState(false);
+  const focus = useFocusReturn();
 
   async function remove(id: string) {
     setConfirmingRemove(null);
@@ -45,9 +47,12 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
     );
     if (!res) return;
     if (!res.ok) {
+      focus.returnToIfLost(id);
       setError(true);
       return;
     }
+    // The row goes: the count line (or the empty note) is what stays put.
+    focus.returnToIfLost("list");
     setRemoved((prev) => new Set(prev).add(id));
     router.refresh();
   }
@@ -56,7 +61,7 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
 
   if (visible.length === 0) {
     return (
-      <p className="text-sm text-zinc-500">{t("profile.push.empty")}</p>
+      <p ref={focus.refFor("list")} tabIndex={-1} className="text-sm text-zinc-500 outline-none">{t("profile.push.empty")}</p>
     );
   }
 
@@ -64,7 +69,7 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
 
   return (
     <div className="space-y-2">
-      <p className="text-xs text-zinc-500 mb-3">{t("profile.push.registered", { count: visible.length, label: capLabel })}</p>
+      <p ref={focus.refFor("list")} tabIndex={-1} className="text-xs text-zinc-500 mb-3 outline-none">{t("profile.push.registered", { count: visible.length, label: capLabel })}</p>
       {error && <p role="alert" className="text-xs text-red-400 mb-2">{t("profile.push.error.remove")}</p>}
       {visible.map((device) => {
         // Numbered by place in the whole list, so removing one doesn't renumber the rest.
@@ -85,6 +90,7 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
             </div>
             {confirmingRemove !== device.id && (
               <Button
+                ref={focus.refFor(device.id)}
                 type="button"
                 size="sm"
                 variant="ghost"
@@ -119,7 +125,7 @@ export function PushDevices({ devices, cap }: PushDevicesProps) {
                   variant="ghost"
                   aria-label={t("profile.common.cancelRemove")}
                   className="h-10 w-10 px-0 text-zinc-400 hover:text-zinc-200"
-                  onClick={() => setConfirmingRemove(null)}
+                  onClick={() => { focus.returnTo(device.id); setConfirmingRemove(null); }}
                 >
                   <X className="w-3.5 h-3.5" />
                 </Button>

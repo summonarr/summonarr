@@ -31,7 +31,12 @@ export function noMatchFixes<F>(): MatchFixes<F> {
   return { checkedAt: null, entries: new Map() };
 }
 
-/** Record one fix made on the report checked at `checkedAt`. */
+/**
+ * Record one fix against the report checked at `checkedAt` — the one on screen
+ * when the fix FINISHES, not when it was clicked: a remap can outlast a "Check
+ * now", whose report listed the item before the remap landed. Recorded under
+ * the old report it would hide nothing and drop the new report's own fixes.
+ */
 export function recordMatchFix<F extends MatchFlagIdentity>(
   prev: MatchFixes<F>,
   checkedAt: string,

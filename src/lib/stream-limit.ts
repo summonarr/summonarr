@@ -1,4 +1,4 @@
-// Pure, zero-import rules for the "too many simultaneous streams" alert.
+// Pure rules (type imports only) for the "too many simultaneous streams" alert.
 //
 // An ALERT, never an enforcement: nothing here stops or kicks a stream. The
 // admin decides what to do about someone sharing an account.
@@ -25,6 +25,9 @@
 //     the limit. A one-tick gap — a server fetch failing, a Jellyfin client
 //     briefly clearing NowPlayingItem — must not read as "back under the limit",
 //     or a continuous over-limit stretch re-alerts after every cooldown.
+
+import type { Translator } from "./i18n/translate";
+import { clipText } from "./clip-text";
 
 /** One alert per owner per cooldown, however often they flap across the limit. */
 export const STREAM_ALERT_COOLDOWN_MS = 30 * 60_000;
@@ -99,7 +102,7 @@ export function countStreamsByOwner(
 }
 
 function streamLabel(s: Pick<StreamSession, "title" | "seasonNumber" | "episodeNumber">): string {
-  const title = s.title.slice(0, 80);
+  const title = clipText(s.title, 80);
   if (s.seasonNumber != null && s.episodeNumber != null) {
     return `${title} S${String(s.seasonNumber).padStart(2, "0")}E${String(s.episodeNumber).padStart(2, "0")}`;
   }
@@ -155,6 +158,18 @@ export function evaluateStreams(
   return { alert, state: { over, alertedAt } };
 }
 
-export function streamAlertText(owner: Pick<OwnerStreams, "count" | "titles">, limit: number): string {
-  return `${owner.count} streams at once (limit ${limit}): ${owner.titles.join(", ")}`.slice(0, 1000);
+/** What the alert says; its text is `streamAlertText`, in the reader's language. */
+export interface StreamAlertValues {
+  count: number;
+  limit: number;
+  /** The streamed titles, already joined. */
+  titles: string;
+}
+
+export function streamAlertValues(owner: Pick<OwnerStreams, "count" | "titles">, limit: number): StreamAlertValues {
+  return { count: owner.count, limit, titles: owner.titles.join(", ") };
+}
+
+export function streamAlertText({ count, limit, titles }: StreamAlertValues, t: Translator): string {
+  return clipText(t("notify.inApp.streamLimit", { count, limit, titles }), 1000);
 }

@@ -1,6 +1,6 @@
 import type { AuditAction, Prisma } from "@/generated/prisma";
 import { AUDIT_ACTIONS, ACTION_GROUP, type AuditGroup } from "./audit-actions";
-import { sanitizeContainsSearch } from "./sanitize";
+import { boundSearchTerm, escapeIlike } from "./sanitize";
 
 // The audit-log filter, built ONCE for its three readers: the admin page's
 // first page, the list API's "Load more" (GET /api/admin/audit-log) and the
@@ -85,10 +85,10 @@ export function buildAuditLogWhere(params: { get(name: string): string | null })
     }
   }
 
-  // Prisma `contains` → ILIKE with no ESCAPE clause; strip wildcard
-  // metacharacters and bound the length (search-box DoS, matches /api/votes).
-  if (user) where.userName = { contains: sanitizeContainsSearch(user), mode: "insensitive" };
-  if (target) where.target = { contains: sanitizeContainsSearch(target), mode: "insensitive" };
+  // Bounded, then escaped, so a name like `john_doe` is found literally
+  // (sanitize.ts). `filters` keeps the values as sent.
+  if (user) where.userName = { contains: escapeIlike(boundSearchTerm(user)), mode: "insensitive" };
+  if (target) where.target = { contains: escapeIlike(boundSearchTerm(target)), mode: "insensitive" };
 
   if (hideCron) {
     // "Hide cron" means hide the SYSTEM principal, not hide every row without a

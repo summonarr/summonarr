@@ -55,7 +55,9 @@ export const GET = withPermission(Permission.MANAGE_USERS)(async (req, _ctx, ses
     processedCount: processed.length,
     skippedCount: skipped.length,
     dbCount,
-    gap: processed.length - dbCount,
+    // Users disabled on the server are stored inactive (guardrail 6j), so they are
+    // never in dbCount.
+    gap: processed.filter((u) => u.isDisabled !== true).length - dbCount,
     skipped,
     processed: processed.map((u) => ({
       id: u.id,

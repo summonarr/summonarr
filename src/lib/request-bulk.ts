@@ -6,6 +6,7 @@ import { DOWNLOAD_CHECK_DELAY_MS, scheduleDownloadChecks } from "@/lib/download-
 import { sanitizeForLog } from "@/lib/sanitize";
 import { resolveMediaMeta } from "@/lib/request-meta";
 import { getBlacklistSet } from "@/lib/blacklist";
+import { arrIntegrationsOn } from "@/lib/arr-availability";
 import { getSyncableArrInstances } from "@/lib/arr-instance-registry";
 import type { ResolvedQuota } from "@/lib/quota";
 import {
@@ -17,12 +18,12 @@ import {
   Permission,
   type InstanceGrants,
 } from "@/lib/permissions";
-import { getMediaInstanceAccessLists, visibleInstancesFor } from "@/lib/media-visibility";
+import { getMediaInstanceAccessLists, visibleInstancesFor, withoutDisabledIntegrations } from "@/lib/media-visibility";
 import { mapLimit } from "@/lib/concurrency";
 import { rearmVoteAlertsBelowThreshold } from "@/lib/deletion-vote-threshold";
 import { greenlitPeerStatuses } from "@/lib/request-mirror";
 import { dropStaleDeclinedMany, restoreThread } from "@/lib/request-comment-carry";
-import { permanentDeclineBlocks } from "@/lib/request-availability";
+import { isRemovedRequest, permanentDeclineBlocks } from "@/lib/request-availability";
 import { alertAdminsNewRequest, assertQuotaInTx, autoRouteSlug, detailsLoader, enforcedQuota, ratingCapsVerdict, requesterLabel } from "@/lib/request-policy";
 import { downloadChecksFor, pushApprovals, type FollowUpRow } from "@/lib/request-transition";
 
@@ -336,7 +337,7 @@ export async function classifyItems(
 // What the database already says about the items, every lookup scoped to each
 // item's ROUTED instance and the target's visible servers.
 interface ItemState {
-  existingByKey: Map<string, { id: string; status: string; permanentlyDeclined: boolean }>;
+  existingByKey: Map<string, { id: string; status: string; permanentlyDeclined: boolean; cleanedUpAt: Date | null }>;
   // The instances the target holds a permanent decline on, per title. Whether
   // one refuses an item is the shared scope rule (permanentDeclineBlocks, as
   // request-create.ts priorRequestGate): a 4K decline refuses only 4K, any
@@ -353,6 +354,8 @@ async function loadItemState(
   visible: { plex: string[]; jellyfin: string[] },
 ): Promise<ItemState> {
   const { slugOf } = routing;
+  // The single route's rule: a switched-off integration's rows hold nothing.
+  const [shown, arrOn] = await Promise.all([withoutDisabledIntegrations(visible), arrIntegrationsOn()]);
   const orPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType }));
   const instPairs = items.map((i) => ({ tmdbId: i.tmdbId, mediaType: i.mediaType, arrInstance: slugOf(i) }));
   const movieItems = items.filter((i) => i.mediaType === "MOVIE");
@@ -360,27 +363,27 @@ async function loadItemState(
   const [existingReqs, bannedReqs, plexItems, jellyfinItems, radarrAvail, sonarrAvail] = await Promise.all([
     prisma.mediaRequest.findMany({
       where: { requestedBy: ctx.targetUserId, OR: instPairs },
-      select: { id: true, tmdbId: true, mediaType: true, status: true, permanentlyDeclined: true },
+      select: { id: true, tmdbId: true, mediaType: true, status: true, permanentlyDeclined: true, cleanedUpAt: true },
     }),
     prisma.mediaRequest.findMany({
       where: { requestedBy: ctx.targetUserId, permanentlyDeclined: true, OR: orPairs },
       select: { tmdbId: true, mediaType: true, arrInstance: true },
     }),
     prisma.plexLibraryItem.findMany({
-      where: { OR: orPairs, serverInstance: { in: visible.plex } },
+      where: { OR: orPairs, serverInstance: { in: shown.plex } },
       select: { tmdbId: true, mediaType: true },
     }),
     prisma.jellyfinLibraryItem.findMany({
-      where: { OR: orPairs, serverInstance: { in: visible.jellyfin } },
+      where: { OR: orPairs, serverInstance: { in: shown.jellyfin } },
       select: { tmdbId: true, mediaType: true },
     }),
-    movieItems.length
+    arrOn.radarr && movieItems.length
       ? prisma.radarrAvailableItem.findMany({
           where: { OR: movieItems.map((i) => ({ tmdbId: i.tmdbId, arrInstance: slugOf(i) })) },
           select: { tmdbId: true },
         })
       : Promise.resolve([]),
-    tvItems.length
+    arrOn.sonarr && tvItems.length
       ? prisma.sonarrAvailableItem.findMany({
           where: { OR: tvItems.map((i) => ({ tmdbId: i.tmdbId, arrInstance: slugOf(i) })) },
           select: { tmdbId: true },
@@ -410,7 +413,8 @@ async function loadItemState(
 
 // One item's verdict: create it, replace a stale ordinary decline, or skip it
 // with the result the caller is told. APPROVED/AVAILABLE/PENDING requests of the
-// target's own stay blocked.
+// target's own stay blocked — but for an AVAILABLE one whose title an admin has
+// since removed (isRemovedRequest), replaced like the decline.
 function itemVerdict(
   ctx: BulkContext,
   it: BulkItem,
@@ -437,7 +441,7 @@ function itemVerdict(
   // already-requested even when a decline elsewhere would refuse a new one.
   const ex = state.existingByKey.get(k);
   if (ex?.permanentlyDeclined) return "skipped-declined";
-  if (ex && ex.status !== "DECLINED") return "already-requested";
+  if (ex && ex.status !== "DECLINED" && !isRemovedRequest(ex)) return "already-requested";
   const slug = routing.slugOf(it);
   if ((state.declinedSlugsByKey.get(k) ?? []).some((declined) => permanentDeclineBlocks(declined, slug))) return "skipped-declined";
   return ex ? { replacing: ex.id } : "create";

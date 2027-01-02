@@ -76,6 +76,9 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           format: sarif
+          # Without this the action drops `severity` for SARIF, and exit-code
+          # then counts every fixable MEDIUM and LOW too.
+          limit-severities-for-sarif: true
           output: trivy-fs.sarif
           # Blocking on the weekly heartbeat only — see the header.
           exit-code: ${{ github.event_name == 'schedule' && '1' || '0' }}
@@ -137,6 +140,9 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           format: sarif
+          # Without this the action drops `severity` for SARIF, and exit-code
+          # then counts every fixable MEDIUM and LOW too.
+          limit-severities-for-sarif: true
           output: trivy-image.sarif
           # Blocking on the weekly heartbeat only — see the header.
           exit-code: ${{ github.event_name == 'schedule' && '1' || '0' }}

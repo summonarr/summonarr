@@ -57,7 +57,7 @@ test("buildMediaTypeWhere: mixed input partitions ids by type", () => {
 
 type Row = { tmdbId: number; mediaType: "MOVIE" | "TV" };
 type FindManyArgs = {
-  where: { requestedBy?: string; arrInstance?: unknown; status?: unknown; OR?: unknown; permanentlyDeclined?: boolean };
+  where: { requestedBy?: string; arrInstance?: unknown; status?: unknown; NOT?: unknown; OR?: unknown; permanentlyDeclined?: boolean };
 };
 
 let globalRows: Row[] = [];
@@ -109,6 +109,8 @@ test("attachRequestedStatus: both queries scope to the default instance and excl
   for (const call of calls) {
     assert.equal(call.where.arrInstance, "");
     assert.deepEqual(call.where.status, { not: "DECLINED" });
+    // A title an admin removed since is not "requested" any more (guardrail 14b).
+    assert.deepEqual(call.where.NOT, { status: "AVAILABLE", cleanedUpAt: { not: null } });
     assert.deepEqual(call.where.OR, [{ mediaType: "MOVIE", tmdbId: { in: [1] } }]);
   }
   const mine = calls.filter((c) => c.where.requestedBy);

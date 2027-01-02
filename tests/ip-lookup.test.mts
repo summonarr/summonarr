@@ -53,7 +53,7 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 console.warn = () => {};
 
 // Dynamic imports so the stubs above genuinely precede the module-graph load
-// (static imports would hoist above them — the trakt.test pattern).
+// (static imports would hoist above them — the plex.test pattern).
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
 const { getIpLookup, testIpinfoConnection, IpLookupUnavailableError } = await import("../src/lib/ip-lookup.ts");

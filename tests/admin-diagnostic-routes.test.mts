@@ -402,6 +402,19 @@ test("an EMAIL match alone is NOT visible — email is an ingest key, not a read
   assert.deepEqual(body.resolvedMediaServerUserIds, []);
 });
 
+test("emailWouldRelink applies ingest's own rules: never a pinned row, a delegate-created account or one on the other provider", async () => {
+  const relinks = async (user: Record<string, unknown>, row: Partial<Msu>): Promise<boolean> => {
+    const t = await mintSession();
+    targets = [{ ...target({ id: "u1", email: "person@example.com" }), ...user }];
+    msus = [msu({ id: "m1", email: "person@example.com", userId: null, ...row })];
+    return (await (await link(t, "?userId=u1")).json()).candidates[0].emailWouldRelink;
+  };
+  assert.equal(await relinks({ mediaServer: "plex", createdByDelegate: false }, {}), true);
+  assert.equal(await relinks({}, { manualUserLink: true }), false, "an admin's pin is skipped");
+  assert.equal(await relinks({ createdByDelegate: true }, {}), false);
+  assert.equal(await relinks({ mediaServer: "jellyfin" }, {}), false);
+});
+
 test("visibleToUser is exactly matchesFk || matchesSubject for every candidate", async () => {
   const t = await mintSession();
   targets = [target({ id: "u1", email: "p@example.com", plexUserId: "plex-1", jellyfinUserId: "jf-1" })];
@@ -637,6 +650,20 @@ test("windows-style separators are normalized", async () => {
   const body = await (await paths(t)).json();
   assert.ok(!body.plex.movie.mountPoint.includes("\\"), "backslashes should be normalized away");
   assert.deepEqual(body.plex.movie.samples, ["A/a.mkv", "B/b.mkv"]);
+});
+
+test("a Windows share's samples are shown relative to its mount, movies and shows alike", async () => {
+  const t = await mintSession();
+  plexItems = [
+    { serverInstance: "", mediaType: "MOVIE", filePath: "\\\\NAS\\Movies\\A\\a.mkv" },
+    { serverInstance: "", mediaType: "MOVIE", filePath: "\\\\NAS\\Movies\\B\\b.mkv" },
+    { serverInstance: "", mediaType: "TV", filePath: "\\\\NAS\\TV\\ShowA\\Season 1\\e01.mkv" },
+    { serverInstance: "", mediaType: "TV", filePath: "\\\\NAS\\TV\\ShowB\\Season 1\\e01.mkv" },
+  ];
+  const body = await (await paths(t)).json();
+  assert.equal(body.plex.movie.mountPoint, "//NAS/Movies/");
+  assert.deepEqual(body.plex.movie.samples, ["A/a.mkv", "B/b.mkv"]);
+  assert.deepEqual(body.plex.tv.samples, ["ShowA", "ShowB"]);
 });
 
 test("the movie sample list is capped and evenly spread rather than the first N", async () => {

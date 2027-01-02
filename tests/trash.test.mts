@@ -33,13 +33,14 @@
 // admin-configured SSRF mode with no DNS lookup at all.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import dns from "node:dns/promises";
 
 process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "140.82.112.3", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
@@ -126,6 +127,7 @@ type AppRow = {
   arrInstance: string;
   enabled: boolean;
   remoteId: number | null;
+  remoteName?: string | null;
   appliedAt: Date | null;
   lastError: string | null;
   lastErrorAt: Date | null;
@@ -739,6 +741,35 @@ test("a tree entry whose path and blob sha match the stored row is skipped WITHO
   assert.equal(specRows.length, 4);
 });
 
+// raw.githubusercontent.com serves a branch URL from a cache that can lag the
+// tree: an old copy stored under the new sha would never be fetched again.
+test("a download that is not the blob the tree lists is refused, keeps the stored row, and is retried", async () => {
+  const cfPath = "docs/json/radarr/cf/x265.json";
+  const namingPath = "docs/json/radarr/naming/radarr-naming.json";
+  const gitSha = (text: string) => createHash("sha1").update(`blob ${Buffer.byteLength(text)}\0${text}`).digest("hex");
+  // A BOM and a multi-byte character: the sha is over the bytes, not the text.
+  const current = `\uFEFF${JSON.stringify({ ...CF_PAYLOAD, name: "x265 (é)" })}`;
+  const naming = JSON.stringify(NAMING_PAYLOAD);
+  seedSpec({ service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-x265", sha: "old-sha", path: cfPath });
+  const tree = [blob(cfPath, gitSha(current)), blob(namingPath, gitSha(naming))];
+
+  respond = router(ghRoutes(tree, { [cfPath]: JSON.stringify(CF_PAYLOAD), [namingPath]: `${naming}\n` }));
+  const stale = await refreshCatalog("RADARR");
+  assert.equal(stale.customFormats.updated, 0);
+  assert.equal(stale.naming.updated, 0);
+  assert.equal(stale.errors.filter((e) => e.includes("outdated copy")).length, 2);
+  assert.equal(specRows.find((r) => r.kind === "CUSTOM_FORMAT")!.upstreamSha, "old-sha");
+  assert.equal(specRows.some((r) => r.kind === "NAMING"), false);
+
+  respond = router(ghRoutes(tree, { [cfPath]: current, [namingPath]: naming }));
+  const fresh = await refreshCatalog("RADARR");
+  assert.deepEqual(fresh.customFormats, { fetched: 1, updated: 1, unchanged: 0 });
+  assert.equal(fresh.naming.updated, 1);
+  const row = specRows.find((r) => r.kind === "CUSTOM_FORMAT")!;
+  assert.equal(row.upstreamSha, gitSha(current));
+  assert.equal(row.name, "x265 (é)");
+});
+
 test("a malformed file and a validator-rejected file are isolated per file; only shape mismatches count as validationSkipped", async () => {
   respond = router(
     ghRoutes(
@@ -1106,6 +1137,58 @@ test("a stored remoteId now naming a DIFFERENT live CF is never PUT over; a same
   assert.equal(findApp(reused.id, "")!.remoteId, 13);
 });
 
+test("a custom format TRaSH renamed upstream is renamed in place, not created a second time", async () => {
+  configureRadarr();
+  const spec = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dv", name: "DV",
+    payload: { trash_id: "cf-dv", name: "DV" },
+  });
+  let liveName = "";
+  respond = router({
+    [`GET ${RADARR}/api/v3/customformat`]: () => json(liveName ? [{ id: 5, name: liveName }] : []),
+    [`POST ${RADARR}/api/v3/customformat`]: () => json({ id: 5 }),
+    [`PUT ${RADARR}/api/v3/customformat/5`]: () => json({ id: 5 }),
+  });
+  await applyCustomFormats("RADARR", [spec.id]);
+  assert.equal(findApp(spec.id, "")!.remoteName, "DV", "the pushed name is recorded");
+
+  liveName = "DV";
+  spec.name = "DV (Disk)";
+  spec.payload = { trash_id: "cf-dv", name: "DV (Disk)" };
+  fetchCalls.length = 0;
+  const [result] = await applyCustomFormats("RADARR", [spec.id]);
+  assert.deepEqual([result.ok, result.remoteId], [true, 5]);
+  assert.deepEqual(fetchCalls.filter((c) => c.method !== "GET").map(callKey), [`PUT ${RADARR}/api/v3/customformat/5`]);
+  assert.equal((JSON.parse(fetchCalls.find((c) => c.method === "PUT")!.body!) as { name: string }).name, "DV (Disk)");
+  assert.equal(findApp(spec.id, "")!.remoteName, "DV (Disk)");
+});
+
+test("a quality profile TRaSH renamed upstream is renamed in place, and still scores a custom format not yet renamed", async () => {
+  configureRadarr();
+  const dv = seedSpec({
+    service: "RADARR", kind: "CUSTOM_FORMAT", trashId: "cf-dv", name: "DV new",
+    payload: { trash_id: "cf-dv", name: "DV new", trash_scores: { default: 1500 } },
+  });
+  seedApp(dv.id, "", { remoteId: 21, remoteName: "DV old", appliedAt: new Date() });
+  const qp = seedSpec({
+    service: "RADARR", kind: "QUALITY_PROFILE", trashId: "qp-1", name: "P new",
+    payload: { trash_id: "qp-1", name: "P new", items: [], formatItems: { DV: "cf-dv" } },
+  });
+  seedApp(qp.id, "", { remoteId: 12, remoteName: "P old", appliedAt: new Date() });
+  respond = router({
+    ...profileRoutes({ schemaItems: [], cfs: [{ id: 21, name: "DV old" }] }),
+    [`GET ${RADARR}/api/v3/qualityprofile`]: () => json([{ id: 12, name: "P old", formatItems: [] }]),
+    [`PUT ${RADARR}/api/v3/qualityprofile/12`]: () => json({ id: 12 }),
+  });
+  const [result] = await applyQualityProfiles("RADARR", [qp.id]);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(fetchCalls.filter((c) => c.method !== "GET").map(callKey), [`PUT ${RADARR}/api/v3/qualityprofile/12`]);
+  const put = JSON.parse(fetchCalls.find((c) => c.method === "PUT")!.body!) as { name: string; formatItems: unknown };
+  assert.equal(put.name, "P new");
+  assert.deepEqual(put.formatItems, [{ format: 21, name: "DV old", score: 1500 }]);
+  assert.equal(findApp(qp.id, "")!.remoteName, "P new");
+});
+
 test("resolveRemoteId trusts a stored id only while its live row carries the spec's name", () => {
   const byId = new Map([[1, "A"], [2, "Other"], [9, "B"]]);
   const byName = new Map([["A", 1], ["Other", 2], ["B", 9]]);
@@ -1116,6 +1199,9 @@ test("resolveRemoteId trusts a stored id only while its live row carries the spe
   assert.equal(resolveRemoteId(77, "B", byId, byName), 9); // stored id gone, same name elsewhere
   assert.equal(resolveRemoteId(null, "B", byId, byName), 9);
   assert.equal(resolveRemoteId(undefined, "C", byId, byName), null);
+  assert.equal(resolveRemoteId(2, "C", byId, byName, "Other"), 2); // still the name we pushed → rename in place
+  assert.equal(resolveRemoteId(2, "C", byId, byName, "Was C"), null); // another resource's name → never overwrite
+  assert.equal(resolveRemoteId(2, "B", byId, byName, "Other"), 9); // the new name already exists → that one
 });
 
 test("a failed remote-CF prefetch fails the whole batch instead of blind-POSTing duplicates", async () => {

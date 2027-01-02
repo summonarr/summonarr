@@ -6,7 +6,7 @@ import { coalesce } from "./concurrency";
 import { activityGeneration } from "./play-history-cache";
 import { getStatsTimeZone } from "./stats-time-zone-data";
 import { count, padDailySeries, round1, runCapped } from "./play-history-aggregate";
-import { localStartedAt, PLAY_HOURS_SQL, RESOLUTION_BUCKET_SQL, sqlParams, TITLE_GROUP_BY_SQL } from "./play-history-sql-fragments";
+import { calendarWindowStartSql, localStartedAt, PLAY_HOURS_SQL, RESOLUTION_BUCKET_SQL, sqlParams, TITLE_GROUP_BY_SQL } from "./play-history-sql-fragments";
 
 // How many recent plays the per-user stats bundle carries (the admin per-user
 // page's list length).
@@ -39,13 +39,12 @@ export async function getPlayStatsForServerUsers(ids: string[], timeZone?: strin
 
 async function computePlayStatsForServerUsers(ids: string[], zone: string) {
   const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
-  const oneYearAgo = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
   // An empty id list renders IN (NULL), which matches no row. Callers today
   // short-circuit on empty, so this is a landmine guard, not a live path
   // (getPlayYearsForServerUsers early-returns for the same reason).
   const all = idScope(ids);
   const recent = idScope(ids, ninetyDaysAgo, zone);
-  const year = idScope(ids, oneYearAgo, zone);
+  // The zone right after the ids.
   const zoned = idScope(ids, zone);
   const idIn = all.idIn;
   const byIds = `"mediaServerUserId" IN (${idIn})`;
@@ -118,12 +117,12 @@ async function computePlayStatsForServerUsers(ids: string[], zone: string) {
       ...all.params,
     ),
     activityCalendar: () => prisma.$queryRawUnsafe<{ day: string; count: bigint }[]>(
-      `SELECT to_char(date_trunc('day', ${localStartedAt(year.refs[1])}), 'YYYY-MM-DD') AS day,
+      `SELECT to_char(date_trunc('day', ${localStartedAt(zoned.refs[0])}), 'YYYY-MM-DD') AS day,
               COUNT(*)::bigint AS count
        FROM "PlayHistory"
-       WHERE ${byIds} AND "watched" = true AND "startedAt" >= ${year.refs[0]}
+       WHERE ${byIds} AND "watched" = true AND "startedAt" >= ${calendarWindowStartSql(zoned.refs[0])}
        GROUP BY day ORDER BY day`,
-      ...year.params,
+      ...zoned.params,
     ),
     transcodeRatio: () => prisma.$queryRawUnsafe<{ method: string | null; count: bigint }[]>(
       `SELECT "playMethod" AS method, COUNT(*)::bigint AS count
@@ -139,7 +138,7 @@ async function computePlayStatsForServerUsers(ids: string[], zone: string) {
        GROUP BY 1 ORDER BY count DESC LIMIT 8`,
       ...all.params,
     ),
-    // The all-history heatmap: the zone right after the ids.
+    // The all-history heatmap.
     userHeatmap: () => prisma.$queryRawUnsafe<{ dow: number; hour: number; count: bigint }[]>(
       `SELECT EXTRACT(DOW FROM ${localStartedAt(zoned.refs[0])})::int AS dow,
               EXTRACT(HOUR FROM ${localStartedAt(zoned.refs[0])})::int AS hour,

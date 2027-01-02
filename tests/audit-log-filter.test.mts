@@ -76,11 +76,13 @@ test("hideCron hides the system principal but KEEPS null-userId rows (the machin
   assert.equal(ok("hideCron=true").where.AND, undefined, "only the literal 1 turns it on");
 });
 
-test("the user and target terms are wildcard-stripped, case-insensitive contains", () => {
+test("the user and target terms are case-insensitive contains, wildcards escaped rather than deleted", () => {
   const { where, filters } = ok(`user=${encodeURIComponent("al%_\\ice")}&target=${encodeURIComponent("user:%")}`);
-  assert.deepEqual(where.userName, { contains: "alice", mode: "insensitive" });
-  assert.deepEqual(where.target, { contains: "user:", mode: "insensitive" });
+  assert.deepEqual(where.userName, { contains: "al\\%\\_\\\\ice", mode: "insensitive" });
+  assert.deepEqual(where.target, { contains: "user:\\%", mode: "insensitive" });
   assert.equal(filters.user, "al%_\\ice", "the filter reads back as sent");
+  // The cut comes before the escape, so a pattern never ends on a lone backslash.
+  assert.deepEqual(ok(`user=${"_".repeat(150)}`).where.userName, { contains: "\\_".repeat(100), mode: "insensitive" });
 });
 
 test("a repeated key reads as its first value, and an empty value is no filter", () => {

@@ -62,6 +62,7 @@ test("every new line has a translation in every locale", () => {
   const keys = [
     "adminManage.queue.empty.unreadTitle", "adminManage.queue.empty.unreadDescription",
     "adminManage.queue.empty.partialTitle", "adminManage.queue.empty.partialDescription",
+    "adminManage.queue.empty.titleUnreadTitle", "adminManage.queue.empty.titleUnreadDescription",
     "adminManage.library.match.cleanPartial", "adminManage.library.fill.tmdbUnconfigured",
     "adminManage.serverUsers.syncStopped",
     "settings.form.discord.syncRolesFailed_one", "settings.form.discord.syncRolesFailed_other",

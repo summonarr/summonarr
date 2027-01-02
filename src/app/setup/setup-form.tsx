@@ -42,7 +42,8 @@ async function registerAdmin(
   } catch {
     return { ok: false, error: t("auth.setup.error.generic") };
   }
-  if (res.ok) return { ok: true };
+  // A followed redirect is a page in front of the app, never a created account.
+  if (res.ok && !res.redirected) return { ok: true };
   // The rate-limit message reads only the status and headers, and a proxy's
   // error page (HTML 413/429/502) is not JSON, so neither depends on the body.
   const limited = rateLimitMessage(res, t);

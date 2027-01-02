@@ -36,6 +36,7 @@
 
 import { Prisma } from "@/generated/prisma";
 import { prisma, type PrismaTxClient } from "./prisma";
+import { wellFormedJson } from "./clip-text";
 
 export const OUTBOX_AVAILABLE_KIND = "request.available";
 export const OUTBOX_APPROVED_KIND = "request.approved";
@@ -113,9 +114,9 @@ export function availableOutboxInsert(claimed: Prisma.Sql, opts: { exceptRequest
              'arrInstance', c."arrInstance"
            ),
            0,
-           NOW() + make_interval(mins => ${lockMinutes}),
-           NOW(),
-           NOW() + make_interval(hours => ${ttlHours})
+           (NOW() AT TIME ZONE 'UTC') + make_interval(mins => ${lockMinutes}),
+           NOW() AT TIME ZONE 'UTC',
+           (NOW() AT TIME ZONE 'UTC') + make_interval(hours => ${ttlHours})
     FROM ${claimed} c
     JOIN "User" u ON u.id = c."requestedBy" AND u."deactivatedAt" IS NULL
     CROSS JOIN unnest(ARRAY[${channels}]) AS ch
@@ -130,8 +131,10 @@ export function availableOutboxInsert(claimed: Prisma.Sql, opts: { exceptRequest
  * told commit together. One row per channel per request, read from the rows as
  * the claim left them (the note included). Skipped for a request the deciding
  * admin filed themself (nobody to tell) and for a disabled requester
- * (guardrail 33). Await it as the transaction's LAST statement (guardrail 23c:
- * one query at a time on a transaction client).
+ * (guardrail 33). A row an earlier decision on the same request left unsent is
+ * replaced, so the drain never sends the older note. Await it as the
+ * transaction's LAST statement (guardrail 23c: one query at a time on a
+ * transaction client).
  */
 export async function queueDecisionNotices(
   tx: PrismaTxClient,
@@ -163,15 +166,20 @@ export async function queueDecisionNotices(
              'adminNote', m."adminNote"
            ),
            0,
-           NOW() + make_interval(mins => ${lockMinutes}),
-           NOW(),
-           NOW() + make_interval(hours => ${ttlHours})
+           (NOW() AT TIME ZONE 'UTC') + make_interval(mins => ${lockMinutes}),
+           NOW() AT TIME ZONE 'UTC',
+           (NOW() AT TIME ZONE 'UTC') + make_interval(hours => ${ttlHours})
     FROM "MediaRequest" m
     JOIN "User" u ON u.id = m."requestedBy" AND u."deactivatedAt" IS NULL
     CROSS JOIN unnest(ARRAY[${channels}]) AS ch
     WHERE m.id IN (${Prisma.join([...requestIds])})
       AND m."requestedBy" <> ${actorId}
-    ON CONFLICT ("dedupeKey") DO NOTHING
+    ON CONFLICT ("dedupeKey") DO UPDATE
+      SET payload = EXCLUDED.payload,
+          attempts = 0,
+          "lockedUntil" = EXCLUDED."lockedUntil",
+          "createdAt" = EXCLUDED."createdAt",
+          "expiresAt" = EXCLUDED."expiresAt"
   `);
 }
 
@@ -196,7 +204,8 @@ export async function queueAnnouncement(
       channel: OUTBOX_ALL_CHANNELS,
       dedupeKey: outboxKey(kind, subjectId, OUTBOX_ALL_CHANNELS),
       userId: authorId,
-      payload,
+      // jsonb refuses half a surrogate pair, which would roll the post itself back.
+      payload: wellFormedJson(payload),
       ...freshRowTimes(),
     },
   });

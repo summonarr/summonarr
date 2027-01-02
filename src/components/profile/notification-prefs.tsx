@@ -4,6 +4,7 @@ import { useState, useRef, useEffect, useId } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Loader2, MessageCircle, Mail, AlertTriangle, Bell, Smartphone } from "@/components/icons";
 import { IOS_APP_STORE_URL } from "@/lib/ios-app";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { withBasePath } from "@/lib/base-path";
 import { rateLimitMessage } from "@/lib/client/rate-limit";
 import { readApiError } from "@/lib/client/api-error";
@@ -153,7 +154,7 @@ function usePrefsAutosave(initialPrefs: NotificationPrefValues, t: Translator) {
     const rollBack = () => setPrefs((cur) => revertFailed(cur, savedPrefsRef.current, delta, pendingRef.current));
     try {
       const res = await timedFetch(withBasePath("/api/profile/notifications"), jsonInit("PATCH", delta));
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         rollBack();
         setSaveError(rateLimitMessage(res, t) ?? (await readApiError(res, t("profile.error.saveFailed"))));
         return;
@@ -220,6 +221,10 @@ function JellyfinEmailField({
   // security emails a hijacker would otherwise trigger. True while that prompt
   // is open.
   const [stepUpClear, setStepUpClear] = useState(false);
+  // The password prompt stands in for the address field: the field (or, for a
+  // removal that didn't happen, Remove) takes focus as the prompt closes.
+  const focus = useFocusReturn();
+  const stepUpForm = useRef<HTMLFormElement>(null);
 
   // Email a one-time verification link to the entered address. The server only
   // saves the address once that link is clicked, so nobody can point
@@ -248,7 +253,7 @@ function JellyfinEmailField({
         setEmailSavingState("idle");
         return;
       }
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         // Not a password refusal: an earlier "Incorrect password." must not
         // stay in the prompt beside this error.
         setStepUpError(null);
@@ -263,6 +268,7 @@ function JellyfinEmailField({
         setEmailSavingState("error");
         return;
       }
+      focus.returnToIfLost("email", stepUpForm.current);
       setStepUpAddress(null);
       setStepUpError(null);
       setEmailSavingState("sent");
@@ -283,7 +289,7 @@ function JellyfinEmailField({
         withBasePath("/api/profile/notifications"),
         jsonInit("PATCH", withStepUpPassword({ notificationEmail: null }, confirmPassword)),
       );
-      if (!res.ok) {
+      if (!res.ok || res.redirected) {
         const data: unknown = await res.clone().json().catch(() => null);
         const need = stepUpNeedOf(res.status, data);
         if (need) {
@@ -295,6 +301,7 @@ function JellyfinEmailField({
         }
         // Not a password refusal (a 429, a server error): close the prompt.
         // Only the server asking for the step-up again keeps it open.
+        focus.returnToIfLost("remove", stepUpForm.current);
         setStepUpClear(false);
         setStepUpError(null);
         setEmailError(
@@ -305,6 +312,7 @@ function JellyfinEmailField({
         setEmailSavingState("error");
         return;
       }
+      focus.returnToIfLost("email", stepUpForm.current);
       setStepUpClear(false);
       setStepUpError(null);
       setEmailInput("");
@@ -312,6 +320,7 @@ function JellyfinEmailField({
       // The verified address is a server-rendered prop.
       router.refresh();
     } catch {
+      focus.returnToIfLost("remove", stepUpForm.current);
       setStepUpClear(false);
       setStepUpError(null);
       setEmailError(t("profile.notifications.error.network"));
@@ -332,6 +341,7 @@ function JellyfinEmailField({
           <span className="ds-mono text-sm text-zinc-300 break-all">{notificationEmail}</span>
           <Chip tone="approved">{t("profile.notifications.verified")}</Chip>
           <Button
+            ref={focus.refFor("remove")}
             type="button"
             variant="link"
             size="xs"
@@ -365,11 +375,13 @@ function JellyfinEmailField({
           busy={emailSavingState === "saving"}
           error={stepUpError}
           onSubmit={(password) => void (stepUpClear ? clearNotificationEmail(password) : sendVerification(stepUpAddress ?? undefined, password))}
-          onCancel={() => { setStepUpAddress(null); setStepUpClear(false); setStepUpError(null); }}
+          formRef={stepUpForm}
+          onCancel={() => { focus.returnTo(stepUpClear ? "remove" : "email"); setStepUpAddress(null); setStepUpClear(false); setStepUpError(null); }}
         />
       ) : (
         <div className="flex gap-2">
           <Input
+            ref={focus.refFor("email")}
             id="notificationEmail"
             type="email"
             value={emailInput}

@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 
 const { pollJob, jobIdOf } = await import("../src/lib/client/job-poll.ts");
 const { runReleaseSearchJob } = await import("../src/lib/client/release-search-job.ts");
+const { SESSION_UNAVAILABLE_HEADER } = await import("../src/lib/gateway-status.ts");
 const { JOB_MAX_FAILED_POLLS } = await import("../src/lib/arr-system.ts");
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -89,6 +90,22 @@ test("the job's own 5xx is terminal: a JSON 502 and a thrown job's JSON-null 500
   assert.deepEqual(await pollJob(s.fetchFn, "/x?job=j", opts()), { status: 500, data: null });
   s = scripted([json({ error: "gone" }, 404)]);
   assert.deepEqual(await pollJob(s.fetchFn, "/x?job=j", opts()), { status: 404, data: { error: "gone" } });
+});
+
+// proxy.ts answers a protected request with JSON when the database can't check
+// the session: the job was never asked and may still be running.
+test("the proxy's marked session-unavailable 503 is a failed poll, bounded by failLimit; any other JSON 503 is the job's", async () => {
+  const unavailable = () => {
+    const res = json({ error: "can't check your session" }, 503);
+    res.headers.set(SESSION_UNAVAILABLE_HEADER, "1");
+    return res;
+  };
+  let s = scripted([unavailable(), unavailable(), json({ deleted: 1 })]);
+  assert.deepEqual(await pollJob(s.fetchFn, "/x?job=j", opts({ failLimit: 3 })), { status: 200, data: { deleted: 1 } });
+  s = scripted([unavailable(), unavailable(), unavailable()]);
+  assert.deepEqual(await pollJob(s.fetchFn, "/x?job=j", opts({ failLimit: 3 })), { status: 0, data: null }, "never polls forever");
+  s = scripted([json({ error: "winding down" }, 503)]);
+  assert.deepEqual(await pollJob(s.fetchFn, "/x?job=j", opts()), { status: 503, data: { error: "winding down" } });
 });
 
 test("failLimit failed polls IN A ROW are 'no answer' (status 0); a 202 between them starts the count again", async () => {

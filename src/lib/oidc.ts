@@ -315,14 +315,21 @@ export interface OidcExchangeOptions {
 // state. Using the signed copy (never a client-supplied value) is what keeps
 // the token request's redirect_uri pinned to the one the authorization was
 // issued against.
+//
+// The app posts code and state only, so an `iss` the IdP put on the redirect
+// (RFC 9207) never arrives. An IdP that advertises the parameter (Keycloak,
+// Authentik) then had every native sign-in refused as "iss missing". There is
+// one configured IdP, so its own issuer is filled in: the parameter only tells
+// several IdPs apart, and the ID token's `iss` is still verified below.
 export async function exchangeNativeOidcCode(
   code: string,
   state: string,
   flowState: OidcFlowState,
   options: OidcExchangeOptions = {},
 ): Promise<OidcClaims> {
+  const iss = (await getOidcConfig()).serverMetadata().issuer;
   return exchangeOidcCode(
-    buildOidcExchangeUrl(flowState, new URLSearchParams({ code, state })),
+    buildOidcExchangeUrl(flowState, new URLSearchParams({ code, state, iss })),
     flowState,
     options,
   );

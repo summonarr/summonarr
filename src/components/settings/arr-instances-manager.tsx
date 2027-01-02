@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,6 +11,7 @@ import { fetchJson, LONG_RUN_TIMEOUT_MS, jsonInit } from "@/lib/client/fetch-jso
 import { apiErrorText } from "@/lib/client/api-error";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useT } from "@/components/i18n/i18n-provider";
 import { SECRET_MASK_SENTINEL } from "@/lib/secret-mask";
 import { MINIMUM_AVAILABILITY_OPTIONS, readArrOptions, type ArrOptions } from "./arr-options";
@@ -79,6 +80,8 @@ function ServiceInstances({ service }: { service: ArrService }) {
   // before discarding them — same guard as MediaInstancesManager.
   const [dirty, setDirty] = useState(false);
   const [confirmRefresh, setConfirmRefresh] = useState(false);
+  const focus = useFocusReturn();
+  const discardPrompt = useRef<HTMLSpanElement>(null);
   // Removed instances that still had PENDING/APPROVED requests pointing at
   // them, from the last save's `removed` field. Those requests are stranded
   // until re-routed or declined, so the admin is told which slugs and how many.
@@ -183,7 +186,16 @@ function ServiceInstances({ service }: { service: ArrService }) {
     clearStatus();
   };
 
+  // The Refresh button, or the discard prompt standing in for it. The first
+  // load (the effect above) never moves focus.
+  const refresh = async () => {
+    await load();
+    focus.returnToIfLost("refresh", discardPrompt.current);
+  };
+
   const removeInstance = (id: number) => {
+    // The card goes with its button.
+    focus.returnTo("add");
     // The slug's dropdown options and last test result describe the removed
     // server: a new draft typed with the same slug must not show them. They
     // go unless another card still uses the slug, and an option fetch still
@@ -274,14 +286,15 @@ function ServiceInstances({ service }: { service: ArrService }) {
           onRefreshOptions={() => void fetchOptions(d.slug)}
           onAskRemove={() => (d.isNew ? removeInstance(d.id) : setConfirmRemove(d.id))}
           onRemove={() => removeInstance(d.id)}
-          onCancelRemove={() => setConfirmRemove(null)}
+          onCancelRemove={() => { focus.returnTo(`remove:${d.id}`); setConfirmRemove(null); }}
+          removeRef={focus.refFor(`remove:${d.id}`)}
         />
       ))}
       </fieldset>
       )}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <Button type="button" variant="outline" onClick={addInstance} disabled={locked} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
+        <Button ref={focus.refFor("add")} type="button" variant="outline" onClick={addInstance} disabled={locked} className="border-zinc-600 text-zinc-300 hover:text-zinc-100 h-8 px-3 text-xs">
           {t("settings.arr.add", { label })}
         </Button>
         <Button type="button" onClick={save} disabled={locked || loadFailed} className="h-8 px-3 text-xs">
@@ -291,13 +304,13 @@ function ServiceInstances({ service }: { service: ArrService }) {
             edits it asks first — otherwise a pasted API key is gone with one
             mis-click on the button beside Save. */}
         {confirmRefresh ? (
-          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
+          <span ref={discardPrompt} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-zinc-400">
             {t("settings.media.discardPrompt")}
-            <button type="button" onClick={() => void load()} disabled={locked} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
-            <button type="button" onClick={() => setConfirmRefresh(false)} className="min-h-8 px-2 text-zinc-500 hover:text-zinc-100">{t("settings.common.cancel")}</button>
+            <button type="button" onClick={() => void refresh()} disabled={locked} className="min-h-8 px-2 text-red-400 hover:underline font-medium disabled:opacity-50">{t("settings.media.discard")}</button>
+            <button type="button" autoFocus onClick={() => { focus.returnTo("refresh"); setConfirmRefresh(false); }} className="min-h-8 px-2 text-zinc-500 hover:text-zinc-100">{t("settings.common.cancel")}</button>
           </span>
         ) : (
-          <button type="button" onClick={() => (dirty ? setConfirmRefresh(true) : load())} disabled={locked} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50">{refreshing ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}{t("settings.common.refresh")}</button>
+          <button ref={focus.refFor("refresh")} type="button" onClick={() => (dirty ? setConfirmRefresh(true) : void refresh())} disabled={locked} className="flex items-center gap-1 min-h-8 px-2 text-xs text-zinc-500 hover:text-zinc-100 disabled:opacity-50">{refreshing ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}{t("settings.common.refresh")}</button>
         )}
       </div>
       {/* On its own line so a long save error wraps instead of running off
@@ -337,6 +350,7 @@ function ServiceInstances({ service }: { service: ArrService }) {
 function InstanceCard({
   service, draft: d, idx, test, options, confirmingRemove,
   onUpdate, onRefreshOptions, onAskRemove, onRemove, onCancelRemove,
+  removeRef,
 }: {
   service: ArrService;
   draft: Draft;
@@ -344,6 +358,7 @@ function InstanceCard({
   test: TestResult | undefined;
   options: CardOptions;
   confirmingRemove: boolean;
+  removeRef: Ref<HTMLButtonElement>;
   onUpdate: (patch: Partial<Draft>) => void;
   onRefreshOptions: () => void;
   // A never-saved draft has nothing on the server to delete, so the caller
@@ -589,6 +604,7 @@ function InstanceCard({
         {!test && <span />}
         {!confirmingRemove && (
           <button
+            ref={removeRef}
             type="button"
             // A never-saved draft has nothing on the server to delete, so
             // drop it at once; only ask for confirmation on a saved one.

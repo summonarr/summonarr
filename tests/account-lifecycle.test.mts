@@ -31,7 +31,7 @@
 //     Discord link tokens + merge codes, watchlist / hidden / notifications /
 //     recommendations (the derived taste profile — same class of private per-user
 //     data, and NOT among the "requests/votes/issues" the User model keeps),
-//     Trakt data and the watchlist auto-request ledger;
+//     the watchlist auto-request ledger;
 //   - UNLINKED, never deleted: MediaServerUser rows get userId → null
 //     (guardrail 28 — hard-deleting would restrict on play history);
 //   - NEVER a hard-delete of the User row itself (requests/votes/issues stay
@@ -129,9 +129,6 @@ const baseTx = {
   outbox: { deleteMany: record("outbox", "deleteMany") },
   issue: { updateMany: record("issue", "updateMany") },
   userRecommendation: { deleteMany: record("userRecommendation", "deleteMany") },
-  traktWatchedItem: { deleteMany: record("traktWatchedItem", "deleteMany") },
-  traktRating: { deleteMany: record("traktRating", "deleteMany") },
-  traktConnection: { deleteMany: record("traktConnection", "deleteMany") },
   autoRequestLedger: { deleteMany: record("autoRequestLedger", "deleteMany") },
   verificationToken: { deleteMany: record("verificationToken", "deleteMany") },
   plexTokenCache: { deleteMany: record("plexTokenCache", "deleteMany") },
@@ -152,9 +149,9 @@ const baseTx = {
   // Audit rows the purge's scrub finds (audit-scrub.ts): an in-memory list the
   // updateMany CAS rewrites, so a test can read the result back.
   auditLog: {
-    findMany: async (args: { where: { target?: string } }) => {
+    findMany: async (args: { where: { target?: { in?: string[] } } }) => {
       ops.push({ op: "auditLog.findMany", args });
-      return auditStore.filter((r) => r.target === args.where.target && r.details?.match(/"target(User|Email)"/));
+      return auditStore.filter((r) => r.target !== null && args.where.target?.in?.includes(r.target) && r.details?.match(/"target(User|Email)"/));
     },
     updateMany: async (args: { where: { id?: string; details?: string; userId?: string }; data: Record<string, unknown> }) => {
       ops.push({ op: "auditLog.updateMany", args });
@@ -243,12 +240,8 @@ const PURGE_OPS = [
   // The reporter's playback-context snapshot on their issues (issue-playback-context.ts).
   "issue.updateMany",
   "userRecommendation.deleteMany",
-  // Trakt (guardrail 34c): the imported history, ratings (40c) and the connection row.
-  "traktWatchedItem.deleteMany",
-  "traktRating.deleteMany",
-  "traktConnection.deleteMany",
   // The watchlist auto-request ledger (guardrail 34b): every title from this
-  // person's Summonarr/Plex/Trakt watchlists, with its source.
+  // person's Summonarr/Plex watchlists, with its source.
   "autoRequestLedger.deleteMany",
   "verificationToken.deleteMany",
   // The audit trail's copies of who this was (audit-scrub.ts): rows ABOUT the
@@ -423,8 +416,8 @@ test("purge scrubs the audit trail's copies of who this was — target name/emai
   const by = auditStore.find((r) => r.id === "a3")!;
   assert.equal(by.userName, "[redacted]", "the purged person's own rows lose their name/email");
   assert.equal(by.userId, ID, "still keyed by the id");
-  const scrubFind = opArgs("auditLog.findMany") as { where: { target: string } };
-  assert.equal(scrubFind.where.target, `user:${ID}`, "the details scrub is scoped to THIS account");
+  const scrubFind = opArgs("auditLog.findMany") as { where: { target: { in: string[] } } };
+  assert.deepEqual(scrubFind.where.target.in, [`user:${ID}`, `discord-link:${ID}`], "the details scrub is scoped to THIS account");
 });
 
 test("purge reads THIS account's request ids and scrubs their moderation rows by exact request target", async () => {
@@ -433,7 +426,7 @@ test("purge reads THIS account's request ids and scrubs their moderation rows by
   assert.deepEqual(opArgs("mediaRequest.findMany"), { where: { requestedBy: ID }, select: { id: true } });
   const exact = ops.filter((o) => o.op === "auditLog.findMany")
     .map((o) => (o.args as { where: { action?: unknown; target?: unknown } }).where)
-    .filter((w) => typeof w.target === "object" && w.target !== null && "in" in w.target);
+    .filter((w) => (w.target as { in?: string[] } | undefined)?.in?.every((target) => target.startsWith("request:")));
   assert.equal(exact.length, 1, "one exact-target read for one chunk of ids");
   assert.deepEqual(exact[0].target, { in: ["request:req-1", "request:req-2"] });
   // REQUEST_COMMENT rows (guardrail 14e) name the requester by id like the moderation rows, so the purge scrubs them too.

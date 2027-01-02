@@ -8,6 +8,7 @@ import { parseMissingMode, parseMissingService } from "@/lib/arr-missing-data";
 import { getTranslator } from "@/lib/i18n/server";
 import { PageHeader } from "@/components/ui/design";
 import { MissingReport } from "@/components/admin/missing-report";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 export const dynamic = "force-dynamic";
 
@@ -29,16 +30,15 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function MissingPage({
   searchParams,
 }: {
-  searchParams: Promise<{ service?: string | string[]; mode?: string | string[] }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.ADMIN)) redirect("/");
   const t = await getTranslator();
   const [sonarr, radarr] = await Promise.all([serviceConfigured("sonarr"), serviceConfigured("radarr")]);
   const sp = await searchParams;
-  const raw = sp.service;
-  const requested = parseMissingService(typeof raw === "string" ? raw : null);
-  const initialMode = parseMissingMode(typeof sp.mode === "string" ? sp.mode : undefined) ?? "missing";
+  const requested = parseMissingService(first(sp.service) ?? null);
+  const initialMode = parseMissingMode(first(sp.mode)) ?? "missing";
   // Sonarr is the first tab; land on Radarr only when asked, or when it is the
   // only one of the two with anything to show.
   const initialService = requested ?? (!sonarr && radarr ? "radarr" : "sonarr");

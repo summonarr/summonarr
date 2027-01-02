@@ -12,7 +12,7 @@ import { resolveMainButtonRequested, routableMedia } from "@/lib/main-request-bu
 import { arrInstancesForTitle } from "@/lib/arr-links-data";
 import { getAdminTitleNeverWatched, type TitleNeverWatched } from "@/lib/never-watched-report";
 import { generateRequestToken } from "@/lib/request-token";
-import { permanentDeclineBlocks } from "@/lib/request-availability";
+import { isRemovedRequest, permanentDeclineBlocks } from "@/lib/request-availability";
 import { DEFAULT_ARR_INSTANCE, FOURK_ARR_INSTANCE } from "@/lib/arr-instances";
 import { loadWatchLinks } from "@/lib/watch-links-data";
 import type { WatchLink } from "@/lib/watch-links";
@@ -151,17 +151,20 @@ export async function integrationEpisodeSources(
   return sources.filter((source) => flagOn(f, `feature.integration.${source}`));
 }
 
-// The default and 4K queue rows in one read, and the 4K copy on disk.
-function arrQueueReads(isMovie: boolean, tmdbId: number) {
+// The default and 4K queue rows in one read, and the 4K copy on disk. A
+// switched-off Radarr/Sonarr tracks nothing (attachArrPending's rule): the sync
+// no longer refreshes its rows, so they would read "queued" forever.
+function arrQueueReads(isMovie: boolean, tmdbId: number, flags: Promise<FeatureFlags>) {
+  const on = flags.then((f) => flagOn(f, isMovie ? "feature.integration.radarr" : "feature.integration.sonarr"));
   const queueSlugs = { in: [DEFAULT_ARR_INSTANCE, FOURK_ARR_INSTANCE] };
   const available4kKey = { tmdbId_arrInstance: { tmdbId, arrInstance: FOURK_ARR_INSTANCE } };
   return {
-    wanted: isMovie
+    wanted: on.then((enabled) => !enabled ? [] : isMovie
       ? prisma.radarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } })
-      : prisma.sonarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } }),
-    available4k: isMovie
+      : prisma.sonarrWantedItem.findMany({ where: { tmdbId, arrInstance: queueSlugs }, select: { arrInstance: true } })),
+    available4k: on.then((enabled) => !enabled ? null : isMovie
       ? prisma.radarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } })
-      : prisma.sonarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } }),
+      : prisma.sonarrAvailableItem.findUnique({ where: available4kKey, select: { tmdbId: true } })),
   };
 }
 
@@ -171,7 +174,7 @@ function arrQueueReads(isMovie: boolean, tmdbId: number) {
 function viewerTitleRequests(tmdbId: number, mediaType: DetailMediaType, userId: string) {
   return prisma.mediaRequest.findMany({
     where: { tmdbId, mediaType, OR: [{ requestedBy: userId }, { filedBy: userId }] },
-    select: { arrInstance: true, status: true, permanentlyDeclined: true, requestedBy: true },
+    select: { arrInstance: true, status: true, permanentlyDeclined: true, requestedBy: true, cleanedUpAt: true },
   });
 }
 type ViewerTitleRequests = ReturnType<typeof viewerTitleRequests>;
@@ -184,7 +187,7 @@ type ViewerTitleRequests = ReturnType<typeof viewerTitleRequests>;
 function viewerRequestReads(media: DetailMedia, mediaType: DetailMediaType, userId: string, titleRequests: ViewerTitleRequests) {
   // The viewer's OWN rows only: one they filed for someone else is not theirs.
   const own = titleRequests.then((all) => all.filter((r) => r.requestedBy === userId));
-  const requests = own.then((mine) => mine.filter((r) => r.status !== "DECLINED"));
+  const requests = own.then((mine) => mine.filter((r) => r.status !== "DECLINED" && !isRemovedRequest(r)));
   const userRequestsP = requests.then((rows) => rows.filter((r) => r.arrInstance !== FOURK_ARR_INSTANCE));
   // The instances the viewer holds a permanent decline on. Which buttons it
   // refuses is the request route's own scope rule (permanentDeclineBlocks, as
@@ -281,7 +284,7 @@ export async function loadDetailPageState(
 
   const reads = await allNamed({
     ...libraryReads(visible, flags, tmdbId, mediaType),
-    ...arrQueueReads(isMovie, tmdbId),
+    ...arrQueueReads(isMovie, tmdbId, flags),
     ...viewerRequestReads(media, mediaType, userId, titleRequests),
     ...viewerMarkReads(tmdbId, mediaType, userId, titleRequests),
     blacklisted,

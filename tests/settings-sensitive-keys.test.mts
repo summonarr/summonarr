@@ -61,8 +61,6 @@ test("every currently-known sensitive key stays in the list (removal = plaintext
     "sonarr4kWebhookSecret",
     "omdbApiKey",
     "mdblistApiKey",
-    "traktClientId",
-    "traktClientSecret",
     "ipinfoToken",
     "resendApiKey",
     "smtpPassword",

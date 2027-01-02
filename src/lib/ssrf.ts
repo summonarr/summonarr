@@ -126,6 +126,12 @@ function isAwsIpv6Imds(addr: string): boolean {
   return v === 0xfd000ec2000000000000000000000254n;
 }
 
+// Google Cloud's IPv6 metadata address, fd20:ce::254. ULA like AWS's, so the
+// admin policy needs the same exact-address rule.
+function isGcpIpv6Metadata(addr: string): boolean {
+  return ipv6ToBigInt(addr) === 0xfd2000ce000000000000000000000254n;
+}
+
 // An address rule: true means BLOCKED. Every rule sees the address with any
 // embedded IPv4 already unwrapped (passesPolicy), so a rule is written once for
 // the plain spelling.
@@ -173,7 +179,7 @@ const PRIVATE_BLOCKED: readonly AddrRule[] = [
   (a) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a),
   // NAT64 well-known prefix that can reach private space.
   (a) => /^64:ff9b::/i.test(a),
-  // ULA (fc00::/7) — private IPv6 (the AWS IPv6 metadata address included).
+  // ULA (fc00::/7) — private IPv6 (the AWS and Google Cloud IPv6 metadata addresses included).
   (a) => /^f[cd][0-9a-f]{2}:/i.test(a),
   // Special-purpose space a deployment can route internally: IETF protocol
   // assignments (192.0.0.0/24), benchmarking (198.18.0.0/15, often reused as
@@ -220,12 +226,13 @@ function isBlockedLocalUseNat64ForAdmin(addr: string): boolean {
 // The full policy, for user-supplied and trusted-host URLs.
 const USER_POLICY: readonly AddrRule[] = [...ALWAYS_BLOCKED, ...PRIVATE_BLOCKED];
 // For admin-configured server URLs: private space is fine, but cloud metadata
-// the private carve-out would let through is not — the AWS IPv6 address (ULA),
-// Alibaba's (CGNAT), Oracle's (192.0.0.0/24), and any metadata address behind
+// the private carve-out would let through is not — the AWS and Google Cloud
+// IPv6 addresses (ULA), Alibaba's (CGNAT), Oracle's (192.0.0.0/24), and any metadata address behind
 // local-use NAT64.
 const ADMIN_POLICY: readonly AddrRule[] = [
   ...ALWAYS_BLOCKED,
   isAwsIpv6Imds,
+  isGcpIpv6Metadata,
   isAlibabaMetadata,
   isOracleMetadata,
   isBlockedLocalUseNat64ForAdmin,

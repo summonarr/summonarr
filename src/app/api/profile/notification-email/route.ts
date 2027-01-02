@@ -9,6 +9,7 @@ import { checkRateLimit, peekRateLimit } from "@/lib/rate-limit";
 import { isNotificationEmailEnabled, sendNotificationEmailVerification } from "@/lib/email";
 import { localeForRequest } from "@/lib/i18n/server-locale";
 import { tooManyRequests } from "@/lib/http";
+import { liveMintingSessionInTx } from "@/lib/session-footholds";
 import { isNativeSessionForStepUp, requireStepUp } from "@/lib/step-up-auth";
 import {
   canSetOwnNotificationEmail,
@@ -24,10 +25,17 @@ import { translatorForRequest } from "@/lib/i18n/server-locale";
 // racing each other serialize — the second's clear sees the first's row — and
 // only the latest link stays valid. Without the lock both clears ran before
 // either store, and both links (for two different addresses) stayed live.
-// Sequential awaits on the transaction (guardrail 23c).
-async function replacePendingVerification(userId: string, email: string, tokenHash: string): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR UPDATE`;
+// Answers false, with nothing written, when the session was signed out since the
+// request's auth check (guardrail 6g). Sequential awaits on the transaction
+// (guardrail 23c).
+async function replacePendingVerification(
+  userId: string,
+  sessionId: string | undefined,
+  email: string,
+  tokenHash: string,
+): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    if (!(await liveMintingSessionInTx(tx, userId, sessionId))) return false;
     await tx.verificationToken.deleteMany({
       where: { identifier: { startsWith: verifyIdentifierPrefixFor(userId) } },
     });
@@ -38,6 +46,7 @@ async function replacePendingVerification(userId: string, email: string, tokenHa
         expires: new Date(Date.now() + VERIFY_TTL_MS),
       },
     });
+    return true;
   });
 }
 
@@ -108,7 +117,9 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const email = normalizeEmail(rawEmail);
   const { raw: token, hash } = generateVerifyToken();
 
-  await replacePendingVerification(session.user.id, email, hash);
+  if (!(await replacePendingVerification(session.user.id, session.sessionId, email, hash))) {
+    return NextResponse.json({ error: t("apiAuth.common.unauthorized") }, { status: 401 });
+  }
 
   try {
     // Written in the requesting user's language (they are the recipient).

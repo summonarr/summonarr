@@ -78,12 +78,16 @@ test("without a signal both walks still read every page", async () => {
   respond = (url) => {
     const start = Number(url.searchParams.get("StartIndex"));
     const limit = Number(url.searchParams.get("Limit"));
-    const last = start >= limit * 2;
-    return json({ Items: Array.from({ length: last ? 1 : limit }, (_, i) => ({ Id: `e${start + i}`, ParentIndexNumber: 1, IndexNumber: start + i + 1 })), TotalRecordCount: limit * 2 + 1 });
+    // The completeness walk asks for one item past the kept page (boundary
+    // check). The listing itself is two full kept pages plus one.
+    const kept = 1000;
+    const last = start >= kept * 2;
+    const n = last ? 1 : Math.min(limit, kept + (limit > kept ? 1 : 0));
+    return json({ Items: Array.from({ length: n }, (_, i) => ({ Id: `e${start + i}`, ParentIndexNumber: 1, IndexNumber: start + i + 1 })), TotalRecordCount: kept * 2 + 1 });
   };
   const eps = await getJellyfinEpisodeIds(JF, "k", "series-1");
   assert.equal(calls.length, 3);
-  assert.equal(eps.length, Number(calls[0].searchParams.get("Limit")) * 2 + 1);
+  assert.equal(eps.length, 2001);
 });
 
 test("a Jellyfin state read stops before its next chunk and returns what it read", async () => {

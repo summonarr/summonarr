@@ -4,11 +4,12 @@ process.env.TOKEN_ENCRYPTION_KEY = "ab".repeat(32);
 process.env.NEXTAUTH_SECRET = "stream-limit-test-secret-0123456789abcdef";
 process.env.TRUST_PROXY = "true";
 
-import { test, beforeEach } from "node:test";
+import { mock, test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 
 const m = await import("../src/lib/stream-limit.ts");
-const { countStreamsByOwner, evaluateStreams, parseStreamLimit, streamAlertText, STREAM_ALERT_COOLDOWN_MS } = m;
+const { countStreamsByOwner, evaluateStreams, parseStreamLimit, streamAlertText, streamAlertValues, STREAM_ALERT_COOLDOWN_MS } = m;
+const { translatorFor } = await import("../src/lib/i18n/server-locale.ts");
 
 const NOW = new Date("2026-10-31T12:00:00Z");
 // The poll tick began a few seconds before the evaluation; every session a
@@ -149,12 +150,13 @@ test("limit 0 clears all state (feature off)", () => {
 
 test("alert text names the count, the limit and the titles", () => {
   const counts = countStreamsByOwner([sess("1", { title: "Dune", mediaServerUserId: "a" }), sess("2", { title: "Show", seasonNumber: 2, episodeNumber: 3, mediaServerUserId: "a" })], TICK, HOLD);
-  assert.equal(streamAlertText([...counts.values()][0], 1), "2 streams at once (limit 1): Dune, Show S02E03");
+  assert.equal(streamAlertText(streamAlertValues([...counts.values()][0], 1), translatorFor("en")), "2 streams at once (limit 1): Dune, Show S02E03");
 });
 
 // ── one evaluation over stubbed rows ─────────────────────────────────────────
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel } = await import("./_helpers.mts");
+const { invalidateAgentCache } = await import("../src/lib/notify-agents.ts");
 const { evaluateConcurrentStreams } = await import("../src/lib/stream-limit-data.ts");
 
 const settings = new Map<string, string>();
@@ -162,11 +164,14 @@ let rows: Array<Record<string, unknown>> = [];
 const inbox: Array<Record<string, unknown>> = [];
 shadowPrismaModel(prisma, "setting", {
   findUnique: async (a: { where: { key: string } }) => (settings.has(a.where.key) ? { key: a.where.key, value: settings.get(a.where.key) } : null),
+  findMany: async () => [],
 });
 shadowPrismaModel(prisma, "activeSession", { findMany: async () => rows });
 shadowPrismaModel(prisma, "user", { findMany: async () => [{ id: "admin-1" }] });
 shadowPrismaModel(prisma, "notification", { create: async (a: { data: Record<string, unknown> }) => { inbox.push(a.data); return a.data; } });
-shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => [] });
+// On a private literal address, so no DNS is asked.
+let agents: Array<Record<string, unknown>> = [];
+shadowPrismaModel(prisma, "notificationAgent", { findMany: async () => agents, update: async () => ({ id: "a1" }) });
 
 // Rows stamped during the tick (just after it started), as the poller writes them.
 let tick = new Date();
@@ -188,6 +193,34 @@ test("evaluation: off by default; over the limit inbox-alerts each admin once, t
   assert.equal(inbox[0].type, "STREAM_LIMIT");
   assert.equal(await evaluateConcurrentStreams(tick), 0, "still over: no repeat");
   assert.equal(inbox.length, 1);
+});
+
+test("evaluation: the outbound text is in the instance's language; the inbox row is English with the values to render it in the reader's", async () => {
+  const previous = process.env.SUMMONARR_DEFAULT_LOCALE;
+  process.env.SUMMONARR_DEFAULT_LOCALE = "es";
+  const sent: string[] = [];
+  const emitter = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+    sent.push(String(init?.body));
+    return new Response("{}", { status: 200 });
+  });
+  try {
+    agents = [{ id: "a1", kind: "webhook", name: "Hook", events: ["stream.concurrent"], config: { url: "http://10.0.0.9/hook" }, secret: null }];
+    invalidateAgentCache();
+    settings.set("concurrentStreamLimit", "1");
+    rows = [row("1", "u-lang"), row("2", "u-lang")];
+    assert.equal(await evaluateConcurrentStreams(tick), 1);
+    assert.equal(inbox[0].body, "2 streams at once (limit 1): T1, T2");
+    assert.deepEqual(inbox[0].data, { v: 1, count: 2, limit: 1, titles: "T1, T2" });
+    for (let i = 0; i < 100 && sent.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /2 transmisiones a la vez \(límite 1\): T1, T2/);
+  } finally {
+    emitter.mock.restore();
+    agents = [];
+    invalidateAgentCache();
+    if (previous === undefined) delete process.env.SUMMONARR_DEFAULT_LOCALE;
+    else process.env.SUMMONARR_DEFAULT_LOCALE = previous;
+  }
 });
 
 test("evaluation: a SLOW sibling server does not age a healthy server's rows out — they were seen this tick", async () => {

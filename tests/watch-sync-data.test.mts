@@ -141,6 +141,23 @@ let plexLedger = ledger("plexRatingKey");
 shadowPrismaModel(prisma, "watchSyncMark", new Proxy({}, { get: (_t, p) => (jfLedger.stub as Record<string | symbol, unknown>)[p] }));
 shadowPrismaModel(prisma, "watchSyncPlexMark", new Proxy({}, { get: (_t, p) => (plexLedger.stub as Record<string | symbol, unknown>)[p] }));
 
+// The remembered resume positions, keyed pair|title.
+type Position = { pairId: string; unitKey: string; target: string; positionMs: number; updatedAt: Date };
+let positions = new Map<string, Position>();
+shadowPrismaModel(prisma, "watchSyncPosition", {
+  deleteMany: async (a: { where: { pairId: string; updatedAt: { lt: Date } } }) => {
+    for (const [k, p] of positions) if (p.pairId === a.where.pairId && p.updatedAt < a.where.updatedAt.lt) positions.delete(k);
+    return { count: 0 };
+  },
+  findMany: async (a: { where: { pairId: string; unitKey: { in: string[] } } }) =>
+    [...positions.values()].filter((p) => p.pairId === a.where.pairId && a.where.unitKey.in.includes(p.unitKey)),
+  upsert: async (a: { create: Omit<Position, "updatedAt"> }) => {
+    const row = { ...a.create, updatedAt: new Date() };
+    positions.set(`${row.pairId}|${row.unitKey}`, row);
+    return row;
+  },
+});
+
 shadowPrismaModel(prisma, "plexLibraryItem", {
   findMany: async (a: { where: { OR?: Array<{ plexRatingKey?: { in: string[] } }> } }) => {
     const keys = a.where.OR?.[0]?.plexRatingKey?.in;
@@ -273,9 +290,11 @@ function defaultRespond(url: URL, method: string, token: string | null): Respons
   const ud = /^\/UserItems\/([^/]+)\/UserData$/.exec(url.pathname);
   if (url.origin === JF && method === "POST" && ud) {
     const id = decodeURIComponent(ud[1]);
-    const ticks = (JSON.parse(calls[calls.length - 1].body ?? "{}") as { PlaybackPositionTicks?: number }).PlaybackPositionTicks ?? 0;
+    const sent = JSON.parse(calls[calls.length - 1].body ?? "{}") as { PlaybackPositionTicks?: number; LastPlayedDate?: string };
+    const ticks = sent.PlaybackPositionTicks ?? 0;
     progressWrites.push({ side: "jellyfin", id, ms: ticks / 10_000 });
-    jfState.set(id, { ...(jfState.get(id) ?? {}), pos: ticks / 10_000 });
+    // Only the fields sent change, as Jellyfin does.
+    jfState.set(id, { ...(jfState.get(id) ?? {}), pos: ticks / 10_000, ...(sent.LastPlayedDate ? { last: sent.LastPlayedDate } : {}) });
     return json({});
   }
   if (url.origin === JF && url.pathname === "/Items" && url.searchParams.get("Filters") === "IsPlayed") {
@@ -318,6 +337,7 @@ beforeEach(() => {
   plexInProgressAll = [];
   jfResumable = [];
   progressWrites = [];
+  positions = new Map();
   jfLibCalls = 0;
   jfLibFailOnCall = 0;
   respond = defaultRespond;
@@ -724,6 +744,50 @@ test("resume points don't bounce: the run after a copy writes nothing (within to
   assert.deepEqual(progressWrites, [], "Plex now looks newer, but the positions match");
   assert.equal(again.pairs[0].progress?.toJellyfin, 0);
   assert.equal(again.pairs[0].progress?.toPlex, 0);
+});
+
+test("resume points: Plex progress keeps reaching a title never opened in Jellyfin, dated by the Plex activity", async () => {
+  pairs = [progressPair("both")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  plexDeck = ["12"];
+  plexState.set("12", { viewOffset: 300_000, lastViewedAt: NOW_S - 3_000 });
+  await runWatchSync();
+  assert.equal(jfState.get("jm2")?.last, new Date((NOW_S - 3_000) * 1000).toISOString(), "the source's date, not the time of the copy");
+  plexState.set("12", { viewOffset: 2_400_000, lastViewedAt: NOW_S - 900 });
+  await runWatchSync();
+  assert.deepEqual(progressWrites, [{ side: "jellyfin", id: "jm2", ms: 300_000 }, { side: "jellyfin", id: "jm2", ms: 2_400_000 }]);
+});
+
+for (const direction of ["both", "toPlex"]) {
+  test(`resume points (${direction}): a mid-play copy to Plex, stamped later than the Jellyfin play, never rewinds or blocks that play`, async () => {
+    pairs = [progressPair(direction)];
+    plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+    jfResumable = ["je11"];
+    // Jellyfin dates a play by its start; only the position moves after that.
+    const last = isoAgo(2_400);
+    jfState.set("je11", { pos: 300_000, last });
+    await runWatchSync();
+    plexDeck = ["191"];
+    jfState.set("je11", { pos: 2_400_000, last });
+    await runWatchSync();
+    assert.deepEqual(progressWrites.map((w) => [w.side, w.id, w.ms]), [["plex", "191", 300_000], ["plex", "191", 2_400_000]]);
+    assert.equal(jfState.get("je11")?.pos, 2_400_000);
+    assert.deepEqual([...positions.values()].map((p) => [p.unitKey, p.target, p.positionMs]), [["e:900:1:1", "toPlex", 2_400_000]]);
+  });
+}
+
+test("resume points: only a position that was written is remembered, and old rows are pruned for the pair", async () => {
+  pairs = [progressPair("both")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfResumable = ["je11"];
+  jfState.set("je11", { pos: 1_500_000, last: isoAgo(60) });
+  const row = (pairId: string, unitKey: string, daysAgo: number): Position =>
+    ({ pairId, unitKey, target: "toPlex", positionMs: 90_000, updatedAt: new Date(Date.now() - daysAgo * 86_400_000) });
+  positions = new Map([row("p1", "m:1", 91), row("p1", "m:2", 89), row("p2", "m:1", 91)].map((p) => [`${p.pairId}|${p.unitKey}`, p]));
+  respond = (url, method, token) => (url.pathname === "/:/progress" ? new Response("", { status: 500 }) : defaultRespond(url, method, token));
+  const r = await runWatchSync();
+  assert.equal(r.pairs[0].progress?.failed, 1);
+  assert.deepEqual([...positions.keys()], ["p1|m:2", "p2|m:1"]);
 });
 
 test("resume points: the target moved on (newer activity) or is watched ⇒ left alone; direction gates the write", async () => {
@@ -1156,12 +1220,12 @@ test("Jellyfin → Plex: every item refused while the account itself reads fine 
 });
 
 test("Plex view-count isolation: refused keys in every quarter of a 500-key batch are isolated and the rest is read", async () => {
-  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating } = await import("../src/lib/watch-sync-data.ts");
   const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
   const bad = new Set(["1010", "1140", "1260", "1390"]);
   const refusal = () => Object.assign(new Error("Plex metadata read failed: 403"), { noRetry: true });
   let probes = 0;
-  const out = await readPlexViewCountsIsolating(
+  const out = await readPlexIsolating(
     keys,
     undefined,
     async (group) => {
@@ -1176,11 +1240,11 @@ test("Plex view-count isolation: refused keys in every quarter of a 500-key batc
 });
 
 test("Plex view-count isolation: a dense refusal past the read budget settles the front of the batch first and never throws", async () => {
-  const { readPlexViewCountsIsolating, WATCH_SYNC_ISOLATE_MAX_READS } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating, WATCH_SYNC_ISOLATE_MAX_READS } = await import("../src/lib/watch-sync-data.ts");
   const keys = Array.from({ length: 500 }, (_, i) => String(1000 + i));
   const bad = new Set(keys.filter((_, i) => i % 7 === 0));
   let reads = 0;
-  const out = await readPlexViewCountsIsolating(
+  const out = await readPlexIsolating(
     keys,
     undefined,
     async (group) => {
@@ -1197,12 +1261,12 @@ test("Plex view-count isolation: a dense refusal past the read budget settles th
 });
 
 test("Plex view-count isolation: an account check that is refused rethrows the batch's refusal; a transient one throws its own error", async () => {
-  const { readPlexViewCountsIsolating } = await import("../src/lib/watch-sync-data.ts");
+  const { readPlexIsolating } = await import("../src/lib/watch-sync-data.ts");
   const first = Object.assign(new Error("401"), { noRetry: true });
   const readAll = async () => { throw first; };
-  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw Object.assign(new Error("401 probe"), { noRetry: true }); }), (e) => e === first);
+  await assert.rejects(readPlexIsolating(["1", "2"], undefined, readAll, async () => { throw Object.assign(new Error("401 probe"), { noRetry: true }); }), (e) => e === first);
   const transient = new Error("503");
-  await assert.rejects(readPlexViewCountsIsolating(["1", "2"], undefined, readAll, async () => { throw transient; }), (e) => e === transient);
+  await assert.rejects(readPlexIsolating(["1", "2"], undefined, readAll, async () => { throw transient; }), (e) => e === transient);
 });
 
 test("a recent play whose title the source library can't name yet HOLDS the read point and is planned once it can", async () => {
@@ -1244,4 +1308,35 @@ test("Jellyfin → Plex: a recent unresolved Jellyfin play holds the Jellyfin re
   ];
   await runWatchSync();
   assert.equal(pairs[0].jellyfinReadTo!.getTime(), held.getTime() - 1);
+});
+
+test("resume points: a Plex copy the server refuses to show the user (403) is that copy's own — the pair's other titles still carry over", async () => {
+  pairs = [progressPair("both")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfResumable = ["jm1", "jm2"];
+  jfState.set("jm1", { pos: 1_200_000, last: isoAgo(60) });
+  jfState.set("jm2", { pos: 1_800_000, last: isoAgo(60) });
+  for (const key of ["11", "12"]) plexState.set(key, { lastViewedAt: NOW_S - 86_400 });
+  // Movie 200's second copy sits in a library that isn't shared with the user.
+  respond = (url, method, token) => {
+    const m = /^\/library\/metadata\/([\d,]+)$/.exec(url.pathname);
+    if (url.origin === PLEX && m && m[1].split(",").includes("13")) return new Response("", { status: 403 });
+    return defaultRespond(url, method, token);
+  };
+  const r = await runWatchSync();
+  assert.equal(r.pairs[0].progress?.error, undefined);
+  assert.deepEqual(progressWrites.map((w) => [w.side, w.id, w.ms]).sort(), [["plex", "11", 1_200_000], ["plex", "12", 1_800_000]]);
+  assert.equal(r.pairs[0].progress?.toPlex, 2);
+});
+
+test("resume points: a refusal the account check shares is the account's: the pair's resume points error and nothing is written", async () => {
+  pairs = [progressPair("toPlex")];
+  plexUser = { source: "plex", serverInstance: "", sourceUserId: "777", isServerAdmin: false };
+  jfResumable = ["jm2"];
+  jfState.set("jm2", { pos: 1_800_000, last: isoAgo(60) });
+  respond = (url, method, token) => (url.origin === PLEX && (/^\/library\/metadata\/[\d,]+$/.test(url.pathname) || url.pathname === "/library/onDeck")
+    ? new Response("", { status: 401 }) : defaultRespond(url, method, token));
+  const r = await runWatchSync();
+  assert.ok(r.pairs[0].progress?.error);
+  assert.deepEqual(progressWrites, []);
 });

@@ -114,6 +114,15 @@ function decodeCredential(value) {
   }
 }
 
+// The TLS settings in DATABASE_URL's query string (`?sslmode=require`, …), read
+// by pg's own URL parser so this connects exactly as the app does. Only the query
+// goes through it: the credentials are parsed by hand in the DATABASE_URL branch.
+// Undefined without any, which leaves pg's PGSSLMODE default in charge.
+function sslFromUrlQuery(query) {
+  if (!/[?&](?:ssl|uselibpqcompat)/.test(query)) return undefined;
+  return new Client({ connectionString: `postgres://localhost/db${query}` }).connectionParameters.ssl;
+}
+
 // docker-entrypoint.sh reads the bundled Postgres password from this Docker
 // secret when it is mounted (it wins over the env var), and a `docker compose
 // exec` process never sees the entrypoint's export — so read it the same way.
@@ -159,6 +168,7 @@ function connectionParams() {
       host,
       port: port ? parseInt(port, 10) : 5432,
       database,
+      ssl: sslFromUrlQuery(process.env.DATABASE_URL.slice(m[0].length)),
     };
   }
   throw new Error("Set POSTGRES_PASSWORD (bundled Postgres), DATABASE_URL, or PGHOST/PGUSER/PGPASSWORD/PGDATABASE");
@@ -200,6 +210,10 @@ async function main() {
   const client = new Client(connectionParams());
   await client.connect();
   try {
+    // The date columns are `timestamp` without a zone and the app reads them as UTC.
+    // In another session zone NOW() stores local wall-clock time, and a cutoff that
+    // lands in the future refuses every new sign-in until then.
+    await client.query("SET TIME ZONE 'UTC'");
     await client.query("BEGIN");
     // The same invalidation the in-app password change performs (guardrail
     // 6g): both cutoffs move to now, so every session token minted before

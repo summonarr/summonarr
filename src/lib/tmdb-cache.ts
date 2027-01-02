@@ -11,10 +11,12 @@ export const TTL = {
 } as const;
 
 // Older titles change rarely, so the cache TTL grows with a title's age;
-// new releases are refreshed more often.
+// new releases are refreshed more often. The year is the UTC one, as in the date
+// strings callers build for "today" (toISOString): with the server's own zone,
+// today's date read as last year's for the first hours of 1 January.
 export function libraryDetailsTtl(releaseDate: string | null | undefined): number {
   const year = releaseDate ? parseInt(releaseDate.substring(0, 4), 10) : NaN;
-  const age = isNaN(year) ? Infinity : new Date().getFullYear() - year;
+  const age = isNaN(year) ? Infinity : new Date().getUTCFullYear() - year;
   if (age < 1)  return  3 * 24 * 60 * 60;
   if (age < 3)  return  7 * 24 * 60 * 60;
   if (age < 7)  return 14 * 24 * 60 * 60;

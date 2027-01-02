@@ -243,7 +243,7 @@ async function startFixMatch(body: FixMatchRequest, signal: AbortSignal | undefi
     throw err;
   }
   const started = startBodyOf(await res.json().catch(() => null));
-  if (!res.ok || !started.ok) {
+  if (!res.ok || res.redirected || !started.ok) {
     const retryAfter = res.status === 429 ? retryAfterDeltaSeconds(res.headers.get("Retry-After")) ?? undefined : undefined;
     throw started.error
       ? new FixMatchClientError("failed", { status: res.status, message: started.error, retryAfter })

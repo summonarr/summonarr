@@ -80,7 +80,7 @@ console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")
 import type { SummonarrSession } from "../src/lib/api-auth.ts";
 
 // Dynamic imports so the env/global stubs above genuinely precede the
-// module-graph load (static imports would hoist — the trakt.test pattern).
+// module-graph load (static imports would hoist — the plex.test pattern).
 const { NextRequest, NextResponse } = await import("next/server");
 const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");

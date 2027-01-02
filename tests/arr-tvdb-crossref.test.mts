@@ -122,6 +122,7 @@ const {
 } = await import("../src/lib/arr.ts");
 // The read paths reuse a verified lookup for a while (arr-id-map.ts); every case
 // here scripts its own lookup answers, so none may be served a previous case's.
+const { resolveArrOpenUrl } = await import("../src/lib/arr-links-data.ts");
 const { _resetSeriesLookupCacheForTests } = await import("../src/lib/arr-id-map.ts");
 
 const DAY = 24 * 60 * 60;
@@ -408,6 +409,20 @@ test("downloading: an UNRESOLVABLE series is unknown (null), never a confident '
   assert.equal(lookups("tmdb:").length, 1, "the lookup was consulted because the queue had an unmapped series");
 });
 
+test("Open in Sonarr: a series it holds but its tmdb index lags on opens the series page, not an empty Add New", async () => {
+  settings.set("sonarrUrl", "http://10.0.0.41:8989");
+  seedCrossRef(TMDB, TVDB);
+  tmdbLookup = [];
+  tvdbLookup = () => [dropRow({ id: 77 })];
+  assert.equal(await resolveArrOpenUrl("sonarr", "", { tmdbId: TMDB }), "http://10.0.0.41:8989/series/the-drop-a-snowfall-saga");
+  // The same lookup of a series it does NOT hold (no library id) is still Add New.
+  tvdbLookup = () => [dropRow()];
+  assert.match(await resolveArrOpenUrl("sonarr", "", { tmdbId: TMDB }) ?? "", /\/add\/new\?term=tmdb%3A/);
+  // A row naming another TMDB title is never opened as this one.
+  tvdbLookup = () => [dropRow({ id: 77, tmdbId: 9 })];
+  assert.match(await resolveArrOpenUrl("sonarr", "", { tmdbId: TMDB }) ?? "", /\/add\/new\?/);
+});
+
 // ═══ structure ══════════════════════════════════════════════════════════════
 
 test("structure: one tvdb lookup URL, used by the add path; the webhook verify is the lone opt-out", () => {
@@ -417,7 +432,7 @@ test("structure: one tvdb lookup URL, used by the add path; the webhook verify i
     const fn = source.slice(source.indexOf(signature));
     return fn.slice(0, fn.indexOf("\n}\n"));
   };
-  const source = ["arr.ts", "arr-client.ts", "arr-config.ts", "arr-id-map.ts", "arr-lookup.ts", "arr-add.ts", "arr-releases.ts", "arr-queue-cache.ts"].map(read).join("\n");
+  const source = ["arr.ts", "arr-client.ts", "arr-config.ts", "arr-id-map.ts", "arr-lookup.ts", "arr-add.ts", "arr-releases.ts", "arr-queue-cache.ts", "arr-links-data.ts"].map(read).join("\n");
   assert.equal((source.match(/series\/lookup\?term=tvdb:\$\{/g) ?? []).length, 1, "exactly one tvdb lookup URL (the shared helper)");
 
   // The add path resolves through the same function as the read paths, and that

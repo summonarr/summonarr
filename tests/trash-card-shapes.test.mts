@@ -10,6 +10,7 @@ import {
   SPEC_STATUS_ANSWER,
   STARTER_PACK_ANSWER,
   TRASH_SYNC_TOGGLES,
+  followServerSettings,
   sameTrashSettings,
   trashSettingsPatch,
   type TrashSettings,
@@ -41,7 +42,7 @@ test("the Settings card follows the stored switches the page hands it after a re
   assert.equal(sameTrashSettings(all, { ...all }), true);
   assert.equal(sameTrashSettings(all, { ...all, syncNaming: false }), false);
   const card = read("sync-settings-card.tsx");
-  assert.match(card, /if \(!sameTrashSettings\(serverSettings, initialSettings\)\) \{\s*setServerSettings\(initialSettings\);\s*setSettings\(initialSettings\);\s*\}/);
+  assert.match(card, /if \(!sameTrashSettings\(serverSettings, initialSettings\)\) \{\s*setServerSettings\(initialSettings\);\s*setSettings\(\(prev\) => followServerSettings\(prev, serverSettings, initialSettings\)\);\s*\}/);
   assert.match(card, /TRASH_SYNC_TOGGLES\.map\(/, "the rows come from the table");
   assert.match(card, /saver\.save\(trashSettingsPatch\(change\)\)/, "and so does the PATCH body");
 });
@@ -148,4 +149,12 @@ test("a 200 that carries the db-push hint is a failed load on every card, never 
 test("the pause/resume button's accessible name says what pressing it does, not only the current state", () => {
   const spec = read("spec-section.tsx");
   assert.match(spec, /aria-label=\{app\.enabled\s*\? `\$\{t\("trash\.spec\.status\.managed"\)\} — \$\{t\("trash\.spec\.pauseTitle"\)\}`\s*: `\$\{t\("trash\.spec\.status\.paused"\)\} — \$\{t\("trash\.spec\.resumeTitle"\)\}`\}/);
+});
+
+test("the settings card follows only the switches the server changed", () => {
+  const before: TrashSettings = { ...all, syncNaming: true, syncCustomFormats: true };
+  // Saved here after the page read `now`: not part of what the server changed.
+  const shown: TrashSettings = { ...before, syncNaming: false };
+  assert.deepEqual(followServerSettings(shown, before, { ...before, syncCustomFormats: false }), { ...shown, syncCustomFormats: false });
+  assert.deepEqual(followServerSettings(shown, before, before), shown);
 });

@@ -31,6 +31,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { StyledSelect } from "@/components/ui/styled-select";
 import { Chip, EmptyState, FilterBar } from "@/components/ui/design";
@@ -131,6 +132,9 @@ export function ArrDownloadHistory({
   const cancelReload = () => stopWatch("clear");
 
   // The URL keeps this page's own keys; any other param and the #fragment stay.
+  // `searchParams` is a dependency because the nav's bare link strips the query
+  // under a page that stays mounted with its view.
+  const searchParams = useSearchParams();
   useEffect(() => {
     if (!current) return;
     const [service, ...rest] = current.split(":");
@@ -141,7 +145,7 @@ export function ArrDownloadHistory({
       kind: tab === "history" && kind !== "all" ? kind : null,
       page: page > 1 ? String(page) : null,
     }));
-  }, [tab, current, kind, page]);
+  }, [tab, current, kind, page, searchParams]);
 
   function switchTab(next: Tab) {
     if (next === tab || busy !== null) return;

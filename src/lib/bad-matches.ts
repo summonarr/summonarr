@@ -4,9 +4,11 @@ import { processSingleton } from "@/lib/process-singleton";
 import { forgetWarnOnChange, warnOnChange } from "@/lib/log-dedup";
 import { coalesce } from "@/lib/concurrency";
 import {
+  commonPathPrefix,
   folderOf,
   isMediaFileName,
   isSeasonFolderName,
+  leadingSeparators,
   stripMountPoint,
   stripRelPrefix,
   toMatchKey,
@@ -53,26 +55,6 @@ export interface BadMatchItem {
   arrVerdict: "plex" | "jellyfin" | null;
 }
 
-// Longest shared directory prefix across a set of file paths — the inferred
-// mount point that stripMountPoint peels off so paths compare across servers.
-// Only ever hand it ONE server instance's paths (see buildPathMap).
-function commonPathPrefix(paths: (string | null)[]): string {
-  const valid = paths.filter((p): p is string => p !== null && p.length > 0);
-  if (valid.length === 0) return "";
-  const segmented = valid.map((p) => p.replace(/\\/g, "/").split("/").filter(Boolean));
-  const first = segmented[0];
-  let commonLen = first.length - 1;
-  for (const segs of segmented.slice(1)) {
-    let i = 0;
-    while (i < commonLen && i < segs.length - 1 && first[i] === segs[i]) i++;
-    commonLen = i;
-    if (commonLen === 0) return "";
-  }
-  if (commonLen === 0) return "";
-  const sep = valid[0].startsWith("/") ? "/" : "";
-  return sep + first.slice(0, commonLen).join("/") + "/";
-}
-
 // The mount for a group holding ONE path. commonPathPrefix alone would return
 // that file's own parent directory, shrinking the row's key to a bare filename
 // that can never equal the other server's "Folder/file" key. Borrow the longest
@@ -96,8 +78,7 @@ function singlePathMount(path: string, mediaType: "MOVIE" | "TV", siblingMounts:
   }
   const mountLen = segs.length - keep;
   if (mountLen <= 0) return "";
-  const sep = normalised.startsWith("/") ? "/" : "";
-  return sep + segs.slice(0, mountLen).join("/") + "/";
+  return leadingSeparators(normalised) + segs.slice(0, mountLen).join("/") + "/";
 }
 
 // The key of one (server instance, media type) mount group: `<slug> <MEDIATYPE>`.

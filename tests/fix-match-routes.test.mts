@@ -2558,8 +2558,85 @@ test("POST (plex): when the first match never confirms, only fallback results th
   assert.deepEqual(applied, [
     "plex://movie/xyz",
     "plex://movie/t1", "plex://movie/t2", "plex://movie/t3",
-    "com.plexapp.agents.themoviedb://222?lang=en",
+    "tmdb://222", "com.plexapp.agents.themoviedb://222?lang=en",
   ]);
+});
+
+// The automatic fix sends no canonicalGuid: the searches pick the match.
+const autoPlexFix = async (matches: (params: URLSearchParams) => unknown[]) => {
+  const a = await admin();
+  configureServers();
+  plexRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/d/a.mkv", plexRatingKey: "1001" });
+  const base = plexRemapResponder(PLEX_DEFAULT, "1001", 222);
+  const plex = respond = (url: URL) =>
+    url.pathname === "/library/metadata/1001/matches"
+      ? okJson({ MediaContainer: { SearchResult: matches(url.searchParams) } })
+      : base(url);
+  return {
+    plex,
+    run: async () => {
+      const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222 }, a.header), undefined);
+      assert.equal(res.status, 200);
+      return fetchCalls
+        .filter((c) => c.method === "PUT" && c.url.pathname === "/library/metadata/1001/match")
+        .map((c) => c.url.searchParams.get("guid"));
+    },
+  };
+};
+
+test("POST (plex) without a picked guid: a search hit that names another title is never applied — the raw tmdb:// guid is", async () => {
+  tmdbCacheRows.set("movie:222:details", JSON.stringify({ title: "Right", releaseYear: "2010" }));
+  const { run } = await autoPlexFix((q) => (q.get("title") ? [{ guid: "plex://movie/wrong", name: "Right", Guid: [{ id: "tmdb://111" }] }] : []));
+  assert.deepEqual(await run(), ["tmdb://222"]);
+});
+
+test("POST (plex) without a picked guid: the result that names the target wins over the ones above it", async () => {
+  tmdbCacheRows.set("movie:222:details", JSON.stringify({ title: "Right", releaseYear: "2010" }));
+  const { run } = await autoPlexFix((q) => (q.get("title")
+    ? [{ guid: "plex://movie/wrong", Guid: [{ id: "tmdb://111" }] }, { guid: "plex://movie/right", Guid: [{ id: "tmdb://222" }] }]
+    : [{ guid: "plex://movie/noid", name: "Right?" }]));
+  assert.deepEqual(await run(), ["plex://movie/right"]);
+});
+
+test("POST (plex) without a picked guid: a result that names no id is still the last resort", async () => {
+  tmdbCacheRows.set("movie:222:details", JSON.stringify({ title: "Right", releaseYear: "2010" }));
+  const { run } = await autoPlexFix((q) => (q.get("title") ? [{ guid: "plex://movie/noid", name: "Right?" }] : []));
+  assert.deepEqual(await run(), ["plex://movie/noid"]);
+});
+
+test("POST (plex) without a picked guid: a last-resort result that turns out to be the wrong title is followed by the raw tmdb:// guid", async () => {
+  tmdbCacheRows.set("movie:222:details", JSON.stringify({ title: "Right", releaseYear: "2010" }));
+  const { plex, run } = await autoPlexFix((q) => (q.get("title") ? [{ guid: "plex://movie/noid", name: "Right" }] : []));
+  // Plex reports whatever was applied last; only the raw guid is the target.
+  respond = (url) => {
+    if (url.pathname !== "/library/metadata/1001") return plex(url);
+    const last = fetchCalls.filter((c) => c.method === "PUT" && c.url.pathname.endsWith("/match")).at(-1)?.url.searchParams.get("guid");
+    return okJson({ MediaContainer: { Metadata: [{ guid: "plex://movie/abc", Guid: [{ id: last === "tmdb://222" ? "tmdb://222" : "tmdb://111" }] }] } });
+  };
+  assert.deepEqual(await run(), ["plex://movie/noid", "tmdb://222"]);
+});
+
+test("POST (plex) with no cached title: the search asks for TMDB's title, never the wrongly matched item's own", async () => {
+  process.env.TMDB_READ_TOKEN = "t";
+  try {
+    const titles: Array<string | null> = [];
+    const { plex, run } = await autoPlexFix((q) => { if (q.get("title")) titles.push(`${q.get("title")} (${q.get("year")})`); return []; });
+    let tmdbCalls = 0;
+    respond = (url) => {
+      if (url.hostname === "api.themoviedb.org") {
+        tmdbCalls++;
+        assert.equal(url.pathname, "/3/movie/222");
+        return okJson({ id: 222, title: "Right", release_date: "2010-05-01", external_ids: { imdb_id: null } });
+      }
+      if (url.pathname === "/library/metadata/1001") return okJson({ MediaContainer: { Metadata: [{ title: "Wrong", year: 1995, guid: "plex://movie/abc", Guid: [{ id: "tmdb://222" }] }] } });
+      return plex(url);
+    };
+    await run();
+    assert.deepEqual(titles, ["Right (2010)"]);
+    assert.equal(tmdbCalls, 1);
+  } finally {
+    delete process.env.TMDB_READ_TOKEN;
+  }
 });
 
 test("POST (plex): a confirmation read whose body isn't JSON is a failed read — the next one still confirms", async () => {
@@ -3681,4 +3758,42 @@ test("claimBundleClean: once per server instance per window", () => {
   assert.equal(claimBundleClean("x", t0 + 1), false);
   assert.equal(claimBundleClean("y", t0 + 1), true, "another server has its own window");
   assert.equal(claimBundleClean("x", t0 + BUNDLE_CLEAN_INTERVAL_MS), true);
+});
+
+test("POST onlyKeys (jellyfin): the row's canonical copy named SECOND stays canonical beside its own file path", async () => {
+  const a = await admin();
+  configureServers();
+  jellyfinRows.push({ tmdbId: 111, mediaType: "MOVIE", serverInstance: "", filePath: "/m/a.mkv", jellyfinItemId: COPY_OK, jellyfinItemIds: [COPY_OK, COPY_WRONG] });
+  removedRow = { jellyfinItemId: COPY_OK, jellyfinItemIds: [COPY_OK, COPY_WRONG] };
+  respond = (url) => jellyfinRemapResponder(JF_DEFAULT, url.pathname.includes(COPY_OK) ? COPY_OK : COPY_WRONG, 222)(url);
+
+  const res = await fixMatch(postBody({ server: "jellyfin", tmdbId: 111, mediaType: "MOVIE", correctTmdbId: 222, onlyKeys: [COPY_WRONG, COPY_OK] }, a.header), undefined);
+  assert.equal(res.status, 200);
+  const up = opsOf("jellyfinLibraryItem.upsert")[0].args as { create: { jellyfinItemId: string; jellyfinItemIds: string[]; filePath: string | null } };
+  assert.deepEqual([up.create.jellyfinItemId, up.create.filePath], [COPY_OK, "/m/a.mkv"], "the path is that copy's own, never beside the other copy's id");
+  assert.deepEqual([...up.create.jellyfinItemIds].sort(), [COPY_OK, COPY_WRONG].sort());
+});
+
+test("POST (plex, TV): the re-cache writes on a readable registry, and leaves the shared cache alone when the registry can't be read", async () => {
+  const a = await admin();
+  const run = async () => {
+    plexRows.length = 0;
+    plexRows.push({ tmdbId: 111, mediaType: "TV", serverInstance: "", filePath: "/d/show", plexRatingKey: "1001" });
+    ops = [];
+    respond = (url) => {
+      if (url.pathname === "/library/metadata/1001/allLeaves") {
+        return okJson({ MediaContainer: { totalSize: 1, Metadata: [{ ratingKey: "5001", parentIndex: 1, index: 1 }] } });
+      }
+      return plexRemapResponder(PLEX_DEFAULT, "1001", 222)(url);
+    };
+    const res = await fixMatch(postBody({ server: "plex", tmdbId: 111, mediaType: "TV", correctTmdbId: 222, canonicalGuid: "plex://show/xyz" }, a.header), undefined);
+    assert.equal(res.status, 200);
+    await flush();
+    return opsOf("tVEpisodeCache.deleteMany").filter((o) => (o.args as { where: { tmdbId: number } }).where.tmdbId === 222).length;
+  };
+  configureServers();
+  settings.delete("plexInstances");
+  assert.equal(await run(), 1, "control: the only server rewrites the show's rows");
+  settings.set("plexInstances", "{not json");
+  assert.equal(await run(), 0, "an unreadable registry lists the default server alone: no proof there is no other");
 });

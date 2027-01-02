@@ -34,7 +34,7 @@ type Where = Record<string, unknown>;
 let settings: Record<string, string> = {};
 let requests: Array<{
   tmdbId: number; mediaType: string; requestedBy: string; arrInstance: string; status: string;
-  permanentlyDeclined?: boolean; filedBy?: string | null;
+  permanentlyDeclined?: boolean; cleanedUpAt?: Date | null; filedBy?: string | null;
 }> = [];
 let plexRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string }> = [];
 let jellyfinRows: Array<{ tmdbId: number; mediaType: string; serverInstance: string; communityRating: number | null }> = [];
@@ -164,6 +164,15 @@ test("a DECLINED request counts for nothing, and another viewer's request is not
   assert.deepEqual([state.requested, state.requestedAny, state.requested4k], [false, false, false]);
 });
 
+test("the viewer's request for a title an admin removed no longer reads as requested, so the button is offered", async () => {
+  const mine = { ...request("", "AVAILABLE"), cleanedUpAt: null as Date | null };
+  requests = [mine];
+  assert.equal((await loadDetailPageState(USER, MOVIE, "MOVIE")).requested, true);
+  requests = [{ ...mine, cleanedUpAt: new Date() }];
+  const state = await loadDetailPageState(USER, MOVIE, "MOVIE");
+  assert.deepEqual([state.requested, state.requestedAny], [false, false]);
+});
+
 // ── the 4K gate ─────────────────────────────────────────────────────────────
 test("a permanent decline refuses buttons by the request route's scope: 4K refuses only 4K, any other refuses every button", async () => {
   // One configured named instance the viewer may request on.
@@ -288,6 +297,25 @@ test("a switched-off integration's stale library rows hold nothing: not availabl
   const jfOff = await loadDetailPageState(ADMIN, MOVIE, "TV");
   assert.deepEqual([jfOff.plexAvailable, jfOff.jellyfinAvailable, jfOff.jellyfinCommunityRating], [true, false, null]);
   assert.deepEqual(await integrationEpisodeSources(["plex", "jellyfin"]), ["plex"]);
+});
+
+test("a switched-off Radarr or Sonarr's stale queue and 4K rows say nothing; the other service's still do", async () => {
+  const on = {
+    radarr4kUrl: "http://radarr4k:7878", radarr4kApiKey: "key", sonarr4kUrl: "http://sonarr4k:8989", sonarr4kApiKey: "key", request4kAll: "true",
+  };
+  for (const service of ["radarr", "sonarr"] as const) {
+    wanted.push({ service, tmdbId: 550, arrInstance: "" }, { service, tmdbId: 550, arrInstance: "4k" });
+    available.push({ service, tmdbId: 550, arrInstance: "4k" });
+  }
+  const state = async (mediaType: "MOVIE" | "TV") => {
+    const s = await loadDetailPageState(USER, MOVIE, mediaType);
+    return [s.show4k, s.arrPending, s.arr4kPending, s.arr4kAvailable];
+  };
+  settings = { ...on, "feature.integration.radarr": "false" };
+  assert.deepEqual([await state("MOVIE"), await state("TV")], [[true, false, false, false], [true, true, true, true]]);
+  invalidateFeatureFlagCache();
+  settings = { ...on, "feature.integration.sonarr": "false" };
+  assert.deepEqual([await state("MOVIE"), await state("TV")], [[true, true, true, true], [true, false, false, false]]);
 });
 
 test("one request token, valid for this title and viewer only", async () => {

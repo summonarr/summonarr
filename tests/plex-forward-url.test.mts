@@ -37,6 +37,12 @@ test("a configured URL that already carries the base path is used as is, trailin
   assert.equal(plexReturnBase("  https://ext.example/  ", "https://h", ""), "https://ext.example");
 });
 
+test("a host named like the base path does not count as carrying it", () => {
+  assert.equal(plexReturnBase("", "http://summonarr", "/summonarr"), "http://summonarr/summonarr");
+  assert.equal(plexReturnBase("http://summonarr/", "https://h", "/summonarr"), "http://summonarr/summonarr");
+  assert.equal(plexReturnBase("http://summonarr/summonarr", "https://h", "/summonarr"), "http://summonarr/summonarr");
+});
+
 test("no base path: the configured URL, else the origin, unchanged", () => {
   assert.equal(plexReturnBase("", "https://h", ""), "https://h");
   assert.equal(plexReturnBase("", "https://h", "/"), "https://h");

@@ -5,6 +5,13 @@
 // pair this with "is it the route's JSON".
 export const GATEWAY_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
 
+/**
+ * Marks the proxy's 503 for a session it could not check (the database did not
+ * answer). That answer is JSON, so without the marker a job poller would take it
+ * for the job's own.
+ */
+export const SESSION_UNAVAILABLE_HEADER = "X-Summonarr-Session-Unavailable";
+
 export function isGatewayStatus(status: number): boolean {
   return GATEWAY_STATUSES.has(status);
 }

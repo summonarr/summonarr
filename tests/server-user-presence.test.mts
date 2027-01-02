@@ -39,6 +39,13 @@ test("a server whose list could not be read falls back to the stored flag", () =
   }
 });
 
+test("a removed or unreadable server vouches for nobody, its owner included", () => {
+  const owner = { isServerAdmin: true, sourceUserId: "owner", serverInstance: "gone" };
+  const members = new Map([["", { ids: new Set(["u1"]) }]]);
+  assert.equal(plexOnServer(row({ ...owner, active: false }), members), false, "the instance was removed: its identities are inactive");
+  assert.equal(plexOnServer(row({ ...owner, active: true }), members), true, "a failed read keeps the stored answer");
+});
+
 test("a Jellyfin user is on the server only when listed AND not disabled", () => {
   const live = new Map([["", new Map([["u1", false], ["u2", true]])]]);
   assert.equal(jellyfinOnServer(row({ sourceUserId: "u1" }), live), true);

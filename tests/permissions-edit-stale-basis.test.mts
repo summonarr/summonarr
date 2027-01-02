@@ -47,7 +47,7 @@ test("the route refuses a stale basis before any write and matches the mask in t
 
 test("the editor sends the mask the server last held with every permissions save", () => {
   const edits = read("src/components/admin/user-modals/use-permission-edits.ts");
-  assert.match(edits, /send: \(mask\) => send\(\{ permissions: mask\.toString\(\), expectedPermissions: permissions\.saved\.toString\(\) \}\),/);
+  assert.match(edits, /await send\(\{ permissions: mask\.toString\(\), expectedPermissions: stored\.toString\(\) \}\);\s*if \(accepted\) stored = mask;/);
   // A refusal for a changed user re-reads the page when the editor closes.
-  assert.match(edits, /if \(res\.kind === "http" && res\.status === 409\) savedAny\.current = true;/);
+  assert.match(edits, /if \(res\.kind === "http" && res\.status === 409\) \{\s*savedAny\.current = true;\s*if \(field === "permissions"\) staleMask\.current = true;/);
 });

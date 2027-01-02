@@ -623,18 +623,30 @@ test("tv-episodes clears ONLY the jellyfin source when only Jellyfin is configur
   assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["jellyfin"]);
 });
 
-test("tv-episodes keeps a populated cache when every server answers with no episodes", async () => {
+test("tv-episodes keeps the cache when the servers answer no episodes while a TV library row remains, and clears it once none does", async () => {
   settings.set("plexServerUrl", "http://10.0.0.5:32400");
   settings.set("plexAdminToken", "plex-token");
+  let tvRows = 3;
   shadowPrismaModel(prisma, "tVEpisodeCache", { ...cacheModel("tVEpisodeCache"), count: async () => 7 });
+  // The per-server check (holdShortAnswer) reads one slug's rows; these belong
+  // to a slug that is no longer read, so only the source-wide rule can hold.
+  shadowPrismaModel(prisma, "plexLibraryItem", {
+    ...cacheModel("plexLibraryItem"),
+    count: async (args: { where?: { serverInstance?: unknown } } = {}) => (args.where?.serverInstance === undefined ? tvRows : 0),
+  });
   try {
-    const res = await call(tvEpisodes);
-    assert.equal(res.status, 200);
+    const held = await call(tvEpisodes);
+    assert.equal(held.status, 200);
     assert.deepEqual(deletesOf("tVEpisodeCache"), [], "an empty answer must not wipe stored episodes");
-    const body = await res.json();
-    assert.ok((body.skipped as string[]).includes("plex"));
+    assert.ok(((await held.json()).skipped as string[]).includes("plex"));
+
+    tvRows = 0;
+    const cleared = await call(tvEpisodes);
+    assert.deepEqual(deletesOf("tVEpisodeCache").map((w) => w.source), ["plex"]);
+    assert.ok(!(((await cleared.json()).skipped ?? []) as string[]).includes("plex"));
   } finally {
     shadowPrismaModel(prisma, "tVEpisodeCache", cacheModel("tVEpisodeCache"));
+    shadowPrismaModel(prisma, "plexLibraryItem", cacheModel("plexLibraryItem"));
   }
 });
 

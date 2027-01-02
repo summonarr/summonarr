@@ -109,11 +109,7 @@ function listResponse(items: unknown[], total: number, { page, limit }: PageArgs
 }
 
 // One row per segment (?ungrouped=true — the "Group continued watches" switch
-// off). Raw SQL rather than a Prisma `where`, for the SAME reason as the grouped
-// path: `search`. Prisma's `contains` emits an ILIKE with no ESCAPE clause, so
-// the only way to keep a `%`/`_` in the term from acting as a wildcard there is
-// to strip it — and a stripped term matches NOTHING for a username or title
-// that legitimately contains one (`john_doe` searched as `johndoe`). Sharing
+// off). Raw SQL rather than a Prisma `where`, like the grouped path: sharing
 // parsePlayHistoryFilters with the grouped path and the export also means one
 // definition of what each filter param means, for the three endpoints the admin
 // table drives off one URLSearchParams.

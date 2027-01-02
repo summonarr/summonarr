@@ -79,6 +79,9 @@ export function ArrTitleManager({
   const [settingsDirty, setSettingsDirty] = useState(false);
   // A Settings save whose PATCH is in flight: nothing it sent can be discarded.
   const [settingsSaving, setSettingsSaving] = useState(false);
+  // A Remove in flight: closing would drop its outcome, and the host list would keep the row.
+  const [removing, setRemoving] = useState(false);
+  const writing = settingsSaving || removing;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [removed, setRemoved] = useState(false);
   // The command bar's POSTs ("search", "refresh"); closing aborts them.
@@ -128,6 +131,7 @@ export function ArrTitleManager({
     setVisited(new Set(["settings", openTab]));
     setSettingsDirty(false);
     setSettingsSaving(false);
+    setRemoving(false);
     discardReturn.current = null;
     setConfirmDiscard(false);
     setRemoved(false);
@@ -152,14 +156,14 @@ export function ArrTitleManager({
   }
 
   // Closing with unsaved Settings edits asks first — the edits would be lost;
-  // closing during a save waits for it (closeVerdict). True when it closed.
+  // closing during a save or a Remove waits for it (closeVerdict). True when it closed.
   function leave(): boolean {
-    const verdict = closeVerdict({ removed, saving: settingsSaving, dirty: settingsDirty, confirming: confirmDiscard });
+    const verdict = closeVerdict({ removed, saving: writing, dirty: settingsDirty, confirming: confirmDiscard });
     if (verdict === "close") {
       onOpenChange(false);
       return true;
     }
-    // The Settings tab shows why: the banner, or the save's spinner.
+    // The Settings tab shows why: the banner, or the save's or Remove's spinner.
     if (verdict === "confirm") {
       if (!confirmDiscard && document.activeElement instanceof HTMLElement) discardReturn.current = document.activeElement;
       setConfirmDiscard(true);
@@ -314,7 +318,7 @@ export function ArrTitleManager({
               <StatusLine error={error} watch={watchKey ? watches[watchKey] : undefined} notice={notice} partialNote={partialNote} />
 
               {confirmDiscard && (
-                <DiscardBanner saving={settingsSaving} keepRef={keepEditingRef} onKeep={() => setConfirmDiscard(false)} onDiscard={() => onOpenChange(false)} />
+                <DiscardBanner saving={writing} keepRef={keepEditingRef} onKeep={() => setConfirmDiscard(false)} onDiscard={() => onOpenChange(false)} />
               )}
 
               <FilterBar segments={tabs} active={tab} onChange={selectTab} className="mb-0" />
@@ -338,6 +342,7 @@ export function ArrTitleManager({
                       titleRef={ref}
                       instanceLabel={instanceLabel}
                       onLeave={leave}
+                      onRemovingChange={setRemoving}
                       onRemoved={() => {
                         stopWatches();
                         setSettingsDirty(false);

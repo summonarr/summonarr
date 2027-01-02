@@ -385,3 +385,42 @@ test("reused slug (34e): an address moved to a server whose Id can't be read fai
   settings.set("jellyfinRemoteServerId", "server-b");
   assert.equal(refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote")), "instance_mismatch");
 });
+
+test("reused slug (34e): an address cleared in one save and set in a later one is judged like a direct change", async () => {
+  const { settleJellyfinAddressChangeInTx } = await import("../src/lib/jellyfin-identity.ts");
+  const tx = {
+    setting: {
+      findUnique: fakePrisma.setting.findUnique,
+      upsert: async (args: { where: { key: string }; create: { value: string } }) => {
+        settings.set(args.where.key, args.create.value);
+        return {};
+      },
+      deleteMany: async (args: { where: { key: string } }) => ({ count: settings.delete(args.where.key) ? 1 : 0 }),
+    },
+  };
+  const to = "http://10.77.20.99:8096";
+  boundAdmin();
+  const clearThenSet = async (toId: string | null) => {
+    settings.delete("jellyfinRetiredServers:remote");
+    settings.set("jellyfinRemoteServerId", "server-a");
+    await settleJellyfinAddressChangeInTx(tx as never, "remote", "http://10.77.20.2:8096", "", undefined);
+    assert.equal(settings.get("jellyfinRemoteServerId"), "server-a", "clearing keeps the stamp to judge by");
+    await settleJellyfinAddressChangeInTx(tx as never, "remote", "", to, { from: "", to, fromId: null, toId });
+    return refusalReason(await findOrCreateJellyfinUser("jf-admin", "Admin", "remote"));
+  };
+  assert.equal(await clearThenSet(null), "instance_mismatch", "a new server that withholds its Id inherits nothing");
+  assert.equal(await clearThenSet("server-b"), "instance_mismatch");
+  assert.equal(await clearThenSet("server-a"), null, "the same server is admitted at once");
+  assert.equal(settings.has("jellyfinRetiredServers:remote"), false);
+});
+
+test("the server Id at a new address is read before the save when the old address was cleared but its stamp kept", async () => {
+  const { probeJellyfinAddressChanges } = await import("../src/lib/media-server-identity.ts");
+  const changes = [{ slug: "remote", next: "http://10.77.20.99:8096" }];
+  settings.set("jellyfinRemoteUrl", "");
+  assert.equal((await probeJellyfinAddressChanges(changes)).has("remote"), false, "a first address has nothing to compare");
+  settings.set("jellyfinRemoteServerId", "server-a");
+  const probe = (await probeJellyfinAddressChanges(changes)).get("remote");
+  assert.equal(probe?.from, "");
+  assert.equal(probe?.to, "http://10.77.20.99:8096");
+});

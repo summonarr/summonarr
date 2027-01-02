@@ -28,10 +28,11 @@ export function plexOnServer(
   u: Pick<PresenceRow, "active" | "isServerAdmin" | "serverInstance" | "sourceUserId">,
   byInstance: PlexMembersByInstance | null | undefined,
 ): boolean {
-  // The owner is never on their own share list.
-  if (u.isServerAdmin) return true;
   const members = byInstance?.get(u.serverInstance);
   if (!members) return u.active;
+  // The owner is never on their own share list. Only a server that answered
+  // vouches for its owner: a removed one has no entry and falls back above.
+  if (u.isServerAdmin) return true;
   return members.ids.has(u.sourceUserId);
 }
 

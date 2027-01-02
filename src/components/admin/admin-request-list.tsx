@@ -1,16 +1,17 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import type { ButtonHTMLAttributes, CSSProperties, ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { ButtonHTMLAttributes, CSSProperties, ReactNode, Ref } from "react";
 import { useRouter } from "next/navigation";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useLiveEvents } from "@/hooks/use-live-events";
 import { useHasMounted } from "@/hooks/use-has-mounted";
 import Image from "next/image";
 import { AlertTriangle, Film, Tv2, Loader2, Check, X, ExternalLink } from "@/components/icons";
 import Link from "next/link";
 import { RequestActions } from "./request-actions";
-import { actionTargets, actionsMountKey, chosenActionTarget, type RequestMediaType } from "./request-action-rules";
+import { actionTargets, actionsMountKey, chosenActionTarget, messageLeavesWithRow, type DecisionMessage, type RequestMediaType } from "./request-action-rules";
 import { StyledSelect } from "@/components/ui/styled-select";
 import { RequestThread } from "@/components/requests/request-thread";
 import { OpenInArrLink, arrInstanceLabel } from "./open-in-arr";
@@ -39,6 +40,7 @@ import {
   recordChunk,
   settledIds,
   titlesFor,
+  untickEmpties,
   type BatchProgress,
 } from "./request-batch";
 
@@ -96,6 +98,8 @@ interface AdminRequestListProps {
   /** A request id whose comment thread opens on load (?comments=). */
   initialOpenThread?: string;
   requests: GroupedRequestRow[];
+  /** Shown in place of the rows when there are none. The list itself stays mounted: its live refresh and its notices outlive its last row. */
+  empty: ReactNode;
   page: number;
   total: number;
   pageSize: number;
@@ -221,7 +225,8 @@ function ActionButton({
   icon?: ReactNode;
   style: CSSProperties;
   children: ReactNode;
-} & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "onClick" | "disabled">) {
+  ref?: Ref<HTMLButtonElement>;
+} & Pick<ButtonHTMLAttributes<HTMLButtonElement>, "onClick" | "disabled" | "autoFocus">) {
   return (
     <button className="ds-hover-tint" type="button" {...rest} style={{ ...ACTION_BTN, ...style }}>
       {loading ? <Loader2 className="animate-spin" style={ICON_12} /> : icon}
@@ -236,11 +241,11 @@ const NEUTRAL_BTN: CSSProperties = {
   borderColor: "var(--ds-border)",
 };
 
-// The list's refreshes. While a row's title manager is open the list's refresh
-// WAITS: a refresh can drop the row — its status left the ?status= filter, a
-// new request pushed it to the next page — and the dialog with it, unsaved
-// edits and all, or re-prop it mid-edit. The deferred refresh runs once the
-// last manager closes (the Download Queue pauses its poll the same way).
+// The list's refreshes. While a row's title manager is open, or a decision is
+// out, the list's refresh WAITS: a refresh can drop the row — its status left
+// the ?status= filter, a new request pushed it to the next page — and the
+// dialog or the answer with it, unsaved edits and all, or re-prop it mid-edit.
+// The deferred refresh runs once the last one ends (the Download Queue pauses its poll the same way).
 function useListRefresh() {
   const router = useRouter();
   const [refreshGate] = useState(createRefreshGate);
@@ -275,8 +280,8 @@ function useListRefresh() {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     };
   }, []);
-  // ManageTitleButton's onActiveChange, and the row's Pick release dialog's
-  // (RequestActions' onDialogActive). Its close arrives from an effect
+  // ManageTitleButton's onActiveChange, the row's Pick release dialog and
+  // decisions (RequestActions' onDialogActive), and a batch run. A close arrives from an effect
   // cleanup, also when the list itself is unmounting: nothing is scheduled then.
   function onManagerActive(open: boolean) {
     if (open) return refreshGate.opened();
@@ -298,7 +303,12 @@ function useListRefresh() {
 
 // The batch selection: request ids, kept across pages (the bar names those on
 // other pages), checked live while a batch runs.
-function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRunning: boolean) {
+//
+// `onAdminEmptied` is told when the ADMIN leaves nothing selected (Clear,
+// unticking the last box, a new filter), never when the prune below does: a
+// run that got no answer leaves its reason on screen, and the refresh that
+// follows it prunes the very rows it was about.
+function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRunning: boolean, onAdminEmptied: () => void) {
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   // Read by the prune below. Declared (and so run) before it, so a list that
   // arrives in the same commit a run starts is already judged as mid-run.
@@ -315,6 +325,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
   if (filterKey !== prevFilterKey) {
     setPrevFilterKey(filterKey);
     if (selected.size > 0) setSelected(new Set());
+    onAdminEmptied();
   }
 
   const allPendingIds = pendingIdsOf(requests);
@@ -330,7 +341,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
   // missing id is kept.
   //
   // Not while a batch runs: the route claims every row APPROVED before it
-  // pushes, and the list refresh that claim triggers lands mid-run. Pruning
+  // pushes, and a refresh already on its way when it started lands mid-run. Pruning
   // then would drop the rows whose push goes on to fail (they roll back to
   // PENDING and must stay selected for another try) and, with the selection
   // emptied, hide the bar that shows why. The run's own refresh re-reads the
@@ -340,8 +351,14 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     setSelected((prev) => pruneSelection(prev, requests));
   }, [requests]);
 
+  function clearSelection() {
+    setSelected(new Set());
+    onAdminEmptied();
+  }
+
   function toggleAll() {
     if (allPendingSelected) {
+      if (untickEmpties(selected, allPendingIds)) onAdminEmptied();
       setSelected((prev) => {
         const next = new Set(prev);
         allPendingIds.forEach((id) => next.delete(id));
@@ -356,6 +373,7 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     const ids = pendingIdsFor(group);
     if (ids.length === 0) return;
     const allSelected = ids.every((id) => selected.has(id));
+    if (allSelected && untickEmpties(selected, ids)) onAdminEmptied();
     setSelected((prev) => {
       const next = new Set(prev);
       if (allSelected) ids.forEach((id) => next.delete(id));
@@ -375,33 +393,37 @@ function useSelection(requests: GroupedRequestRow[], filterKey: string, batchRun
     });
   }
 
-  return { selected, setSelected, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled };
+  return { selected, clearSelection, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled };
 }
 
 // Admin request queue: groups requests by title, drives per-group + batch
 // approve/decline, and paginates. Live-refreshes on request:* SSE events.
-export function AdminRequestList({ requests, page, total, pageSize, statusFilter, typeFilter, sort, instanceNames, canOpenArr = false, arrServices, initialOpenThread }: AdminRequestListProps) {
+export function AdminRequestList({ requests, empty, page, total, pageSize, statusFilter, typeFilter, sort, instanceNames, canOpenArr = false, arrServices, initialOpenThread }: AdminRequestListProps) {
   const t = useT();
   const batchRun = useAsyncAction();
   const batchLoading = batchRun.busy("batch");
-  const { selected, setSelected, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled } =
-    useSelection(requests, `${statusFilter ?? ""}|${typeFilter ?? ""}`, batchLoading);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const { selected, clearSelection, allPendingIds, allPendingSelected, toggleAll, toggleGroup, dropSettled } =
+    useSelection(requests, `${statusFilter ?? ""}|${typeFilter ?? ""}`, batchLoading, () => setBatchError(null));
   const instanceLabel = (slug: string) =>
     instanceNames?.[slug] ?? (slug === "4k" ? "4K" : slug);
   const { refreshNow, onManagerActive } = useListRefresh();
   const [batchNote, setBatchNote] = useState("");
   const [showBatchNote, setShowBatchNote] = useState<"APPROVED" | "DECLINED" | null>(null);
-  const [batchError, setBatchError] = useState<string | null>(null);
   // A batch's adds that got no answer: shown above the list, not in the bar —
-  // those requests stay APPROVED, so they leave the selection and the bar.
+  // those requests stay APPROVED, so they leave the selection and the bar. Also
+  // a row's own answer that its row can't keep (onDecisionMessage).
   const [batchNotice, setBatchNotice] = useState<string | null>(null);
   const [confirmingApprove, setConfirmingApprove] = useState(false);
 
-  // The batch bar hides (but keeps its state) when the selection empties by
-  // unchecking boxes or Clear. Reset the armed approve-confirm, the decline
-  // note and any error then, so the NEXT selection opens in the neutral state
-  // rather than one click away from a batch approve. Adjusted during render
-  // (React's "store the previous value" pattern) instead of in an effect.
+  // The batch bar hides (but keeps its state) when the selection empties.
+  // Reset the armed approve-confirm and the decline note then, and an old error
+  // when the next selection starts, so that one opens in the neutral state
+  // rather than one click away from a batch approve. The error is NOT dropped
+  // on emptying: the prune after an unanswered run empties the selection, and
+  // the line above the list is then the only place its reason shows. Adjusted
+  // during render (React's "store the previous value" pattern) instead of in
+  // an effect.
   const selectionEmpty = selected.size === 0;
   const [prevSelectionEmpty, setPrevSelectionEmpty] = useState(selectionEmpty);
   if (selectionEmpty !== prevSelectionEmpty) {
@@ -410,6 +432,7 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
       setConfirmingApprove(false);
       setShowBatchNote(null);
       setBatchNote("");
+    } else {
       setBatchError(null);
     }
   }
@@ -420,11 +443,14 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
     // The checkboxes stay live during the run, so the selection is never
     // replaced with a snapshot: the run only removes the ids it settled, and a
     // box ticked or unticked meanwhile keeps the admin's choice.
+    // Refreshes wait for the end: the route's own events arrive mid-run, and
+    // the rows' titles (the notice below) are read from the list as it is.
+    onManagerActive(true);
     const run = await batchRun.run(
       "batch",
       (signal) => sendBatch(Array.from(selected), status, adminNote, signal),
       { ifBusy: "skip" },
-    );
+    ).finally(() => onManagerActive(false));
     // Skipped (a run is going) or unmounted: nothing to apply.
     if (!run) return;
     const { progress, stop } = run;
@@ -448,6 +474,17 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
     const { titles, unknown } = titlesFor(ids, requests);
     const names = unknown > 0 ? [...titles, t("adminQueue.list.onOtherPages", { count: unknown })] : titles;
     return t("adminQueue.list.outcomeUnknown", { count: ids.length, titles: names.join(", ") });
+  }
+
+  // A row's decision: what the row would take with it when it leaves the
+  // filter, and a group's unanswered adds, which no row names.
+  function onDecisionMessage(title: string, { result, text, outcomeUnknownIds }: DecisionMessage) {
+    const lines = [
+      text && messageLeavesWithRow(statusFilter, result) ? `${title}: ${text}` : null,
+      outcomeUnknownNotice(outcomeUnknownIds),
+    ].filter((line) => line !== null);
+    // Beside an earlier row's notice, not over it.
+    if (lines.length > 0) setBatchNotice((prev) => [...(prev ? [prev] : []), ...lines].join("\n"));
   }
 
   const totalPages = Math.ceil(total / pageSize);
@@ -478,7 +515,7 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
           }}
         >
           <AlertTriangle aria-hidden style={{ ...ICON_12, flexShrink: 0, marginTop: 2 }} />
-          <span className="flex-1 min-w-0">{batchNotice}</span>
+          <span className="flex-1 min-w-0 whitespace-pre-line">{batchNotice}</span>
           <button
             type="button"
             className="ds-hover-tint"
@@ -538,7 +575,7 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
           onConfirmingApprove={setConfirmingApprove}
           onApprove={() => batchAction("APPROVED")}
           onDecline={() => batchAction("DECLINED", batchNote)}
-          onClear={() => setSelected(new Set())}
+          onClear={clearSelection}
         />
       )}
 
@@ -583,12 +620,15 @@ export function AdminRequestList({ requests, page, total, pageSize, statusFilter
             canOpenArr={canOpenArr}
             arrServices={arrServices}
             onManagerActive={onManagerActive}
+            onRefresh={refreshNow}
+            onDecisionMessage={onDecisionMessage}
             initialOpenThread={initialOpenThread}
           />
         ))}
       </div>
+      {requests.length === 0 && empty}
 
-      {totalPages > 1 && <Pager page={page} totalPages={totalPages} total={total} pageUrl={pageUrl} />}
+      {requests.length > 0 && totalPages > 1 && <Pager page={page} totalPages={totalPages} total={total} pageUrl={pageUrl} />}
     </div>
   );
 }
@@ -626,6 +666,7 @@ function BatchBar({
   onClear: () => void;
 }) {
   const t = useT();
+  const focus = useFocusReturn();
   return (
     <div
       className="flex flex-wrap items-center gap-3"
@@ -655,20 +696,22 @@ function BatchBar({
           loading={loading}
           note={note}
           onNoteChange={onNoteChange}
-          onCancel={() => onDeclining(false)}
+          onCancel={() => { focus.returnTo("decline"); onDeclining(false); }}
           onDecline={onDecline}
         />
       ) : confirmingApprove ? (
         <ConfirmApproveControls
           count={count}
           loading={loading}
-          onCancel={() => onConfirmingApprove(false)}
+          onCancel={() => { focus.returnTo("approve"); onConfirmingApprove(false); }}
           onApprove={onApprove}
         />
       ) : (
         <IdleControls
           count={count}
           loading={loading}
+          approveRef={focus.refFor("approve")}
+          declineRef={focus.refFor("decline")}
           onArmApprove={() => onConfirmingApprove(true)}
           onOpenDecline={() => onDeclining(true)}
           onClear={onClear}
@@ -712,6 +755,7 @@ function DeclineControls({
           rather than refused after submit. */}
       <input
         type="text"
+        autoFocus
         value={note}
         onChange={(e) => onNoteChange(e.target.value)}
         maxLength={ADMIN_NOTE_MAX}
@@ -756,18 +800,19 @@ function ConfirmApproveControls({
   onApprove: () => void;
 }) {
   const t = useT();
+  const promptId = useId();
   return (
-    <>
-      <span style={{ fontSize: 12, color: "var(--ds-fg-muted)" }}>
+    <div role="group" aria-labelledby={promptId} className="contents">
+      <span id={promptId} style={{ fontSize: 12, color: "var(--ds-fg-muted)" }}>
         {t("adminQueue.list.approveConfirm", { count })}
       </span>
-      <ActionButton onClick={onCancel} disabled={loading} style={NEUTRAL_BTN}>
+      <ActionButton autoFocus onClick={onCancel} disabled={loading} style={NEUTRAL_BTN}>
         {t("shared.common.cancel")}
       </ActionButton>
       <ActionButton onClick={onApprove} disabled={loading} loading={loading} icon={<Check style={ICON_12} />} style={APPROVE_BTN}>
         {t("adminQueue.list.confirmApprove")}
       </ActionButton>
-    </>
+    </div>
   );
 }
 
@@ -775,12 +820,17 @@ function ConfirmApproveControls({
 function IdleControls({
   count,
   loading,
+  approveRef,
+  declineRef,
   onArmApprove,
   onOpenDecline,
   onClear,
 }: {
   count: number;
   loading: boolean;
+  /** Focus comes back to the button whose form was cancelled. */
+  approveRef: Ref<HTMLButtonElement>;
+  declineRef: Ref<HTMLButtonElement>;
   onArmApprove: () => void;
   onOpenDecline: () => void;
   onClear: () => void;
@@ -788,10 +838,11 @@ function IdleControls({
   const t = useT();
   return (
     <>
-      <ActionButton onClick={onArmApprove} disabled={loading} loading={loading} icon={<Check style={ICON_12} />} style={APPROVE_BTN}>
+      <ActionButton ref={approveRef} onClick={onArmApprove} disabled={loading} loading={loading} icon={<Check style={ICON_12} />} style={APPROVE_BTN}>
         {t("adminQueue.list.approveN", { count })}
       </ActionButton>
       <ActionButton
+        ref={declineRef}
         onClick={onOpenDecline}
         disabled={loading}
         icon={<X style={ICON_12} />}
@@ -829,6 +880,8 @@ function RequestGroupRow({
   canOpenArr,
   arrServices,
   onManagerActive,
+  onRefresh,
+  onDecisionMessage,
   initialOpenThread,
 }: {
   group: GroupedRequestRow;
@@ -838,6 +891,8 @@ function RequestGroupRow({
   canOpenArr: boolean;
   arrServices?: { radarr: boolean; sonarr: boolean };
   onManagerActive: (open: boolean) => void;
+  onRefresh: () => void;
+  onDecisionMessage: (title: string, message: DecisionMessage) => void;
   initialOpenThread?: string;
 }) {
   const t = useT();
@@ -1017,6 +1072,8 @@ function RequestGroupRow({
             // Only a PENDING target stands for the group (groupDecisionIds).
             groupPendingIds={target.status === "PENDING" && pendingIds.length > 1 ? pendingIds : undefined}
             onDialogActive={onManagerActive}
+            onRefresh={onRefresh}
+            onDecisionMessage={(message) => onDecisionMessage(group.title, message)}
           />
         </div>
       </div>

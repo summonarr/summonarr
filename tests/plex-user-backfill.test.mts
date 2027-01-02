@@ -35,7 +35,7 @@
 // XML), and dns/promises.lookup is stubbed for the plex.tv SSRF resolve.
 // Every instance hits those SAME plex.tv origins, so multi-instance fixtures
 // dispatch on the X-Plex-Token header (plexResponderByToken), not the origin.
-// Dynamic imports keep the stubs ahead of the module graph (trakt.test pattern).
+// Dynamic imports keep the stubs ahead of the module graph (plex.test pattern).
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
@@ -44,7 +44,7 @@ process.env.NEXTAUTH_SECRET ??= "unit-test-session-secret-0123456789abcdef";
 process.env.TOKEN_ENCRYPTION_KEY ??= "ab".repeat(32); // prisma.ts pulls in token-crypto
 process.env.DATABASE_URL ??= "postgresql://unit:unit@127.0.0.1:9/never_connects";
 
-// ── DNS stub (see tests/trakt.test.mts for the rationale) ───────────────────
+// ── DNS stub (see tests/plex.test.mts for the rationale) ───────────────────
 const fakeLookup = async () => [{ address: "93.184.216.34", family: 4 }];
 (dns as { lookup: unknown }).lookup = fakeLookup;
 if ((dns as { lookup: unknown }).lookup !== fakeLookup) {
@@ -217,8 +217,8 @@ test("no Plex-only candidates → complete no-op: no Setting reads, no network, 
 });
 
 test("the candidate query pins the Plex-only definition (who would ACTUALLY be locked out)", async () => {
-  // Local (passwordHash), Jellyfin (jellyfinUserId or synthetic email), and
-  // OIDC users have another way in — they must not be candidates, or every
+  // Local (passwordHash), Jellyfin (jellyfinUserId or synthetic email), OIDC
+  // and Discord shadow users have another way in (or none at all) — they must not be candidates, or every
   // boot spams REFUSED warnings for users that are fine. `deactivatedAt: null`
   // is the same rule for REMOVED accounts: sign-in is refused for them outright,
   // so a plexUserId they can never use is pointless to backfill — and a PURGED
@@ -233,7 +233,7 @@ test("the candidate query pins the Plex-only definition (who would ACTUALLY be l
       passwordHash: null,
       deactivatedAt: null,
       accounts: { none: { provider: "oidc" } },
-      NOT: { email: { endsWith: "@jellyfin.local" } },
+      NOT: { OR: ["@jellyfin.local", "@discord.local", "@deleted.invalid"].map((endsWith) => ({ email: { endsWith } })) },
     },
     select: { id: true, email: true },
   });

@@ -316,9 +316,6 @@ const purgeTx = {
   outbox: { deleteMany: record("outbox.deleteMany") },
   issue: { updateMany: record("issue.updateMany") },
   userRecommendation: { deleteMany: record("userRecommendation.deleteMany") },
-  traktWatchedItem: { deleteMany: record("traktWatchedItem.deleteMany") },
-  traktRating: { deleteMany: record("traktRating.deleteMany") },
-  traktConnection: { deleteMany: record("traktConnection.deleteMany") },
   autoRequestLedger: { deleteMany: record("autoRequestLedger.deleteMany") },
   verificationToken: { deleteMany: record("verificationToken.deleteMany") },
   plexTokenCache: { deleteMany: record("plexTokenCache.deleteMany") },
@@ -489,6 +486,18 @@ test("purge scrubs the requester from its requests' moderation rows — by reque
   assert.deepEqual(detailsOf("q8"), { batch: true, count: 2, ids: ["a", "b"], requestedBy: PURGED_EMAIL });
   assert.ok(purgeOps.lastIndexOf("auditLog.findMany") < purgeOps.indexOf("user.updateMany"), "inside the purge, before the row's own scrub");
   assert.deepEqual(errors, []);
+});
+
+test("purge removes the Discord ids a completed link recorded, for this account only", async () => {
+  const link = (id: string, userId: string): AuditRow => ({
+    id, action: "SETTINGS_CHANGE", target: `discord-link:${userId}`, userId, userName: "x",
+    details: JSON.stringify({ type: "discord-link", discordId: "111111111111111111", previousDiscordId: "222222222222222222", migrated: 1 }),
+  });
+  store = [link("d1", PURGED), link("d2", "someone-else")];
+  purgeUser = { deactivatedAt: new Date("2026-10-19T00:00:00.000Z"), purgedAt: null, email: PURGED_EMAIL };
+  await purgeUserDataInTx(purgeTx, PURGED, NOW);
+  assert.deepEqual(detailsOf("d1"), { type: "discord-link", migrated: 1 });
+  assert.equal((detailsOf("d2") as { discordId?: string }).discordId, "111111111111111111");
 });
 
 test("purge scrubs older request moderation rows for an email with a quote or a backslash — and not a look-alike account's", async () => {

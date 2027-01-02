@@ -3,7 +3,8 @@ import { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/prisma";
 import type { SummonarrSession } from "@/lib/api-auth";
 import { mapLimit } from "@/lib/concurrency";
-import { hiddenVoteTitles, myVotesByCountScope, scopeVotesWhere } from "@/lib/votes-visibility";
+import { escapeIlike } from "@/lib/sanitize";
+import { hiddenVoteTitles, myVotesByCountScope, scopeVotesWhere, searchedVotesScope } from "@/lib/votes-visibility";
 
 // The deletion-votes list behind GET /api/votes (the native mirror of the web
 // /votes page): one page of voted titles, the caller's own vote on each, and a
@@ -48,7 +49,7 @@ export async function loadVotesList(
   // `mine` scopes to the caller's votes, `q` matches the title.
   const where: Prisma.DeletionVoteWhereInput = {
     ...(opts.mine ? { userId } : {}),
-    ...(opts.q ? { title: { contains: opts.q, mode: "insensitive" } } : {}),
+    ...(opts.q ? { title: { contains: escapeIlike(opts.q), mode: "insensitive" } } : {}),
   };
 
   // A title held only on servers this viewer holds no grant for is not on the
@@ -61,6 +62,8 @@ export async function loadVotesList(
   let total: number;
   if (byTotalCount) {
     ({ where: scopedWhere, total } = await myVotesByCountScope(session, where));
+  } else if (opts.q && !opts.mine) {
+    ({ where: scopedWhere, total } = await searchedVotesScope(session, where));
   } else {
     const { hidden, votedTitles } = await hiddenVoteTitles(session, where);
     scopedWhere = scopeVotesWhere(where, hidden);
@@ -170,14 +173,14 @@ export function pickReasons(rows: ReadonlyArray<{ id: string; reason: string | n
 /**
  * How many distinct titles carry a vote matching the list's filters — one
  * COUNT over the groups instead of reading every voted title into memory. The
- * filters mirror loadVotesList's `where`: `userId` (mine) and the title search
- * (already stripped of wildcard characters by sanitizeContainsSearch). One
+ * filters mirror loadVotesList's `where`: `userId` (mine) and the title search,
+ * escaped the same way so the total can't drift from the list. One
  * Prisma.sql value, never a fragment in a tagged template (guardrail 23a).
  */
 export async function countVotedTitles(userId: string | null, q: string): Promise<number> {
   const conditions: Prisma.Sql[] = [];
   if (userId) conditions.push(Prisma.sql`"userId" = ${userId}`);
-  if (q) conditions.push(Prisma.sql`"title" ILIKE ${`%${q}%`}`);
+  if (q) conditions.push(Prisma.sql`"title" ILIKE ${`%${escapeIlike(q)}%`} ESCAPE '\\'`);
   const whereSql = conditions.length ? Prisma.sql`WHERE ${Prisma.join(conditions, " AND ")}` : Prisma.empty;
   const [row] = await prisma.$queryRaw<Array<{ count: bigint }>>(
     Prisma.sql`SELECT COUNT(*)::bigint AS count FROM (SELECT 1 FROM "DeletionVote" ${whereSql} GROUP BY "tmdbId", "mediaType") AS g`,

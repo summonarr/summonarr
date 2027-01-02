@@ -157,6 +157,12 @@ function sendChunk(req: ChunkRequest, signal: AbortSignal | undefined): Promise<
   });
 }
 
+// A reverse proxy's own error page, not the route's answer: nginx's 502–504 or
+// Cloudflare's 520–527.
+function isProxyErrorPage(res: Response): boolean {
+  return !isJson(res) && (isGatewayStatus(res.status) || (res.status >= 520 && res.status <= 527));
+}
+
 // How one chunk's sending ended: the server's answer (with its body, when the
 // landed check already read it), "landed" when a retried chunk turns out to
 // have arrived already, or "aborted" by the caller. Throws when the network
@@ -192,7 +198,7 @@ async function sendChunkWithRetry(
       await abortableSleep(retryDelaysMs[attempt], signal);
       continue;
     }
-    if (canRetry && isGatewayStatus(res.status) && !isJson(res)) {
+    if (canRetry && isProxyErrorPage(res)) {
       await abortableSleep(retryDelaysMs[attempt], signal);
       continue;
     }
@@ -222,7 +228,7 @@ async function chunkAnswerOutcome(
 ): Promise<ChunkedUploadOutcome | null> {
   // Still a gateway error after the retries (or on the final chunk, which
   // is never retried): name it, rather than the redirect explanation below.
-  if (isGatewayStatus(res.status) && !isJson(res)) {
+  if (isProxyErrorPage(res)) {
     return { kind: "error", status: res.status, code: "chunkFailed", chunk: index + 1, total: totalChunks };
   }
   // A redirect (auth gate, etc.) returns 200 + HTML after fetch follows

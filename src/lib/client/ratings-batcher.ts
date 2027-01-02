@@ -118,7 +118,7 @@ async function postBatchOnce(items: QueueEntry[]): Promise<BatchAttempt> {
       return delayMs <= RETRY_MAX_WAIT_MS ? { kind: "retry", delayMs: Math.max(delayMs, retryDelayMs) } : { kind: "failed" };
     }
     if (res.status >= 500) return { kind: "retry", delayMs: retryDelayMs };
-    if (!res.ok) return { kind: "failed" };
+    if (!res.ok || res.redirected) return { kind: "failed" };
     const data: unknown = await res.json().catch(() => undefined);
     if (data === undefined) return { kind: "failed" };
     const ratings = data && typeof data === "object" ? (data as { ratings?: unknown }).ratings : undefined;

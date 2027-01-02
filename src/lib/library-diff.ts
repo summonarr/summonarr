@@ -10,7 +10,8 @@
 //   one server only is never random: the other server either holds the SAME
 //   file under a different TMDB id, lists the folder with no TMDB id at all, or
 //   does not have the file. Telling those apart is the source of the diff.
-import { folderYear as folderNameYear } from "./library-match";
+import { fileName, folderKey, folderYear as folderNameYear, ownFolder, type MatchMediaType } from "./library-match";
+import { isMediaFileName } from "./library-paths";
 
 export type DiffSourceKind =
   /** The other server holds this very file/folder, matched to a different TMDB id. */
@@ -41,7 +42,8 @@ export interface OtherSidePathEntry {
  * Why `item` is on one server only.
  * - matchKey: the item's relative-path join key (null/"" when it has no usable path)
  * - otherByPath: the OTHER server's rows keyed by the same join key
- * - otherUnmatchedFolders: folder keys the other server lists WITHOUT a TMDB id
+ * - folder: the item's unmatchedLookupKey (a folder, or a loose file in its folder)
+ * - otherUnmatchedFolders: what the other server lists WITHOUT a TMDB id (unmatchedPathKeys)
  */
 export function diffSourceFor(
   matchKey: string | null,
@@ -62,6 +64,60 @@ export function diffSourceFor(
   }
   if (folder && otherUnmatchedFolders.has(`${mediaType}:${folder}`)) return { kind: "unmatched" };
   return { kind: "notOnOther" };
+}
+
+// "Movies/junk.mkv": a file named inside its folder. A folder name holds no
+// "/", so this never equals a plain folder key.
+const fileInFolderKey = (folder: string, file: string) => `${folderKey(folder)}/${folderKey(file)}`;
+
+/**
+ * What one server lists WITHOUT a TMDB id, as `<mediaType>:<key>`: each item's
+ * folder and, for a file, the file in that folder. Look a row up by its
+ * unmatchedLookupKey.
+ */
+export function unmatchedPathKeys(flags: Iterable<{ mediaType: MatchMediaType; folder: string | null; file: string | null }>): Set<string> {
+  const out = new Set<string>();
+  for (const f of flags) {
+    if (!f.folder) continue;
+    out.add(`${f.mediaType}:${folderKey(f.folder)}`);
+    if (f.file) out.add(`${f.mediaType}:${fileInFolderKey(f.folder, f.file)}`);
+  }
+  return out;
+}
+
+/** The folders that hold the files of two or more movies: a library root, never one title's folder. */
+export function sharedMovieFolders(rows: Iterable<{ tmdbId: number; mediaType: MatchMediaType; filePath: string | null }>): Set<string> {
+  const holder = new Map<string, number>();
+  const shared = new Set<string>();
+  for (const r of rows) {
+    const folder = r.mediaType === "MOVIE" ? ownFolder(r.filePath, "MOVIE") : null;
+    if (!folder) continue;
+    const key = folderKey(folder);
+    const seen = holder.get(key);
+    if (seen === undefined) holder.set(key, r.tmdbId);
+    else if (seen !== r.tmdbId) shared.add(key);
+  }
+  return shared;
+}
+
+/**
+ * The key an item is looked up by in unmatchedPathKeys: its title folder, or —
+ * for a movie lying loose in a library root (no folder left after the mount, or
+ * a folder other movies share) — the file itself. By the root folder alone, one
+ * unmatched loose file spoke for every movie in the library.
+ */
+export function unmatchedLookupKey(
+  item: { mediaType: MatchMediaType; filePath: string | null },
+  matchKey: string | null,
+  sharedFolders: ReadonlySet<string>,
+): string | null {
+  if (!matchKey) return null;
+  if (item.mediaType === "TV") return folderKey(matchKey);
+  const folder = ownFolder(item.filePath, "MOVIE");
+  if (!folder) return null;
+  const file = fileName(item.filePath, "MOVIE");
+  const loose = file !== null && (!matchKey.includes("/") || sharedFolders.has(folderKey(folder)));
+  return loose ? fileInFolderKey(folder, file) : folderKey(folder);
 }
 
 export interface DiffSortable {
@@ -170,10 +226,12 @@ export function diffCollator(locale: string): Intl.Collator {
  * The "(YYYY)" in a path's folder names, deepest folder first — Radarr/Sonarr's
  * "Title (2017)" layout, each folder read by the match check's own rule. null
  * when no folder carries one (a file name is not read: "Film.2017.1080p.mkv"
- * years are too often a different number).
+ * years are too often a different number). A show's join key is its bare folder,
+ * so the last segment is dropped only when it names a file.
  */
 export function folderYear(relativePath: string): number | null {
-  const folders = relativePath.replace(/\\/g, "/").split("/").filter(Boolean).slice(0, -1);
+  const folders = relativePath.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (isMediaFileName(folders[folders.length - 1] ?? "")) folders.pop();
   for (let i = folders.length - 1; i >= 0; i--) {
     const year = folderNameYear(folders[i]);
     if (year !== null) return year;

@@ -12,13 +12,13 @@ import { isFeatureEnabled } from "@/lib/features";
 import { SyncButton } from "@/components/admin/request-sync-buttons";
 import { AdminRequestList, type GroupedRequestRow, type Requester, type MediaRatings } from "@/components/admin/admin-request-list";
 import { AdminFilterBar } from "@/components/admin/admin-filter-bar";
-import { LiveRefresh } from "@/components/live-refresh";
 import { EmptyState, PageHeader, StatCard } from "@/components/ui/design";
 import { ClipboardList } from "@/components/icons";
 import { getWatchGradeSummaries } from "@/lib/watch-grade-data";
 import { getTranslator } from "@/lib/i18n/server";
 import { commentLinkToLocate, queueCommentPage } from "@/lib/request-comment-deep-link";
 import { parsePageNumber } from "@/lib/pagination";
+import { first, type PageSearchParams } from "@/lib/search-params";
 
 export const dynamic = "force-dynamic";
 
@@ -235,16 +235,20 @@ function buildQueueRows(
 export default async function AdminPage({
   searchParams,
 }: {
-  searchParams: Promise<{ page?: string; status?: string; sort?: string; type?: string; comments?: string | string[] }>;
+  searchParams: Promise<PageSearchParams>;
 }) {
   const session = await authActive();
   if (!session || !hasPermission(session.user.permissions, Permission.MANAGE_REQUESTS)) redirect("/");
   // A MANAGE_REQUESTS delegate is no admin: the maintenance wall applies here too.
   await enforceMaintenance(session);
 
-  const { page: pageParam, status: statusParam, sort: sortParam, type: typeParam, comments: commentsRaw } = await searchParams;
+  const sp = await searchParams;
+  const pageParam = first(sp.page);
+  const statusParam = first(sp.status);
+  const sortParam = first(sp.sort);
+  const typeParam = first(sp.type);
   // ?comments=<requestId> (from a comment notification) opens that request's thread.
-  const openCommentsId = Array.isArray(commentsRaw) ? commentsRaw[0] : commentsRaw;
+  const openCommentsId = first(sp.comments);
   // The page the URL asks for, bounded so an oversized ?page= can't drive the
   // page query's `skip` past Prisma's limit. It is clamped to the last real page
   // once the group count is known (below) — approving the last items on page 2
@@ -266,7 +270,7 @@ export default async function AdminPage({
   // commentLinkToLocate), go to the page that holds its title under the current
   // filter, with an explicit page (even 1) so a live refresh of that URL never
   // relocates the admin. The param rides along to open the thread.
-  const locateId = commentLinkToLocate(pageParam, commentsRaw);
+  const locateId = commentLinkToLocate(pageParam, openCommentsId);
   if (locateId) {
     const target = await queueCommentPage(where, groupOrderBy, locateId, PAGE_SIZE);
     if (target !== null) {
@@ -427,14 +431,12 @@ export default async function AdminPage({
         currentSort={sort}
       />
 
-      {/* On the ROWS, not `total`: the count and the page query are separate
-          reads, so a request landing or leaving between them can still hand
-          this render a non-zero total with nothing to show. */}
-      {rows.length === 0 ? (
-        <>
-          {/* The list carries its own live refresh; with no list mounted the
-              empty page would otherwise sit on "nothing here" until a reload. */}
-          <LiveRefresh on={["request:new", "request:updated", "request:deleted"]} />
+      {/* The empty state is on the ROWS, not `total`: the count and the page
+          query are separate reads, so a request landing or leaving between them
+          can still hand this render a non-zero total with nothing to show. */}
+      <AdminRequestList
+        requests={rows}
+        empty={
           <EmptyState
             icon={ClipboardList}
             title={
@@ -443,24 +445,20 @@ export default async function AdminPage({
                 : t("adminQueue.page.empty")
             }
           />
-        </>
-      ) : (
-        <AdminRequestList
-          requests={rows}
-          page={page}
-          total={total}
-          pageSize={PAGE_SIZE}
-          statusFilter={statusFilter}
-          typeFilter={typeFilter}
-          sort={sort}
-          instanceNames={instanceNames}
-          // The viewer gate; `arrServices` then hides a movie's icons while
-          // Radarr is off and a show's while Sonarr is.
-          canOpenArr={hasPermission(session.user.permissions, Permission.ADMIN) && (radarrOn || sonarrOn)}
-          arrServices={{ radarr: radarrOn, sonarr: sonarrOn }}
-          initialOpenThread={openCommentsId}
-        />
-      )}
+        }
+        page={page}
+        total={total}
+        pageSize={PAGE_SIZE}
+        statusFilter={statusFilter}
+        typeFilter={typeFilter}
+        sort={sort}
+        instanceNames={instanceNames}
+        // The viewer gate; `arrServices` then hides a movie's icons while
+        // Radarr is off and a show's while Sonarr is.
+        canOpenArr={hasPermission(session.user.permissions, Permission.ADMIN) && (radarrOn || sonarrOn)}
+        arrServices={{ radarr: radarrOn, sonarr: sonarrOn }}
+        initialOpenThread={openCommentsId}
+      />
     </div>
   );
 }

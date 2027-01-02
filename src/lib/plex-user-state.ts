@@ -114,7 +114,8 @@ export async function getPlexHomeUserToken(adminToken: string, plexUserId: strin
   return parsePlexHomeSwitchToken(await res.text());
 }
 
-const PLEX_VIEW_COUNT_CHUNK = 50;
+/** Items one metadata read asks for. */
+export const PLEX_STATE_CHUNK = 50;
 
 /** One item AS SEEN BY one user's token. */
 export interface PlexUserItemState {
@@ -149,7 +150,7 @@ export async function getPlexUserStates(serverUrl: string, token: string, keys: 
   const valid = [...new Set(keys.filter((k) => /^\d{1,20}$/.test(k)))];
   const out = new Map<string, PlexUserItemState>();
   const queue: string[][] = [];
-  for (let i = 0; i < valid.length; i += PLEX_VIEW_COUNT_CHUNK) queue.push(valid.slice(i, i + PLEX_VIEW_COUNT_CHUNK));
+  for (let i = 0; i < valid.length; i += PLEX_STATE_CHUNK) queue.push(valid.slice(i, i + PLEX_STATE_CHUNK));
   while (queue.length > 0) {
     if (signal?.aborted) break;
     const chunk = queue.shift()!;

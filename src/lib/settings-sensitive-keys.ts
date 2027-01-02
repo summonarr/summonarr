@@ -26,8 +26,6 @@ export const SETTINGS_SENSITIVE_KEYS: readonly string[] = [
   "sonarr4kWebhookSecret",
   "omdbApiKey",
   "mdblistApiKey",
-  "traktClientId",
-  "traktClientSecret",
   "ipinfoToken",
   "resendApiKey",
   "smtpPassword",

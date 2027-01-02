@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit, getClientIpKey } from "@/lib/rate-limit";
+import { PLAY_HISTORY_POLLS_PER_MINUTE } from "@/lib/api-body-limits";
 import {
   isPlayHistoryEnabled,
   isSourceEnabled,
@@ -32,10 +33,7 @@ import { syncJellyfinSessions } from "@/lib/session-poll-jellyfin";
 // or the error that degraded it.
 type SourceOutcome = SyncResult | { error: string };
 
-// The container's own poller waits at least one second between ticks
-// (PLAY_HISTORY_SYNC_INTERVAL=1), so it sends at most 60 a minute from one
-// address. Twice that, so the limit never refuses the supported interval.
-const PLAY_HISTORY_POLL_LIMIT_PER_MINUTE = 120;
+const PLAY_HISTORY_POLL_LIMIT_PER_MINUTE = PLAY_HISTORY_POLLS_PER_MINUTE;
 
 // The poller ticks every few seconds; its run ledger is written at most this
 // often while the outcome is unchanged (a change is written at once).

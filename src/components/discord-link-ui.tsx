@@ -8,6 +8,7 @@ import { fetchJson, jsonInit } from "@/lib/client/fetch-json";
 import { v } from "@/lib/validate";
 import { safeExternalHref } from "@/lib/safe-url";
 import { useAsyncAction } from "@/hooks/use-async-action";
+import { useFocusReturn } from "@/hooks/use-focus-return";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
 import { useLocale, useT } from "@/components/i18n/i18n-provider";
 import { rich } from "@/components/settings/forms/rich";
@@ -43,6 +44,8 @@ function TokenLinkFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
   // is selected for copying by hand, and the line below says so.
   const [copyFailed, setCopyFailed] = useState(false);
   const tokenRef = useRef<HTMLParagraphElement>(null);
+  const focus = useFocusReturn();
+  const stepUpForm = useRef<HTMLFormElement>(null);
 
   // Date.now() is read in the effect, never in render (guardrail 16).
   useEffect(() => {
@@ -60,6 +63,9 @@ function TokenLinkFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
 
   async function generateToken(confirmPassword?: string) {
     const data = await generate.run({}, confirmPassword);
+    // The button takes focus once it is back: at once, or when the password
+    // prompt closes.
+    focus.returnToIfLost("generate", data ? stepUpForm.current : null);
     if (!data) return;
     setToken(data.token);
     setExpiresAt(new Date(data.expiresAt));
@@ -83,7 +89,8 @@ function TokenLinkFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
           busy={generate.loading}
           error={generate.stepUpError}
           onSubmit={(password) => void generateToken(password)}
-          onCancel={generate.cancelStepUp}
+          formRef={stepUpForm}
+          onCancel={() => { focus.returnTo("generate"); generate.cancelStepUp(); }}
         >
           {generate.secondFactor.show && (
             <SecondFactorCodeField
@@ -95,7 +102,7 @@ function TokenLinkFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
           )}
         </StepUpPasswordForm>
       ) : (
-        <Button type="button" onClick={() => void generateToken()} disabled={generate.loading}>
+        <Button ref={focus.refFor("generate")} type="button" onClick={() => void generateToken()} disabled={generate.loading}>
           {generate.loading && <Loader2 className="w-4 h-4 animate-spin" />}
           {generate.loading ? t("profile.discord.generating") : t("profile.discord.generate")}
         </Button>
@@ -157,6 +164,8 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
   const send = useStepUpPost("/api/discord/initiate-merge", v.unknown(), { failed: t("profile.discord.error.sendCode") }, secondFactor);
   const confirm = useAsyncAction();
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  const focus = useFocusReturn();
+  const stepUpForm = useRef<HTMLFormElement>(null);
   const loading = send.loading || confirm.busy("confirm");
   const error = send.error ?? confirmError;
   const clearErrors = () => {
@@ -166,7 +175,11 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
 
   async function sendCode(confirmPassword?: string) {
     setConfirmError(null);
-    if ((await send.run({ discordId: discordId.trim() }, confirmPassword)) === null) return;
+    if ((await send.run({ discordId: discordId.trim() }, confirmPassword)) === null) {
+      focus.returnToIfLost("send");
+      return;
+    }
+    focus.returnToIfLost("code", stepUpForm.current);
     setStep("code-sent");
   }
 
@@ -188,9 +201,11 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
     if (!res) return;
     if (!res.ok) {
       // The route's own reason; no answer (or a proxy page) has none.
+      focus.returnToIfLost("verify");
       if (res.kind !== "aborted") setConfirmError(res.kind === "http" ? res.error : t("profile.error.generic"));
       return;
     }
+    focus.returnToIfLost("done");
     setMigrated(res.data.migrated ?? 0);
     setStep("done");
     router.refresh();
@@ -198,7 +213,7 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
 
   if (step === "done") {
     return (
-      <div className="flex items-center gap-2 text-sm text-green-400">
+      <div ref={focus.refFor("done")} tabIndex={-1} className="flex items-center gap-2 text-sm text-green-400 outline-none">
         <CheckCircle className="w-4 h-4 shrink-0" />
         <span>
           {t("profile.discord.linkedSuccess")}
@@ -232,6 +247,7 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
               className="ds-mono flex-1"
             />
             <Button
+              ref={focus.refFor("send")}
               type="button"
               onClick={() => void sendCode()}
               disabled={loading || send.stepUp || !/^\d{17,20}$/.test(discordId.trim())}
@@ -246,7 +262,8 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
               busy={loading}
               error={send.stepUpError}
               onSubmit={(password) => void sendCode(password)}
-              onCancel={send.cancelStepUp}
+              formRef={stepUpForm}
+              onCancel={() => { focus.returnTo("send"); send.cancelStepUp(); }}
             >
               {send.secondFactor.show && (
                 <SecondFactorCodeField
@@ -268,6 +285,7 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
           </div>
           <div className="flex flex-wrap gap-2">
             <Input
+              ref={focus.refFor("code")}
               type="text"
               value={code}
               onChange={(e) => { setCode(e.target.value.replace(/[^a-fA-F0-9]/g, "").toUpperCase().slice(0, 12)); clearErrors(); }}
@@ -277,14 +295,14 @@ function WebMergeFlow({ secondFactor }: { secondFactor?: KnownSecondFactor }) {
               autoComplete="one-time-code"
               className="ds-mono w-48 text-center tracking-widest"
             />
-            <Button type="button" onClick={() => void confirmCode()} disabled={loading || code.length !== 12}>
+            <Button ref={focus.refFor("verify")} type="button" onClick={() => void confirmCode()} disabled={loading || code.length !== 12}>
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
               {t("profile.discord.verifyLink")}
             </Button>
             <Button
               type="button"
               variant="ghost"
-              onClick={() => { setStep("idle"); setCode(""); clearErrors(); }}
+              onClick={() => { focus.returnTo("send"); setStep("idle"); setCode(""); clearErrors(); }}
               disabled={loading}
               className="text-zinc-400 hover:text-zinc-100"
             >
