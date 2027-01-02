@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { prisma } from "@/lib/prisma";
 import { apnsEndpointFor, legacyApnsToken } from "@/lib/apns-endpoint";
+import { safeCompareStrings } from "@/lib/safe-compare";
 
 // The write side shared by /api/push/subscribe (web) and /api/push/apns (iOS):
 // the per-user cap, its eviction, and the removal tombstones that keep a removed
@@ -31,6 +32,70 @@ export function pushRegistrationLockQuery(db: Pick<typeof prisma, "$executeRaw">
   return db.$executeRaw`SELECT pg_advisory_xact_lock(4620, hashtext(${userId}))`;
 }
 
+// Ending a session also ends the push registrations made under it, or a revoked
+// device keeps receiving the account's notifications. Two steps around the
+// session delete, in this order:
+//
+//   1. lockUserForSessionRevokeInTx, BEFORE deleting any AuthSession row. The
+//      foothold wipe (session-footholds.ts) takes the User row, then 4620;
+//      taking the User row first here too means two revokes of one account
+//      queue on it instead of deadlocking on the locks after it.
+//   2. dropSessionPushRowsInTx, AFTER the delete. It takes 4620, so a
+//      registration in flight either commits first (and its row goes here) or
+//      waits and finds its session gone.
+//
+// Only rows linked to the given sessions go. No tombstone is written: the owner
+// signing in again on that device is meant to bring it back.
+export async function lockUserForSessionRevokeInTx(tx: Pick<typeof prisma, "$executeRaw">, userId: string): Promise<void> {
+  await tx.$executeRaw`SELECT 1 FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+}
+
+export async function dropSessionPushRowsInTx(
+  tx: Pick<typeof prisma, "pushSubscription" | "$executeRaw">,
+  userId: string,
+  sessionRowIds: readonly string[],
+): Promise<void> {
+  if (sessionRowIds.length === 0) return;
+  await pushRegistrationLockQuery(tx, userId);
+  await tx.pushSubscription.deleteMany({ where: { userId, sessionRowId: { in: [...sessionRowIds] } } });
+}
+
+type DeviceHandoffClient = Pick<typeof prisma, "pushSubscription" | "authSession">;
+type OtherAccountsRow = { id: string; userId: string; publicKey: string | null; sessionRowId: string | null };
+
+// May a device another account registered be handed to the caller? Knowing its
+// APNs token is never enough — that would let one account take over another's
+// device. Either of two things is:
+//
+//   - The session it was registered under is gone, so that account is no longer
+//     signed in there and nobody's notifications are being taken.
+//   - The caller presents the device's own E2E public key as well. It is made on
+//     the device, survives a sign-out, and no route ever returns it, so a caller
+//     holding both is the same phone. This is the offline sign-out: the server
+//     never heard about it, so the old session and row are still here.
+//
+// A row with neither a session link nor a matching key stays refused (409).
+export async function canTakeOverDeviceInTx(
+  tx: DeviceHandoffClient,
+  row: OtherAccountsRow,
+  presentedKey: string | null,
+): Promise<boolean> {
+  if (presentedKey && row.publicKey && safeCompareStrings(presentedKey, row.publicKey)) return true;
+  if (!row.sessionRowId) return false;
+  const session = await tx.authSession.findUnique({ where: { id: row.sessionRowId }, select: { userId: true, expiresAt: true } });
+  return !session || session.userId !== row.userId || session.expiresAt.getTime() <= Date.now();
+}
+
+// Removes the other account's row, but only as it was when the check above
+// passed: the caller's lock doesn't cover that account, which may have
+// registered again since. False = it changed, so the device is still theirs.
+export async function releaseDeviceInTx(tx: DeviceHandoffClient, row: OtherAccountsRow): Promise<boolean> {
+  const { count } = await tx.pushSubscription.deleteMany({
+    where: { id: row.id, userId: row.userId, publicKey: row.publicKey, sessionRowId: row.sessionRowId },
+  });
+  return count > 0;
+}
+
 type RegisteringSessionClient = Pick<typeof prisma, "authSession" | "user">;
 
 // The session a registration is made under, re-read inside the registration
@@ -40,15 +105,16 @@ type RegisteringSessionClient = Pick<typeof prisma, "authSession" | "user">;
 // created at or before the account's sessionsRevokedAt / passwordChangedAt
 // cutoff. The request's own auth check ran before the lock, so a wipe that
 // committed meanwhile would otherwise be undone by the registration landing
-// after it. A live session answers its sign-in time (the row's createdAt — a
-// privilege rotation renames the row but keeps it).
+// after it. A live session answers its row id (what the registration is linked
+// to) and its sign-in time, the row's createdAt — a privilege rotation renames
+// the row but keeps both.
 export async function liveRegisteringSessionInTx(
   tx: RegisteringSessionClient,
   userId: string,
   sessionId: string | undefined,
-): Promise<{ createdAt: Date } | null> {
+): Promise<{ id: string; createdAt: Date } | null> {
   if (!sessionId) return null;
-  const row = await tx.authSession.findUnique({ where: { sessionId }, select: { userId: true, createdAt: true } });
+  const row = await tx.authSession.findUnique({ where: { sessionId }, select: { id: true, userId: true, createdAt: true } });
   if (!row || row.userId !== userId) return null;
   const user = await tx.user.findUnique({
     where: { id: userId },
@@ -57,7 +123,7 @@ export async function liveRegisteringSessionInTx(
   if (!user) return null;
   const cutoff = Math.max(user.sessionsRevokedAt?.getTime() ?? 0, user.passwordChangedAt?.getTime() ?? 0);
   if (cutoff > 0 && row.createdAt.getTime() <= cutoff) return null;
-  return { createdAt: row.createdAt };
+  return { id: row.id, createdAt: row.createdAt };
 }
 
 // Newest tombstones kept per user. A tombstone only matters while the removed

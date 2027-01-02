@@ -38,6 +38,7 @@ const { prisma } = await import("../src/lib/prisma.ts");
 const { shadowPrismaModel, shadowPrismaClientMethod } = await import("./_helpers.mts");
 const { signSessionJwt } = await import("../src/lib/session-jwt.ts");
 const { getActivityCalendar } = await import("../src/lib/play-history.ts");
+const { invalidateStatsTimeZone } = await import("../src/lib/stats-time-zone-data.ts");
 
 // ── in-memory auth state ──────────────────────────────────────────────────────
 const usersById = new Map<string, Record<string, unknown>>();
@@ -56,8 +57,9 @@ shadowPrismaModel(prisma, "user", {
 });
 
 // The statistics time zone: pinned so the bound zone is the same on every host.
+let statsZone = "UTC";
 shadowPrismaModel(prisma, "setting", {
-  findUnique: async () => ({ value: "UTC" }),
+  findUnique: async () => ({ value: statsZone }),
   findMany: async () => [],
 });
 
@@ -133,6 +135,23 @@ test("calendar route: recognised filters still reach the lib as bound params", a
   assert.deepEqual(captured[0].params, ["UTC", "jellyfin", "TV"], "the zone, then the recognised values, in filter order");
   assert.match(captured[0].sql, /"source" = \$2/);
   assert.match(captured[0].sql, /"mediaType"::text = \$3/);
+});
+
+test("calendar route: the body stays a bare array and the zone its days are counted in travels in X-Summonarr-Time-Zone", async () => {
+  const token = await mintAdmin();
+  const previous = statsZone;
+  statsZone = "America/New_York";
+  invalidateStatsTimeZone();
+  try {
+    captured.length = 0;
+    const res = await calendar(req("/api/play-history/calendar?source=plex", token), undefined);
+    assert.equal(res.headers.get("x-summonarr-time-zone"), "America/New_York");
+    assert.ok(Array.isArray(await res.json()), "shipped clients decode a bare array");
+    assert.deepEqual(captured[0].params, ["America/New_York", "plex"], "the header names the zone the query bucketed in");
+  } finally {
+    statsZone = previous;
+    invalidateStatsTimeZone();
+  }
 });
 
 // ═══ the shared source/mediaType parser ═════════════════════════════════════

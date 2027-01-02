@@ -531,8 +531,17 @@ const models = {
 };
 let totpEnabled = false;
 
+// pushSubscription.deleteMany filters, in call order (the revokes' linked rows).
+const pushDeletes: unknown[] = [];
 const txFacade = {
   ...models,
+  pushSubscription: {
+    deleteMany: async (args: { where: unknown }) => {
+      dbOp("pushSubscription.deleteMany");
+      pushDeletes.push(args.where);
+      return { count: 0 };
+    },
+  },
   $executeRaw: async (..._args: unknown[]) => {
     dbOp("$executeRaw");
     return 0; // MFA advisory lock — a no-op in a single-process harness
@@ -1576,6 +1585,33 @@ test("jellyfin: unconfigured URL refuses without fetching; a 401 wire refuses wi
   assert.equal(users.length, 0);
 });
 
+test("jellyfin: an EMPTY password is asked of Jellyfin, which decides; a wrong one still spends the username's budget; an empty username asks nothing", async () => {
+  settings.set("jellyfinUrl", "http://10.77.0.9:8096");
+  mediaServerUsers.push({ id: "msu-nopw", source: "jellyfin", serverInstance: "", sourceUserId: "jf-nopw", active: true });
+  const sent: unknown[] = [];
+  respond = (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { Username: string; Pw: string };
+    sent.push(body);
+    return body.Username === "nopw" && body.Pw === ""
+      ? jsonResponse({ User: { Id: "jf-nopw", Name: "No Password" } })
+      : new Response("Unauthorized", { status: 401 });
+  };
+  const ok = await authorizeWithJellyfin({ username: "nopw", password: "" }, makeReq(chromeUa("jf-nopw")));
+  assert.ok(ok, "a passwordless Jellyfin account signs in");
+  assert.deepEqual(sent, [{ Username: "nopw", Pw: "" }], "the empty password is passed on as it is");
+
+  // An account that has a password: Jellyfin refuses, and blank guesses are bounded like any other.
+  sent.length = 0;
+  for (let i = 0; i < 60; i++) {
+    assert.equal(await authorizeWithJellyfin({ username: "haspw", password: "" }, makeReq(chromeUa(`jf-blank-${i}`))), null);
+  }
+  assert.ok(sent.length > 0 && sent.length < 60, `blank guesses stop reaching Jellyfin (${sent.length} of 60 did)`);
+
+  sent.length = 0;
+  assert.equal(await authorizeWithJellyfin({ username: "", password: "" }, makeReq(chromeUa("jf-nouser"))), null);
+  assert.deepEqual(sent, [], "no username, no request");
+});
+
 test("jellyfin membership gate: VALID credentials refuse when the account is unknown or its MediaServerUser is inactive", async () => {
   settings.set("jellyfinUrl", "http://10.77.0.2:8096");
   respond = (url) => {
@@ -2580,7 +2616,6 @@ test("revokeSessionById: deletes the row and marks in-memory only AFTER the comm
   await Promise.all([revokeSessionById("sess-r4"), revokeSessionById("sess-r4")]);
   assert.equal(authSessions.has("sess-r4"), false);
   assert.equal(shouldForceDbCheck("anyone", "sess-r4"), true, "both racers leave the session ledger-marked");
-  assert.equal(dbCalls.filter((c) => c === "authSession.findUnique").length, 0, "no find-then-delete: the SELECT took no lock and bought nothing");
   await revokeSessionById("sess-never-existed");
   assert.equal(shouldForceDbCheck("anyone", "sess-never-existed"), true, "an already-gone session is still marked — the row is gone either way");
 });
@@ -2605,6 +2640,7 @@ test("revokeAllUserSessions: deletes every row of the user, stamps a fresh cutof
   const cutoff = userById("u-all").sessionsRevokedAt;
   assert.ok(cutoff && cutoff.getTime() >= before && cutoff.getTime() <= Date.now() + 1, "revoke-all stamps a fresh cutoff");
   assert.equal(userById("u-other").sessionsRevokedAt, null);
+  assert.equal(dbCalls.filter((c) => c === "pushSubscription.deleteMany").length, 1, "the devices those sessions registered go too");
 
   // Ledger: both revoked sessions AND the user are marked; the bystander is not.
   assert.equal(shouldForceDbCheck("x", "sess-a1"), true);

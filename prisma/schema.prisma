@@ -235,6 +235,13 @@ model PushSubscription {
   deviceToken String? // ios only — APNs device token, encrypted at the route (guardrail 7a)
   publicKey   String? // ios only — device P-256 public key (X9.63 base64) for E2E push; public, NOT encrypted
   label       String?
+  // AuthSession.id (the stable row id, not the sessionId a privilege rotation
+  // renames) of the session that last registered this device. Revoking that
+  // session deletes the row (push-registration.ts). Null until the device next
+  // registers, for rows older than this column. Deliberately no foreign key: a
+  // cascade would also fire on the expiry sweep, and would take row locks in an
+  // order that can deadlock against a registration.
+  sessionRowId String?
   createdAt   DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)

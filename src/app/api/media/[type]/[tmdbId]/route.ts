@@ -42,6 +42,9 @@ function lite(m: TmdbMedia) {
     jellyfinAvailable: m.jellyfinAvailable,
     arrPending: m.arrPending,
     requested: m.requested,
+    // Present (true) only when an admin blocked the title. The tile is still
+    // shown, and a request for it is refused.
+    blacklisted: m.blacklisted,
   };
 }
 

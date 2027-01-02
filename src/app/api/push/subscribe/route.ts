@@ -95,7 +95,8 @@ export const POST = withAuth(async (req, _ctx, session) => {
     // The session again, under the lock: a sign-out everywhere or password
     // change that committed since withAuth checked it has wiped this user's
     // registrations, and this one must not land after the wipe (guardrail 6g).
-    if (!(await liveRegisteringSessionInTx(tx, userId, session.sessionId))) return "revoked" as const;
+    const live = await liveRegisteringSessionInTx(tx, userId, session.sessionId);
+    if (!live) return "revoked" as const;
     const existing = await tx.pushSubscription.findUnique({ where: { endpoint: safeEndpoint } });
     if (existing && existing.userId !== userId) return "taken" as const;
     const alreadyOwns = existing !== null;
@@ -119,11 +120,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
     // propagates (guardrail 23) and is answered as "taken" below.
     const updated = await tx.pushSubscription.updateMany({
       where: { endpoint: safeEndpoint, userId },
-      data: { ...keys, ...(sanitizedLabel !== undefined && { label: sanitizedLabel }) },
+      data: { ...keys, sessionRowId: live.id, ...(sanitizedLabel !== undefined && { label: sanitizedLabel }) },
     });
     if (updated.count === 0) {
       inserting = true;
-      await tx.pushSubscription.create({ data: { endpoint: safeEndpoint, ...keys, userId, label: sanitizedLabel } });
+      await tx.pushSubscription.create({ data: { endpoint: safeEndpoint, ...keys, userId, label: sanitizedLabel, sessionRowId: live.id } });
     }
     return "ok" as const;
   }).catch((err: unknown) => {

@@ -192,6 +192,10 @@ shadowPrismaModel(prisma, "setting", {
 // The privilege-change rotation runs inside an interactive $transaction — hand
 // the callback a tx facade over the same in-memory state, with failure knobs.
 const txStub = {
+  // revokeAllUserSessions' User row and push-registration locks, then the push
+  // rows registered under the revoked sessions.
+  $executeRaw: async () => 0,
+  pushSubscription: { deleteMany: async () => ({ count: 0 }) },
   authSession: {
     findUnique: async (args: { where: { sessionId: string } }) =>
       !txRowMissing && sessionRows.has(args.where.sessionId)
@@ -219,7 +223,7 @@ const txStub = {
     },
     // revokeAllUserSessions (the Plex membership revoke): read, then delete.
     findMany: async (args: { where: { userId: string } }) =>
-      [...sessionRows].filter((sid) => sessionOwner.get(sid) === args.where.userId).map((sessionId) => ({ sessionId })),
+      [...sessionRows].filter((sid) => sessionOwner.get(sid) === args.where.userId).map((sessionId) => ({ id: `row-${sessionId}`, sessionId })),
     deleteMany: async (args: { where: { userId: string } }) => {
       let count = 0;
       for (const sid of [...sessionRows]) {

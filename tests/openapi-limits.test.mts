@@ -107,8 +107,8 @@ test("POST /admin/media-instances: every free-text field documents the route's o
 
 test("play-history days and years are documented in the statistics time zone, never as UTC", () => {
   // Guardrail 19g: every play bucket is counted in the statistics zone. The
-  // calendar answer carries no `timeZone` field, so its description is the only
-  // place a client learns which zone a `day` is in.
+  // calendar answer is a bare array with no `timeZone` field: the zone is a
+  // response header, and the description says what a `day` means.
   const calendar = spec.paths["/play-history/calendar"].get.description ?? "";
   assert.match(calendar, /statistics time zone/);
   assert.doesNotMatch(calendar, /per UTC day/);

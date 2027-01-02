@@ -592,7 +592,7 @@ function JellyfinPanel({
               onChange={(e) => setField("password", e.target.value)}
               placeholder="••••••••"
               autoComplete="current-password"
-              required
+              // Not required: a Jellyfin account can have no password.
             />
           </Field>
         </PasswordForm>

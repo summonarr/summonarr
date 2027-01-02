@@ -271,8 +271,10 @@ async function completeJellyfinSignIn(
   return authorizedSignIn(dbUser, ctx, rememberMe);
 }
 
-// The routes have checked these are strings; anything else (or an empty value)
-// refuses here too, before any read.
+// The routes have checked these are strings; anything else (or an empty username
+// or secret) refuses here too, before any read. An empty PASSWORD is passed on:
+// a Jellyfin account can have none, and whether it may sign in is Jellyfin's
+// answer to give, under the same rate limits as any other attempt.
 export type JellyfinSignInInput = { username?: string; password?: string; rememberMe?: string };
 export type JellyfinQuickConnectSignInInput = { secret?: string; rememberMe?: string };
 
@@ -305,7 +307,7 @@ export async function authorizeWithJellyfin(
   instance: MediaInstanceKey = DEFAULT_MEDIA_INSTANCE,
 ): Promise<AuthorizedSignIn | null> {
   const { username, password } = credentials;
-  if (typeof username !== "string" || typeof password !== "string" || !username || !password) return null;
+  if (typeof username !== "string" || typeof password !== "string" || !username) return null;
   if (username.length > 200 || password.length > MAX_PASSWORD_LENGTH) return null;
   const ctx = signInRequestContext(req);
   const path = JELLYFIN_PASSWORD_PATH;

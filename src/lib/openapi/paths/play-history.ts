@@ -710,7 +710,7 @@ export const playHistoryPaths: OpenApiPaths = {
         { name: "mediaType", in: "query", schema: { type: "string", enum: ["MOVIE", "TV"] } },
       ],
       responses: {
-        "200": { description: "Array of { day: \"YYYY-MM-DD\", count }", content: { "application/json": { schema: { type: "array", items: { type: "object", properties: { day: { type: "string", format: "date" }, count: { type: "integer" } } } } } } },
+        "200": { description: "Array of { day: \"YYYY-MM-DD\", count }", headers: { "X-Summonarr-Time-Zone": { description: "The statistics time zone the days are counted in, as an IANA name (additive; absent on older servers)", schema: { type: "string" } } }, content: { "application/json": { schema: { type: "array", items: { type: "object", properties: { day: { type: "string", format: "date" }, count: { type: "integer" } } } } } } },
         "403": { description: "Forbidden — ADMIN only" },
       },
     },

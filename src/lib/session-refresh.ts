@@ -25,6 +25,7 @@ import {
 } from "@/lib/permissions";
 import { coalesce } from "@/lib/concurrency";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { dropSessionPushRowsInTx, lockUserForSessionRevokeInTx } from "@/lib/push-registration";
 import { processSingleton } from "@/lib/process-singleton";
 import { logAudit } from "@/lib/audit";
 
@@ -465,11 +466,15 @@ export async function revokeAllUserSessions(
 ): Promise<void> {
   const sessionIds = await prisma.$transaction(async (tx) => {
     if (guard) await guard(tx); // e.g. role re-read under lock 42 (admin routes)
+    await lockUserForSessionRevokeInTx(tx, userId);
     const sessions = await tx.authSession.findMany({
       where: { userId },
-      select: { sessionId: true },
+      select: { id: true, sessionId: true },
     });
     await tx.authSession.deleteMany({ where: { userId } });
+    // The push registrations made under these sessions. The wider foothold wipe
+    // (session-footholds.ts) stays the caller's choice, through `guard`.
+    await dropSessionPushRowsInTx(tx, userId, sessions.map((s) => s.id));
     await tx.user.update({
       where: { id: userId },
       data: { sessionsRevokedAt: new Date() },

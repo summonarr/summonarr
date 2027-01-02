@@ -8,6 +8,7 @@ import { readSummonarrSession, readActiveSummonarrSession } from "@/lib/session-
 import { effectivePermissions, parsePermissions } from "@/lib/permissions";
 import { normalizeEmail } from "@/lib/email-normalize";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
+import { dropSessionPushRowsInTx, lockUserForSessionRevokeInTx } from "@/lib/push-registration";
 
 // The auth entry point. This module holds the session READS (auth(),
 // authActive()) and REVOCATION; sign-in lives in one module per step, and every
@@ -159,20 +160,27 @@ export async function revokeSessionById(
   const marks = typeof target === "string" ? [target] : [];
   try {
     const deleted = await prisma.$transaction(async (tx) => {
-      if (guard) {
-        const row = await tx.authSession.findUnique({ where, select: { userId: true } });
-        if (row) await guard(tx, row.userId);
+      // Read for the owner's id only; the delete below still decides whether
+      // there was a session to revoke.
+      const row = await tx.authSession.findUnique({ where, select: { userId: true } });
+      if (row) {
+        if (guard) await guard(tx, row.userId);
+        await lockUserForSessionRevokeInTx(tx, row.userId);
       }
-      return tx.authSession.delete({ where, select: { sessionId: true } });
+      const gone = await tx.authSession.delete({ where, select: { id: true, userId: true, sessionId: true } });
+      // The device this session registered stops receiving the account's
+      // notifications with it (guardrail 6g).
+      await dropSessionPushRowsInTx(tx, gone.userId, [gone.id]);
+      return gone;
     });
     if (deleted?.sessionId && !marks.includes(deleted.sessionId)) marks.push(deleted.sessionId);
   } catch (err) {
     // Idempotent: a concurrent revoke of the SAME session (a retried native
     // sign-out, or the admin route racing the user's own DELETE /api/sessions)
     // already removed the row. The revocation the caller asked for is a fact, so
-    // a not-found (P2025) is success, not a 500 that skips the audit row. There
-    // is deliberately no find-then-delete: a plain SELECT takes no lock, so both
-    // racers observed the row and the loser's DELETE affected 0 rows anyway.
+    // a not-found (P2025) is success, not a 500 that skips the audit row. The
+    // read above never decides that: it takes no lock, so both racers can see the
+    // row, and the loser's DELETE still affects 0 rows.
     if (!isPrismaNotFound(err)) throw err;
   }
   // Mark in-memory only AFTER the DB revocation commits (matches
@@ -219,11 +227,14 @@ export { revokeAllUserSessions } from "@/lib/session-refresh";
 // with the rest (fail closed: the device signs in again). The ids returned are
 // the ones read; a row renamed after the read is still deleted, but under an
 // id the caller never sees, which is what markUserForceRevalidate covers.
+//
+// The push registrations made under the revoked sessions go with them.
 export async function revokeOtherUserSessionsInTx(
-  tx: Pick<typeof prisma, "authSession">,
+  tx: Pick<typeof prisma, "authSession" | "pushSubscription" | "$executeRaw">,
   userId: string,
   keepSessionId: string | undefined,
 ): Promise<string[]> {
+  await lockUserForSessionRevokeInTx(tx, userId);
   const keepRow = keepSessionId
     ? await tx.authSession.findUnique({ where: { sessionId: keepSessionId }, select: { id: true, userId: true } })
     : null;
@@ -233,6 +244,8 @@ export async function revokeOtherUserSessionsInTx(
     select: { id: true, sessionId: true },
   });
   if (sessions.length === 0) return [];
-  await tx.authSession.deleteMany({ where: { userId, id: { in: sessions.map((s) => s.id) } } });
+  const rowIds = sessions.map((s) => s.id);
+  await tx.authSession.deleteMany({ where: { userId, id: { in: rowIds } } });
+  await dropSessionPushRowsInTx(tx, userId, rowIds);
   return sessions.map((s) => s.sessionId);
 }

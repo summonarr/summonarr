@@ -906,7 +906,8 @@ test("revoke all: happy path → 200 {revoked:'all'}, the whole-user mark is set
   // in the SAME transaction as the session delete — not folded into
   // revokeAllUserSessions (Jellyfin offboarding uses that helper without this).
   for (const op of ["pushSubscription.deleteMany", "discordLinkToken.deleteMany", "discordMergeCode.deleteMany"]) {
-    const calls = txOps.filter((o) => o.op === op);
+    // Beside the delete of the rows linked to the ended sessions.
+    const calls = txOps.filter((o) => o.op === op && !("sessionRowId" in (o.args as { where: object }).where));
     assert.equal(calls.length, 1, `${op} runs once in the revoke tx`);
     assert.deepEqual(calls[0].args, { where: { userId: targetId } });
   }

@@ -326,6 +326,23 @@ test("f48: a collection movie ships collection.items with the lite projection", 
   ]);
 });
 
+test("a blocked title in the collection rail carries blacklisted: true; the others omit the field", async () => {
+  const { invalidateBlacklistCache } = await import("../src/lib/blacklist.ts");
+  const model = (prisma as unknown as { blacklistItem: { findMany: unknown } }).blacklistItem;
+  const real = model.findMany;
+  model.findMany = async () => [{ tmdbId: 603, mediaType: "MOVIE" }];
+  invalidateBlacklistCache();
+  try {
+    const { token } = await mintSession();
+    const body = await (await mediaGet(token, "movie", "604")).json();
+    const marks = body.collection.items.map((i: { tmdbId: number; blacklisted?: boolean }) => [i.tmdbId, i.blacklisted]);
+    assert.deepEqual(marks, [[603, true], [604, undefined]]);
+  } finally {
+    model.findMany = real;
+    invalidateBlacklistCache();
+  }
+});
+
 test("the collection load starts BEFORE the detail's availability pass reads the library (parallel, not serialized)", async () => {
   const { token } = await mintSession();
   const res = await mediaGet(token, "movie", "604");

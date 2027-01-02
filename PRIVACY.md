@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Effective date:** October 8, 2026
+**Effective date:** January 2, 2027
 
 This policy covers **Summonarr** — the self-hosted server software and the official
 **Summonarr for iOS** client app.
@@ -33,8 +33,8 @@ software; we do not host it for you and cannot see your instance.
 
 ## What the iOS app stores on your device
 
-The app keeps only what it needs to talk to your server. Nothing here leaves your
-device except requests you make to your own server:
+The app keeps only what it needs to talk to your server. These items are sent only
+to your own server, except the Plex sign-in identifier, which also goes to Plex:
 
 - **Server address** — the URL you enter, saved in the app's local settings
   (`UserDefaults`) so you don't have to retype it.
@@ -42,6 +42,10 @@ device except requests you make to your own server:
   iOS **Keychain** (encrypted by the system). It is sent only to your server, only
   to prove you're signed in.
 - **Display preferences** — e.g. light/dark appearance, stored locally.
+- **Plex sign-in identifier** — a random identifier, created the first time you
+  choose **Sign in with Plex** and kept in the app's local settings. It identifies
+  this installation of the app to Plex and contains nothing about you. See
+  [Network connections the app makes](#network-connections-the-app-makes).
 - **Notification key** — if you allow notifications, the app sends your server
   Apple's push token for this device and a public key. The matching private key
   stays in the iOS **Keychain** and decrypts notification text on your device.
@@ -63,18 +67,29 @@ developer of Summonarr.**
 
 ## Network connections the app makes
 
-The app makes only two kinds of outbound connection:
+The app makes three kinds of outbound connection. The third happens only if you
+choose to sign in with Plex:
 
-1. **Your server.** All sign-in, browsing, requests, and account actions go to the
-   server address you entered — and nowhere else.
+1. **Your server.** Browsing, requests, account actions, and every sign-in go to the
+   server address you entered.
 2. **Movie/TV artwork from TMDB.** Poster, backdrop, and cast images are loaded
    directly from The Movie Database's image CDN (`image.tmdb.org`). Like any web
    request, this exposes your device's IP address to TMDB and tells their CDN which
    image you're viewing. **No account information, credentials, or identifiers are
    sent.** TMDB's handling of such requests is governed by their own privacy policy:
    <https://www.themoviedb.org/privacy-policy>.
+3. **Plex, only when you choose Sign in with Plex.** The app opens Plex's sign-in
+   page (`app.plex.tv`) and then asks `plex.tv` every 2 seconds, for up to about 5
+   minutes, whether you have approved the sign-in. This exposes your device's IP
+   address and the random Plex sign-in identifier described above to Plex. Once you
+   approve, Plex returns a Plex token for your account; the app passes it to your
+   server to finish signing in and does not keep it. Nothing is sent to the
+   developer. Plex's handling of this is governed by its own privacy policy:
+   <https://www.plex.tv/about/privacy-legal/>.
 
-The app contacts no other services.
+The app itself contacts no other services. If your server offers single sign-on,
+choosing it opens your identity provider's own sign-in page. Notifications reach
+your device through Apple, as described next.
 
 ## Push notifications on iOS
 
@@ -102,7 +117,8 @@ messages, which can include the first eight characters of a push token. None of
 this is used for anything but delivering notifications.
 
 Your notifications stop passing through the relay when you sign out of the app,
-which removes this device's registration from your server, or when the server's
+which removes this device's registration from your server, when that sign-in is
+revoked from another device or by the administrator, or when the server's
 administrator turns push off (apart from an app-update notice the administrator
 sends by hand). Turning notifications off in iOS Settings only hides them: your
 server keeps sending them until you sign out. If you delete the app, Apple

@@ -10,11 +10,13 @@ import { maintenanceGuard } from "@/lib/maintenance";
 import { isFeatureEnabled } from "@/lib/features";
 import { apnsEndpointFor, legacyApnsEndpointFor } from "@/lib/apns-endpoint";
 import {
+  canTakeOverDeviceInTx,
   clearPushEndpointRemovalInTx,
   evictOldestForCapInTx,
   liveRegisteringSessionInTx,
   lockUserPushRegistrationsInTx,
   pushEndpointRemovedAtInTx,
+  releaseDeviceInTx,
 } from "@/lib/push-registration";
 import { readPushSubscriptionCap } from "@/lib/push-cap";
 import { isPrismaErrorCode } from "@/lib/prisma-errors";
@@ -55,18 +57,11 @@ export const POST = withAuth(async (req, _ctx, session) => {
   const endpoint = apnsEndpointFor(deviceToken);
   const legacyEndpoint = legacyApnsEndpointFor(deviceToken);
 
-  const [hashedRow, legacyRow] = await Promise.all([
-    prisma.pushSubscription.findUnique({ where: { endpoint } }),
-    prisma.pushSubscription.findUnique({ where: { endpoint: legacyEndpoint } }),
-  ]);
-  if ([hashedRow, legacyRow].some((row) => row && row.userId !== session.user.id)) {
-    // APNs tokens are per-device, but the prior row's ownership is proof the
-    // device was registered by another account. Silently reassigning it (no
-    // ownership proof from the caller) would let any user hijack another
-    // account's device token. Require the prior owner to DELETE first — a
-    // legitimate device handoff goes through sign-out (mirrors /api/push/subscribe).
-    return deviceTaken(t);
-  }
+  // Another account's legacy row carries no session link, so it is never handed
+  // over; the boot migration moves it to the hashed handle. A hashed row another
+  // account owns is decided in the transaction below.
+  const legacyRow = await prisma.pushSubscription.findUnique({ where: { endpoint: legacyEndpoint } });
+  if (legacyRow && legacyRow.userId !== session.user.id) return deviceTaken(t);
 
   const label = parsePushLabel(body.label);
   const publicKey = parseApnsPublicKey(body.publicKey);
@@ -86,11 +81,19 @@ export const POST = withAuth(async (req, _ctx, session) => {
     // registrations, and this one must not land after the wipe (guardrail 6g).
     const live = await liveRegisteringSessionInTx(tx, userId, session.sessionId);
     if (!live) return "revoked" as const;
-    // Ownership again, under the lock: the per-user lock doesn't serialize two
-    // ACCOUNTS, so another account may have registered this device since the
-    // check above.
-    const owner = await tx.pushSubscription.findUnique({ where: { endpoint }, select: { userId: true } });
-    if (owner && owner.userId !== userId) return "taken" as const;
+    const stored = await tx.pushSubscription.findUnique({
+      where: { endpoint },
+      select: { id: true, userId: true, publicKey: true, sessionRowId: true },
+    });
+    // Another account's registration of this device. Silently reassigning it
+    // would let any user who learned the token hijack it, so it moves only when
+    // that account's session is gone or the caller proves it is the same phone
+    // (canTakeOverDeviceInTx).
+    const other = stored && stored.userId !== userId ? stored : null;
+    if (other && !(await canTakeOverDeviceInTx(tx, other, publicKey.kind === "set" ? publicKey.value : null))) {
+      return "taken" as const;
+    }
+    const owner = other ? null : stored;
     // A device the user removed (Profile → Devices) or the cap evicted stays
     // removed: the app re-POSTs its token on every launch, so without this the
     // removal undid itself, and an evicted iPhone coming back evicted another
@@ -103,6 +106,8 @@ export const POST = withAuth(async (req, _ctx, session) => {
         await clearPushEndpointRemovalInTx(tx, userId, endpoint);
       }
     }
+    // After every refusal above, so a refused registration removes nothing.
+    if (other && !(await releaseDeviceInTx(tx, other))) return "taken" as const;
     // The caller's own legacy-handle row: rename it onto the hashed handle (so
     // the update below reaches it, keeping its createdAt for the cap's
     // oldest-first eviction), or drop it if the hashed row already exists. A
@@ -126,6 +131,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
       data: {
         platform: "ios",
         deviceToken: encryptToken(deviceToken),
+        sessionRowId: live.id,
         ...(publicKey.kind !== "keep" && { publicKey: publicKey.value }),
         ...(label !== undefined && { label }),
       },
@@ -140,6 +146,7 @@ export const POST = withAuth(async (req, _ctx, session) => {
           publicKey: publicKey.kind === "set" ? publicKey.value : null,
           userId,
           label,
+          sessionRowId: live.id,
         },
       });
     }

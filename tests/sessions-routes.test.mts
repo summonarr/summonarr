@@ -169,7 +169,7 @@ const txObj = {
       if (deleteThrows) throw new Error("stubbed authSession.delete failure");
       if (row) authSessionRows.delete(row.sessionId);
       rec("tx.authSession.delete", args);
-      return row ? { sessionId: row.sessionId } : {};
+      return row ? { id: row.id, userId: row.userId, sessionId: row.sessionId } : {};
     },
     // revokeOtherUserSessionsInTx's shape: the kept row resolved by sessionId,
     // the rows read by id, then deleted by those ids.
@@ -463,6 +463,18 @@ test("DELETE racing a privilege rotation still revokes the device: the row is de
   assert.equal(shouldForceDbCheck("someone-else", "sess-rotated-self"), true, "the id the device now carries is force-revoked");
 });
 
+test("DELETE one session also deletes the push rows registered under THAT session only, after the row and under the registration lock", async () => {
+  const caller = await mintSession();
+  const rowId = authSessionRows.get(caller.sessionId)!.id;
+  assert.equal((await del(caller.token, { sessionId: caller.sessionId })).status, 200);
+  assert.deepEqual(opsOf("tx.pushSubscription.deleteMany").map((o) => o.args), [
+    { where: { userId: caller.userId, sessionRowId: { in: [rowId] } } },
+  ]);
+  const order = ops.map((o) => o.op).filter((op) => op.startsWith("tx."));
+  assert.deepEqual(order.slice(-4), ["tx.pushRegistrationLock", "tx.authSession.delete", "tx.pushRegistrationLock", "tx.pushSubscription.deleteMany"],
+    "the User row lock, the session, lock 4620, the push rows");
+});
+
 test("DELETE surfaces a revoke DB failure as 500 and NEVER marks the ledger (guardrail 27: no phantom mark on a failed write)", async () => {
   const caller = await mintSession();
   deleteThrows = true; // the tx delete inside revokeSessionById rejects
@@ -554,7 +566,9 @@ test("revoke-all (includeCurrent=false) keeps the caller's row by its primary ke
 // codes, and the calendar feed URL — in the same transaction as the sign-out.
 function assertFootholdsCleared(userId: string): void {
   for (const op of ["tx.pushSubscription.deleteMany", "tx.discordLinkToken.deleteMany", "tx.discordMergeCode.deleteMany"]) {
-    const calls = opsOf(op);
+    // The revoke also deletes the push rows linked to the sessions it ends; this
+    // is the user-wide wipe.
+    const calls = opsOf(op).filter((o) => !("sessionRowId" in (o.args as { where: object }).where));
     assert.equal(calls.length, 1, `${op} runs once`);
     assert.deepEqual(calls[0].args, { where: { userId } }, `${op} is scoped to the caller`);
   }

@@ -28,6 +28,7 @@ const MEDIA_DETAIL_LITE = {
     jellyfinAvailable: { type: "boolean" },
     arrPending: { type: "boolean" },
     requested: { type: "boolean" },
+    blacklisted: { type: "boolean", description: "Present (true) only when an admin blacklisted the title: it is shown, but a request is refused" },
   },
 } satisfies OpenApiSchema;
 

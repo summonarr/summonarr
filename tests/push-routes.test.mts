@@ -150,11 +150,12 @@ type SubRow = {
   publicKey: string | null;
   label: string | null;
   userId: string | null;
+  sessionRowId?: string | null;
 };
 let subRows: SubRow[] = [];
 let subSeq = 0;
 
-type SubWhere = { userId?: string | { in?: string[] }; platform?: string; endpoint?: string | { in?: string[]; startsWith?: string }; id?: string | { in?: string[] }; NOT?: SubWhere };
+type SubWhere = { userId?: string | { in?: string[] }; platform?: string; endpoint?: string | { in?: string[]; startsWith?: string }; id?: string | { in?: string[] }; publicKey?: string | null; sessionRowId?: string | null | { in?: string[] }; NOT?: SubWhere };
 function subMatches(row: SubRow, where: SubWhere | undefined): boolean {
   if (!where) return true;
   if (typeof where.userId === "string" && row.userId !== where.userId) return false;
@@ -167,6 +168,12 @@ function subMatches(row: SubRow, where: SubWhere | undefined): boolean {
   }
   if (typeof where.id === "string" && row.id !== where.id) return false;
   if (where.id && typeof where.id === "object" && where.id.in && !where.id.in.includes(row.id)) return false;
+  if (where.publicKey !== undefined && row.publicKey !== where.publicKey) return false;
+  if (where.sessionRowId !== undefined) {
+    const linked = row.sessionRowId ?? null;
+    const want = where.sessionRowId;
+    if (want !== null && typeof want === "object" ? !want.in?.includes(linked ?? "") : linked !== want) return false;
+  }
   if (where.NOT && subMatches(row, where.NOT)) return false;
   return true;
 }
@@ -333,7 +340,7 @@ const usersById = new Map<string, DbUser>();
 const sessionRows = new Map<string, { userId: string; createdAt: Date }>();
 function authSessionRow(sessionId: string) {
   const row = sessionRows.get(sessionId);
-  return row ? { id: `row-${sessionId}`, sessionId, ...row } : null;
+  return row ? { id: `row-${sessionId}`, sessionId, expiresAt: new Date(Date.now() + 86_400_000), ...row } : null;
 }
 shadowPrismaModel(prisma, "authSession", {
   findUnique: async (args: { where: { sessionId: string } }) => authSessionRow(args.where.sessionId),
@@ -383,7 +390,9 @@ const txObj = {
   pushSubscriptionRemoval: removalModel,
   setting: settingModel,
   authSession: {
-    findUnique: async (args: { where: { sessionId: string } }) => authSessionRow(args.where.sessionId),
+    // By sessionId, or by the row id a push row is linked to.
+    findUnique: async (args: { where: { sessionId?: string; id?: string } }) =>
+      authSessionRow(args.where.sessionId ?? (args.where.id ?? "").replace(/^row-/, "")),
     update: async () => ({}),
   },
   user: {
@@ -1005,6 +1014,83 @@ test("POST /api/push/apns rejects a non-hex device token (400) and a token owned
   assert.equal(conflict.status, 409);
   assert.deepEqual(await conflict.json(), { error: "Device already registered to another account" });
   assert.equal(subRows.length, 1, "the other account's device row is untouched");
+});
+
+// ── one phone, two accounts ─────────────────────────────────────────────────
+
+const SHARED_PHONE = "5a6b7c8d".repeat(8);
+async function registerShared(token: string, publicKey?: string): Promise<Response> {
+  return callRoute(apnsPost, pushReq("apns", { token, body: { deviceToken: SHARED_PHONE, label: "iPhone", ...(publicKey ? { publicKey } : {}) } }));
+}
+
+test("both registration routes link the row to the session that registered it, and a re-registration moves the link", async () => {
+  const first = await mintSession();
+  assert.equal((await registerShared(first.token)).status, 200);
+  assert.equal((await callRoute(subscribePost, pushReq("subscribe", { token: first.token, body: webBody("linked") }))).status, 200);
+  assert.deepEqual(subRows.map((r) => r.sessionRowId), [`row-${first.sessionId}`, `row-${first.sessionId}`]);
+
+  const second = await mintSession({ userId: first.userId });
+  assert.equal((await registerShared(second.token)).status, 200);
+  assert.equal((await callRoute(subscribePost, pushReq("subscribe", { token: second.token, body: webBody("linked", { resync: true }) }))).status, 200);
+  assert.deepEqual(subRows.map((r) => r.sessionRowId), [`row-${second.sessionId}`, `row-${second.sessionId}`]);
+});
+
+test("POST /api/push/apns: a device whose previous account's session is gone moves to the new account", async () => {
+  const before = await mintSession();
+  assert.equal((await registerShared(before.token, validDevicePublicKeyB64())).status, 200);
+  const after = await mintSession();
+  assert.equal((await registerShared(after.token)).status, 409, "still signed in there: the token alone moves nothing");
+  assert.equal(subRows[0].userId, before.userId);
+
+  sessionRows.delete(before.sessionId);
+  assert.equal((await registerShared(after.token)).status, 200);
+  assert.deepEqual(subRows.map((r) => [r.userId, r.sessionRowId]), [[after.userId, `row-${after.sessionId}`]], "one row, the new account's");
+});
+
+test("POST /api/push/apns: an offline sign-out — the previous session is still live, and the device's own public key proves it is the same phone", async () => {
+  const before = await mintSession();
+  const deviceKey = validDevicePublicKeyB64();
+  assert.equal((await registerShared(before.token, deviceKey)).status, 200);
+
+  const after = await mintSession();
+  for (const [label, key] of [["no key", undefined], ["another key", validDevicePublicKeyB64()]] as const) {
+    assert.equal((await registerShared(after.token, key)).status, 409, `${label} is refused`);
+    assert.equal(subRows[0].userId, before.userId, `${label}: the owner's row is untouched`);
+  }
+  assert.equal((await registerShared(after.token, deviceKey)).status, 200);
+  assert.deepEqual(subRows.map((r) => [r.userId, r.publicKey]), [[after.userId, deviceKey]]);
+  assert.ok(sessionRows.has(before.sessionId), "the other account's session is not touched");
+});
+
+test("POST /api/push/apns: a row with no session link and no stored key is never handed over", async () => {
+  seedIosSub("someone-else", SHARED_PHONE);
+  const { token } = await mintSession();
+  assert.equal((await registerShared(token, validDevicePublicKeyB64())).status, 409);
+  assert.equal(subRows[0].userId, "someone-else");
+});
+
+test("POST /api/push/apns: a handoff refused for another reason (the caller removed this device) leaves the other account's row in place", async () => {
+  const deviceKey = validDevicePublicKeyB64();
+  const owner = await mintSession();
+  assert.equal((await registerShared(owner.token, deviceKey)).status, 200);
+  const caller = await mintSession();
+  await tombstoneRemovedPushRowsInTx(prisma as never, caller.userId, [{ endpoint: apnsEndpointFor(SHARED_PHONE) }]);
+  assert.equal((await registerShared(caller.token, deviceKey)).status, 410);
+  assert.deepEqual(subRows.map((r) => r.userId), [owner.userId]);
+});
+
+test("POST /api/push/apns: an owner who registers again between the check and the release keeps the device", async () => {
+  const owner = await mintSession();
+  assert.equal((await registerShared(owner.token)).status, 200);
+  sessionRows.delete(owner.sessionId);
+  const back = await mintSession({ userId: owner.userId });
+  const caller = await mintSession();
+  const res = await withInsertAfterOwnershipRead(
+    () => { subRows = subRows.map((r) => ({ ...r, sessionRowId: `row-${back.sessionId}` })); },
+    () => registerShared(caller.token),
+  );
+  assert.equal(res.status, 409);
+  assert.deepEqual(subRows.map((r) => r.userId), [owner.userId]);
 });
 
 test("POST /api/push/apns re-checks ownership under the lock: a device another account registered after the pre-check is a 409, and its row is not rewritten", async () => {

@@ -243,6 +243,8 @@ const txFacade = {
   authSession: authSessionModel,
   auditLog: auditLogModel,
   $executeRawUnsafe: async (..._a: unknown[]) => 0,
+  $executeRaw: async (..._a: unknown[]) => 0, // the revoke's User row and push-registration locks
+  pushSubscription: { deleteMany: async () => ({ count: 0 }) },
 };
 
 const fakePrisma = {

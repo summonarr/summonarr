@@ -24,8 +24,10 @@ import { appendPlayHistoryFilter } from "./play-history-stats-filters";
 export async function getActivityCalendar(
   source?: string,
   mediaType?: string,
+  // For a caller that also reports the zone, so both are one reading.
+  zone?: string,
 ): Promise<{ day: string; count: number }[]> {
-  const timeZone = await getStatsTimeZone();
+  const timeZone = zone ?? (await getStatsTimeZone());
   return memoizeActivity(
     getCacheKey("calendar", { source, mediaType, zone: timeZone }),
     CALENDAR_TTL,

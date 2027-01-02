@@ -2023,7 +2023,8 @@ test("admin reset: removes every factor, signs the target out everywhere, audits
   assert.equal(sessions.filter((s) => s.userId === target.id).length, 0);
   assert.ok((target.sessionsRevokedAt as Date) instanceof Date, "cutoff stamped (revokeAllUserSessions)");
   for (const model of ["pushSubscription", "discordLinkToken", "discordMergeCode"]) {
-    const calls = footholdOps.filter((o) => o.model === model);
+    // Beside the delete of the rows linked to the ended sessions.
+    const calls = footholdOps.filter((o) => o.model === model && !("sessionRowId" in (o.args as { where: object }).where));
     assert.equal(calls.length, 1, `${model}.deleteMany runs once in the revoke tx`);
     assert.deepEqual(calls[0].args, { where: { userId: target.id } });
   }

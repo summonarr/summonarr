@@ -210,6 +210,8 @@ shadowPrismaClientMethod(prisma, "$transaction", async (fn: (tx: unknown) => Pro
   }
   return fn({
     $executeRawUnsafe: async () => 0,
+    $executeRaw: async () => 0, // revokeAllUserSessions' User row and push-registration locks
+    pushSubscription: { deleteMany: async () => ({ count: 0 }) },
     // registeredSlugsForUpdateInTx: SELECT "value" FROM "Setting" WHERE key = 'jellyfinInstances' FOR UPDATE.
     $queryRaw: async () => {
       const hook = onRegistryRead;

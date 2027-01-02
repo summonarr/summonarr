@@ -836,7 +836,7 @@ export const profilePaths: OpenApiPaths = {
         "400": { description: "Invalid deviceToken" },
         "401": { description: "Not signed in, or the session was signed out (sign out everywhere, a password change) while the registration waited — nothing is stored" },
         "403": { description: "feature.integration.push is off" },
-        "409": { description: "That device token is registered to another account — its owner must unregister it first" },
+        "409": { description: "That device token is registered to another account that is still signed in on it. The registration moves to the caller only when that account's session is gone, or when `publicKey` matches the one stored for the device (the same phone, signed out while the server was unreachable)" },
         "410": { description: "This device was removed (Profile → Devices, or evicted by the per-user cap) after the calling session signed in — it stays removed until the device signs in again" },
         "413": tooLargeAnswer(16 * 1024),
         "429": { description: "Rate limited" },

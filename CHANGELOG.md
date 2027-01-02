@@ -2,6 +2,18 @@
 
 ### Unreleased
 
+**Changed**
+
+- Signing a device out from another device, or an administrator doing it, now also stops that device's push notifications. Devices registered before this version are covered once they next open the app or the site.
+- A phone that changes hands can register for notifications under the new account when the previous account is no longer signed in on it, or when the phone proves it is the same one. Before, the new account was refused.
+- Jellyfin accounts without a password can sign in, if the Jellyfin server accepts them.
+- `GET /api/play-history/calendar` names the statistics time zone in the `X-Summonarr-Time-Zone` header. The body is unchanged.
+- The privacy policy now describes the iOS app's direct connection to plex.tv during Sign in with Plex.
+
+**Fixed**
+
+- Collection and similar titles in the native detail response carry the blocked mark.
+
 **Removed**
 
 - Trakt: connecting a Trakt account, auto-requests from Trakt watchlists, Trakt history and ratings in For You, and the Trakt popular lists on the Top page. Upgrading permanently deletes the stored Trakt sign-ins, watch history, ratings and app credentials. Trakt scores on titles stay; they come from MDBList. Backups made before this version can't be restored into it.
